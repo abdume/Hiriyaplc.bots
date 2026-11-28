@@ -118,6 +118,44 @@ interface KnownTelegramChat {
   updatedAt?: string;
 }
 
+interface NotifyConfig {
+  enabled: boolean;
+  recipientTarget: string;
+  recipientChatId: string;
+  telegramBotToken?: string;
+  telegramEnabled: boolean;
+  soundEnabled: boolean;
+  browserPushEnabled: boolean;
+  ignoreOwnActions: boolean;
+  notifyOnAppOpen: boolean;
+  notifyOnTableOpen: boolean;
+  notifyOnAdd: boolean;
+  notifyOnEdit: boolean;
+  notifyOnDelete: boolean;
+  updatedAt?: string;
+}
+
+interface UserNotificationRecord {
+  id: string;
+  timestamp: string;
+  recipient: string;
+  action: 'APP_OPEN' | 'OPEN' | 'ADD' | 'EDIT' | 'DELETE' | 'TEST';
+  actor: string;
+  source: string;
+  platform?: string;
+  deviceId?: string;
+  deviceLabel?: string;
+  telegramId?: string;
+  telegramUsername?: string;
+  botId?: string;
+  botName?: string;
+  summary: string;
+  appOpenTime?: string;
+  read: boolean;
+  telegramSent?: boolean;
+  telegramError?: string;
+}
+
 interface SharedSecurityState {
   accessCode: string;
   accessLockEnabled: boolean;
@@ -130,6 +168,7 @@ interface SharedSecurityState {
   folderLocks: Record<string, FolderLockEntry>;
   revokedUsers: Record<string, RevokedUserEntry>;
   telegramKnownChats: KnownTelegramChat[];
+  notifyConfig?: NotifyConfig;
   deletedFolders?: Record<string, { name?: string; deletedAt: string; deletedBy?: string }>;
   deletedBotIds?: Record<string, { folder?: string; deletedAt: string }>;
   restoredFolders?: Record<string, { at: string }>;
@@ -190,6 +229,7 @@ interface ActivityLogRecord {
 interface ActivityStore {
   users: TrackedUserRecord[];
   logs: ActivityLogRecord[];
+  notifications: UserNotificationRecord[];
   updatedAt: string;
 }
 
@@ -210,6 +250,23 @@ function resolveAppPort(): number {
 }
 const PORT = resolveAppPort();
 
+const DEFAULT_NOTIFY_CONFIG: NotifyConfig = {
+  enabled: true,
+  recipientTarget: 'abe6599',
+  recipientChatId: '',
+  telegramBotToken: '',
+  telegramEnabled: true,
+  soundEnabled: true,
+  browserPushEnabled: true,
+  ignoreOwnActions: true,
+  notifyOnAppOpen: true,
+  notifyOnTableOpen: true,
+  notifyOnAdd: true,
+  notifyOnEdit: true,
+  notifyOnDelete: true,
+  updatedAt: new Date().toISOString(),
+};
+
 const DEFAULT_SECURITY_STATE: SharedSecurityState = {
   accessCode: '1234',
   accessLockEnabled: true,
@@ -222,6 +279,7 @@ const DEFAULT_SECURITY_STATE: SharedSecurityState = {
   folderLocks: {},
   revokedUsers: {},
   telegramKnownChats: [],
+  notifyConfig: { ...DEFAULT_NOTIFY_CONFIG },
   deletedFolders: {},
   deletedBotIds: {},
   restoredFolders: {},
@@ -287,6 +345,7 @@ function createDefaultActivityStore(): ActivityStore {
       },
     ],
     logs: [],
+    notifications: [],
     updatedAt: nowIso,
   };
 }
@@ -366,6 +425,72 @@ function parseUserAgent(uaRaw: unknown): { platform: string; deviceLabel: string
   return { platform, deviceLabel: `${os} · ${browser}`, source };
 }
 
+function sanitizeTelegramBotToken(raw: unknown): string {
+  const s = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!s) return '';
+  return /^\d{5,15}:[A-Za-z0-9_-]{20,}$/.test(s) ? s : '';
+}
+
+function normalizeNotifyConfig(raw: unknown, existing?: NotifyConfig): NotifyConfig {
+  const base = existing ? { ...DEFAULT_NOTIFY_CONFIG, ...existing } : { ...DEFAULT_NOTIFY_CONFIG };
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const target = typeof src.recipientTarget === 'string' && src.recipientTarget.trim()
+    ? src.recipientTarget.trim().slice(0, 80)
+    : base.recipientTarget || 'abe6599';
+  const chatId = typeof src.recipientChatId === 'string'
+    ? src.recipientChatId.trim().slice(0, 64)
+    : (base.recipientChatId || '');
+  const incomingToken = typeof src.telegramBotToken === 'string'
+    ? sanitizeTelegramBotToken(src.telegramBotToken)
+    : '';
+  const keptToken = incomingToken || sanitizeTelegramBotToken(base.telegramBotToken) || sanitizeTelegramBotToken(process.env.TELEGRAM_BOT_TOKEN);
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : base.enabled,
+    recipientTarget: target,
+    recipientChatId: chatId,
+    telegramBotToken: keptToken,
+    telegramEnabled: typeof src.telegramEnabled === 'boolean' ? src.telegramEnabled : base.telegramEnabled,
+    soundEnabled: typeof src.soundEnabled === 'boolean' ? src.soundEnabled : base.soundEnabled,
+    browserPushEnabled: typeof src.browserPushEnabled === 'boolean' ? src.browserPushEnabled : base.browserPushEnabled,
+    ignoreOwnActions: typeof src.ignoreOwnActions === 'boolean' ? src.ignoreOwnActions : base.ignoreOwnActions,
+    notifyOnAppOpen: typeof src.notifyOnAppOpen === 'boolean' ? src.notifyOnAppOpen : base.notifyOnAppOpen,
+    notifyOnTableOpen: typeof src.notifyOnTableOpen === 'boolean' ? src.notifyOnTableOpen : base.notifyOnTableOpen,
+    notifyOnAdd: typeof src.notifyOnAdd === 'boolean' ? src.notifyOnAdd : base.notifyOnAdd,
+    notifyOnEdit: typeof src.notifyOnEdit === 'boolean' ? src.notifyOnEdit : base.notifyOnEdit,
+    notifyOnDelete: typeof src.notifyOnDelete === 'boolean' ? src.notifyOnDelete : base.notifyOnDelete,
+    updatedAt: typeof src.updatedAt === 'string' && src.updatedAt ? src.updatedAt : (base.updatedAt || new Date().toISOString()),
+  };
+}
+
+function sanitizeNotifyConfigForClient(cfg?: NotifyConfig) {
+  const c = normalizeNotifyConfig(cfg);
+  const tok = c.telegramBotToken || '';
+  return {
+    enabled: c.enabled,
+    recipientTarget: c.recipientTarget,
+    recipientChatId: c.recipientChatId,
+    telegramEnabled: c.telegramEnabled,
+    soundEnabled: c.soundEnabled,
+    browserPushEnabled: c.browserPushEnabled,
+    ignoreOwnActions: c.ignoreOwnActions,
+    notifyOnAppOpen: c.notifyOnAppOpen,
+    notifyOnTableOpen: c.notifyOnTableOpen,
+    notifyOnAdd: c.notifyOnAdd,
+    notifyOnEdit: c.notifyOnEdit,
+    notifyOnDelete: c.notifyOnDelete,
+    hasTelegramBotToken: Boolean(tok),
+    telegramBotTokenMasked: tok ? `***${tok.slice(-6)}` : '',
+    updatedAt: c.updatedAt,
+  };
+}
+
+function sanitizeSecurityStateForClient(st: SharedSecurityState) {
+  return {
+    ...st,
+    notifyConfig: sanitizeNotifyConfigForClient(st.notifyConfig),
+  };
+}
+
 function loadPersistedSecurityState(): SharedSecurityState {
   try {
     if (fs.existsSync(STATE_FILE)) {
@@ -380,6 +505,7 @@ function loadPersistedSecurityState(): SharedSecurityState {
           folderLocks: parsed.folderLocks && typeof parsed.folderLocks === 'object' ? parsed.folderLocks : {},
           revokedUsers: parsed.revokedUsers && typeof parsed.revokedUsers === 'object' ? parsed.revokedUsers : {},
           telegramKnownChats: Array.isArray(parsed.telegramKnownChats) ? parsed.telegramKnownChats : [],
+          notifyConfig: normalizeNotifyConfig(parsed.notifyConfig),
           deletedFolders: parsed.deletedFolders && typeof parsed.deletedFolders === 'object' ? parsed.deletedFolders : {},
           deletedBotIds: parsed.deletedBotIds && typeof parsed.deletedBotIds === 'object' ? parsed.deletedBotIds : {},
           restoredFolders: parsed.restoredFolders && typeof parsed.restoredFolders === 'object' ? parsed.restoredFolders : {},
@@ -390,7 +516,7 @@ function loadPersistedSecurityState(): SharedSecurityState {
   } catch (err) {
     console.error('Failed to load security state file:', err);
   }
-  return { ...DEFAULT_SECURITY_STATE };
+  return { ...DEFAULT_SECURITY_STATE, notifyConfig: normalizeNotifyConfig(undefined) };
 }
 
 function loadPersistedActivityStore(): ActivityStore {
@@ -402,9 +528,11 @@ function loadPersistedActivityStore(): ActivityStore {
         const defaults = createDefaultActivityStore();
         const users = Array.isArray(parsed.users) && parsed.users.length > 0 ? parsed.users : defaults.users;
         const logs = Array.isArray(parsed.logs) ? parsed.logs.slice(0, 400) : [];
+        const notifications = Array.isArray(parsed.notifications) ? parsed.notifications.slice(0, 200) : [];
         return {
           users,
           logs,
+          notifications,
           updatedAt: parsed.updatedAt || new Date().toISOString(),
         };
       }
@@ -419,6 +547,7 @@ let currentSecurityState: SharedSecurityState = loadPersistedSecurityState();
 let activityStore: ActivityStore = loadPersistedActivityStore();
 const sseClients = new Set<Response>();
 let lastHeartbeatBroadcastAt = 0;
+const recentAppOpenNotifyMap = new Map<string, number>();
 
 function saveSecurityStateToDisk(next: SharedSecurityState): void {
   try {
@@ -449,7 +578,8 @@ function saveActivityStoreToDisk(next: ActivityStore): void {
 }
 
 function broadcastSecurityUpdate(payload: SharedSecurityState): void {
-  const data = `event: security_update\ndata: ${JSON.stringify(payload)}\n\n`;
+  const safePayload = sanitizeSecurityStateForClient(payload);
+  const data = `event: security_update\ndata: ${JSON.stringify(safePayload)}\n\n`;
   for (const client of sseClients) {
     try {
       client.write(data);
@@ -460,9 +590,12 @@ function broadcastSecurityUpdate(payload: SharedSecurityState): void {
 }
 
 function broadcastActivityUpdate(store: ActivityStore): void {
+  const unreadCount = (store.notifications || []).filter((n) => !n.read).length;
   const data = `event: activity_update\ndata: ${JSON.stringify({
     users: store.users,
     logs: store.logs.slice(0, 250),
+    notifications: (store.notifications || []).slice(0, 120),
+    unreadCount,
     updatedAt: store.updatedAt,
   })}\n\n`;
   for (const client of sseClients) {
@@ -472,6 +605,299 @@ function broadcastActivityUpdate(store: ActivityStore): void {
       sseClients.delete(client);
     }
   }
+}
+
+function broadcastUserNotification(notif: UserNotificationRecord): void {
+  const unreadCount = (activityStore.notifications || []).filter((n) => !n.read).length;
+  const data = `event: user_notification\ndata: ${JSON.stringify({
+    notification: notif,
+    unreadCount,
+    notifyConfig: sanitizeNotifyConfigForClient(currentSecurityState.notifyConfig),
+  })}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(data);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function normalizeHandleKey(raw: unknown): string {
+  return String(raw === undefined || raw === null ? '' : raw)
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase();
+}
+
+function isActorSameAsRecipient(
+  input: {
+    actor?: string;
+    label?: string;
+    telegramUsername?: string;
+    telegramId?: string;
+    deviceLabel?: string;
+  },
+  recipientTarget: string,
+): boolean {
+  const targetClean = normalizeHandleKey(recipientTarget);
+  if (!targetClean) return false;
+  const candidates = [
+    input.actor,
+    input.label,
+    input.telegramUsername,
+    input.telegramId,
+    input.deviceLabel,
+  ];
+  return candidates.some((c) => {
+    const raw = normalizeHandleKey(c);
+    if (!raw) return false;
+    if (raw === targetClean) return true;
+    const noParens = normalizeHandleKey(stripParens(raw));
+    if (noParens && noParens === targetClean) return true;
+    return false;
+  });
+}
+
+function resolveKnownChatIdForRecipient(target: string): string {
+  const cleanTarget = normalizeHandleKey(target);
+  if (!cleanTarget) return '';
+  const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
+  if (cfg.recipientChatId && /^-?\d+$/.test(cfg.recipientChatId)) return cfg.recipientChatId;
+  if (/^-?\d+$/.test(target.trim())) return target.trim();
+
+  const known = currentSecurityState.telegramKnownChats || [];
+  const hitKnown = known.find((kc) => {
+    const lbl = normalizeHandleKey(kc.label);
+    const noPar = normalizeHandleKey(stripParens(kc.label));
+    return lbl === cleanTarget || noPar === cleanTarget || normalizeHandleKey(kc.chatId) === cleanTarget;
+  });
+  if (hitKnown && hitKnown.chatId) return String(hitKnown.chatId);
+
+  const hitUser = (activityStore.users || []).find((u) => {
+    const un = normalizeHandleKey(u.telegramUsername);
+    const ac = normalizeHandleKey(u.actor);
+    const lb = normalizeHandleKey(u.label);
+    return Boolean(u.telegramId) && (un === cleanTarget || ac === cleanTarget || lb === cleanTarget);
+  });
+  if (hitUser && hitUser.telegramId) return String(hitUser.telegramId);
+  return '';
+}
+
+async function resolveTelegramChatIdViaUpdates(botToken: string, recipientTarget: string): Promise<{
+  foundChatId: string;
+  botUsername: string;
+  checkedUpdatesCount: number;
+  error?: string;
+}> {
+  const cleanTok = sanitizeTelegramBotToken(botToken);
+  if (!cleanTok) return { foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: 'Invalid Telegram Bot Token' };
+  const cleanTarget = normalizeHandleKey(recipientTarget);
+  let botUsername = '';
+  try {
+    const meRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(cleanTok)}/getMe`);
+    const meJson = (await meRes.json()) as { ok?: boolean; result?: { username?: string }; description?: string };
+    if (!meJson.ok) {
+      return { foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: meJson.description || 'Telegram getMe failed' };
+    }
+    botUsername = meJson.result?.username ? `@${meJson.result.username}` : '';
+  } catch (err) {
+    return { foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: err instanceof Error ? err.message : 'Network error' };
+  }
+
+  try {
+    const updRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(cleanTok)}/getUpdates?limit=100`);
+    const updJson = (await updRes.json()) as {
+      ok?: boolean;
+      description?: string;
+      result?: Array<{
+        message?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; chat?: { id?: number; username?: string; title?: string } };
+        edited_message?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; chat?: { id?: number; username?: string } };
+      }>;
+    };
+    if (!updJson.ok || !Array.isArray(updJson.result)) {
+      return { foundChatId: '', botUsername, checkedUpdatesCount: 0, error: updJson.description || 'Telegram getUpdates failed' };
+    }
+    let foundChatId = '';
+    for (let i = updJson.result.length - 1; i >= 0; i--) {
+      const u = updJson.result[i];
+      const msg = u.message || u.edited_message;
+      if (!msg) continue;
+      const from = msg.from || {};
+      const chat = msg.chat || {};
+      const cId = chat.id !== undefined ? String(chat.id) : (from.id !== undefined ? String(from.id) : '');
+      const uName = normalizeHandleKey(from.username || chat.username);
+      const fName = normalizeHandleKey(from.first_name);
+      const fullName = normalizeHandleKey(`${from.first_name || ''} ${from.last_name || ''}`);
+      if (cId) {
+        const exists = (currentSecurityState.telegramKnownChats || []).some((k) => String(k.chatId) === cId);
+        if (!exists) {
+          currentSecurityState.telegramKnownChats = [
+            { chatId: cId, label: uName ? `@${uName} (${cId})` : cId, updatedAt: new Date().toISOString() },
+            ...(currentSecurityState.telegramKnownChats || []),
+          ].slice(0, 20);
+        }
+      }
+      if (cleanTarget && (uName === cleanTarget || fName === cleanTarget || fullName === cleanTarget || normalizeHandleKey(cId) === cleanTarget)) {
+        foundChatId = cId;
+        break;
+      }
+    }
+    return { foundChatId, botUsername, checkedUpdatesCount: updJson.result.length };
+  } catch (err) {
+    return { foundChatId: '', botUsername, checkedUpdatesCount: 0, error: err instanceof Error ? err.message : 'Network error' };
+  }
+}
+
+async function deliverNotificationToTelegram(notif: UserNotificationRecord): Promise<{ sent: boolean; error?: string }> {
+  const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
+  if (!cfg.enabled || !cfg.telegramEnabled) return { sent: false };
+  const tok = sanitizeTelegramBotToken(cfg.telegramBotToken);
+  if (!tok) return { sent: false };
+
+  let chatId = resolveKnownChatIdForRecipient(cfg.recipientTarget || notif.recipient);
+  if (!chatId) {
+    const resolved = await resolveTelegramChatIdViaUpdates(tok, cfg.recipientTarget || notif.recipient);
+    if (resolved.foundChatId) {
+      chatId = resolved.foundChatId;
+      currentSecurityState.notifyConfig = { ...cfg, recipientChatId: chatId };
+      saveSecurityStateToDisk(currentSecurityState);
+    }
+  }
+  if (!chatId) {
+    return { sent: false, error: `Chat ID for ${cfg.recipientTarget} not linked yet (send /start to bot)` };
+  }
+
+  const actionLabels: Record<string, string> = {
+    APP_OPEN: '📱 APP OPENED',
+    OPEN: '📂 TABLE OPENED',
+    ADD: '➕ NEW DATA ADDED',
+    EDIT: '✏️ DATA EDITED',
+    DELETE: '🗑️ DATA DELETED',
+    TEST: '🔔 TEST ALERT',
+  };
+  const titleLine = actionLabels[notif.action] || notif.action;
+  const lines = [
+    `${titleLine} → ${notif.recipient}`,
+    `User: ${notif.actor}${notif.deviceLabel ? ` (${notif.deviceLabel})` : ''}`,
+    notif.botName && notif.botName !== 'Workspace' ? `Table: ${notif.botName}` : '',
+    notif.summary ? `Details: ${notif.summary}` : '',
+    `Time: ${new Date(notif.timestamp).toLocaleString('en-US', { hour12: true })}`,
+  ].filter(Boolean);
+
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tok)}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: lines.join('\n'),
+      }),
+    });
+    const data = (await res.json()) as { ok?: boolean; description?: string };
+    if (!data.ok) {
+      return { sent: false, error: data.description || 'Telegram sendMessage failed' };
+    }
+    return { sent: true };
+  } catch (err) {
+    return { sent: false, error: err instanceof Error ? err.message : 'Telegram network error' };
+  }
+}
+
+function maybeCreateUserNotification(input: {
+  action: 'APP_OPEN' | 'OPEN' | 'ADD' | 'EDIT' | 'DELETE' | 'TEST';
+  actor: string;
+  label?: string;
+  source: string;
+  platform?: string;
+  deviceId?: string;
+  deviceLabel?: string;
+  telegramId?: string;
+  telegramUsername?: string;
+  botId?: string;
+  botName?: string;
+  summary: string;
+  timestamp?: string;
+  appOpenTime?: string;
+  forceTest?: boolean;
+}): UserNotificationRecord | null {
+  const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
+  if (!cfg.enabled && !input.forceTest) return null;
+
+  if (!input.forceTest) {
+    if (input.action === 'APP_OPEN' && !cfg.notifyOnAppOpen) return null;
+    if (input.action === 'OPEN' && !cfg.notifyOnTableOpen) return null;
+    if (input.action === 'ADD' && !cfg.notifyOnAdd) return null;
+    if (input.action === 'EDIT' && !cfg.notifyOnEdit) return null;
+    if (input.action === 'DELETE' && !cfg.notifyOnDelete) return null;
+    if (
+      cfg.ignoreOwnActions &&
+      isActorSameAsRecipient(
+        {
+          actor: input.actor,
+          label: input.label,
+          telegramUsername: input.telegramUsername,
+          telegramId: input.telegramId,
+          deviceLabel: input.deviceLabel,
+        },
+        cfg.recipientTarget,
+      )
+    ) {
+      return null;
+    }
+  }
+
+  if (input.action === 'APP_OPEN' && !input.forceTest) {
+    const dedupKey = `${normKey(input.actor || input.deviceId || 'unknown')}::${normKey(input.deviceId || '')}`;
+    const prevAt = recentAppOpenNotifyMap.get(dedupKey) || 0;
+    const nowMs = Date.now();
+    if (nowMs - prevAt < 20000) return null;
+    recentAppOpenNotifyMap.set(dedupKey, nowMs);
+  }
+
+  const ts = input.timestamp || new Date().toISOString();
+  const notif: UserNotificationRecord = {
+    id: `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: ts,
+    recipient: cfg.recipientTarget || 'abe6599',
+    action: input.action,
+    actor: String(input.actor || input.deviceId || 'Unknown User').slice(0, 120),
+    source: String(input.source || 'Browser').slice(0, 60),
+    platform: String(input.platform || '').slice(0, 40),
+    deviceId: String(input.deviceId || '').slice(0, 80),
+    deviceLabel: String(input.deviceLabel || '').slice(0, 120),
+    telegramId: String(input.telegramId || '').slice(0, 60),
+    telegramUsername: String(input.telegramUsername || '').slice(0, 80),
+    botId: String(input.botId || '').slice(0, 80),
+    botName: String(input.botName || 'Workspace').slice(0, 120),
+    summary: String(input.summary || '').slice(0, 400),
+    appOpenTime: input.appOpenTime ? String(input.appOpenTime).slice(0, 120) : undefined,
+    read: false,
+    telegramSent: false,
+  };
+
+  if (!Array.isArray(activityStore.notifications)) activityStore.notifications = [];
+  activityStore.notifications.unshift(notif);
+  if (activityStore.notifications.length > 200) {
+    activityStore.notifications = activityStore.notifications.slice(0, 200);
+  }
+  activityStore.updatedAt = new Date().toISOString();
+  saveActivityStoreToDisk(activityStore);
+  broadcastUserNotification(notif);
+
+  // Fire-and-forget Telegram notification delivery if configured
+  deliverNotificationToTelegram(notif)
+    .then((tgRes) => {
+      if (tgRes.sent || tgRes.error) {
+        notif.telegramSent = tgRes.sent;
+        if (tgRes.error) notif.telegramError = tgRes.error;
+        saveActivityStoreToDisk(activityStore);
+        broadcastActivityUpdate(activityStore);
+      }
+    })
+    .catch(() => {});
+
+  return notif;
 }
 
 function cleanupExpiredServerBlocks(): boolean {
@@ -752,7 +1178,7 @@ async function startServer(): Promise<void> {
   app.get('/api/security-state', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     cleanupExpiredServerBlocks();
-    res.json({ ok: true, state: currentSecurityState });
+    res.json({ ok: true, state: sanitizeSecurityStateForClient(currentSecurityState) });
   });
 
   app.post('/api/security-state', (req: Request, res: Response) => {
@@ -765,7 +1191,7 @@ async function startServer(): Promise<void> {
     const incTs = incoming.updatedAt ? Date.parse(incoming.updatedAt) || Date.now() : Date.now();
 
     if (!incoming.force && curTs > 0 && incTs < curTs) {
-      res.json({ ok: true, staleIgnored: true, state: currentSecurityState });
+      res.json({ ok: true, staleIgnored: true, state: sanitizeSecurityStateForClient(currentSecurityState) });
       return;
     }
 
@@ -810,6 +1236,9 @@ async function startServer(): Promise<void> {
       telegramKnownChats: Array.isArray(incoming.telegramKnownChats)
         ? incoming.telegramKnownChats
         : currentSecurityState.telegramKnownChats,
+      notifyConfig: incoming.notifyConfig
+        ? normalizeNotifyConfig(incoming.notifyConfig, currentSecurityState.notifyConfig)
+        : normalizeNotifyConfig(currentSecurityState.notifyConfig),
       deletedFolders:
         incoming.deletedFolders && typeof incoming.deletedFolders === 'object'
           ? incoming.deletedFolders
@@ -840,7 +1269,7 @@ async function startServer(): Promise<void> {
     currentSecurityState = nextState;
     saveSecurityStateToDisk(currentSecurityState);
     broadcastSecurityUpdate(currentSecurityState);
-    res.json({ ok: true, state: currentSecurityState });
+    res.json({ ok: true, state: sanitizeSecurityStateForClient(currentSecurityState) });
   });
 
   app.get('/api/security-events', (req: Request, res: Response) => {
@@ -851,11 +1280,13 @@ async function startServer(): Promise<void> {
 
     cleanupExpiredServerBlocks();
     sseClients.add(res);
-    res.write(`event: security_update\ndata: ${JSON.stringify(currentSecurityState)}\n\n`);
+    res.write(`event: security_update\ndata: ${JSON.stringify(sanitizeSecurityStateForClient(currentSecurityState))}\n\n`);
     res.write(
       `event: activity_update\ndata: ${JSON.stringify({
         users: activityStore.users,
         logs: activityStore.logs.slice(0, 250),
+        notifications: (activityStore.notifications || []).slice(0, 120),
+        unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
         updatedAt: activityStore.updatedAt,
       })}\n\n`,
     );
@@ -888,6 +1319,9 @@ async function startServer(): Promise<void> {
       ok: true,
       users: activityStore.users,
       logs: activityStore.logs.slice(0, 250),
+      notifications: (activityStore.notifications || []).slice(0, 120),
+      unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
+      notifyConfig: sanitizeNotifyConfigForClient(currentSecurityState.notifyConfig),
       updatedAt: activityStore.updatedAt,
       serverTime: new Date().toISOString(),
       blockStatus,
@@ -908,6 +1342,8 @@ async function startServer(): Promise<void> {
     const platform = telegramId ? 'Telegram' : String(body.platform || uaInfo.platform);
     const source = telegramId ? 'Telegram' : String(body.source || uaInfo.source);
     const deltaSeconds = Number(body.deltaSeconds) || 0;
+    const appOpened = Boolean(body.appOpened) || String(body.action || '').toUpperCase() === 'APP_OPEN';
+    const appOpenTime = String(body.appOpenTime || new Date().toISOString());
 
     let isNew = false;
     if (actor || deviceId || telegramId) {
@@ -924,13 +1360,49 @@ async function startServer(): Promise<void> {
         deltaSeconds,
       });
       isNew = up.isNew;
+      if (appOpened || isNew) {
+        const displayActor = String(body.label || actor || deviceId || 'User');
+        const createdNotif = maybeCreateUserNotification({
+          action: 'APP_OPEN',
+          actor: displayActor,
+          label: String(body.label || actor || ''),
+          source,
+          platform,
+          deviceId,
+          deviceLabel: customDeviceLabel || uaInfo.deviceLabel,
+          telegramId,
+          telegramUsername,
+          botName: 'Workspace',
+          summary: `Opened app at ${String(body.appOpenDisplay || new Date(appOpenTime).toLocaleString('en-US', { hour12: true }))}`,
+          timestamp: appOpenTime,
+          appOpenTime,
+        });
+        if (createdNotif) {
+          activityStore.logs.unshift({
+            id: `log_open_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: appOpenTime,
+            actor: displayActor,
+            action: 'AUTH',
+            source,
+            deviceId,
+            deviceLabel: customDeviceLabel || uaInfo.deviceLabel,
+            telegramId,
+            telegramUsername,
+            platform,
+            botId: '',
+            botName: 'Workspace',
+            summary: createdNotif.summary,
+          });
+          if (activityStore.logs.length > 400) activityStore.logs = activityStore.logs.slice(0, 400);
+        }
+      }
       activityStore.updatedAt = new Date().toISOString();
       saveActivityStoreToDisk(activityStore);
     }
 
     const blockStatus = getBlockStatusForIdentity({ actor, deviceId, telegramId, telegramUsername });
     const nowMs = Date.now();
-    if (isNew || nowMs - lastHeartbeatBroadcastAt > 8000) {
+    if (isNew || appOpened || nowMs - lastHeartbeatBroadcastAt > 8000) {
       lastHeartbeatBroadcastAt = nowMs;
       broadcastActivityUpdate(activityStore);
     }
@@ -940,7 +1412,9 @@ async function startServer(): Promise<void> {
       blockStatus,
       users: activityStore.users,
       logs: activityStore.logs.slice(0, 250),
-      securityState: currentSecurityState,
+      notifications: (activityStore.notifications || []).slice(0, 120),
+      unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
+      securityState: sanitizeSecurityStateForClient(currentSecurityState),
       serverTime: new Date().toISOString(),
     });
   });
@@ -974,9 +1448,12 @@ async function startServer(): Promise<void> {
       const deviceLabel = String(e.deviceLabel || body.deviceLabel || (isTgSource ? 'Telegram App / Bot' : uaInfo.deviceLabel));
       const logId = String(e.id || `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
       const ts = String(e.timestamp || new Date().toISOString());
+      const botId = String(e.botId || '');
       const botName = String(e.botName || 'Workspace');
+      const summary = String(e.summary || '');
 
-      if (!activityStore.logs.some((l) => l.id === logId)) {
+      const isNewLogEntry = !activityStore.logs.some((l) => l.id === logId);
+      if (isNewLogEntry) {
         activityStore.logs.unshift({
           id: logId,
           timestamp: ts,
@@ -988,11 +1465,35 @@ async function startServer(): Promise<void> {
           telegramId,
           telegramUsername,
           platform,
-          botId: String(e.botId || ''),
+          botId,
           botName,
-          summary: String(e.summary || ''),
+          summary,
         });
         changed = true;
+
+        let notifyAction: 'APP_OPEN' | 'OPEN' | 'ADD' | 'EDIT' | 'DELETE' | null = null;
+        if (action === 'OPEN' || action === 'ADD' || action === 'EDIT' || action === 'DELETE') {
+          notifyAction = action;
+        } else if (action === 'APP_OPEN' || (action === 'AUTH' && /unlocked|signed in|switched|opened/i.test(summary))) {
+          notifyAction = 'APP_OPEN';
+        }
+        if (notifyAction && !e.skipNotify) {
+          maybeCreateUserNotification({
+            action: notifyAction,
+            actor: actor || deviceId || 'Unknown',
+            source,
+            platform,
+            deviceId,
+            deviceLabel,
+            telegramId,
+            telegramUsername,
+            botId,
+            botName,
+            summary: summary || `${notifyAction} in ${botName}`,
+            timestamp: ts,
+            appOpenTime: notifyAction === 'APP_OPEN' ? ts : undefined,
+          });
+        }
       }
 
       if (actor || deviceId || telegramId) {
@@ -1024,6 +1525,8 @@ async function startServer(): Promise<void> {
       ok: true,
       users: activityStore.users,
       logs: activityStore.logs.slice(0, 250),
+      notifications: (activityStore.notifications || []).slice(0, 120),
+      unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
       updatedAt: activityStore.updatedAt,
     });
   });
@@ -1196,7 +1699,7 @@ async function startServer(): Promise<void> {
 
     res.json({
       ok: true,
-      state: currentSecurityState,
+      state: sanitizeSecurityStateForClient(currentSecurityState),
       users: activityStore.users,
       logs: activityStore.logs.slice(0, 250),
     });
@@ -1208,6 +1711,158 @@ async function startServer(): Promise<void> {
     saveActivityStoreToDisk(activityStore);
     broadcastActivityUpdate(activityStore);
     res.json({ ok: true });
+  });
+
+  app.get('/api/notifications', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const list = (activityStore.notifications || []).slice(0, 200);
+    const unreadCount = list.filter((n) => !n.read).length;
+    res.json({
+      ok: true,
+      notifications: list,
+      unreadCount,
+      notifyConfig: sanitizeNotifyConfigForClient(currentSecurityState.notifyConfig),
+      updatedAt: activityStore.updatedAt,
+    });
+  });
+
+  app.post('/api/notifications/config', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const prevCfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
+    const nextCfg = normalizeNotifyConfig(
+      {
+        ...body,
+        updatedAt: new Date().toISOString(),
+      },
+      prevCfg,
+    );
+    if (body.clearTelegramToken === true) {
+      nextCfg.telegramBotToken = '';
+    }
+    currentSecurityState.notifyConfig = nextCfg;
+    currentSecurityState.updatedAt = new Date().toISOString();
+    currentSecurityState.source = 'notify_config';
+    saveSecurityStateToDisk(currentSecurityState);
+    broadcastSecurityUpdate(currentSecurityState);
+    broadcastActivityUpdate(activityStore);
+    res.json({
+      ok: true,
+      notifyConfig: sanitizeNotifyConfigForClient(nextCfg),
+      state: sanitizeSecurityStateForClient(currentSecurityState),
+    });
+  });
+
+  app.post('/api/notifications/mark-read', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const id = typeof body.id === 'string' ? body.id.trim() : '';
+    const markAll = Boolean(body.all) || !id;
+    let changed = false;
+    for (const n of activityStore.notifications || []) {
+      if ((markAll || n.id === id) && !n.read) {
+        n.read = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      activityStore.updatedAt = new Date().toISOString();
+      saveActivityStoreToDisk(activityStore);
+      broadcastActivityUpdate(activityStore);
+    }
+    const unreadCount = (activityStore.notifications || []).filter((n) => !n.read).length;
+    res.json({ ok: true, unreadCount, notifications: (activityStore.notifications || []).slice(0, 120) });
+  });
+
+  app.post('/api/notifications/clear', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    activityStore.notifications = [];
+    activityStore.updatedAt = new Date().toISOString();
+    saveActivityStoreToDisk(activityStore);
+    broadcastActivityUpdate(activityStore);
+    res.json({ ok: true, unreadCount: 0, notifications: [] });
+  });
+
+  app.post('/api/notifications/resolve-telegram', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
+    const tokenInput = typeof body.telegramBotToken === 'string' ? sanitizeTelegramBotToken(body.telegramBotToken) : '';
+    const activeToken = tokenInput || cfg.telegramBotToken || '';
+    const target = typeof body.recipientTarget === 'string' && body.recipientTarget.trim()
+      ? body.recipientTarget.trim()
+      : cfg.recipientTarget;
+    if (!activeToken) {
+      res.status(400).json({ ok: false, error: 'Please connect or enter a valid Telegram Bot Token first.' });
+      return;
+    }
+    const result = await resolveTelegramChatIdViaUpdates(activeToken, target);
+    if (result.error) {
+      res.status(400).json({ ok: false, error: result.error, botUsername: result.botUsername });
+      return;
+    }
+    currentSecurityState.notifyConfig = normalizeNotifyConfig(
+      {
+        telegramBotToken: activeToken,
+        recipientTarget: target,
+        recipientChatId: result.foundChatId || cfg.recipientChatId,
+        updatedAt: new Date().toISOString(),
+      },
+      cfg,
+    );
+    currentSecurityState.updatedAt = new Date().toISOString();
+    saveSecurityStateToDisk(currentSecurityState);
+    broadcastSecurityUpdate(currentSecurityState);
+    res.json({
+      ok: true,
+      foundChatId: result.foundChatId,
+      botUsername: result.botUsername,
+      checkedUpdatesCount: result.checkedUpdatesCount,
+      knownChats: currentSecurityState.telegramKnownChats,
+      notifyConfig: sanitizeNotifyConfigForClient(currentSecurityState.notifyConfig),
+    });
+  });
+
+  app.post('/api/notifications/test', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
+    const actor = String(body.actor || 'Test Worker').trim();
+    const nowIso = new Date().toISOString();
+    const notif: UserNotificationRecord = {
+      id: `ntf_test_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: nowIso,
+      recipient: cfg.recipientTarget || 'abe6599',
+      action: 'TEST',
+      actor,
+      source: 'Test',
+      platform: 'Browser',
+      deviceId: String(body.deviceId || ''),
+      deviceLabel: String(body.deviceLabel || 'Notification Method Test'),
+      botId: '',
+      botName: 'Workspace',
+      summary: `Test notification delivered to ${cfg.recipientTarget || 'abe6599'}`,
+      read: false,
+      telegramSent: false,
+    };
+    if (!Array.isArray(activityStore.notifications)) activityStore.notifications = [];
+    activityStore.notifications.unshift(notif);
+    if (activityStore.notifications.length > 200) activityStore.notifications = activityStore.notifications.slice(0, 200);
+    activityStore.updatedAt = nowIso;
+    saveActivityStoreToDisk(activityStore);
+    broadcastUserNotification(notif);
+    const tgRes = await deliverNotificationToTelegram(notif);
+    notif.telegramSent = tgRes.sent;
+    if (tgRes.error) notif.telegramError = tgRes.error;
+    saveActivityStoreToDisk(activityStore);
+    broadcastActivityUpdate(activityStore);
+    res.json({
+      ok: true,
+      notification: notif,
+      telegramSent: tgRes.sent,
+      telegramError: tgRes.error || '',
+      unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
+    });
   });
 
   const ttsInFlight = new Map<string, Promise<{ ok: true; audioBase64: string; mimeType: string; cached: boolean } | { ok: false; status: number; code?: string; error: string }>>();
