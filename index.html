@@ -3834,6 +3834,7 @@
         recipientTarget: 'abe6599',
         recipientChatId: '',
         telegramEnabled: true,
+        sendPdfOnDataChange: true,
         soundEnabled: true,
         browserPushEnabled: true,
         ignoreOwnActions: true,
@@ -6166,6 +6167,7 @@
         recipientTarget: String(raw.recipientTarget || 'abe6599').trim() || 'abe6599',
         recipientChatId: String(raw.recipientChatId || '').trim(),
         telegramEnabled: raw.telegramEnabled !== false,
+        sendPdfOnDataChange: raw.sendPdfOnDataChange !== false,
         soundEnabled: raw.soundEnabled !== false,
         browserPushEnabled: raw.browserPushEnabled !== false,
         ignoreOwnActions: raw.ignoreOwnActions !== false,
@@ -6251,14 +6253,93 @@
       } catch (e) {}
     }
 
+    function getClientIdentityDetails() {
+      var dev = detectClientDeviceInfo();
+      var tgU = dev.telegramUser || null;
+      var actor = getCurrentActor();
+      var tgId = tgU && tgU.id ? String(tgU.id) : '';
+      var tgUn = tgU && tgU.username ? String(tgU.username) : '';
+      var tgFull = tgU ? [tgU.firstName, tgU.lastName].filter(Boolean).join(' ').trim() : '';
+      var users = Array.isArray(state.workspaceUsers) ? state.workspaceUsers : [];
+      var matched = users.find(function (u) {
+        if (!u) return false;
+        if (tgId && u.telegramId && String(u.telegramId) === tgId) return true;
+        if (dev.deviceId && (u.deviceId === dev.deviceId || (Array.isArray(u.deviceIds) && u.deviceIds.indexOf(dev.deviceId) !== -1))) return true;
+        if (actor && (matchesActorIdentity(u.actor, actor) || matchesActorIdentity(u.label, actor))) return true;
+        return false;
+      });
+      if (matched) {
+        if (!tgId && matched.telegramId) tgId = String(matched.telegramId);
+        if (!tgUn && matched.telegramUsername) tgUn = String(matched.telegramUsername);
+        if (!tgFull && matched.telegramFullName) tgFull = String(matched.telegramFullName);
+      }
+      return {
+        actor: actor,
+        telegramId: tgId,
+        telegramUsername: tgUn ? (tgUn.charAt(0) === '@' ? tgUn : '@' + tgUn) : '',
+        telegramFullName: tgFull,
+        deviceId: dev.deviceId,
+        deviceLabel: dev.deviceLabel,
+        platform: dev.platform,
+        source: dev.source
+      };
+    }
+
+    function enrichNotificationSenderIdentityClient(notif) {
+      if (!notif || typeof notif !== 'object') return notif;
+      var users = Array.isArray(state.workspaceUsers) ? state.workspaceUsers : [];
+      var matched = users.find(function (u) {
+        if (!u) return false;
+        if (notif.telegramId && u.telegramId && String(u.telegramId) === String(notif.telegramId)) return true;
+        if (notif.telegramUsername && u.telegramUsername && normalizeNotifyHandle(u.telegramUsername) === normalizeNotifyHandle(notif.telegramUsername)) return true;
+        if (notif.deviceId && (u.deviceId === notif.deviceId || (Array.isArray(u.deviceIds) && u.deviceIds.indexOf(notif.deviceId) !== -1))) return true;
+        if (notif.actor && (matchesActorIdentity(u.actor, notif.actor) || matchesActorIdentity(u.label, notif.actor))) return true;
+        return false;
+      });
+      if (matched) {
+        if (!notif.telegramId && matched.telegramId) notif.telegramId = String(matched.telegramId);
+        if (!notif.telegramUsername && matched.telegramUsername) notif.telegramUsername = String(matched.telegramUsername);
+        if (!notif.telegramFullName && matched.telegramFullName) notif.telegramFullName = String(matched.telegramFullName);
+      }
+      if (notif.telegramUsername && String(notif.telegramUsername).charAt(0) !== '@') {
+        notif.telegramUsername = '@' + String(notif.telegramUsername).replace(/^@+/, '');
+      }
+      return notif;
+    }
+
+    function formatSenderIdentityParts(notif) {
+      notif = notif || {};
+      var name = String(notif.actor || 'Unknown User').trim();
+      var tgFull = String(notif.telegramFullName || '').trim();
+      var tgUn = String(notif.telegramUsername || '').trim();
+      if (tgUn && tgUn.charAt(0) !== '@') tgUn = '@' + tgUn.replace(/^@+/, '');
+      var tgId = String(notif.telegramId || '').trim();
+      var device = String(notif.deviceLabel || notif.source || 'Browser').trim();
+      var tags = [];
+      if (tgFull) tags.push('TG Name: ' + tgFull);
+      if (tgUn) tags.push('TG: ' + tgUn);
+      if (tgId) tags.push('TG ID: ' + tgId);
+      return {
+        name: name,
+        tgFullName: tgFull,
+        tgUsername: tgUn,
+        tgId: tgId,
+        device: device,
+        tgSummary: tags.join(' · ')
+      };
+    }
+
     function showBrowserPushNotification(notif) {
       try {
         var cfg = getNotifyConfig();
         if (cfg.browserPushEnabled === false) return;
         if (typeof window.Notification !== 'function' || window.Notification.permission !== 'granted') return;
         var actLabel = notif.action === 'APP_OPEN' ? 'App Open' : (notif.action || 'Activity');
+        var idParts = formatSenderIdentityParts(notif);
         var title = 'TableBot -> ' + (notif.recipient || cfg.recipientTarget || 'abe6599') + ': ' + actLabel;
-        var bodyTxt = (notif.actor || 'User') + ' (' + (notif.deviceLabel || notif.source || 'Browser') + ')\n' + (notif.summary || '');
+        var cr = notif.changeReport;
+        var finLine = cr ? [cr.paid ? ('Paid: ' + cr.paid) : '', cr.credit ? ('Credit: ' + cr.credit) : '', cr.date ? ('Date: ' + cr.date) : ''].filter(Boolean).join(' · ') : '';
+        var bodyTxt = idParts.name + (idParts.tgSummary ? (' [' + idParts.tgSummary + ']') : '') + ' (' + idParts.device + ')\n' + (finLine ? (finLine + '\n') : '') + (notif.summary || '');
         var nObj = new window.Notification(title, { body: bodyTxt, tag: notif.id });
         nObj.onclick = function () {
           try { window.focus(); } catch (e0) {}
@@ -6302,16 +6383,27 @@
       var badgeCls = act === 'APP_OPEN' ? 'act-app_open' : act === 'ADD' ? 'act-add' : act === 'EDIT' ? 'act-edit' : act === 'DELETE' ? 'act-delete' : act === 'TEST' ? 'act-test' : 'act-open';
       var actLabel = act === 'APP_OPEN' ? 'APP OPEN' : act;
       var tFmt = formatRealDateTime(notif.timestamp || new Date().toISOString());
+      var idP = formatSenderIdentityParts(notif);
+      var cr = notif.changeReport;
+      var crLine = cr ? [
+        cr.customer ? ('Customer: ' + cr.customer) : '',
+        cr.paid ? ('Paid: ' + cr.paid) : '',
+        cr.credit ? ('Credit: ' + cr.credit) : '',
+        cr.date ? ('Date: ' + cr.date) : ''
+      ].filter(Boolean).join(' · ') : '';
       root.innerHTML =
         '<div class="notify-live-toast" id="notify-live-card">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
             '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
               '<span class="act-badge ' + badgeCls + '">' + esc(actLabel) + '</span>' +
               '<span style="font-size:11px;font-weight:800;color:#6EE7B7;">&rarr; ' + esc(notif.recipient || 'abe6599') + '</span>' +
+              (notif.pdfSent ? '<span style="font-size:9.5px;background:#059669;color:#fff;padding:1px 6px;border-radius:5px;font-weight:800;">PDF</span>' : '') +
             '</div>' +
             '<button type="button" id="ntf-banner-close" style="color:#94A3B8;font-size:14px;font-weight:800;padding:0 4px;cursor:pointer;" aria-label="Dismiss">&times;</button>' +
           '</div>' +
-          '<div style="font-size:12.5px;font-weight:700;color:#FFFFFF;">' + esc(notif.actor || 'User') + ' <span style="font-weight:500;color:#94A3B8;font-size:11px;">&middot; ' + esc(notif.deviceLabel || notif.source || 'Browser') + '</span></div>' +
+          '<div style="font-size:12.5px;font-weight:700;color:#FFFFFF;">' + esc(idP.name) + ' <span style="font-weight:500;color:#94A3B8;font-size:11px;">&middot; ' + esc(idP.device) + '</span></div>' +
+          (idP.tgSummary ? '<div style="font-size:10.5px;color:#7DD3FC;font-weight:700;">' + esc(idP.tgSummary) + '</div>' : '') +
+          (crLine ? '<div style="font-size:10.5px;color:#FDE68A;font-weight:700;">' + esc(crLine) + '</div>' : '') +
           '<div style="font-size:11.5px;color:#E2E8F0;line-height:1.35;">' + esc(notif.summary || '') + (notif.botName && notif.botName !== 'Workspace' ? (' <span style="color:#93C5FD;">(' + esc(notif.botName) + ')</span>') : '') + '</div>' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:2px;">' +
             '<span class="mono" style="font-size:10px;color:#94A3B8;">' + esc(tFmt) + '</span>' +
@@ -6334,6 +6426,7 @@
 
     function handleIncomingUserNotification(notif) {
       if (!notif || !notif.id) return;
+      enrichNotificationSenderIdentityClient(notif);
       if (state.seenNotifyIds[notif.id]) return;
       state.seenNotifyIds[notif.id] = true;
       var existingIdx = (state.notifications || []).findIndex(function (x) { return x && x.id === notif.id; });
@@ -6371,15 +6464,17 @@
           if (!state.seenNotifyIds[rn.id]) newlyAdded.push(byId[rn.id]);
         } else {
           if (rn.read) cur.read = true;
-          if (rn.telegramSent) { cur.telegramSent = true; cur.telegramError = ''; }
+          if (rn.telegramSent) { cur.telegramSent = true; cur.telegramSentAt = rn.telegramSentAt || cur.telegramSentAt; cur.telegramError = ''; }
           else if (rn.telegramError && !cur.telegramSent) cur.telegramError = rn.telegramError;
+          if (rn.pdfSent) { cur.pdfSent = true; cur.pdfSentAt = rn.pdfSentAt || cur.pdfSentAt; cur.pdfError = ''; }
+          else if (rn.pdfError && !cur.pdfSent) cur.pdfError = rn.pdfError;
         }
       });
       var merged = Object.keys(byId).map(function (k) { return byId[k]; }).sort(function (a, b) {
         return new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime();
       }).slice(0, 200);
-      var prevSig = (state.notifications || []).map(function (n) { return n.id + ':' + (n.read ? 1 : 0) + ':' + (n.telegramSent ? 1 : 0); }).join('|');
-      var nextSig = merged.map(function (n) { return n.id + ':' + (n.read ? 1 : 0) + ':' + (n.telegramSent ? 1 : 0); }).join('|');
+      var prevSig = (state.notifications || []).map(function (n) { return n.id + ':' + (n.read ? 1 : 0) + ':' + (n.telegramSent ? 1 : 0) + ':' + (n.pdfSent ? 1 : 0); }).join('|');
+      var nextSig = merged.map(function (n) { return n.id + ':' + (n.read ? 1 : 0) + ':' + (n.telegramSent ? 1 : 0) + ':' + (n.pdfSent ? 1 : 0); }).join('|');
       if (prevSig !== nextSig || newlyAdded.length > 0) {
         state.notifications = merged;
         if (opts && opts.triggerAlerts && newlyAdded.length > 0) {
@@ -6517,11 +6612,79 @@
       }
     }
 
+    function buildNotificationChangePdfSpec(notif) {
+      notif = enrichNotificationSenderIdentityClient(Object.assign({}, notif || {}));
+      var act = String(notif.action || 'EDIT').toUpperCase();
+      var cr = notif.changeReport || null;
+      var idP = formatSenderIdentityParts(notif);
+      var tStr = formatRealDateTime(notif.timestamp || new Date().toISOString());
+      var tblName = (cr && cr.botName) || notif.botName || 'Workspace';
+      var safeTbl = String(tblName).replace(/[^a-zA-Z0-9_-]+/g, '_');
+
+      var subtitleParts = [
+        'User: ' + idP.name,
+        idP.tgFullName ? ('TG Full Name: ' + idP.tgFullName) : '',
+        idP.tgUsername ? ('TG: ' + idP.tgUsername) : '',
+        idP.tgId ? ('TG ID: ' + idP.tgId) : '',
+        'Device: ' + idP.device,
+        'Time: ' + tStr
+      ].filter(Boolean);
+
+      var kpis = [
+        { label: 'Customer / Item', value: (cr && cr.customer) || tblName, color: '#0F172A' },
+        { label: 'Paid', value: (cr && cr.paid) || '-', color: '#047857' },
+        { label: 'Credit / Balance', value: (cr && cr.credit) || '-', color: '#1E40AF' },
+        { label: 'Date', value: (cr && cr.date) || new Date(notif.timestamp || Date.now()).toLocaleDateString('en-US'), color: '#92400E' }
+      ];
+
+      var rawItems = (cr && Array.isArray(cr.items) && cr.items.length > 0)
+        ? cr.items
+        : [{
+            changeType: act === 'ADD' ? 'ADDED' : (act === 'DELETE' ? 'DELETED' : 'EDITED'),
+            rowLabel: (cr && cr.customer) || tblName,
+            field: 'Summary',
+            before: '-',
+            after: notif.summary || (act + ' update')
+          }];
+
+      var pdfRows = rawItems.map(function (it) {
+        var fLower = String(it.field || '').toLowerCase();
+        var isPay = /paid|pay|cash|deposit|received/.test(fLower);
+        return {
+          kind: isPay ? 'payment' : '',
+          cells: [
+            String(it.changeType || act),
+            String(it.rowLabel || it.customer || '-'),
+            String(it.field || 'Data'),
+            String(it.before !== undefined && it.before !== '' ? it.before : '-'),
+            String(it.after !== undefined && it.after !== '' ? it.after : '-')
+          ]
+        };
+      });
+
+      return {
+        filename: safeTbl + '_' + act + '_Change_Report.pdf',
+        title: 'MA\'ED TableBot · ' + act + ' Data Change Report (' + tblName + ')',
+        subtitle: subtitleParts.join('  |  '),
+        kpis: kpis,
+        columns: [
+          { label: 'Action', weight: 0.9, bold: true },
+          { label: 'Row / Customer', weight: 1.5, bold: true },
+          { label: 'Field / Column', weight: 1.3, bold: true },
+          { label: 'Previous Value', weight: 1.5 },
+          { label: 'Updated / New Value', weight: 1.7, bold: true, isPayColor: true }
+        ],
+        rows: pdfRows,
+        footerText: 'Hiriya Salt PLC · Recipient: @' + String(notif.recipient || 'abe6599').replace(/^@/, '') + ' · ' + (idP.tgSummary || idP.name)
+      };
+    }
+
     async function deliverNotificationToTelegramDirect(notif, explicitToken) {
       var cfg = getNotifyConfig();
       if (!cfg.enabled || cfg.telegramEnabled === false) return { sent: false };
       var tok = getEffectiveClientTelegramToken(explicitToken);
       if (!tok) return { sent: false, error: 'Telegram Bot Token not set yet (optional)' };
+      enrichNotificationSenderIdentityClient(notif);
       var target = cfg.recipientTarget || (notif && notif.recipient) || 'abe6599';
       var chatId = resolveKnownChatIdForRecipientClient(target);
       if (!chatId) {
@@ -6544,13 +6707,37 @@
         TEST: '🔔 TEST ALERT'
       };
       var act = String((notif && notif.action) || 'OPEN').toUpperCase();
+      var idP = formatSenderIdentityParts(notif);
+      var cr = notif && notif.changeReport;
+      var crLines = [];
+      if (cr) {
+        if (cr.customer) crLines.push('Customer: ' + cr.customer);
+        if (cr.paid) crLines.push('Paid: ' + cr.paid);
+        if (cr.credit) crLines.push('Credit / Balance: ' + cr.credit);
+        if (cr.total) crLines.push('Total: ' + cr.total);
+        if (cr.date) crLines.push('Date: ' + cr.date);
+        if (Array.isArray(cr.items) && cr.items.length > 0) {
+          var chList = cr.items.slice(0, 4).map(function (it) {
+            return '  • ' + it.field + ': ' + (it.before ? (it.before + ' → ') : '') + (it.after || '');
+          }).join('\n');
+          if (chList) crLines.push('Changes:\n' + chList);
+        }
+      }
       var lines = [
-        (actionLabels[act] || act) + ' → ' + ((notif && notif.recipient) || target),
-        'User: ' + ((notif && notif.actor) || 'User') + (notif && notif.deviceLabel ? (' (' + notif.deviceLabel + ')') : ''),
-        (notif && notif.botName && notif.botName !== 'Workspace') ? ('Table: ' + notif.botName) : '',
+        (actionLabels[act] || act) + ' → @' + String((notif && notif.recipient) || target).replace(/^@/, ''),
+        'User Name: ' + idP.name,
+        idP.tgFullName ? ('TG Full Name: ' + idP.tgFullName) : '',
+        idP.tgUsername ? ('TG Username: ' + idP.tgUsername) : '',
+        idP.tgId ? ('TG ID: ' + idP.tgId) : '',
+        idP.device ? ('Device: ' + idP.device) : '',
+        (notif && notif.botName && notif.botName !== 'Workspace') ? ('Table: ' + notif.botName) : ''
+      ].concat(crLines).concat([
         (notif && notif.summary) ? ('Details: ' + notif.summary) : '',
         'Time: ' + formatRealDateTime((notif && notif.timestamp) || new Date().toISOString())
-      ].filter(Boolean);
+      ]).filter(Boolean);
+
+      var sent = false;
+      var sendErr = '';
       try {
         var res = await fetch('https://api.telegram.org/bot' + encodeURIComponent(tok) + '/sendMessage', {
           method: 'POST',
@@ -6559,12 +6746,41 @@
         });
         var data = await res.json();
         if (!data || !data.ok) {
-          return { sent: false, error: (data && data.description) || 'Telegram sendMessage failed' };
+          sendErr = (data && data.description) || 'Telegram sendMessage failed';
+        } else {
+          sent = true;
         }
-        return { sent: true };
       } catch (e) {
-        return { sent: false, error: (e && e.message) || 'Telegram network error' };
+        sendErr = (e && e.message) || 'Telegram network error';
       }
+
+      var pdfSent = false;
+      var pdfError = '';
+      var shouldSendPdf = (cfg.sendPdfOnDataChange !== false) &&
+        (act === 'ADD' || act === 'EDIT' || act === 'DELETE' || (act === 'TEST' && Boolean(cr)));
+      if (sent && shouldSendPdf && typeof FormData === 'function' && typeof Blob === 'function') {
+        try {
+          var pdfSpec = buildNotificationChangePdfSpec(notif);
+          var pdfBytes = buildStructuredPdfBytes(pdfSpec);
+          var form = new FormData();
+          form.append('chat_id', chatId);
+          form.append('document', new Blob([pdfBytes], { type: 'application/pdf' }), pdfSpec.filename);
+          form.append('caption', ((actionLabels[act] || act) + ' PDF · ' + idP.name + (idP.tgUsername ? (' (' + idP.tgUsername + ')') : '') + (cr && cr.paid ? (' · Paid: ' + cr.paid) : '') + (cr && cr.credit ? (' · Credit: ' + cr.credit) : '')).slice(0, 900));
+          var docRes = await fetch('https://api.telegram.org/bot' + encodeURIComponent(tok) + '/sendDocument', {
+            method: 'POST',
+            body: form
+          });
+          var docJson = await docRes.json();
+          if (docJson && docJson.ok) {
+            pdfSent = true;
+          } else {
+            pdfError = (docJson && docJson.description) || 'Telegram sendDocument failed';
+          }
+        } catch (ePdf) {
+          pdfError = (ePdf && ePdf.message) || 'PDF sendDocument error';
+        }
+      }
+      return { sent: sent, error: sendErr || undefined, pdfSent: pdfSent, pdfError: pdfError || undefined };
     }
 
     var _recentClientAppOpenNotify = {};
@@ -6590,38 +6806,47 @@
         if (nowMs - prevAt < 20000) return null;
         _recentClientAppOpenNotify[dedupKey] = nowMs;
       }
-      var dev = detectClientDeviceInfo();
-      var notif = {
+      var idInfo = getClientIdentityDetails();
+      var notif = enrichNotificationSenderIdentityClient({
         id: 'ntf_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
         timestamp: input.timestamp || new Date().toISOString(),
         recipient: cfg.recipientTarget || 'abe6599',
         action: act,
-        actor: String(input.actor || input.deviceId || 'Unknown User').slice(0, 120),
-        source: String(input.source || dev.source || 'Browser').slice(0, 60),
-        platform: String(input.platform || dev.platform || '').slice(0, 40),
-        deviceId: String(input.deviceId || dev.deviceId || '').slice(0, 80),
-        deviceLabel: String(input.deviceLabel || dev.deviceLabel || '').slice(0, 120),
-        telegramId: String(input.telegramId || (dev.telegramUser ? dev.telegramUser.id : '') || '').slice(0, 60),
-        telegramUsername: String(input.telegramUsername || (dev.telegramUser ? dev.telegramUser.username : '') || '').slice(0, 80),
+        actor: String(input.actor || idInfo.actor || input.deviceId || 'Unknown User').slice(0, 120),
+        source: String(input.source || idInfo.source || 'Browser').slice(0, 60),
+        platform: String(input.platform || idInfo.platform || '').slice(0, 40),
+        deviceId: String(input.deviceId || idInfo.deviceId || '').slice(0, 80),
+        deviceLabel: String(input.deviceLabel || idInfo.deviceLabel || '').slice(0, 120),
+        telegramId: String(input.telegramId || idInfo.telegramId || '').slice(0, 60),
+        telegramUsername: String(input.telegramUsername || idInfo.telegramUsername || '').slice(0, 80),
+        telegramFullName: String(input.telegramFullName || idInfo.telegramFullName || '').slice(0, 120),
         botId: String(input.botId || '').slice(0, 80),
         botName: String(input.botName || 'Workspace').slice(0, 120),
         summary: String(input.summary || '').slice(0, 400),
         appOpenTime: input.appOpenTime ? String(input.appOpenTime).slice(0, 120) : undefined,
+        changeReport: input.changeReport ? sanitizeChangeReportClient(input.changeReport) : undefined,
         read: false,
         telegramSent: false
-      };
+      });
       handleIncomingUserNotification(notif);
       broadcastNotificationsLocalSync();
       pushNotificationsToSupabase();
       if (!input.deferTelegram) {
         deliverNotificationToTelegramDirect(notif, input.explicitTelegramToken).then(function (tgRes) {
-          if (tgRes && (tgRes.sent || tgRes.error)) {
+          if (tgRes && (tgRes.sent || tgRes.error || tgRes.pdfSent || tgRes.pdfError)) {
             notif.telegramSent = Boolean(tgRes.sent);
             if (tgRes.sent) {
               notif.telegramSentAt = new Date().toISOString();
               notif.telegramError = '';
             } else if (tgRes.error) {
               notif.telegramError = tgRes.error;
+            }
+            if (tgRes.pdfSent) {
+              notif.pdfSent = true;
+              notif.pdfSentAt = new Date().toISOString();
+              notif.pdfError = '';
+            } else if (tgRes.pdfError) {
+              notif.pdfError = tgRes.pdfError;
             }
             saveNotificationsLocal();
             broadcastNotificationsLocalSync();
@@ -6800,22 +7025,21 @@
     }
 
     async function pushActivityHeartbeat(explicitDeltaSec, actionOpt, extraOpts) {
+      var idInfo = getClientIdentityDetails();
       if (!hasBackendApiServer()) {
         var optsClient = extraOpts || {};
         if (actionOpt === 'APP_OPEN' || optsClient.appOpened) {
-          var devC = detectClientDeviceInfo();
-          var actorC = getCurrentActor();
-          var tgUC = devC.telegramUser;
           maybeCreateClientNotification({
             action: 'APP_OPEN',
-            actor: actorC,
-            label: actorC,
-            source: devC.source || 'Browser',
-            platform: devC.platform,
-            deviceId: devC.deviceId,
-            deviceLabel: devC.deviceLabel,
-            telegramId: tgUC ? tgUC.id : '',
-            telegramUsername: tgUC ? tgUC.username : '',
+            actor: idInfo.actor,
+            label: idInfo.actor,
+            source: idInfo.source || 'Browser',
+            platform: idInfo.platform,
+            deviceId: idInfo.deviceId,
+            deviceLabel: idInfo.deviceLabel,
+            telegramId: idInfo.telegramId,
+            telegramUsername: idInfo.telegramUsername,
+            telegramFullName: idInfo.telegramFullName,
             botId: 'app_open',
             botName: 'Workspace',
             summary: 'App opened at ' + (optsClient.appOpenDisplay || formatAppOpenTimestamp(optsClient.appOpenTime || new Date().toISOString()).fullText),
@@ -6830,23 +7054,21 @@
           ? explicitDeltaSec
           : (state.lastHeartbeatAt > 0 ? Math.min(30, Math.max(0, Math.round((now - state.lastHeartbeatAt) / 1000))) : 5);
         state.lastHeartbeatAt = now;
-        var dev = detectClientDeviceInfo();
-        var actor = getCurrentActor();
-        var tgU = dev.telegramUser;
         var opts = extraOpts || {};
         var res = await fetch('/api/activity/heartbeat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           keepalive: true,
           body: JSON.stringify({
-            actor: actor,
-            label: actor,
-            deviceId: dev.deviceId,
-            deviceLabel: dev.deviceLabel,
-            platform: dev.platform,
-            source: dev.source,
-            telegramId: tgU ? tgU.id : '',
-            telegramUsername: tgU ? tgU.username : '',
+            actor: idInfo.actor,
+            label: idInfo.actor,
+            deviceId: idInfo.deviceId,
+            deviceLabel: idInfo.deviceLabel,
+            platform: idInfo.platform,
+            source: idInfo.source,
+            telegramId: idInfo.telegramId,
+            telegramUsername: idInfo.telegramUsername,
+            telegramFullName: idInfo.telegramFullName,
             action: actionOpt || '',
             appOpened: Boolean(opts.appOpened),
             appOpenTime: opts.appOpenTime || '',
@@ -6870,20 +7092,21 @@
     async function pushActivityLogToServer(entryOrEntries) {
       if (!hasBackendApiServer()) return;
       try {
-        var dev = detectClientDeviceInfo();
+        var idInfo = getClientIdentityDetails();
         var arr = Array.isArray(entryOrEntries) ? entryOrEntries : [entryOrEntries];
         await fetch('/api/activity/log', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           keepalive: true,
           body: JSON.stringify({
-            actor: getCurrentActor(),
-            deviceId: dev.deviceId,
-            deviceLabel: dev.deviceLabel,
-            platform: dev.platform,
-            source: dev.source,
-            telegramId: dev.telegramUser ? dev.telegramUser.id : '',
-            telegramUsername: dev.telegramUser ? dev.telegramUser.username : '',
+            actor: idInfo.actor,
+            deviceId: idInfo.deviceId,
+            deviceLabel: idInfo.deviceLabel,
+            platform: idInfo.platform,
+            source: idInfo.source,
+            telegramId: idInfo.telegramId,
+            telegramUsername: idInfo.telegramUsername,
+            telegramFullName: idInfo.telegramFullName,
             entries: arr
           })
         });
@@ -7866,6 +8089,7 @@
       if (!u.firstSeen) u.firstSeen = nowIso;
       if (meta.telegramId) u.telegramId = meta.telegramId;
       if (meta.telegramUsername) u.telegramUsername = meta.telegramUsername;
+      if (meta.telegramFullName) u.telegramFullName = meta.telegramFullName;
       if (!isTg && (meta.deviceId || dev.deviceId)) {
         var did = meta.deviceId || dev.deviceId;
         u.deviceId = did;
@@ -7884,27 +8108,35 @@
 
     function recordAudit(action, bot, summary, extra) {
       extra = extra || {};
-      var dev = detectClientDeviceInfo();
-      var actor = extra.actor || getCurrentActor();
-      var source = extra.source || dev.source || 'Browser';
+      var idInfo = getClientIdentityDetails();
+      var actor = extra.actor || idInfo.actor;
+      var source = extra.source || idInfo.source || 'Browser';
       var isTg = source === 'Telegram' || Boolean(extra.telegramId);
       var bName = bot ? bot.name : (extra.botName || 'Workspace');
+      var actUp = String(action || '').toUpperCase();
+      var cr = extra.changeReport
+        ? sanitizeChangeReportClient(extra.changeReport)
+        : ((actUp === 'ADD' || actUp === 'EDIT' || actUp === 'DELETE')
+            ? synthesizeFallbackChangeReport(actUp, bot, summary, extra)
+            : undefined);
       var entry = {
         id: 'log_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
         timestamp: new Date().toISOString(),
         actor: actor,
         action: action,
         source: source,
-        platform: isTg ? 'Telegram' : (extra.platform || dev.platform),
-        deviceId: isTg ? (extra.deviceId || '') : (extra.deviceId || dev.deviceId),
-        deviceLabel: isTg ? (extra.deviceLabel || 'Telegram App / Bot') : (extra.deviceLabel || dev.deviceLabel),
-        telegramId: extra.telegramId || (dev.telegramUser && !isTg ? dev.telegramUser.id : ''),
-        telegramUsername: extra.telegramUsername || (dev.telegramUser && !isTg ? dev.telegramUser.username : ''),
+        platform: isTg ? 'Telegram' : (extra.platform || idInfo.platform),
+        deviceId: isTg ? (extra.deviceId || '') : (extra.deviceId || idInfo.deviceId),
+        deviceLabel: isTg ? (extra.deviceLabel || 'Telegram App / Bot') : (extra.deviceLabel || idInfo.deviceLabel),
+        telegramId: extra.telegramId || (!isTg ? idInfo.telegramId : ''),
+        telegramUsername: extra.telegramUsername || (!isTg ? idInfo.telegramUsername : ''),
+        telegramFullName: extra.telegramFullName || (!isTg ? idInfo.telegramFullName : ''),
         botId: bot ? bot.id : (extra.botId || ''),
         botName: bName,
         summary: summary || '',
         before: extra.before !== undefined ? String(extra.before) : '',
-        after: extra.after !== undefined ? String(extra.after) : ''
+        after: extra.after !== undefined ? String(extra.after) : '',
+        changeReport: cr
       };
       state.auditLogs.unshift(entry);
       if (state.auditLogs.length > 250) state.auditLogs = state.auditLogs.slice(0, 250);
@@ -7913,10 +8145,9 @@
       pushAuditLogToSupabase(entry);
       pushActivityLogToServer(extra.skipNotify ? Object.assign({}, entry, { skipNotify: true }) : entry);
       if (!hasBackendApiServer() && !extra.skipNotify) {
-        var actN = String(action || '').toUpperCase();
-        if (actN === 'OPEN' || actN === 'ADD' || actN === 'EDIT' || actN === 'DELETE' || actN === 'APP_OPEN') {
+        if (actUp === 'OPEN' || actUp === 'ADD' || actUp === 'EDIT' || actUp === 'DELETE' || actUp === 'APP_OPEN') {
           maybeCreateClientNotification({
-            action: actN,
+            action: actUp,
             actor: entry.actor,
             label: entry.actor,
             source: entry.source,
@@ -7925,10 +8156,12 @@
             deviceLabel: entry.deviceLabel,
             telegramId: entry.telegramId,
             telegramUsername: entry.telegramUsername,
+            telegramFullName: entry.telegramFullName,
             botId: entry.botId,
             botName: entry.botName,
             summary: entry.summary,
-            timestamp: entry.timestamp
+            timestamp: entry.timestamp,
+            changeReport: entry.changeReport
           });
         }
       }
@@ -9386,7 +9619,8 @@
           var fromObj = msgObj.from || msgObj.chat || {};
           var tgUserId = String(fromObj.id || 'unknown');
           var tgUsername = fromObj.username ? ('@' + fromObj.username) : '';
-          var tgHandle = tgUsername || (fromObj.first_name || tgUserId);
+          var tgFullName = [fromObj.first_name, fromObj.last_name].filter(Boolean).join(' ').trim();
+          var tgHandle = tgUsername || (tgFullName || tgUserId);
           var tgActor = tgHandle + ' (' + tgUserId + ')';
           var tgChatId = msgObj.chat && msgObj.chat.id ? String(msgObj.chat.id) : '';
           var tgMeta = {
@@ -9395,6 +9629,7 @@
             platform: 'Telegram',
             telegramId: tgUserId,
             telegramUsername: tgUsername,
+            telegramFullName: tgFullName,
             deviceLabel: 'Telegram App / Bot'
           };
           var sendTgReply = function (replyTxt) {
@@ -9797,6 +10032,256 @@
       return withRedo[0];
     }
 
+    function sanitizeChangeReportClient(raw) {
+      if (!raw || typeof raw !== 'object') return undefined;
+      var itemsRaw = Array.isArray(raw.items) ? raw.items : [];
+      var items = [];
+      for (var i = 0; i < itemsRaw.length && items.length < 25; i++) {
+        var it = itemsRaw[i];
+        if (!it || typeof it !== 'object') continue;
+        var ct = String(it.changeType || 'EDITED').toUpperCase();
+        var normCt = (ct === 'ADDED' || ct === 'ADD') ? 'ADDED' : ((ct === 'DELETED' || ct === 'DELETE') ? 'DELETED' : 'EDITED');
+        items.push({
+          changeType: normCt,
+          rowLabel: it.rowLabel ? String(it.rowLabel).slice(0, 100) : undefined,
+          field: String(it.field || 'Data').slice(0, 80),
+          before: it.before !== undefined ? String(it.before).slice(0, 140) : undefined,
+          after: it.after !== undefined ? String(it.after).slice(0, 140) : undefined,
+          customer: it.customer ? String(it.customer).slice(0, 100) : undefined,
+          paid: it.paid !== undefined && it.paid !== '' ? String(it.paid).slice(0, 60) : undefined,
+          credit: it.credit !== undefined && it.credit !== '' ? String(it.credit).slice(0, 60) : undefined,
+          total: it.total !== undefined && it.total !== '' ? String(it.total).slice(0, 60) : undefined,
+          date: it.date ? String(it.date).slice(0, 60) : undefined
+        });
+      }
+      return {
+        action: String(raw.action || '').slice(0, 24),
+        botName: raw.botName ? String(raw.botName).slice(0, 120) : undefined,
+        folder: raw.folder ? String(raw.folder).slice(0, 80) : undefined,
+        customer: raw.customer ? String(raw.customer).slice(0, 100) : undefined,
+        paid: raw.paid !== undefined && raw.paid !== '' ? String(raw.paid).slice(0, 80) : undefined,
+        credit: raw.credit !== undefined && raw.credit !== '' ? String(raw.credit).slice(0, 80) : undefined,
+        total: raw.total !== undefined && raw.total !== '' ? String(raw.total).slice(0, 80) : undefined,
+        date: raw.date ? String(raw.date).slice(0, 80) : undefined,
+        summaryText: raw.summaryText ? String(raw.summaryText).slice(0, 300) : undefined,
+        items: items
+      };
+    }
+
+    function resolveReportCellDisplayValue(row, col, bot) {
+      if (!row || !col) return '';
+      if (col.type === 'formula' && typeof evalFormulaCell === 'function') {
+        var fVal = evalFormulaCell(row, col, bot, 0);
+        if (typeof fVal === 'number' && !isNaN(fVal)) {
+          return Number.isInteger(fVal) ? String(fVal) : fVal.toFixed(2).replace(/\.00$/, '');
+        }
+      }
+      var v = row[col.id];
+      if (v === undefined || v === null) return '';
+      if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+      return String(v).trim();
+    }
+
+    function detectSemanticReportColumns(cols) {
+      var list = Array.isArray(cols) ? cols : [];
+      var findCol = function (re) {
+        return list.find(function (c) { return c && re.test(String(c.name || '')); }) || null;
+      };
+      return {
+        customerCol: findCol(/customer|client|buyer|merchant|shop|person|name|ደንበኛ|ስም/i) || list.find(function (c) { return c && c.type === 'text'; }) || null,
+        paidCol: findCol(/\bpaid\b|payment|pay|cash|deposit|received|ክፍያ|የተከፈለ/i),
+        creditCol: findCol(/credit|balance|remain|unpaid|debt|due|arrear|ቀሪ|ብድር/i),
+        totalCol: findCol(/total|amount|sum|sale|value|subtotal|ድምር|ጠቅላላ/i),
+        dateCol: list.find(function (c) { return c && c.type === 'date'; }) || findCol(/date|day|time|month|ቀን/i)
+      };
+    }
+
+    function synthesizeFallbackChangeReport(act, bot, summary, extra) {
+      extra = extra || {};
+      var bName = bot ? bot.name : (extra.botName || 'Workspace');
+      var folder = bot ? (bot.folder || 'General') : 'General';
+      var todayStr = new Date().toISOString().slice(0, 10);
+      var item = {
+        changeType: act === 'ADD' ? 'ADDED' : (act === 'DELETE' ? 'DELETED' : 'EDITED'),
+        rowLabel: bName,
+        field: act === 'ADD' ? 'Created / Added' : (act === 'DELETE' ? 'Deleted' : 'Updated'),
+        before: extra.before !== undefined ? String(extra.before) : '-',
+        after: extra.after !== undefined ? String(extra.after) : (summary || (act + ' in ' + bName))
+      };
+      return sanitizeChangeReportClient({
+        action: act,
+        botName: bName,
+        folder: folder,
+        customer: bName,
+        date: todayStr,
+        summaryText: summary || (act + ' in ' + bName),
+        items: [item]
+      });
+    }
+
+    function buildBotChangeReport(prevSnap, updated, auditAction, auditSummary, opts) {
+      var act = String(auditAction || '').toUpperCase();
+      if (act !== 'ADD' && act !== 'EDIT' && act !== 'DELETE') return undefined;
+      var cols = (updated && Array.isArray(updated.columns) && updated.columns.length > 0)
+        ? updated.columns
+        : ((prevSnap && Array.isArray(prevSnap.columns)) ? prevSnap.columns : []);
+      var sem = detectSemanticReportColumns(cols);
+      var prevCols = (prevSnap && Array.isArray(prevSnap.columns)) ? prevSnap.columns : cols;
+      var items = [];
+      var focusPrevRow = null;
+      var focusNextRow = null;
+
+      var prevRows = (prevSnap && Array.isArray(prevSnap.rows)) ? prevSnap.rows : [];
+      var nextRows = (updated && Array.isArray(updated.rows)) ? updated.rows : [];
+      var prevBotPseudo = { id: updated ? updated.id : '', columns: prevCols, rows: prevRows };
+
+      var getRowTitle = function (r, rCols, bObj) {
+        if (!r) return 'Row';
+        if (sem.customerCol) {
+          var cv = resolveReportCellDisplayValue(r, sem.customerCol, bObj);
+          if (cv) return cv;
+        }
+        for (var ci = 0; ci < rCols.length; ci++) {
+          var v = resolveReportCellDisplayValue(r, rCols[ci], bObj);
+          if (v) return v;
+        }
+        return r.id || 'Row';
+      };
+
+      var diffRowPair = function (pr, nr, changeTypeOverride) {
+        var rLbl = getRowTitle(nr || pr, cols, updated);
+        if (!pr && nr) {
+          focusNextRow = focusNextRow || nr;
+          var hasCol = false;
+          for (var ci = 0; ci < cols.length && items.length < 22; ci++) {
+            var valA = resolveReportCellDisplayValue(nr, cols[ci], updated);
+            if (valA !== '') {
+              hasCol = true;
+              items.push({ changeType: 'ADDED', rowLabel: rLbl, field: cols[ci].name || cols[ci].id, before: '-', after: valA });
+            }
+          }
+          if (!hasCol) items.push({ changeType: 'ADDED', rowLabel: rLbl, field: 'New Row', before: '-', after: 'Added row' });
+          return;
+        }
+        if (pr && !nr) {
+          focusPrevRow = focusPrevRow || pr;
+          var hasDel = false;
+          for (var di = 0; di < prevCols.length && items.length < 22; di++) {
+            var valD = resolveReportCellDisplayValue(pr, prevCols[di], prevBotPseudo);
+            if (valD !== '') {
+              hasDel = true;
+              items.push({ changeType: 'DELETED', rowLabel: rLbl, field: prevCols[di].name || prevCols[di].id, before: valD, after: '(Deleted)' });
+            }
+          }
+          if (!hasDel) items.push({ changeType: 'DELETED', rowLabel: rLbl, field: 'Row Deleted', before: rLbl, after: '(Deleted)' });
+          return;
+        }
+        if (pr && nr) {
+          var rowChanged = false;
+          for (var ei = 0; ei < cols.length && items.length < 22; ei++) {
+            var c = cols[ei];
+            var vOld = resolveReportCellDisplayValue(pr, c, prevBotPseudo);
+            var vNew = resolveReportCellDisplayValue(nr, c, updated);
+            if (vOld !== vNew) {
+              rowChanged = true;
+              items.push({
+                changeType: changeTypeOverride || 'EDITED',
+                rowLabel: rLbl,
+                field: c.name || c.id,
+                before: vOld === '' ? '-' : vOld,
+                after: vNew === '' ? '-' : vNew
+              });
+            }
+          }
+          var oldHistLen = Array.isArray(pr._paymentHistory) ? pr._paymentHistory.length : 0;
+          var newHistLen = Array.isArray(nr._paymentHistory) ? nr._paymentHistory.length : 0;
+          if (newHistLen !== oldHistLen && items.length < 22) {
+            rowChanged = true;
+            var latestPay = newHistLen > 0 ? nr._paymentHistory[newHistLen - 1] : null;
+            items.push({
+              changeType: newHistLen > oldHistLen ? 'ADDED' : 'EDITED',
+              rowLabel: rLbl,
+              field: 'Payment History',
+              before: oldHistLen + ' payment(s)',
+              after: latestPay ? (String(latestPay.amount || '') + (latestPay.date ? (' on ' + latestPay.date) : '')) : (newHistLen + ' payment(s)')
+            });
+          }
+          if (rowChanged) {
+            focusPrevRow = focusPrevRow || pr;
+            focusNextRow = focusNextRow || nr;
+          }
+        }
+      };
+
+      if (opts && opts.editedRow && act === 'EDIT' && prevRows.length === nextRows.length) {
+        var matchPrev = prevRows.find(function (r) { return r && r.id === opts.editedRow.id; });
+        if (matchPrev) diffRowPair(matchPrev, opts.editedRow, 'EDITED');
+      } else if (prevSnap) {
+        var prevById = {};
+        for (var pi = 0; pi < prevRows.length; pi++) {
+          if (prevRows[pi] && prevRows[pi].id) prevById[prevRows[pi].id] = prevRows[pi];
+        }
+        var nextById = {};
+        for (var ni = 0; ni < nextRows.length; ni++) {
+          if (nextRows[ni] && nextRows[ni].id) nextById[nextRows[ni].id] = nextRows[ni];
+        }
+        for (var ai = 0; ai < nextRows.length && items.length < 22; ai++) {
+          var nrObj = nextRows[ai];
+          if (!nrObj || !nrObj.id) continue;
+          var prObj = prevById[nrObj.id];
+          if (!prObj) diffRowPair(null, nrObj, 'ADDED');
+          else diffRowPair(prObj, nrObj, 'EDITED');
+        }
+        for (var ri = 0; ri < prevRows.length && items.length < 22; ri++) {
+          var oldObj = prevRows[ri];
+          if (oldObj && oldObj.id && !nextById[oldObj.id]) {
+            diffRowPair(oldObj, null, 'DELETED');
+          }
+        }
+        if (items.length === 0 && prevSnap.name !== String((updated && updated.name) || '')) {
+          items.push({ changeType: 'EDITED', rowLabel: updated.name, field: 'Table Name', before: prevSnap.name, after: updated.name });
+        }
+        if (items.length === 0 && JSON.stringify(prevCols) !== JSON.stringify(cols)) {
+          items.push({
+            changeType: act === 'ADD' ? 'ADDED' : (act === 'DELETE' ? 'DELETED' : 'EDITED'),
+            rowLabel: updated ? updated.name : 'Columns',
+            field: 'Columns Structure',
+            before: prevCols.map(function (c) { return c.name; }).slice(0, 6).join(', '),
+            after: cols.map(function (c) { return c.name; }).slice(0, 6).join(', ')
+          });
+        }
+      }
+
+      if (items.length === 0) {
+        return synthesizeFallbackChangeReport(act, updated, auditSummary, {});
+      }
+
+      var refNew = focusNextRow || nextRows[0] || null;
+      var refOld = focusPrevRow || null;
+      var refBotOld = prevBotPseudo;
+
+      var fmtValChange = function (colObj) {
+        if (!colObj) return '';
+        var vA = focusNextRow ? resolveReportCellDisplayValue(focusNextRow, colObj, updated) : (refNew ? resolveReportCellDisplayValue(refNew, colObj, updated) : '');
+        var vB = focusPrevRow ? resolveReportCellDisplayValue(focusPrevRow, colObj, refBotOld) : '';
+        if (vB && vA && vB !== vA) return vA + ' (was ' + vB + ')';
+        return vA || vB || '';
+      };
+
+      return sanitizeChangeReportClient({
+        action: act,
+        botName: updated ? updated.name : 'Table',
+        folder: updated ? (updated.folder || 'General') : 'General',
+        customer: fmtValChange(sem.customerCol) || (refNew ? getRowTitle(refNew, cols, updated) : (refOld ? getRowTitle(refOld, prevCols, refBotOld) : '')),
+        paid: fmtValChange(sem.paidCol),
+        credit: fmtValChange(sem.creditCol),
+        total: fmtValChange(sem.totalCol),
+        date: fmtValChange(sem.dateCol) || new Date().toISOString().slice(0, 10),
+        summaryText: auditSummary || (act + ' in ' + (updated ? updated.name : 'Table')),
+        items: items
+      });
+    }
+
     var _pendingPersistQueue = [];
     var _pendingPersistTimer = null;
 
@@ -9820,7 +10305,7 @@
         }
         recordFolderSnapshot(it.bot, 'MODIFIED', it.auditSummary || ('Updated ' + it.bot.name), false);
         if (it.auditAction) {
-          recordAudit(it.auditAction, it.bot, it.auditSummary || ('Updated ' + it.bot.name));
+          recordAudit(it.auditAction, it.bot, it.auditSummary || ('Updated ' + it.bot.name), it.changeReport ? { changeReport: it.changeReport } : undefined);
         }
       }
       Object.keys(latestBots).forEach(function (bid) {
@@ -9828,11 +10313,12 @@
       });
     }
 
-    function schedulePostPaintPersist(updated, auditAction, auditSummary) {
+    function schedulePostPaintPersist(updated, auditAction, auditSummary, changeReport) {
       _pendingPersistQueue.push({
         bot: updated,
         auditAction: auditAction,
-        auditSummary: auditSummary
+        auditSummary: auditSummary,
+        changeReport: changeReport
       });
       if (_pendingPersistTimer) return;
       _pendingPersistTimer = setTimeout(function () {
@@ -9863,8 +10349,12 @@
         state.folderLastBotId[updated.folder || 'General'] = updated.id;
       }
       updated._rev = (Number(updated._rev) || 0) + 1;
+      var computedChangeReport = opts.changeReport || null;
       if (!window._tbIsUndoRedo && updated && updated.id) {
         var prevSnap = botUndoBaseMap[updated.id];
+        if (!computedChangeReport && auditAction) {
+          computedChangeReport = buildBotChangeReport(prevSnap, updated, auditAction, auditSummary, opts);
+        }
         if (prevSnap) {
           var changedSnap = Boolean(opts.forceSnap || prevSnap.rev !== updated._rev || prevSnap.name !== String(updated.name || ''));
           if (!changedSnap) {
@@ -9898,12 +10388,12 @@
       }
       state.bots = state.bots.map(function (b) { return b.id === updated.id ? updated : b; });
       if (opts.deferPersist) {
-        schedulePostPaintPersist(updated, auditAction, auditSummary);
+        schedulePostPaintPersist(updated, auditAction, auditSummary, computedChangeReport);
       } else {
         saveBotsLocal();
         recordFolderSnapshot(updated, 'MODIFIED', auditSummary || ('Updated ' + updated.name), false);
         if (auditAction) {
-          recordAudit(auditAction, updated, auditSummary || ('Updated ' + updated.name));
+          recordAudit(auditAction, updated, auditSummary || ('Updated ' + updated.name), computedChangeReport ? { changeReport: computedChangeReport } : undefined);
         }
         scheduleSupabasePush(updated, true);
       }
@@ -22793,7 +23283,7 @@
       var tgDeliverySummary = '';
       if (tgReady && cfg.telegramEnabled !== false) {
         tgDeliverySummary = '<div style="font-size:11px;color:#065F46;background:#DCFCE7;padding:5px 8px;border-radius:7px;margin-top:2px;">' +
-          '<strong>Telegram Delivery: READY (Instant)</strong> &mdash; @' + esc(String(target).replace(/^@/, '')) + ' receives Telegram messages immediately on App Open, Table Open, Add, Edit &amp; Delete' +
+          '<strong>Telegram Delivery: READY (Instant)</strong> &mdash; @' + esc(String(target).replace(/^@/, '')) + ' receives Telegram messages' + (cfg.sendPdfOnDataChange !== false ? ' <strong>+ PDF Change Reports</strong>' : '') + ' immediately on App Open, Table Open, Add, Edit &amp; Delete' +
           (tgSentItems.length > 0 ? (' &middot; Sent: <strong>' + tgSentItems.length + '</strong> (Last: ' + esc(formatRealDateTime(lastTgItem.telegramSentAt || lastTgItem.timestamp)) + ')') : '') +
         '</div>';
       } else if (cfg.telegramEnabled === false) {
@@ -22818,6 +23308,7 @@
               '<span style="font-size:12.5px;font-weight:800;color:#065F46;">Recipient: @' + esc(String(target).replace(/^@/, '')) + '</span>' +
               '<span class="pill-badge" style="background:' + (cfg.enabled !== false ? '#059669' : '#64748B') + ';color:#fff;font-size:10px;">' + (cfg.enabled !== false ? 'ACTIVE' : 'PAUSED') + '</span>' +
               '<span class="pill-badge" style="background:' + (isReceiver ? '#0284C7' : '#475569') + ';color:#fff;font-size:10px;">' + (isReceiver ? 'THIS DEVICE RECEIVING LIVE POPUPS' : 'SENDER / WORKER DEVICE') + '</span>' +
+              '<span class="pill-badge" style="background:' + (cfg.sendPdfOnDataChange !== false ? '#7C3AED' : '#64748B') + ';color:#fff;font-size:10px;">' + (cfg.sendPdfOnDataChange !== false ? 'PDF REPORTS: ON' : 'PDF REPORTS: OFF') + '</span>' +
             '</div>' +
             '<div style="font-size:11px;color:#047857;">' +
               'Telegram Bot: <strong>' + (hasBotTok ? esc(tokMasked || 'Connected') : 'Not linked yet') + '</strong> &middot; ' +
@@ -22852,30 +23343,73 @@
           '</div>' +
           '<div style="display:flex;flex-direction:column;gap:8px;max-height:390px;overflow-y:auto;">' +
             (filtered.length === 0
-              ? '<div style="text-align:center;padding:30px 14px;color:#64748B;font-size:12.5px;background:#F8FAFC;border:1px dashed #CBD5E1;border-radius:12px;">No notifications recorded yet for <strong>' + esc(target) + '</strong>. Whenever any other user opens the app, opens a table, inserts/adds data, or edits data, an alert appears here' + (tgReady ? ' and is forwarded to Telegram' : '') + '.</div>'
+              ? '<div style="text-align:center;padding:30px 14px;color:#64748B;font-size:12.5px;background:#F8FAFC;border:1px dashed #CBD5E1;border-radius:12px;">No notifications recorded yet for <strong>' + esc(target) + '</strong>. Whenever any other user opens the app, opens a table, inserts/adds data, edits data, or deletes rows, an alert' + (cfg.sendPdfOnDataChange !== false ? ' + PDF report' : '') + ' appears here' + (tgReady ? ' and is forwarded to Telegram' : '') + '.</div>'
               : filtered.map(function (n) {
                   var act = String(n.action || 'OPEN').toUpperCase();
                   var bCls = act === 'APP_OPEN' ? 'act-app_open' : act === 'ADD' ? 'act-add' : act === 'EDIT' ? 'act-edit' : act === 'DELETE' ? 'act-delete' : act === 'TEST' ? 'act-test' : 'act-open';
                   var actTxt = act === 'APP_OPEN' ? 'APP OPEN' : act;
+                  var idP = formatSenderIdentityParts(n);
+                  var cr = n.changeReport;
+                  var hasPdfSupport = Boolean(cr || act === 'ADD' || act === 'EDIT' || act === 'DELETE' || act === 'TEST');
                   var tgBadge = n.telegramSent
                     ? '<span style="font-size:10px;background:#DCFCE7;color:#166534;padding:1px 6px;border-radius:5px;font-weight:700;">TG Sent' + (n.telegramSentAt ? (' · ' + esc(timeAgo(n.telegramSentAt))) : '') + '</span>'
                     : (n.telegramError
                         ? '<span style="font-size:10px;background:#FEF3C7;color:#92400E;padding:1px 6px;border-radius:5px;font-weight:700;">TG Not Sent</span>'
                         : '');
+                  var pdfBadge = n.pdfSent
+                    ? '<span style="font-size:10px;background:#EDE9FE;color:#5B21B6;padding:1px 6px;border-radius:5px;font-weight:700;">TG PDF Sent</span>'
+                    : '';
+                  var identityBadges = [
+                    idP.tgFullName ? ('<span style="font-size:10px;background:#F0FDF4;color:#166534;padding:1px 6px;border-radius:5px;font-weight:700;">TG Name: ' + esc(idP.tgFullName) + '</span>') : '',
+                    idP.tgUsername ? ('<span style="font-size:10px;background:#E0F2FE;color:#0369A1;padding:1px 6px;border-radius:5px;font-weight:700;">' + esc(idP.tgUsername) + '</span>') : '',
+                    idP.tgId ? ('<span style="font-size:10px;background:#F1F5F9;color:#334155;padding:1px 6px;border-radius:5px;font-weight:700;" class="mono">TG ID: ' + esc(idP.tgId) + '</span>') : ''
+                  ].filter(Boolean).join('');
+                  var crHtml = '';
+                  if (cr) {
+                    var kpiBits = [
+                      cr.customer ? ('<span><strong>Customer:</strong> ' + esc(cr.customer) + '</span>') : '',
+                      cr.paid ? ('<span style="color:#047857;"><strong>Paid:</strong> ' + esc(cr.paid) + '</span>') : '',
+                      cr.credit ? ('<span style="color:#1D4ED8;"><strong>Credit:</strong> ' + esc(cr.credit) + '</span>') : '',
+                      cr.date ? ('<span style="color:#92400E;"><strong>Date:</strong> ' + esc(cr.date) + '</span>') : ''
+                    ].filter(Boolean).join(' &middot; ');
+                    var itemsPreview = Array.isArray(cr.items) && cr.items.length > 0
+                      ? '<div style="margin-top:4px;display:flex;flex-direction:column;gap:2px;">' +
+                          cr.items.slice(0, 4).map(function (it) {
+                            return '<div style="font-size:10.5px;color:#334155;">' +
+                              '<strong style="color:#0F172A;">' + esc(it.field || 'Data') + ':</strong> ' +
+                              (it.before && it.before !== '-' ? ('<span style="color:#64748B;text-decoration:line-through;">' + esc(it.before) + '</span> &rarr; ') : '') +
+                              '<span style="color:#047857;font-weight:700;">' + esc(it.after || '-') + '</span>' +
+                            '</div>';
+                          }).join('') +
+                        '</div>'
+                      : '';
+                    if (kpiBits || itemsPreview) {
+                      crHtml = '<div style="margin-top:6px;padding:6px 8px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;font-size:11px;">' +
+                        (kpiBits ? '<div>' + kpiBits + '</div>' : '') +
+                        itemsPreview +
+                      '</div>';
+                    }
+                  }
                   return '<div style="padding:10px 12px;border-radius:11px;border:1px solid ' + (!n.read ? '#FCD34D;background:#FFFBEB;' : '#E2E8F0;background:#fff;') + 'display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">' +
                     '<div style="min-width:0;flex:1;">' +
                       '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
                         '<span class="act-badge ' + bCls + '">' + esc(actTxt) + '</span>' +
-                        '<strong style="font-size:12.5px;color:#0F172A;">' + esc(n.actor || 'User') + '</strong>' +
-                        '<span style="font-size:10.5px;background:#EFF6FF;color:#1D4ED8;padding:1px 6px;border-radius:5px;font-weight:700;">' + esc(n.deviceLabel || n.source || 'Browser') + '</span>' +
+                        '<strong style="font-size:12.5px;color:#0F172A;">' + esc(idP.name) + '</strong>' +
+                        '<span style="font-size:10.5px;background:#EFF6FF;color:#1D4ED8;padding:1px 6px;border-radius:5px;font-weight:700;">' + esc(idP.device) + '</span>' +
                         (n.botName && n.botName !== 'Workspace' ? '<span style="font-size:10.5px;background:#F1F5F9;color:#334155;padding:1px 6px;border-radius:5px;font-weight:700;">' + esc(n.botName) + '</span>' : '') +
+                        identityBadges +
                         tgBadge +
+                        pdfBadge +
                         (!n.read ? '<span style="font-size:9.5px;background:#EF4444;color:#fff;padding:1px 6px;border-radius:999px;font-weight:800;">NEW</span>' : '') +
                       '</div>' +
                       '<div style="font-size:12px;color:#334155;margin-top:4px;line-height:1.4;">' + esc(n.summary || '') + '</div>' +
-                      '<div class="mono" style="font-size:10px;color:#64748B;margin-top:4px;">' + esc(formatRealDateTime(n.timestamp)) + ' (' + esc(timeAgo(n.timestamp)) + ')' + (n.telegramId ? (' &middot; TG:' + esc(n.telegramId)) : '') + (n.telegramSent && n.telegramSentAt ? (' &middot; <span style="color:#166534;">Received on @' + esc(String(n.recipient || target).replace(/^@/, '')) + ' Telegram at ' + esc(formatRealDateTime(n.telegramSentAt)) + '</span>') : '') + (n.telegramError ? (' &middot; <span style="color:#DC2626;">TG Note: ' + esc(n.telegramError) + '</span>') : '') + '</div>' +
+                      crHtml +
+                      '<div class="mono" style="font-size:10px;color:#64748B;margin-top:4px;">' + esc(formatRealDateTime(n.timestamp)) + ' (' + esc(timeAgo(n.timestamp)) + ')' + (n.telegramSent && n.telegramSentAt ? (' &middot; <span style="color:#166534;">Received on @' + esc(String(n.recipient || target).replace(/^@/, '')) + ' Telegram at ' + esc(formatRealDateTime(n.telegramSentAt)) + '</span>') : '') + (n.telegramError ? (' &middot; <span style="color:#DC2626;">TG Note: ' + esc(n.telegramError) + '</span>') : '') + (n.pdfError ? (' &middot; <span style="color:#B45309;">PDF Note: ' + esc(n.pdfError) + '</span>') : '') + '</div>' +
                     '</div>' +
-                    (!n.read ? '<button type="button" class="btn btn-outline ntf-read-one" data-nid="' + esc(n.id) + '" style="padding:4px 9px;font-size:10.5px;">Mark Read</button>' : '') +
+                    '<div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;">' +
+                      (hasPdfSupport ? '<button type="button" class="btn btn-outline ntf-dl-pdf" data-nid="' + esc(n.id) + '" style="padding:4px 9px;font-size:10.5px;color:#5B21B6;border-color:#DDD6FE;">PDF Report</button>' : '') +
+                      (!n.read ? '<button type="button" class="btn btn-outline ntf-read-one" data-nid="' + esc(n.id) + '" style="padding:4px 9px;font-size:10.5px;">Mark Read</button>' : '') +
+                    '</div>' +
                   '</div>';
                 }).join('')) +
           '</div>';
@@ -22910,9 +23444,12 @@
           '<div style="padding:12px 14px;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:12px;display:flex;flex-direction:column;gap:9px;">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
               '<div style="font-size:13px;font-weight:800;color:#0D47A1;">Telegram Direct Delivery to @' + esc(String(target).replace(/^@/, '')) + '</div>' +
-              '<label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:700;cursor:pointer;"><input type="checkbox" id="ntf-tg-en" ' + (cfg.telegramEnabled !== false ? 'checked' : '') + ' /><span>Send Telegram Alert</span></label>' +
+              '<div style="display:flex;gap:12px;flex-wrap:wrap;">' +
+                '<label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:700;cursor:pointer;"><input type="checkbox" id="ntf-tg-en" ' + (cfg.telegramEnabled !== false ? 'checked' : '') + ' /><span>Send Telegram Alert</span></label>' +
+                '<label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:#5B21B6;cursor:pointer;"><input type="checkbox" id="ntf-pdf-en" ' + (cfg.sendPdfOnDataChange !== false ? 'checked' : '') + ' /><span>Send PDF on Add / Edit / Delete</span></label>' +
+              '</div>' +
             '</div>' +
-            '<div style="font-size:11.5px;color:#1E40AF;">Links your Telegram Bot and sends real-time messages to <strong>@' + esc(String(target).replace(/^@/, '')) + '</strong>. Ask <strong>@' + esc(String(target).replace(/^@/, '')) + '</strong> to send <code>/start</code> to your bot once, then click <strong>Auto-Find Chat ID</strong>.</div>' +
+            '<div style="font-size:11.5px;color:#1E40AF;">Links your Telegram Bot and sends real-time messages (showing sender Name, TG Full Name, @username &amp; TG ID) plus automatic <strong>PDF Change Reports</strong> (Paid, Credit, Date &amp; changed fields) to <strong>@' + esc(String(target).replace(/^@/, '')) + '</strong>.</div>' +
             '<div style="display:grid;grid-template-columns:1.3fr 1fr;gap:8px;">' +
               '<div><label class="field-label">Telegram Bot Token ' + (hasBotTok ? ('<span style="color:#059669;">(' + esc(tokMasked || 'Saved') + ')</span>') : '') + '</label>' +
                 '<input id="ntf-tg-token" type="password" autocomplete="new-password" class="form-input mono" placeholder="' + (hasBotTok ? 'Linked (leave blank to keep)' : '123456:ABC-DEF...') + '" /></div>' +
@@ -22932,7 +23469,7 @@
           '<div style="display:flex;align-items:center;gap:10px;">' +
             '<span style="background:rgba(255,255,255,0.16);padding:8px;border-radius:10px;display:inline-flex;color:#FDE68A;">' + icon('bell', 20) + '</span>' +
             '<div><h2 style="font-size:16px;font-weight:800;">User Activity Notifications &rarr; ' + esc(target) + '</h2>' +
-            '<div style="font-size:11px;color:#A7F3D0;">Notifies ' + esc(target) + ' on App Open Time, Table Open, Add/Insert, Edit &amp; Telegram</div></div>' +
+            '<div style="font-size:11px;color:#A7F3D0;">Notifies ' + esc(target) + ' with User/TG Identity &amp; Data Change PDF Reports</div></div>' +
           '</div>' +
           '<button class="icon-btn" id="ntf-close">' + icon('close', 18) + '</button>' +
         '</header>' +
@@ -22970,7 +23507,22 @@
       var testBtn = document.getElementById('ntf-send-test');
       if (testBtn) testBtn.onclick = async function () {
         testBtn.disabled = true;
-        var dev = detectClientDeviceInfo();
+        var idInfo = getClientIdentityDetails();
+        var todayIso = new Date().toISOString().slice(0, 10);
+        var sampleReport = {
+          action: 'TEST',
+          botName: 'Sales & Credit Test',
+          customer: 'Sample Customer',
+          paid: '5,000 ETB',
+          credit: '2,500 ETB',
+          date: todayIso,
+          summaryText: 'Test Paid / Credit / Date PDF delivery check',
+          items: [
+            { changeType: 'EDITED', rowLabel: 'Sample Customer', field: 'Paid', before: '2,000', after: '5,000' },
+            { changeType: 'EDITED', rowLabel: 'Sample Customer', field: 'Credit', before: '5,500', after: '2,500' },
+            { changeType: 'EDITED', rowLabel: 'Sample Customer', field: 'Date', before: '-', after: todayIso }
+          ]
+        };
         if (!hasBackendApiServer()) {
           try {
             var draftTokEl = document.getElementById('ntf-tg-token');
@@ -22983,13 +23535,17 @@
             }
             var testNotif = maybeCreateClientNotification({
               action: 'TEST',
-              actor: 'Test Worker (' + getCurrentActor() + ')',
-              source: dev.source || 'Browser',
-              platform: dev.platform,
-              deviceId: dev.deviceId,
-              deviceLabel: dev.deviceLabel,
+              actor: 'Test Worker (' + idInfo.actor + ')',
+              source: idInfo.source || 'Browser',
+              platform: idInfo.platform,
+              deviceId: idInfo.deviceId,
+              deviceLabel: idInfo.deviceLabel,
+              telegramId: idInfo.telegramId,
+              telegramUsername: idInfo.telegramUsername,
+              telegramFullName: idInfo.telegramFullName,
               botName: 'Notification Method Test',
-              summary: 'Test alert to ' + target + ' (' + formatRealDateTime(new Date().toISOString()) + ')',
+              summary: 'Test alert + PDF to ' + target + ' (' + formatRealDateTime(new Date().toISOString()) + ')',
+              changeReport: sampleReport,
               forceTest: true,
               deferTelegram: true
             });
@@ -23003,13 +23559,20 @@
               } else if (tgTestRes && tgTestRes.error) {
                 testNotif.telegramError = tgTestRes.error;
               }
+              if (tgTestRes && tgTestRes.pdfSent) {
+                testNotif.pdfSent = true;
+                testNotif.pdfSentAt = new Date().toISOString();
+                testNotif.pdfError = '';
+              } else if (tgTestRes && tgTestRes.pdfError) {
+                testNotif.pdfError = tgTestRes.pdfError;
+              }
               saveNotificationsLocal();
               broadcastNotificationsLocalSync();
               pushNotificationsToSupabase();
             }
             m.statusType = 'success';
             m.statusMsg = (tgTestRes && tgTestRes.sent)
-              ? ('Test alert sent to ' + target + ' (In-App + Telegram delivered!)')
+              ? ('Test alert sent to ' + target + ' (In-App + Telegram' + (tgTestRes.pdfSent ? ' + PDF' : '') + ' delivered!)')
               : ('Test alert delivered to ' + target + ' in-app inbox!' + (tgTestRes && tgTestRes.error ? (' · Telegram: ' + tgTestRes.error) : ''));
           } catch (eClientTest) {
             m.statusType = 'error'; m.statusMsg = 'Could not send local test alert.';
@@ -23021,14 +23584,22 @@
           var r = await fetch('/api/notifications/test', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ actor: 'Test Worker (' + getCurrentActor() + ')', deviceId: dev.deviceId, deviceLabel: dev.deviceLabel })
+            body: JSON.stringify({
+              actor: 'Test Worker (' + idInfo.actor + ')',
+              deviceId: idInfo.deviceId,
+              deviceLabel: idInfo.deviceLabel,
+              telegramId: idInfo.telegramId,
+              telegramUsername: idInfo.telegramUsername,
+              telegramFullName: idInfo.telegramFullName,
+              changeReport: sampleReport
+            })
           });
           var d = await r.json();
           if (d && d.ok) {
             if (d.notification) handleIncomingUserNotification(d.notification);
             m.statusType = 'success';
             m.statusMsg = d.telegramSent
-              ? ('Test alert sent to ' + target + ' (In-App + Telegram delivered!)')
+              ? ('Test alert sent to ' + target + ' (In-App + Telegram' + (d.pdfSent ? ' + PDF' : '') + ' delivered!)')
               : ('Test alert sent to ' + target + ' in-app inbox' + (d.telegramError ? (' · Telegram: ' + d.telegramError) : '.'));
           } else {
             m.statusType = 'error'; m.statusMsg = (d && d.error) || 'Failed to send test alert.';
@@ -23067,6 +23638,14 @@
           }
           renderNotificationsModal(m);
         };
+        document.querySelectorAll('.ntf-dl-pdf').forEach(function (pb) {
+          pb.onclick = function () {
+            var nid = pb.getAttribute('data-nid');
+            var targetNotif = (state.notifications || []).find(function (x) { return x && x.id === nid; });
+            if (!targetNotif) return;
+            downloadStructuredPdfDocument(buildNotificationChangePdfSpec(targetNotif));
+          };
+        });
         document.querySelectorAll('.ntf-read-one').forEach(function (rb) {
           rb.onclick = async function () {
             var nid = rb.getAttribute('data-nid');
@@ -23165,6 +23744,7 @@
         if (saveCfgBtn) saveCfgBtn.onclick = async function () {
           var nextTarget = (document.getElementById('ntf-target').value || '').trim() || 'abe6599';
           setDeviceNotifyReceiverMode(document.getElementById('ntf-dev-mode').value);
+          var pdfEnEl = document.getElementById('ntf-pdf-en');
           var patch = {
             recipientTarget: nextTarget,
             recipientChatId: (document.getElementById('ntf-tg-chatid').value || '').trim(),
@@ -23177,7 +23757,8 @@
             ignoreOwnActions: Boolean(document.getElementById('ntf-ignore-own').checked),
             soundEnabled: Boolean(document.getElementById('ntf-sound').checked),
             browserPushEnabled: Boolean(document.getElementById('ntf-push').checked),
-            telegramEnabled: Boolean(document.getElementById('ntf-tg-en').checked)
+            telegramEnabled: Boolean(document.getElementById('ntf-tg-en').checked),
+            sendPdfOnDataChange: pdfEnEl ? Boolean(pdfEnEl.checked) : true
           };
           var rawTk = (document.getElementById('ntf-tg-token').value || '').trim();
           if (rawTk) {

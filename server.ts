@@ -124,6 +124,7 @@ interface NotifyConfig {
   recipientChatId: string;
   telegramBotToken?: string;
   telegramEnabled: boolean;
+  sendPdfOnDataChange: boolean;
   soundEnabled: boolean;
   browserPushEnabled: boolean;
   ignoreOwnActions: boolean;
@@ -133,6 +134,32 @@ interface NotifyConfig {
   notifyOnEdit: boolean;
   notifyOnDelete: boolean;
   updatedAt?: string;
+}
+
+interface NotificationChangeItem {
+  changeType: 'ADDED' | 'EDITED' | 'DELETED';
+  rowLabel?: string;
+  field: string;
+  before?: string;
+  after?: string;
+  customer?: string;
+  paid?: string;
+  credit?: string;
+  total?: string;
+  date?: string;
+}
+
+interface NotificationChangeReport {
+  action: string;
+  botName?: string;
+  folder?: string;
+  customer?: string;
+  paid?: string;
+  credit?: string;
+  total?: string;
+  date?: string;
+  summaryText?: string;
+  items: NotificationChangeItem[];
 }
 
 interface UserNotificationRecord {
@@ -147,13 +174,19 @@ interface UserNotificationRecord {
   deviceLabel?: string;
   telegramId?: string;
   telegramUsername?: string;
+  telegramFullName?: string;
   botId?: string;
   botName?: string;
   summary: string;
   appOpenTime?: string;
+  changeReport?: NotificationChangeReport;
   read: boolean;
   telegramSent?: boolean;
+  telegramSentAt?: string;
   telegramError?: string;
+  pdfSent?: boolean;
+  pdfSentAt?: string;
+  pdfError?: string;
 }
 
 interface SharedSecurityState {
@@ -192,6 +225,7 @@ interface TrackedUserRecord {
   deviceLabel: string;
   telegramId: string;
   telegramUsername: string;
+  telegramFullName?: string;
   ip: string;
   blocked: boolean;
   blockExpiresAt: number | null;
@@ -220,10 +254,12 @@ interface ActivityLogRecord {
   deviceLabel?: string;
   telegramId?: string;
   telegramUsername?: string;
+  telegramFullName?: string;
   platform?: string;
   botId?: string;
   botName?: string;
   summary: string;
+  changeReport?: NotificationChangeReport;
 }
 
 interface ActivityStore {
@@ -256,6 +292,7 @@ const DEFAULT_NOTIFY_CONFIG: NotifyConfig = {
   recipientChatId: '',
   telegramBotToken: '',
   telegramEnabled: true,
+  sendPdfOnDataChange: true,
   soundEnabled: true,
   browserPushEnabled: true,
   ignoreOwnActions: true,
@@ -450,6 +487,7 @@ function normalizeNotifyConfig(raw: unknown, existing?: NotifyConfig): NotifyCon
     recipientChatId: chatId,
     telegramBotToken: keptToken,
     telegramEnabled: typeof src.telegramEnabled === 'boolean' ? src.telegramEnabled : base.telegramEnabled,
+    sendPdfOnDataChange: typeof src.sendPdfOnDataChange === 'boolean' ? src.sendPdfOnDataChange : base.sendPdfOnDataChange,
     soundEnabled: typeof src.soundEnabled === 'boolean' ? src.soundEnabled : base.soundEnabled,
     browserPushEnabled: typeof src.browserPushEnabled === 'boolean' ? src.browserPushEnabled : base.browserPushEnabled,
     ignoreOwnActions: typeof src.ignoreOwnActions === 'boolean' ? src.ignoreOwnActions : base.ignoreOwnActions,
@@ -470,6 +508,7 @@ function sanitizeNotifyConfigForClient(cfg?: NotifyConfig) {
     recipientTarget: c.recipientTarget,
     recipientChatId: c.recipientChatId,
     telegramEnabled: c.telegramEnabled,
+    sendPdfOnDataChange: c.sendPdfOnDataChange,
     soundEnabled: c.soundEnabled,
     browserPushEnabled: c.browserPushEnabled,
     ignoreOwnActions: c.ignoreOwnActions,
@@ -749,11 +788,233 @@ async function resolveTelegramChatIdViaUpdates(botToken: string, recipientTarget
   }
 }
 
-async function deliverNotificationToTelegram(notif: UserNotificationRecord): Promise<{ sent: boolean; error?: string }> {
+function sanitizeChangeReport(raw: unknown): NotificationChangeReport | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const rawItems = Array.isArray(r.items) ? r.items : [];
+  const items: NotificationChangeItem[] = [];
+  for (const it of rawItems.slice(0, 25)) {
+    if (!it || typeof it !== 'object') continue;
+    const obj = it as Record<string, unknown>;
+    const cType = String(obj.changeType || 'EDITED').toUpperCase();
+    const normType: 'ADDED' | 'EDITED' | 'DELETED' =
+      cType === 'ADDED' || cType === 'ADD' ? 'ADDED' : cType === 'DELETED' || cType === 'DELETE' ? 'DELETED' : 'EDITED';
+    items.push({
+      changeType: normType,
+      rowLabel: obj.rowLabel ? String(obj.rowLabel).slice(0, 100) : undefined,
+      field: String(obj.field || 'Data').slice(0, 80),
+      before: obj.before !== undefined ? String(obj.before).slice(0, 140) : undefined,
+      after: obj.after !== undefined ? String(obj.after).slice(0, 140) : undefined,
+      customer: obj.customer ? String(obj.customer).slice(0, 100) : undefined,
+      paid: obj.paid !== undefined && obj.paid !== '' ? String(obj.paid).slice(0, 60) : undefined,
+      credit: obj.credit !== undefined && obj.credit !== '' ? String(obj.credit).slice(0, 60) : undefined,
+      total: obj.total !== undefined && obj.total !== '' ? String(obj.total).slice(0, 60) : undefined,
+      date: obj.date ? String(obj.date).slice(0, 60) : undefined,
+    });
+  }
+  return {
+    action: String(r.action || '').slice(0, 24),
+    botName: r.botName ? String(r.botName).slice(0, 120) : undefined,
+    folder: r.folder ? String(r.folder).slice(0, 80) : undefined,
+    customer: r.customer ? String(r.customer).slice(0, 100) : undefined,
+    paid: r.paid !== undefined && r.paid !== '' ? String(r.paid).slice(0, 80) : undefined,
+    credit: r.credit !== undefined && r.credit !== '' ? String(r.credit).slice(0, 80) : undefined,
+    total: r.total !== undefined && r.total !== '' ? String(r.total).slice(0, 80) : undefined,
+    date: r.date ? String(r.date).slice(0, 80) : undefined,
+    summaryText: r.summaryText ? String(r.summaryText).slice(0, 300) : undefined,
+    items,
+  };
+}
+
+function enrichNotificationSenderIdentity(notif: UserNotificationRecord): UserNotificationRecord {
+  const users = activityStore.users || [];
+  const matched = users.find((u) => {
+    if (!u) return false;
+    if (notif.telegramId && u.telegramId && String(u.telegramId) === String(notif.telegramId)) return true;
+    if (notif.telegramUsername && u.telegramUsername && normalizeHandleKey(u.telegramUsername) === normalizeHandleKey(notif.telegramUsername)) return true;
+    if (notif.deviceId && (u.deviceId === notif.deviceId || (Array.isArray(u.deviceIds) && u.deviceIds.includes(notif.deviceId)))) return true;
+    if (notif.actor && (matchesIdentity(u.actor, notif.actor) || matchesIdentity(u.label, notif.actor))) return true;
+    return false;
+  });
+  if (matched) {
+    if (!notif.telegramId && matched.telegramId) notif.telegramId = String(matched.telegramId);
+    if (!notif.telegramUsername && matched.telegramUsername) notif.telegramUsername = String(matched.telegramUsername);
+    if (!notif.telegramFullName && matched.telegramFullName) notif.telegramFullName = String(matched.telegramFullName);
+    if (!notif.telegramFullName && matched.label && matched.label !== notif.actor && !matched.label.startsWith('@')) {
+      notif.telegramFullName = String(matched.label);
+    }
+  }
+  return notif;
+}
+
+function pdfAsciiSafe(raw: unknown): string {
+  const clean = String(raw === undefined || raw === null ? '' : raw)
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+
+function wrapTextCols(raw: string, maxChars: number): string[] {
+  const s = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!s) return [''];
+  if (s.length <= maxChars) return [s];
+  const words = s.split(' ');
+  const out: string[] = [];
+  let cur = '';
+  for (const w of words) {
+    if (!cur) {
+      cur = w.length > maxChars ? w.slice(0, maxChars) : w;
+    } else if (cur.length + 1 + w.length <= maxChars) {
+      cur += ' ' + w;
+    } else {
+      out.push(cur);
+      cur = w.length > maxChars ? w.slice(0, maxChars) : w;
+    }
+  }
+  if (cur) out.push(cur);
+  return out.slice(0, 3);
+}
+
+function buildChangeNotificationPdfBuffer(notif: UserNotificationRecord): Buffer {
+  const cr = notif.changeReport;
+  const act = String(notif.action || 'EDIT').toUpperCase();
+  const timeStr = new Date(notif.timestamp || Date.now()).toLocaleString('en-US', { hour12: true });
+  const tgUn = notif.telegramUsername ? (notif.telegramUsername.startsWith('@') ? notif.telegramUsername : `@${notif.telegramUsername}`) : '';
+  const tgFull = notif.telegramFullName || '';
+  const tgId = notif.telegramId || '';
+
+  const ops: string[] = [];
+  const rectFill = (x: number, y: number, w: number, h: number, r: number, g: number, b: number) => {
+    ops.push(`${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg ${x.toFixed(1)} ${y.toFixed(1)} ${w.toFixed(1)} ${h.toFixed(1)} re f`);
+  };
+  const rectStroke = (x: number, y: number, w: number, h: number, r: number, g: number, b: number) => {
+    ops.push(`${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} RG 0.8 w ${x.toFixed(1)} ${y.toFixed(1)} ${w.toFixed(1)} ${h.toFixed(1)} re S`);
+  };
+  const textAt = (font: 'F1' | 'F2', size: number, x: number, y: number, txt: string, r = 0.06, g = 0.09, b = 0.16) => {
+    ops.push(`BT /${font} ${size} Tf ${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg 1 0 0 1 ${x.toFixed(1)} ${y.toFixed(1)} Tm (${pdfAsciiSafe(txt)}) Tj ET`);
+  };
+
+  // A4 Portrait: 595 x 842 pt
+  rectFill(32, 756, 531, 56, 0.059, 0.090, 0.165);
+  textAt('F2', 14, 46, 790, `HIRIYA SALT PLC · TableBot ${act} DATA REPORT`, 1, 1, 1);
+  textAt('F1', 9.5, 46, 772, `Table: ${(cr?.botName || notif.botName || 'Workspace').slice(0, 48)}   |   Recipient: @${String(notif.recipient || 'abe6599').replace(/^@/, '')}   |   ${timeStr}`, 0.655, 0.953, 0.816);
+
+  // Sender Identity Box
+  let yTop = 744;
+  rectFill(32, yTop - 64, 531, 64, 0.941, 0.992, 0.957);
+  rectStroke(32, yTop - 64, 531, 64, 0.655, 0.953, 0.816);
+  textAt('F2', 9.5, 44, yTop - 16, 'SENDER / USER IDENTITY', 0.024, 0.373, 0.275);
+  textAt('F2', 10, 44, yTop - 32, `User Name: ${notif.actor || 'Unknown User'}`, 0.06, 0.09, 0.16);
+  textAt('F1', 9.5, 310, yTop - 32, `Device: ${notif.deviceLabel || notif.source || 'Browser'}`, 0.20, 0.25, 0.33);
+  const tgParts = [
+    tgFull ? `TG Full Name: ${tgFull}` : '',
+    tgUn ? `TG Username: ${tgUn}` : '',
+    tgId ? `TG ID: ${tgId}` : '',
+  ].filter(Boolean);
+  textAt('F1', 9.5, 44, yTop - 49, tgParts.length > 0 ? tgParts.join('   |   ') : 'TG Profile: Browser / Web User (No TG WebApp session)', 0.05, 0.28, 0.63);
+
+  yTop -= 76;
+
+  // Paid / Credit / Date Highlight Strip
+  const kpis = [
+    { label: 'CUSTOMER', val: cr?.customer || '-', color: [0.06, 0.09, 0.16] as [number, number, number] },
+    { label: 'PAID', val: cr?.paid || '-', color: [0.016, 0.471, 0.341] as [number, number, number] },
+    { label: 'CREDIT / BAL', val: cr?.credit || '-', color: [0.118, 0.251, 0.686] as [number, number, number] },
+    { label: 'DATE', val: cr?.date || new Date(notif.timestamp || Date.now()).toLocaleDateString('en-US'), color: [0.39, 0.21, 0.05] as [number, number, number] },
+  ];
+  const kpiGap = 8;
+  const kpiW = (531 - kpiGap * 3) / 4;
+  kpis.forEach((k, idx) => {
+    const kx = 32 + idx * (kpiW + kpiGap);
+    rectFill(kx, yTop - 44, kpiW, 44, 0.973, 0.980, 0.988);
+    rectStroke(kx, yTop - 44, kpiW, 44, 0.796, 0.835, 0.882);
+    textAt('F2', 7.5, kx + 8, yTop - 14, k.label, 0.39, 0.45, 0.55);
+    textAt('F2', 9.5, kx + 8, yTop - 32, k.val.slice(0, 22), k.color[0], k.color[1], k.color[2]);
+  });
+
+  yTop -= 56;
+
+  // Summary banner
+  rectFill(32, yTop - 32, 531, 32, 0.937, 0.965, 1.0);
+  rectStroke(32, yTop - 32, 531, 32, 0.749, 0.859, 0.996);
+  textAt('F2', 9, 42, yTop - 20, `Summary: ${(notif.summary || cr?.summaryText || `${act} update`).slice(0, 92)}`, 0.05, 0.28, 0.63);
+  yTop -= 44;
+
+  // Changes Table Header
+  const colX = [32, 92, 200, 300, 432, 563];
+  const colHdr = ['TYPE', 'ROW / ITEM', 'FIELD', 'BEFORE', 'AFTER'];
+  rectFill(32, yTop - 22, 531, 22, 0.859, 0.918, 0.996);
+  rectStroke(32, yTop - 22, 531, 22, 0.58, 0.64, 0.72);
+  colHdr.forEach((h, i) => textAt('F2', 8.5, colX[i] + 5, yTop - 15, h, 0.06, 0.09, 0.16));
+  yTop -= 22;
+
+  const items = (cr && Array.isArray(cr.items) && cr.items.length > 0)
+    ? cr.items
+    : [{
+        changeType: (act === 'ADD' ? 'ADDED' : act === 'DELETE' ? 'DELETED' : 'EDITED') as 'ADDED' | 'EDITED' | 'DELETED',
+        rowLabel: cr?.customer || notif.botName || 'Record',
+        field: 'Summary',
+        before: '-',
+        after: notif.summary || `${act} recorded`,
+      }];
+
+  for (let idx = 0; idx < items.length && yTop > 76; idx++) {
+    const it = items[idx];
+    const rowLabelLines = wrapTextCols(it.rowLabel || it.customer || '-', 18);
+    const fieldLines = wrapTextCols(it.field || '-', 16);
+    const beforeLines = wrapTextCols(it.before !== undefined && it.before !== '' ? it.before : '-', 22);
+    const afterLines = wrapTextCols(it.after !== undefined && it.after !== '' ? it.after : '-', 22);
+    const maxLines = Math.max(rowLabelLines.length, fieldLines.length, beforeLines.length, afterLines.length, 1);
+    const rowH = Math.max(20, maxLines * 11 + 8);
+    if (yTop - rowH < 54) break;
+    if (idx % 2 === 1) rectFill(32, yTop - rowH, 531, rowH, 0.973, 0.980, 0.988);
+    rectStroke(32, yTop - rowH, 531, rowH, 0.82, 0.85, 0.90);
+    const badgeColor: [number, number, number] =
+      it.changeType === 'ADDED' ? [0.02, 0.47, 0.34] : it.changeType === 'DELETED' ? [0.73, 0.11, 0.11] : [0.11, 0.25, 0.69];
+    textAt('F2', 8, colX[0] + 5, yTop - 13, it.changeType, badgeColor[0], badgeColor[1], badgeColor[2]);
+    rowLabelLines.forEach((ln, li) => textAt('F1', 8.5, colX[1] + 5, yTop - 13 - li * 11, ln));
+    fieldLines.forEach((ln, li) => textAt('F2', 8.5, colX[2] + 5, yTop - 13 - li * 11, ln));
+    beforeLines.forEach((ln, li) => textAt('F1', 8.5, colX[3] + 5, yTop - 13 - li * 11, ln, 0.40, 0.45, 0.55));
+    afterLines.forEach((ln, li) => textAt('F2', 8.5, colX[4] + 5, yTop - 13 - li * 11, ln, 0.06, 0.09, 0.16));
+    yTop -= rowH;
+  }
+
+  textAt('F1', 8, 32, 30, `Hiriya Salt Production PLC · MA'ED Table Salt · Notification ID: ${notif.id}`, 0.40, 0.45, 0.55);
+
+  const streamBody = ops.join('\n');
+  const objs = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>\nendobj\n',
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n',
+    `6 0 obj\n<< /Length ${Buffer.byteLength(streamBody, 'latin1')} >>\nstream\n${streamBody}\nendstream\nendobj\n`,
+  ];
+  let out = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (const o of objs) {
+    offsets.push(Buffer.byteLength(out, 'latin1'));
+    out += o;
+  }
+  const xrefPos = Buffer.byteLength(out, 'latin1');
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i++) {
+    out += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF`;
+  return Buffer.from(out, 'latin1');
+}
+
+async function deliverNotificationToTelegram(
+  notif: UserNotificationRecord,
+): Promise<{ sent: boolean; error?: string; pdfSent?: boolean; pdfError?: string }> {
   const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
   if (!cfg.enabled || !cfg.telegramEnabled) return { sent: false };
   const tok = sanitizeTelegramBotToken(cfg.telegramBotToken);
   if (!tok) return { sent: false };
+
+  enrichNotificationSenderIdentity(notif);
 
   let chatId = resolveKnownChatIdForRecipient(cfg.recipientTarget || notif.recipient);
   if (!chatId) {
@@ -776,15 +1037,42 @@ async function deliverNotificationToTelegram(notif: UserNotificationRecord): Pro
     DELETE: '🗑️ DATA DELETED',
     TEST: '🔔 TEST ALERT',
   };
-  const titleLine = actionLabels[notif.action] || notif.action;
+  const act = String(notif.action || 'OPEN').toUpperCase();
+  const titleLine = actionLabels[act] || act;
+  const tgUn = notif.telegramUsername ? (notif.telegramUsername.startsWith('@') ? notif.telegramUsername : `@${notif.telegramUsername}`) : '';
+  const cr = notif.changeReport;
+
+  const changeHighlightLines: string[] = [];
+  if (cr) {
+    if (cr.customer) changeHighlightLines.push(`Customer: ${cr.customer}`);
+    if (cr.paid) changeHighlightLines.push(`Paid: ${cr.paid}`);
+    if (cr.credit) changeHighlightLines.push(`Credit / Balance: ${cr.credit}`);
+    if (cr.total) changeHighlightLines.push(`Total: ${cr.total}`);
+    if (cr.date) changeHighlightLines.push(`Date: ${cr.date}`);
+    if (Array.isArray(cr.items) && cr.items.length > 0) {
+      const preview = cr.items
+        .slice(0, 4)
+        .map((it) => `  • ${it.field}: ${it.before ? `${it.before} → ` : ''}${it.after || ''}`)
+        .join('\n');
+      if (preview) changeHighlightLines.push(`Changes:\n${preview}`);
+    }
+  }
+
   const lines = [
-    `${titleLine} → ${notif.recipient}`,
-    `User: ${notif.actor}${notif.deviceLabel ? ` (${notif.deviceLabel})` : ''}`,
+    `${titleLine} → @${String(notif.recipient || cfg.recipientTarget || 'abe6599').replace(/^@/, '')}`,
+    `User Name: ${notif.actor}`,
+    notif.telegramFullName ? `TG Full Name: ${notif.telegramFullName}` : '',
+    tgUn ? `TG Username: ${tgUn}` : '',
+    notif.telegramId ? `TG ID: ${notif.telegramId}` : '',
+    notif.deviceLabel ? `Device: ${notif.deviceLabel}` : '',
     notif.botName && notif.botName !== 'Workspace' ? `Table: ${notif.botName}` : '',
+    ...changeHighlightLines,
     notif.summary ? `Details: ${notif.summary}` : '',
     `Time: ${new Date(notif.timestamp).toLocaleString('en-US', { hour12: true })}`,
   ].filter(Boolean);
 
+  let sent = false;
+  let sendErr = '';
   try {
     const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tok)}/sendMessage`, {
       method: 'POST',
@@ -796,12 +1084,52 @@ async function deliverNotificationToTelegram(notif: UserNotificationRecord): Pro
     });
     const data = (await res.json()) as { ok?: boolean; description?: string };
     if (!data.ok) {
-      return { sent: false, error: data.description || 'Telegram sendMessage failed' };
+      sendErr = data.description || 'Telegram sendMessage failed';
+    } else {
+      sent = true;
     }
-    return { sent: true };
   } catch (err) {
-    return { sent: false, error: err instanceof Error ? err.message : 'Telegram network error' };
+    sendErr = err instanceof Error ? err.message : 'Telegram network error';
   }
+
+  let pdfSent = false;
+  let pdfError = '';
+  const shouldSendPdf =
+    Boolean(cfg.sendPdfOnDataChange) &&
+    (act === 'ADD' || act === 'EDIT' || act === 'DELETE' || (act === 'TEST' && Boolean(cr)));
+
+  if (shouldSendPdf && sent) {
+    try {
+      const pdfBuf = buildChangeNotificationPdfBuffer(notif);
+      const safeName = `${(cr?.botName || notif.botName || 'TableBot').replace(/[^a-zA-Z0-9_-]+/g, '_')}_${act}_${Date.now()}.pdf`;
+      const form = new FormData();
+      form.append('chat_id', chatId);
+      form.append('document', new Blob([new Uint8Array(pdfBuf)], { type: 'application/pdf' }), safeName);
+      form.append(
+        'caption',
+        `${titleLine} PDF Report · ${notif.actor}${tgUn ? ` (${tgUn})` : ''}${cr?.paid ? ` · Paid: ${cr.paid}` : ''}${cr?.credit ? ` · Credit: ${cr.credit}` : ''}`.slice(0, 900),
+      );
+      const docRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tok)}/sendDocument`, {
+        method: 'POST',
+        body: form,
+      });
+      const docJson = (await docRes.json()) as { ok?: boolean; description?: string };
+      if (docJson.ok) {
+        pdfSent = true;
+      } else {
+        pdfError = docJson.description || 'Telegram sendDocument failed';
+      }
+    } catch (errPdf) {
+      pdfError = errPdf instanceof Error ? errPdf.message : 'PDF sendDocument error';
+    }
+  }
+
+  return {
+    sent,
+    error: sendErr || undefined,
+    pdfSent,
+    pdfError: pdfError || undefined,
+  };
 }
 
 function maybeCreateUserNotification(input: {
@@ -814,11 +1142,13 @@ function maybeCreateUserNotification(input: {
   deviceLabel?: string;
   telegramId?: string;
   telegramUsername?: string;
+  telegramFullName?: string;
   botId?: string;
   botName?: string;
   summary: string;
   timestamp?: string;
   appOpenTime?: string;
+  changeReport?: unknown;
   forceTest?: boolean;
 }): UserNotificationRecord | null {
   const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
@@ -856,7 +1186,8 @@ function maybeCreateUserNotification(input: {
   }
 
   const ts = input.timestamp || new Date().toISOString();
-  const notif: UserNotificationRecord = {
+  const parsedCr = sanitizeChangeReport(input.changeReport);
+  const notif: UserNotificationRecord = enrichNotificationSenderIdentity({
     id: `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     timestamp: ts,
     recipient: cfg.recipientTarget || 'abe6599',
@@ -868,13 +1199,15 @@ function maybeCreateUserNotification(input: {
     deviceLabel: String(input.deviceLabel || '').slice(0, 120),
     telegramId: String(input.telegramId || '').slice(0, 60),
     telegramUsername: String(input.telegramUsername || '').slice(0, 80),
+    telegramFullName: String(input.telegramFullName || '').slice(0, 120),
     botId: String(input.botId || '').slice(0, 80),
     botName: String(input.botName || 'Workspace').slice(0, 120),
     summary: String(input.summary || '').slice(0, 400),
     appOpenTime: input.appOpenTime ? String(input.appOpenTime).slice(0, 120) : undefined,
+    changeReport: parsedCr,
     read: false,
     telegramSent: false,
-  };
+  });
 
   if (!Array.isArray(activityStore.notifications)) activityStore.notifications = [];
   activityStore.notifications.unshift(notif);
@@ -888,13 +1221,20 @@ function maybeCreateUserNotification(input: {
   // Fire-and-forget Telegram notification delivery if configured
   deliverNotificationToTelegram(notif)
     .then((tgRes) => {
-      if (tgRes.sent || tgRes.error) {
+      if (tgRes.sent || tgRes.error || tgRes.pdfSent || tgRes.pdfError) {
         notif.telegramSent = tgRes.sent;
         if (tgRes.sent) {
-          (notif as UserNotificationRecord & { telegramSentAt?: string }).telegramSentAt = new Date().toISOString();
+          notif.telegramSentAt = new Date().toISOString();
           delete notif.telegramError;
         } else if (tgRes.error) {
           notif.telegramError = tgRes.error;
+        }
+        if (tgRes.pdfSent) {
+          notif.pdfSent = true;
+          notif.pdfSentAt = new Date().toISOString();
+          delete notif.pdfError;
+        } else if (tgRes.pdfError) {
+          notif.pdfError = tgRes.pdfError;
         }
         saveActivityStoreToDisk(activityStore);
         broadcastActivityUpdate(activityStore);
@@ -1343,6 +1683,7 @@ async function startServer(): Promise<void> {
     const deviceId = String(body.deviceId || '').trim();
     const telegramId = String(body.telegramId || '').trim();
     const telegramUsername = String(body.telegramUsername || '').trim();
+    const telegramFullName = String(body.telegramFullName || '').trim();
     const customDeviceLabel = String(body.deviceLabel || '').trim();
     const platform = telegramId ? 'Telegram' : String(body.platform || uaInfo.platform);
     const source = telegramId ? 'Telegram' : String(body.source || uaInfo.source);
@@ -1364,6 +1705,7 @@ async function startServer(): Promise<void> {
         ip,
         deltaSeconds,
       });
+      if (telegramFullName && up && up.user) up.user.telegramFullName = telegramFullName;
       isNew = up.isNew;
       if (appOpened || isNew) {
         const displayActor = String(body.label || actor || deviceId || 'User');
@@ -1377,6 +1719,7 @@ async function startServer(): Promise<void> {
           deviceLabel: customDeviceLabel || uaInfo.deviceLabel,
           telegramId,
           telegramUsername,
+          telegramFullName,
           botName: 'Workspace',
           summary: `Opened app at ${String(body.appOpenDisplay || new Date(appOpenTime).toLocaleString('en-US', { hour12: true }))}`,
           timestamp: appOpenTime,
@@ -1393,6 +1736,7 @@ async function startServer(): Promise<void> {
             deviceLabel: customDeviceLabel || uaInfo.deviceLabel,
             telegramId,
             telegramUsername,
+            telegramFullName,
             platform,
             botId: '',
             botName: 'Workspace',
@@ -1447,6 +1791,7 @@ async function startServer(): Promise<void> {
       const deviceId = String(e.deviceId || body.deviceId || '').trim();
       const telegramId = String(e.telegramId || body.telegramId || '').trim();
       const telegramUsername = String(e.telegramUsername || body.telegramUsername || '').trim();
+      const telegramFullName = String(e.telegramFullName || body.telegramFullName || '').trim();
       const isTgSource = String(e.source || '').toLowerCase() === 'telegram' || Boolean(telegramId);
       const platform = isTgSource ? 'Telegram' : String(e.platform || body.platform || uaInfo.platform);
       const source = isTgSource ? 'Telegram' : String(e.source || body.source || uaInfo.source);
@@ -1456,6 +1801,7 @@ async function startServer(): Promise<void> {
       const botId = String(e.botId || '');
       const botName = String(e.botName || 'Workspace');
       const summary = String(e.summary || '');
+      const changeReport = sanitizeChangeReport(e.changeReport || body.changeReport);
 
       const isNewLogEntry = !activityStore.logs.some((l) => l.id === logId);
       if (isNewLogEntry) {
@@ -1469,10 +1815,12 @@ async function startServer(): Promise<void> {
           deviceLabel,
           telegramId,
           telegramUsername,
+          telegramFullName,
           platform,
           botId,
           botName,
           summary,
+          changeReport,
         });
         changed = true;
 
@@ -1492,11 +1840,13 @@ async function startServer(): Promise<void> {
             deviceLabel,
             telegramId,
             telegramUsername,
+            telegramFullName,
             botId,
             botName,
             summary: summary || `${notifyAction} in ${botName}`,
             timestamp: ts,
             appOpenTime: notifyAction === 'APP_OPEN' ? ts : undefined,
+            changeReport,
           });
         }
       }
@@ -1836,7 +2186,22 @@ async function startServer(): Promise<void> {
     const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
     const actor = String(body.actor || 'Test Worker').trim();
     const nowIso = new Date().toISOString();
-    const notif: UserNotificationRecord = {
+    const todayStr = nowIso.slice(0, 10);
+    const sampleChangeReport = sanitizeChangeReport(body.changeReport) || {
+      action: 'TEST',
+      botName: 'Sales & Credit Test',
+      customer: 'Sample Customer',
+      paid: '5,000 ETB',
+      credit: '2,500 ETB',
+      date: todayStr,
+      summaryText: 'Test Paid / Credit / Date PDF delivery check',
+      items: [
+        { changeType: 'EDITED', rowLabel: 'Sample Customer', field: 'Paid', before: '2,000', after: '5,000' },
+        { changeType: 'EDITED', rowLabel: 'Sample Customer', field: 'Credit', before: '5,500', after: '2,500' },
+        { changeType: 'EDITED', rowLabel: 'Sample Customer', field: 'Date', before: '-', after: todayStr },
+      ],
+    };
+    const notif: UserNotificationRecord = enrichNotificationSenderIdentity({
       id: `ntf_test_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       timestamp: nowIso,
       recipient: cfg.recipientTarget || 'abe6599',
@@ -1846,12 +2211,16 @@ async function startServer(): Promise<void> {
       platform: 'Browser',
       deviceId: String(body.deviceId || ''),
       deviceLabel: String(body.deviceLabel || 'Notification Method Test'),
+      telegramId: String(body.telegramId || ''),
+      telegramUsername: String(body.telegramUsername || ''),
+      telegramFullName: String(body.telegramFullName || ''),
       botId: '',
       botName: 'Workspace',
-      summary: `Test notification delivered to ${cfg.recipientTarget || 'abe6599'}`,
+      summary: `Test notification + PDF delivered to ${cfg.recipientTarget || 'abe6599'}`,
+      changeReport: sampleChangeReport,
       read: false,
       telegramSent: false,
-    };
+    });
     if (!Array.isArray(activityStore.notifications)) activityStore.notifications = [];
     activityStore.notifications.unshift(notif);
     if (activityStore.notifications.length > 200) activityStore.notifications = activityStore.notifications.slice(0, 200);
@@ -1860,8 +2229,13 @@ async function startServer(): Promise<void> {
     broadcastUserNotification(notif);
     const tgRes = await deliverNotificationToTelegram(notif);
     notif.telegramSent = tgRes.sent;
-    if (tgRes.sent) (notif as UserNotificationRecord & { telegramSentAt?: string }).telegramSentAt = new Date().toISOString();
+    if (tgRes.sent) notif.telegramSentAt = new Date().toISOString();
     if (tgRes.error) notif.telegramError = tgRes.error;
+    if (tgRes.pdfSent) {
+      notif.pdfSent = true;
+      notif.pdfSentAt = new Date().toISOString();
+    }
+    if (tgRes.pdfError) notif.pdfError = tgRes.pdfError;
     saveActivityStoreToDisk(activityStore);
     broadcastActivityUpdate(activityStore);
     res.json({
@@ -1869,6 +2243,8 @@ async function startServer(): Promise<void> {
       notification: notif,
       telegramSent: tgRes.sent,
       telegramError: tgRes.error || '',
+      pdfSent: Boolean(tgRes.pdfSent),
+      pdfError: tgRes.pdfError || '',
       unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
     });
   });
