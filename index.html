@@ -2807,6 +2807,8 @@
     var STORAGE_REPORT_CAL_MODE = 'tablebot_report_cal_mode_v1';
     var STORAGE_TABLE_DESKTOP_FIT = 'tablebot_table_desktop_fit_v1';
     var STORAGE_NOTIFY_DEVICE_AS = 'tablebot_notify_device_receiver_v1';
+    var STORAGE_NOTIFICATIONS = 'tablebot_notifications_v1';
+    var STORAGE_LOCAL_TG_NOTIFY_TOKEN = 'tablebot_local_tg_notify_token_v1';
     var SESSION_UNLOCK_KEY = 'tablebot_access_unlocked';
     var SESSION_LOCK_ATTEMPTS_KEY = 'tb_lock_attempts_v1';
     var SESSION_LOCK_UNTIL_KEY = 'tb_lock_until_v1';
@@ -2814,6 +2816,7 @@
     var SESSION_BOT_UNLOCKS_KEY = 'tablebot_bot_unlocks_v1';
     var SESSION_CYBER_UNLOCK_KEY = 'tablebot_cyber_unlocked_v1';
     var SECURITY_BOT_ID = '__tablebot_security_config__';
+    var NOTIFICATION_BOT_ID = '__tablebot_notifications_feed__';
     var CLIENT_SESSION_ID = 'sess_' + Math.random().toString(36).slice(2) + '_' + Date.now();
 
     var SQL_SETUP_SCRIPT =
@@ -3101,7 +3104,7 @@
           var parsed = JSON.parse(raw);
           if (Array.isArray(parsed)) {
             return parsed.filter(function (b) {
-              return b && b.id !== SECURITY_BOT_ID && !isBotTombstonedWith(b, tomb);
+              return b && b.id !== SECURITY_BOT_ID && b.id !== NOTIFICATION_BOT_ID && !isBotTombstonedWith(b, tomb);
             });
           }
         }
@@ -5612,9 +5615,20 @@
       lastHeartbeatAt: 0,
       adminUserFilter: 'all',
       cyberUserFilter: 'all',
-      notifications: [],
-      unreadNotifyCount: 0,
-      seenNotifyIds: {},
+      notifications: (function () {
+        var arr = loadJsonStorage(STORAGE_NOTIFICATIONS, []);
+        return Array.isArray(arr) ? arr.filter(function (n) { return n && n.id; }).slice(0, 200) : [];
+      })(),
+      unreadNotifyCount: (function () {
+        var arr = loadJsonStorage(STORAGE_NOTIFICATIONS, []);
+        return Array.isArray(arr) ? arr.filter(function (n) { return n && n.id && !n.read; }).length : 0;
+      })(),
+      seenNotifyIds: (function () {
+        var map = {};
+        var arr = loadJsonStorage(STORAGE_NOTIFICATIONS, []);
+        if (Array.isArray(arr)) arr.forEach(function (n) { if (n && n.id) map[n.id] = true; });
+        return map;
+      })(),
       notifyBannerTimer: null
     };
     var botUndoBaseMap = {};
@@ -6096,6 +6110,54 @@
       return state.adminConfig.notifyConfig;
     }
 
+    function maskClientTelegramToken(rawTok) {
+      var tk = String(rawTok || '').trim();
+      if (!tk) return '';
+      if (tk.length <= 10) return '****';
+      return '...' + tk.slice(-6);
+    }
+
+    function getEffectiveClientTelegramToken(explicitDraftToken) {
+      var draft = String(explicitDraftToken || '').trim();
+      if (draft) return draft;
+      try {
+        var saved = String(localStorage.getItem(STORAGE_LOCAL_TG_NOTIFY_TOKEN) || '').trim();
+        if (saved) return saved;
+      } catch (e) {}
+      var connectedBot = (state.bots || []).find(function (b) { return b && b.telegramToken && String(b.telegramToken).trim(); });
+      return connectedBot ? String(connectedBot.telegramToken).trim() : '';
+    }
+
+    function setLocalClientTelegramToken(rawTok) {
+      var tk = String(rawTok || '').trim();
+      if (!tk) return;
+      try { localStorage.setItem(STORAGE_LOCAL_TG_NOTIFY_TOKEN, tk); } catch (e) {}
+      var cfg = getNotifyConfig();
+      cfg.hasTelegramBotToken = true;
+      cfg.telegramBotTokenMasked = maskClientTelegramToken(tk);
+      saveAdminState();
+    }
+
+    function saveNotificationsLocal() {
+      var list = Array.isArray(state.notifications) ? state.notifications.filter(function (n) { return n && n.id; }).slice(0, 200) : [];
+      state.notifications = list;
+      state.unreadNotifyCount = list.filter(function (n) { return n && !n.read; }).length;
+      try { localStorage.setItem(STORAGE_NOTIFICATIONS, JSON.stringify(list)); } catch (e) {}
+      updateNotifyBellBadgesDom();
+    }
+
+    function broadcastNotificationsLocalSync() {
+      if (syncChannel) {
+        try {
+          syncChannel.postMessage({
+            type: 'NOTIFICATIONS_SYNC',
+            notifications: (state.notifications || []).slice(0, 60),
+            ts: Date.now()
+          });
+        } catch (e) {}
+      }
+    }
+
     function sanitizeNotifyConfigForSync(raw) {
       var base = Object.assign({}, DEFAULT_ADMIN_CFG.notifyConfig);
       if (!raw || typeof raw !== 'object') return base;
@@ -6281,8 +6343,7 @@
       } else {
         state.notifications[existingIdx] = notif;
       }
-      state.unreadNotifyCount = state.notifications.filter(function (n) { return n && !n.read; }).length;
-      updateNotifyBellBadgesDom();
+      saveNotificationsLocal();
       if (state.modal && state.modal.type === 'notifications') {
         var ae = document.activeElement;
         var typingSetup = ae && (ae.id === 'ntf-tg-token' || ae.id === 'ntf-tg-chatid' || ae.id === 'ntf-target');
@@ -6293,6 +6354,271 @@
         showBrowserPushNotification(notif);
         showLiveNotifyBanner(notif);
       }
+    }
+
+    function mergeNotificationsList(remoteList, opts) {
+      if (!Array.isArray(remoteList)) return false;
+      var byId = {};
+      (state.notifications || []).forEach(function (ln) {
+        if (ln && ln.id) byId[ln.id] = Object.assign({}, ln);
+      });
+      var newlyAdded = [];
+      remoteList.forEach(function (rn) {
+        if (!rn || !rn.id) return;
+        var cur = byId[rn.id];
+        if (!cur) {
+          byId[rn.id] = Object.assign({}, rn);
+          if (!state.seenNotifyIds[rn.id]) newlyAdded.push(byId[rn.id]);
+        } else {
+          if (rn.read) cur.read = true;
+          if (rn.telegramSent) { cur.telegramSent = true; cur.telegramError = ''; }
+          else if (rn.telegramError && !cur.telegramSent) cur.telegramError = rn.telegramError;
+        }
+      });
+      var merged = Object.keys(byId).map(function (k) { return byId[k]; }).sort(function (a, b) {
+        return new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime();
+      }).slice(0, 200);
+      var prevSig = (state.notifications || []).map(function (n) { return n.id + ':' + (n.read ? 1 : 0) + ':' + (n.telegramSent ? 1 : 0); }).join('|');
+      var nextSig = merged.map(function (n) { return n.id + ':' + (n.read ? 1 : 0) + ':' + (n.telegramSent ? 1 : 0); }).join('|');
+      if (prevSig !== nextSig || newlyAdded.length > 0) {
+        state.notifications = merged;
+        if (opts && opts.triggerAlerts && newlyAdded.length > 0) {
+          newlyAdded.forEach(function (nn) {
+            state.seenNotifyIds[nn.id] = true;
+            if (isThisDeviceNotifyReceiver()) {
+              playNotifyChime();
+              showBrowserPushNotification(nn);
+              showLiveNotifyBanner(nn);
+            }
+          });
+        } else {
+          merged.forEach(function (n) { if (n && n.id) state.seenNotifyIds[n.id] = true; });
+        }
+        saveNotificationsLocal();
+        if (state.modal && state.modal.type === 'notifications') {
+          var ae = document.activeElement;
+          var typingSetup = ae && (ae.id === 'ntf-tg-token' || ae.id === 'ntf-tg-chatid' || ae.id === 'ntf-target');
+          if (!typingSetup) renderNotificationsModal(state.modal);
+        }
+        return true;
+      }
+      return false;
+    }
+
+    function isActorSameAsRecipientClient(input, recipientTarget) {
+      var targetClean = normalizeNotifyHandle(recipientTarget);
+      if (!targetClean) return false;
+      var candidates = [input.actor, input.label, input.telegramUsername, input.telegramId, input.deviceLabel];
+      for (var i = 0; i < candidates.length; i++) {
+        var raw = normalizeNotifyHandle(candidates[i]);
+        if (!raw) continue;
+        if (raw === targetClean) return true;
+        var noParens = normalizeNotifyHandle(raw.replace(/\s*\([^)]*\)\s*$/, ''));
+        if (noParens && noParens === targetClean) return true;
+      }
+      return false;
+    }
+
+    function resolveKnownChatIdForRecipientClient(target) {
+      var cfg = getNotifyConfig();
+      if (cfg.recipientChatId && /^-?\d+$/.test(String(cfg.recipientChatId).trim())) {
+        return String(cfg.recipientChatId).trim();
+      }
+      var cleanTarget = normalizeNotifyHandle(target);
+      if (!cleanTarget) return '';
+      if (/^-?\d+$/.test(String(target || '').trim())) return String(target).trim();
+      var known = Array.isArray(state.adminConfig.telegramKnownChats) ? state.adminConfig.telegramKnownChats : [];
+      for (var i = 0; i < known.length; i++) {
+        var kc = known[i];
+        if (!kc || !kc.chatId) continue;
+        var lbl = normalizeNotifyHandle(kc.label);
+        var noPar = normalizeNotifyHandle(String(kc.label || '').replace(/\s*\([^)]*\)\s*$/, ''));
+        if (lbl === cleanTarget || noPar === cleanTarget || normalizeNotifyHandle(kc.chatId) === cleanTarget) {
+          return String(kc.chatId);
+        }
+      }
+      var users = Array.isArray(state.workspaceUsers) ? state.workspaceUsers : [];
+      for (var j = 0; j < users.length; j++) {
+        var u = users[j];
+        if (!u || !u.telegramId) continue;
+        if (normalizeNotifyHandle(u.telegramUsername) === cleanTarget || normalizeNotifyHandle(u.actor) === cleanTarget || normalizeNotifyHandle(u.label) === cleanTarget) {
+          return String(u.telegramId);
+        }
+      }
+      return '';
+    }
+
+    async function resolveTelegramChatIdDirect(botToken, recipientTarget) {
+      var cleanTok = String(botToken || '').trim();
+      if (!cleanTok || cleanTok.indexOf(':') === -1) {
+        return { ok: false, foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: 'Enter or link a valid Telegram Bot Token first.' };
+      }
+      var cleanTarget = normalizeNotifyHandle(recipientTarget || getNotifyConfig().recipientTarget || 'abe6599');
+      var botUsername = '';
+      try {
+        var meRes = await fetch('https://api.telegram.org/bot' + encodeURIComponent(cleanTok) + '/getMe');
+        var meJson = await meRes.json();
+        if (!meJson || !meJson.ok) {
+          return { ok: false, foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: (meJson && meJson.description) || 'Telegram getMe failed' };
+        }
+        botUsername = meJson.result && meJson.result.username ? ('@' + meJson.result.username) : '';
+      } catch (eMe) {
+        return { ok: false, foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: (eMe && eMe.message) || 'Telegram network error' };
+      }
+      try {
+        var updRes = await fetch('https://api.telegram.org/bot' + encodeURIComponent(cleanTok) + '/getUpdates?limit=100');
+        var updJson = await updRes.json();
+        if (!updJson || !updJson.ok || !Array.isArray(updJson.result)) {
+          return { ok: false, foundChatId: '', botUsername: botUsername, checkedUpdatesCount: 0, error: (updJson && updJson.description) || 'Telegram getUpdates failed' };
+        }
+        var foundChatId = '';
+        if (!Array.isArray(state.adminConfig.telegramKnownChats)) state.adminConfig.telegramKnownChats = [];
+        for (var i = updJson.result.length - 1; i >= 0; i--) {
+          var u = updJson.result[i];
+          var msg = (u && (u.message || u.edited_message)) || null;
+          if (!msg) continue;
+          var from = msg.from || {};
+          var chat = msg.chat || {};
+          var cId = chat.id !== undefined ? String(chat.id) : (from.id !== undefined ? String(from.id) : '');
+          var uName = normalizeNotifyHandle(from.username || chat.username);
+          var fName = normalizeNotifyHandle(from.first_name);
+          var fullName = normalizeNotifyHandle((from.first_name || '') + ' ' + (from.last_name || ''));
+          if (cId) {
+            var exists = state.adminConfig.telegramKnownChats.some(function (k) { return k && String(k.chatId) === cId; });
+            if (!exists) {
+              state.adminConfig.telegramKnownChats.unshift({
+                chatId: cId,
+                label: uName ? ('@' + uName + ' (' + cId + ')') : cId,
+                updatedAt: new Date().toISOString()
+              });
+              state.adminConfig.telegramKnownChats = state.adminConfig.telegramKnownChats.slice(0, 20);
+            }
+          }
+          if (cleanTarget && (uName === cleanTarget || fName === cleanTarget || fullName === cleanTarget || normalizeNotifyHandle(cId) === cleanTarget)) {
+            foundChatId = cId;
+            break;
+          }
+        }
+        return { ok: true, foundChatId: foundChatId, botUsername: botUsername, checkedUpdatesCount: updJson.result.length };
+      } catch (eUpd) {
+        return { ok: false, foundChatId: '', botUsername: botUsername, checkedUpdatesCount: 0, error: (eUpd && eUpd.message) || 'Telegram network error' };
+      }
+    }
+
+    async function deliverNotificationToTelegramDirect(notif, explicitToken) {
+      var cfg = getNotifyConfig();
+      if (!cfg.enabled || cfg.telegramEnabled === false) return { sent: false };
+      var tok = getEffectiveClientTelegramToken(explicitToken);
+      if (!tok) return { sent: false, error: 'Telegram Bot Token not set yet (optional)' };
+      var target = cfg.recipientTarget || (notif && notif.recipient) || 'abe6599';
+      var chatId = resolveKnownChatIdForRecipientClient(target);
+      if (!chatId) {
+        var resolved = await resolveTelegramChatIdDirect(tok, target);
+        if (resolved && resolved.foundChatId) {
+          chatId = resolved.foundChatId;
+          cfg.recipientChatId = chatId;
+          saveAdminState();
+        }
+      }
+      if (!chatId) {
+        return { sent: false, error: 'Chat ID for ' + target + ' not resolved yet (ask @' + String(target).replace(/^@/, '') + ' to send /start to your bot)' };
+      }
+      var actionLabels = {
+        APP_OPEN: '📱 APP OPENED',
+        OPEN: '📂 TABLE OPENED',
+        ADD: '➕ NEW DATA ADDED',
+        EDIT: '✏️ DATA EDITED',
+        DELETE: '🗑️ DATA DELETED',
+        TEST: '🔔 TEST ALERT'
+      };
+      var act = String((notif && notif.action) || 'OPEN').toUpperCase();
+      var lines = [
+        (actionLabels[act] || act) + ' → ' + ((notif && notif.recipient) || target),
+        'User: ' + ((notif && notif.actor) || 'User') + (notif && notif.deviceLabel ? (' (' + notif.deviceLabel + ')') : ''),
+        (notif && notif.botName && notif.botName !== 'Workspace') ? ('Table: ' + notif.botName) : '',
+        (notif && notif.summary) ? ('Details: ' + notif.summary) : '',
+        'Time: ' + formatRealDateTime((notif && notif.timestamp) || new Date().toISOString())
+      ].filter(Boolean);
+      try {
+        var res = await fetch('https://api.telegram.org/bot' + encodeURIComponent(tok) + '/sendMessage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: chatId, text: lines.join('\n') })
+        });
+        var data = await res.json();
+        if (!data || !data.ok) {
+          return { sent: false, error: (data && data.description) || 'Telegram sendMessage failed' };
+        }
+        return { sent: true };
+      } catch (e) {
+        return { sent: false, error: (e && e.message) || 'Telegram network error' };
+      }
+    }
+
+    var _recentClientAppOpenNotify = {};
+    function maybeCreateClientNotification(input) {
+      if (!input || !input.action) return null;
+      var cfg = getNotifyConfig();
+      if (cfg.enabled === false && !input.forceTest) return null;
+      var act = String(input.action || 'OPEN').toUpperCase();
+      if (!input.forceTest) {
+        if (act === 'APP_OPEN' && cfg.notifyOnAppOpen === false) return null;
+        if (act === 'OPEN' && cfg.notifyOnTableOpen === false) return null;
+        if (act === 'ADD' && cfg.notifyOnAdd === false) return null;
+        if (act === 'EDIT' && cfg.notifyOnEdit === false) return null;
+        if (act === 'DELETE' && cfg.notifyOnDelete === false) return null;
+        if (cfg.ignoreOwnActions !== false && isActorSameAsRecipientClient(input, cfg.recipientTarget || 'abe6599')) {
+          return null;
+        }
+      }
+      if (act === 'APP_OPEN' && !input.forceTest) {
+        var dedupKey = normalizeNotifyHandle(input.actor || input.deviceId || 'unknown') + '::' + normalizeNotifyHandle(input.deviceId || '');
+        var prevAt = _recentClientAppOpenNotify[dedupKey] || 0;
+        var nowMs = Date.now();
+        if (nowMs - prevAt < 20000) return null;
+        _recentClientAppOpenNotify[dedupKey] = nowMs;
+      }
+      var dev = detectClientDeviceInfo();
+      var notif = {
+        id: 'ntf_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+        timestamp: input.timestamp || new Date().toISOString(),
+        recipient: cfg.recipientTarget || 'abe6599',
+        action: act,
+        actor: String(input.actor || input.deviceId || 'Unknown User').slice(0, 120),
+        source: String(input.source || dev.source || 'Browser').slice(0, 60),
+        platform: String(input.platform || dev.platform || '').slice(0, 40),
+        deviceId: String(input.deviceId || dev.deviceId || '').slice(0, 80),
+        deviceLabel: String(input.deviceLabel || dev.deviceLabel || '').slice(0, 120),
+        telegramId: String(input.telegramId || (dev.telegramUser ? dev.telegramUser.id : '') || '').slice(0, 60),
+        telegramUsername: String(input.telegramUsername || (dev.telegramUser ? dev.telegramUser.username : '') || '').slice(0, 80),
+        botId: String(input.botId || '').slice(0, 80),
+        botName: String(input.botName || 'Workspace').slice(0, 120),
+        summary: String(input.summary || '').slice(0, 400),
+        appOpenTime: input.appOpenTime ? String(input.appOpenTime).slice(0, 120) : undefined,
+        read: false,
+        telegramSent: false
+      };
+      handleIncomingUserNotification(notif);
+      broadcastNotificationsLocalSync();
+      pushNotificationsToSupabase();
+      if (!input.deferTelegram) {
+        deliverNotificationToTelegramDirect(notif, input.explicitTelegramToken).then(function (tgRes) {
+          if (tgRes && (tgRes.sent || tgRes.error)) {
+            notif.telegramSent = Boolean(tgRes.sent);
+            if (tgRes.error && !tgRes.sent) notif.telegramError = tgRes.error;
+            else if (tgRes.sent) notif.telegramError = '';
+            saveNotificationsLocal();
+            broadcastNotificationsLocalSync();
+            pushNotificationsToSupabase();
+            if (state.modal && state.modal.type === 'notifications') {
+              var ae = document.activeElement;
+              var typingSetup = ae && (ae.id === 'ntf-tg-token' || ae.id === 'ntf-tg-chatid' || ae.id === 'ntf-target');
+              if (!typingSetup) renderNotificationsModal(state.modal);
+            }
+          }
+        }).catch(function () {});
+      }
+      return notif;
     }
 
     async function syncNotifyConfigToServer(patch) {
@@ -6316,7 +6642,11 @@
 
     async function maybeSyncTelegramTokenToNotifyServer(token) {
       var tk = String(token || '').trim();
-      if (!tk || !hasBackendApiServer()) return;
+      if (!tk) return;
+      if (!hasBackendApiServer()) {
+        setLocalClientTelegramToken(tk);
+        return;
+      }
       var cfg = getNotifyConfig();
       if (cfg.hasTelegramBotToken) return;
       await syncNotifyConfigToServer({ telegramBotToken: tk });
@@ -6454,7 +6784,30 @@
     }
 
     async function pushActivityHeartbeat(explicitDeltaSec, actionOpt, extraOpts) {
-      if (!hasBackendApiServer()) return false;
+      if (!hasBackendApiServer()) {
+        var optsClient = extraOpts || {};
+        if (actionOpt === 'APP_OPEN' || optsClient.appOpened) {
+          var devC = detectClientDeviceInfo();
+          var actorC = getCurrentActor();
+          var tgUC = devC.telegramUser;
+          maybeCreateClientNotification({
+            action: 'APP_OPEN',
+            actor: actorC,
+            label: actorC,
+            source: devC.source || 'Browser',
+            platform: devC.platform,
+            deviceId: devC.deviceId,
+            deviceLabel: devC.deviceLabel,
+            telegramId: tgUC ? tgUC.id : '',
+            telegramUsername: tgUC ? tgUC.username : '',
+            botId: 'app_open',
+            botName: 'Workspace',
+            summary: 'App opened at ' + (optsClient.appOpenDisplay || formatAppOpenTimestamp(optsClient.appOpenTime || new Date().toISOString()).fullText),
+            appOpenTime: optsClient.appOpenDisplay || optsClient.appOpenTime || ''
+          });
+        }
+        return false;
+      }
       try {
         var now = Date.now();
         var delta = typeof explicitDeltaSec === 'number'
@@ -7543,6 +7896,26 @@
       saveAdminState({ defer: true });
       pushAuditLogToSupabase(entry);
       pushActivityLogToServer(extra.skipNotify ? Object.assign({}, entry, { skipNotify: true }) : entry);
+      if (!hasBackendApiServer() && !extra.skipNotify) {
+        var actN = String(action || '').toUpperCase();
+        if (actN === 'OPEN' || actN === 'ADD' || actN === 'EDIT' || actN === 'DELETE' || actN === 'APP_OPEN') {
+          maybeCreateClientNotification({
+            action: actN,
+            actor: entry.actor,
+            label: entry.actor,
+            source: entry.source,
+            platform: entry.platform,
+            deviceId: entry.deviceId,
+            deviceLabel: entry.deviceLabel,
+            telegramId: entry.telegramId,
+            telegramUsername: entry.telegramUsername,
+            botId: entry.botId,
+            botName: entry.botName,
+            summary: entry.summary,
+            timestamp: entry.timestamp
+          });
+        }
+      }
     }
 
     function guardWriteAction(actionLabel) {
@@ -8511,6 +8884,31 @@
       return false;
     }
 
+    async function pushNotificationsToSupabase() {
+      if (!state.supabaseConfig.isConnected) return false;
+      var client = getSbClient();
+      if (!client) return false;
+      try {
+        var sessRes = await client.auth.getSession();
+        var user = sessRes && sessRes.data && sessRes.data.session && sessRes.data.session.user;
+        if (!user) return false;
+        state.authSession = { id: user.id, email: user.email };
+        var nowIso = new Date().toISOString();
+        var feedPayload = {
+          id: NOTIFICATION_BOT_ID,
+          notifications: (state.notifications || []).slice(0, 80),
+          updatedAt: nowIso
+        };
+        await client.from('user_bots').upsert({
+          id: NOTIFICATION_BOT_ID,
+          user_id: user.id,
+          bot_data: feedPayload,
+          updated_at: nowIso
+        });
+        return true;
+      } catch (e) { return false; }
+    }
+
     var _sbPushTimers = {};
     function scheduleSupabasePush(bot, skipLocalSave) {
       if (!bot || !bot.id) return;
@@ -8608,12 +9006,17 @@
         var remoteRows = Array.isArray(res.data) ? res.data : [];
         var remoteMap = {};
         var remoteSecCfg = null;
+        var remoteNotifyFeed = null;
         remoteRows.forEach(function (r) {
           if (r && r.id === SECURITY_BOT_ID && r.bot_data) {
             remoteSecCfg = r.bot_data;
             return;
           }
-          if (r && r.bot_data && r.bot_data.id && r.bot_data.id !== SECURITY_BOT_ID) {
+          if (r && r.id === NOTIFICATION_BOT_ID && r.bot_data) {
+            remoteNotifyFeed = r.bot_data;
+            return;
+          }
+          if (r && r.bot_data && r.bot_data.id && r.bot_data.id !== SECURITY_BOT_ID && r.bot_data.id !== NOTIFICATION_BOT_ID) {
             remoteMap[r.bot_data.id] = r.bot_data;
           }
         });
@@ -8623,6 +9026,11 @@
         } else if (state.adminConfig.securityUpdatedAt || getConfiguredAccessCode() !== '1234' || getCyberSecurityCode() !== '1234') {
           await pushSecurityConfigToSupabase(buildSecuritySyncPayload('supabase_seed'));
         }
+        if (remoteNotifyFeed && Array.isArray(remoteNotifyFeed.notifications)) {
+          mergeNotificationsList(remoteNotifyFeed.notifications, { triggerAlerts: reason !== 'init' });
+        } else if (Array.isArray(state.notifications) && state.notifications.length > 0 && !hasBackendApiServer()) {
+          await pushNotificationsToSupabase();
+        }
 
         var merged = [];
         var localSeen = {};
@@ -8630,7 +9038,7 @@
         var toDeleteRemoteIds = [];
 
         state.bots.forEach(function (lb) {
-          if (!lb || lb.id === SECURITY_BOT_ID || isBotTombstoned(lb)) return;
+          if (!lb || lb.id === SECURITY_BOT_ID || lb.id === NOTIFICATION_BOT_ID || isBotTombstoned(lb)) return;
           localSeen[lb.id] = true;
           var rb = remoteMap[lb.id];
           if (!rb) {
@@ -8650,7 +9058,7 @@
 
         remoteRows.forEach(function (r) {
           var rb = r && r.bot_data;
-          if (rb && rb.id && rb.id !== SECURITY_BOT_ID && !localSeen[rb.id]) {
+          if (rb && rb.id && rb.id !== SECURITY_BOT_ID && rb.id !== NOTIFICATION_BOT_ID && !localSeen[rb.id]) {
             if (isBotTombstoned(rb)) {
               toDeleteRemoteIds.push(rb.id);
             } else {
@@ -8746,6 +9154,10 @@
                   applySharedSecurityState(up, { from: 'supabase_realtime' });
                   return;
                 }
+                if (up.id === NOTIFICATION_BOT_ID || payload.new.id === NOTIFICATION_BOT_ID) {
+                  if (Array.isArray(up.notifications)) mergeNotificationsList(up.notifications, { triggerAlerts: true });
+                  return;
+                }
                 if (isBotTombstoned(up)) return;
                 var idx = state.bots.findIndex(function (b) { return b.id === up.id; });
                 if (idx >= 0) state.bots[idx] = up; else state.bots.unshift(up);
@@ -8756,7 +9168,7 @@
                 showToast('Live Supabase sync: ' + up.name);
                 renderApp();
               } else if (payload.eventType === 'DELETE' && payload.old && payload.old.id) {
-                if (payload.old.id === SECURITY_BOT_ID) return;
+                if (payload.old.id === SECURITY_BOT_ID || payload.old.id === NOTIFICATION_BOT_ID) return;
                 state.bots = state.bots.filter(function (b) { return b.id !== payload.old.id; });
                 bumpAppPerfRev();
                 saveBotsLocal();
@@ -22342,7 +22754,11 @@
         return true;
       });
       var browserPerm = (typeof window.Notification === 'function') ? window.Notification.permission : 'unsupported';
-      var tgReady = Boolean(cfg.hasTelegramBotToken && cfg.recipientChatId);
+      var serverMode = hasBackendApiServer();
+      var localClientTok = !serverMode ? getEffectiveClientTelegramToken() : '';
+      var hasBotTok = Boolean(cfg.hasTelegramBotToken || localClientTok);
+      var tokMasked = cfg.telegramBotTokenMasked || (localClientTok ? maskClientTelegramToken(localClientTok) : '');
+      var tgReady = Boolean(hasBotTok && cfg.recipientChatId);
       var firstBotToken = (state.bots || []).find(function (b) { return b && b.telegramToken; });
 
       var statusBanner = m.statusMsg
@@ -22361,7 +22777,7 @@
               '<span class="pill-badge" style="background:' + (isReceiver ? '#0284C7' : '#475569') + ';color:#fff;font-size:10px;">' + (isReceiver ? 'THIS DEVICE RECEIVING LIVE POPUPS' : 'SENDER / WORKER DEVICE') + '</span>' +
             '</div>' +
             '<div style="font-size:11px;color:#047857;">' +
-              'Telegram Bot: <strong>' + (cfg.hasTelegramBotToken ? esc(cfg.telegramBotTokenMasked || 'Connected') : 'Not linked yet') + '</strong> &middot; ' +
+              'Telegram Bot: <strong>' + (hasBotTok ? esc(tokMasked || 'Connected') : 'Not linked yet') + '</strong> &middot; ' +
               'Chat ID: <strong>' + (cfg.recipientChatId ? esc(cfg.recipientChatId) : 'Not resolved yet') + '</strong> &middot; ' +
               'Browser Push: <strong>' + esc(browserPerm) + '</strong>' +
             '</div>' +
@@ -22439,6 +22855,7 @@
             '</div>' +
             '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">' +
               '<button type="button" id="ntf-req-push" class="btn btn-outline" style="font-size:11.5px;">Enable Browser Push Permission (' + esc(browserPerm) + ')</button>' +
+              (browserPerm === 'denied' ? '<span style="font-size:11px;color:#B45309;">Chrome blocked OS push for this site &mdash; allow Notifications in Chrome Site Settings, or rely on In-App Popups + Telegram below.</span>' : '') +
             '</div>' +
           '</div>' +
           '<div style="padding:12px 14px;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:12px;display:flex;flex-direction:column;gap:9px;">' +
@@ -22446,15 +22863,15 @@
               '<div style="font-size:13px;font-weight:800;color:#0D47A1;">Telegram Direct Delivery to @' + esc(String(target).replace(/^@/, '')) + '</div>' +
               '<label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:700;cursor:pointer;"><input type="checkbox" id="ntf-tg-en" ' + (cfg.telegramEnabled !== false ? 'checked' : '') + ' /><span>Send Telegram Alert</span></label>' +
             '</div>' +
-            '<div style="font-size:11.5px;color:#1E40AF;">Server stores your Telegram Bot Token privately and sends real-time messages to <strong>@' + esc(String(target).replace(/^@/, '')) + '</strong>. Ask <strong>@' + esc(String(target).replace(/^@/, '')) + '</strong> to send <code>/start</code> to your bot once, then click <strong>Auto-Find Chat ID</strong>.</div>' +
+            '<div style="font-size:11.5px;color:#1E40AF;">Links your Telegram Bot and sends real-time messages to <strong>@' + esc(String(target).replace(/^@/, '')) + '</strong>. Ask <strong>@' + esc(String(target).replace(/^@/, '')) + '</strong> to send <code>/start</code> to your bot once, then click <strong>Auto-Find Chat ID</strong>.</div>' +
             '<div style="display:grid;grid-template-columns:1.3fr 1fr;gap:8px;">' +
-              '<div><label class="field-label">Telegram Bot Token ' + (cfg.hasTelegramBotToken ? ('<span style="color:#059669;">(' + esc(cfg.telegramBotTokenMasked || 'Saved') + ')</span>') : '') + '</label>' +
-                '<input id="ntf-tg-token" type="password" autocomplete="new-password" class="form-input mono" placeholder="' + (cfg.hasTelegramBotToken ? 'Saved on server (leave blank to keep)' : '123456:ABC-DEF...') + '" /></div>' +
+              '<div><label class="field-label">Telegram Bot Token ' + (hasBotTok ? ('<span style="color:#059669;">(' + esc(tokMasked || 'Saved') + ')</span>') : '') + '</label>' +
+                '<input id="ntf-tg-token" type="password" autocomplete="new-password" class="form-input mono" placeholder="' + (hasBotTok ? 'Linked (leave blank to keep)' : '123456:ABC-DEF...') + '" /></div>' +
               '<div><label class="field-label">' + esc(target) + ' Telegram Chat ID</label>' +
                 '<input id="ntf-tg-chatid" class="form-input mono" value="' + esc(cfg.recipientChatId || '') + '" placeholder="Numeric Chat ID (optional)" /></div>' +
             '</div>' +
             '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
-              (firstBotToken && !cfg.hasTelegramBotToken ? '<button type="button" id="ntf-use-bot-tok" class="btn btn-outline" style="font-size:11.5px;">Use Connected Table Bot Token</button>' : '') +
+              (firstBotToken && !hasBotTok ? '<button type="button" id="ntf-use-bot-tok" class="btn btn-outline" style="font-size:11.5px;">Use Connected Table Bot Token</button>' : '') +
               '<button type="button" id="ntf-resolve-tg" class="btn btn-dark-blue" style="font-size:11.5px;">Auto-Find @' + esc(String(target).replace(/^@/, '')) + ' Chat ID</button>' +
               '<button type="button" id="ntf-save-cfg" class="btn btn-green" style="flex:1;font-size:12px;">Save Notification Method</button>' +
             '</div>' +
@@ -22503,13 +22920,50 @@
 
       var testBtn = document.getElementById('ntf-send-test');
       if (testBtn) testBtn.onclick = async function () {
-        if (!hasBackendApiServer()) {
-          m.statusType = 'error'; m.statusMsg = 'Live notification test requires the app server.';
-          renderNotificationsModal(m); return;
-        }
         testBtn.disabled = true;
+        var dev = detectClientDeviceInfo();
+        if (!hasBackendApiServer()) {
+          try {
+            var draftTokEl = document.getElementById('ntf-tg-token');
+            var draftTok = draftTokEl ? (draftTokEl.value || '').trim() : '';
+            if (draftTok) setLocalClientTelegramToken(draftTok);
+            var draftChatEl = document.getElementById('ntf-tg-chatid');
+            if (draftChatEl && (draftChatEl.value || '').trim()) {
+              getNotifyConfig().recipientChatId = (draftChatEl.value || '').trim();
+              saveAdminState();
+            }
+            var testNotif = maybeCreateClientNotification({
+              action: 'TEST',
+              actor: 'Test Worker (' + getCurrentActor() + ')',
+              source: dev.source || 'Browser',
+              platform: dev.platform,
+              deviceId: dev.deviceId,
+              deviceLabel: dev.deviceLabel,
+              botName: 'Notification Method Test',
+              summary: 'Test alert to ' + target + ' (' + formatRealDateTime(new Date().toISOString()) + ')',
+              forceTest: true,
+              deferTelegram: true
+            });
+            var tgTestRes = { sent: false };
+            if (testNotif) {
+              tgTestRes = await deliverNotificationToTelegramDirect(testNotif, draftTok);
+              testNotif.telegramSent = Boolean(tgTestRes && tgTestRes.sent);
+              if (tgTestRes && tgTestRes.error && !tgTestRes.sent) testNotif.telegramError = tgTestRes.error;
+              saveNotificationsLocal();
+              broadcastNotificationsLocalSync();
+              pushNotificationsToSupabase();
+            }
+            m.statusType = 'success';
+            m.statusMsg = (tgTestRes && tgTestRes.sent)
+              ? ('Test alert sent to ' + target + ' (In-App + Telegram delivered!)')
+              : ('Test alert delivered to ' + target + ' in-app inbox!' + (tgTestRes && tgTestRes.error ? (' · Telegram: ' + tgTestRes.error) : ''));
+          } catch (eClientTest) {
+            m.statusType = 'error'; m.statusMsg = 'Could not send local test alert.';
+          }
+          renderNotificationsModal(m);
+          return;
+        }
         try {
-          var dev = detectClientDeviceInfo();
           var r = await fetch('/api/notifications/test', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -22538,20 +22992,24 @@
         var markAllBtn = document.getElementById('ntf-mark-all');
         if (markAllBtn) markAllBtn.onclick = async function () {
           state.notifications.forEach(function (n) { if (n) n.read = true; });
-          state.unreadNotifyCount = 0;
-          updateNotifyBellBadgesDom();
+          saveNotificationsLocal();
+          broadcastNotificationsLocalSync();
           if (hasBackendApiServer()) {
             try { await fetch('/api/notifications/mark-read', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ all: true }) }); } catch (e) {}
+          } else {
+            pushNotificationsToSupabase();
           }
           renderNotificationsModal(m);
         };
         var clrAllBtn = document.getElementById('ntf-clear-all');
         if (clrAllBtn) clrAllBtn.onclick = async function () {
           state.notifications = [];
-          state.unreadNotifyCount = 0;
-          updateNotifyBellBadgesDom();
+          saveNotificationsLocal();
+          broadcastNotificationsLocalSync();
           if (hasBackendApiServer()) {
             try { await fetch('/api/notifications/clear', { method: 'POST' }); } catch (e) {}
+          } else {
+            pushNotificationsToSupabase();
           }
           renderNotificationsModal(m);
         };
@@ -22559,10 +23017,12 @@
           rb.onclick = async function () {
             var nid = rb.getAttribute('data-nid');
             state.notifications.forEach(function (n) { if (n && n.id === nid) n.read = true; });
-            state.unreadNotifyCount = state.notifications.filter(function (n) { return n && !n.read; }).length;
-            updateNotifyBellBadgesDom();
+            saveNotificationsLocal();
+            broadcastNotificationsLocalSync();
             if (hasBackendApiServer()) {
               try { await fetch('/api/notifications/mark-read', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: nid }) }); } catch (e) {}
+            } else {
+              pushNotificationsToSupabase();
             }
             renderNotificationsModal(m);
           };
@@ -22572,6 +23032,11 @@
         if (reqPushBtn) reqPushBtn.onclick = async function () {
           if (typeof window.Notification !== 'function') {
             m.statusType = 'error'; m.statusMsg = 'Browser Notification API is not supported on this browser.';
+            renderNotificationsModal(m); return;
+          }
+          if (window.Notification.permission === 'denied') {
+            m.statusType = 'error';
+            m.statusMsg = 'Browser notifications are blocked in Chrome Site Settings (lock/tune icon next to URL -> Permissions -> Notifications -> Allow). In-App Live Popups + Telegram still work automatically!';
             renderNotificationsModal(m); return;
           }
           try {
@@ -22591,12 +23056,33 @@
         };
         var resolveTgBtn = document.getElementById('ntf-resolve-tg');
         if (resolveTgBtn) resolveTgBtn.onclick = async function () {
-          if (!hasBackendApiServer()) {
-            m.statusType = 'error'; m.statusMsg = 'Requires backend server.'; renderNotificationsModal(m); return;
-          }
           resolveTgBtn.disabled = true;
           var tkVal = (document.getElementById('ntf-tg-token').value || '').trim();
           var tgtVal = (document.getElementById('ntf-target').value || '').trim() || target;
+          if (!hasBackendApiServer()) {
+            try {
+              var effTok = getEffectiveClientTelegramToken(tkVal);
+              if (tkVal) setLocalClientTelegramToken(tkVal);
+              var resDirect = await resolveTelegramChatIdDirect(effTok, tgtVal);
+              if (resDirect && resDirect.ok) {
+                var cCfg = getNotifyConfig();
+                cCfg.recipientTarget = tgtVal;
+                if (resDirect.foundChatId) cCfg.recipientChatId = resDirect.foundChatId;
+                saveAdminState();
+                pushSharedSecurityState('notify_tg_resolve');
+                m.statusType = resDirect.foundChatId ? 'success' : 'error';
+                m.statusMsg = resDirect.foundChatId
+                  ? ('Found Telegram Chat ID ' + resDirect.foundChatId + ' for ' + tgtVal + ' via ' + (resDirect.botUsername || 'bot') + '!')
+                  : ('Bot ' + (resDirect.botUsername || 'bot') + ' checked ' + (resDirect.checkedUpdatesCount || 0) + ' updates, but @' + String(tgtVal).replace(/^@/, '') + ' has not messaged the bot yet. Ask ' + tgtVal + ' to send /start to ' + (resDirect.botUsername || 'your bot') + ' then retry.');
+              } else {
+                m.statusType = 'error'; m.statusMsg = (resDirect && resDirect.error) || 'Failed to resolve Telegram Chat ID.';
+              }
+            } catch (eDirect) {
+              m.statusType = 'error'; m.statusMsg = 'Network error checking Telegram updates.';
+            }
+            renderNotificationsModal(m);
+            return;
+          }
           try {
             var res = await fetch('/api/notifications/resolve-telegram', {
               method: 'POST',
@@ -22640,11 +23126,21 @@
             telegramEnabled: Boolean(document.getElementById('ntf-tg-en').checked)
           };
           var rawTk = (document.getElementById('ntf-tg-token').value || '').trim();
-          if (rawTk) patch.telegramBotToken = rawTk;
+          if (rawTk) {
+            patch.telegramBotToken = rawTk;
+            if (!hasBackendApiServer()) setLocalClientTelegramToken(rawTk);
+          }
           var savedRes = await syncNotifyConfigToServer(patch);
           if (!savedRes) {
-            state.adminConfig.notifyConfig = Object.assign({}, getNotifyConfig(), sanitizeNotifyConfigForSync(patch));
+            var curCfg = getNotifyConfig();
+            if (curCfg.hasTelegramBotToken) {
+              patch.hasTelegramBotToken = true;
+              patch.telegramBotTokenMasked = curCfg.telegramBotTokenMasked || '';
+            }
+            patch.updatedAt = new Date().toISOString();
+            state.adminConfig.notifyConfig = Object.assign({}, curCfg, sanitizeNotifyConfigForSync(patch));
             saveAdminState();
+            pushSharedSecurityState('notify_config');
           }
           updateNotifyBellBadgesDom();
           m.statusType = 'success';
@@ -23736,6 +24232,11 @@
       syncAllNow('online');
     });
     window.addEventListener('storage', function (e) {
+      if (e.key === STORAGE_NOTIFICATIONS) {
+        var nextNotifs = loadJsonStorage(STORAGE_NOTIFICATIONS, []);
+        mergeNotificationsList(nextNotifs, { triggerAlerts: true });
+        return;
+      }
       if (e.key === STORAGE_BOTS || e.key === STORAGE_AUDIT_LOGS || e.key === STORAGE_USERS || e.key === STORAGE_FOLDER_HISTORY || e.key === STORAGE_DELETED_VAULT || e.key === STORAGE_ADMIN_CFG || e.key === STORAGE_ACCESS_CODE || e.key === STORAGE_CYBER_CODE || e.key === STORAGE_CUSTOM_FOLDERS || e.key === STORAGE_DELETED_TOMBSTONES) {
         state.deletedTombstones = loadDeletedTombstonesRaw();
         state.customFolders = loadJsonStorage(STORAGE_CUSTOM_FOLDERS, state.customFolders);
@@ -23753,6 +24254,10 @@
     if (syncChannel) {
       syncChannel.onmessage = function (ev) {
         var msg = ev && ev.data ? ev.data : {};
+        if (msg.type === 'NOTIFICATIONS_SYNC' && Array.isArray(msg.notifications)) {
+          mergeNotificationsList(msg.notifications, { triggerAlerts: true });
+          return;
+        }
         if (msg.type === 'SECURITY_SYNC' && msg.payload) {
           applySharedSecurityState(msg.payload, { from: 'broadcast' });
           return;
