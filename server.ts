@@ -890,7 +890,12 @@ function maybeCreateUserNotification(input: {
     .then((tgRes) => {
       if (tgRes.sent || tgRes.error) {
         notif.telegramSent = tgRes.sent;
-        if (tgRes.error) notif.telegramError = tgRes.error;
+        if (tgRes.sent) {
+          (notif as UserNotificationRecord & { telegramSentAt?: string }).telegramSentAt = new Date().toISOString();
+          delete notif.telegramError;
+        } else if (tgRes.error) {
+          notif.telegramError = tgRes.error;
+        }
         saveActivityStoreToDisk(activityStore);
         broadcastActivityUpdate(activityStore);
       }
@@ -1797,7 +1802,9 @@ async function startServer(): Promise<void> {
       return;
     }
     const result = await resolveTelegramChatIdViaUpdates(activeToken, target);
-    if (result.error) {
+    const knownFallbackId = !result.foundChatId ? resolveKnownChatIdForRecipient(target) : '';
+    const resolvedChatId = result.foundChatId || knownFallbackId || '';
+    if (result.error && !resolvedChatId) {
       res.status(400).json({ ok: false, error: result.error, botUsername: result.botUsername });
       return;
     }
@@ -1805,7 +1812,7 @@ async function startServer(): Promise<void> {
       {
         telegramBotToken: activeToken,
         recipientTarget: target,
-        recipientChatId: result.foundChatId || cfg.recipientChatId,
+        recipientChatId: resolvedChatId || cfg.recipientChatId,
         updatedAt: new Date().toISOString(),
       },
       cfg,
@@ -1815,7 +1822,7 @@ async function startServer(): Promise<void> {
     broadcastSecurityUpdate(currentSecurityState);
     res.json({
       ok: true,
-      foundChatId: result.foundChatId,
+      foundChatId: resolvedChatId,
       botUsername: result.botUsername,
       checkedUpdatesCount: result.checkedUpdatesCount,
       knownChats: currentSecurityState.telegramKnownChats,
@@ -1853,6 +1860,7 @@ async function startServer(): Promise<void> {
     broadcastUserNotification(notif);
     const tgRes = await deliverNotificationToTelegram(notif);
     notif.telegramSent = tgRes.sent;
+    if (tgRes.sent) (notif as UserNotificationRecord & { telegramSentAt?: string }).telegramSentAt = new Date().toISOString();
     if (tgRes.error) notif.telegramError = tgRes.error;
     saveActivityStoreToDisk(activityStore);
     broadcastActivityUpdate(activityStore);

@@ -6469,6 +6469,10 @@
         var updRes = await fetch('https://api.telegram.org/bot' + encodeURIComponent(cleanTok) + '/getUpdates?limit=100');
         var updJson = await updRes.json();
         if (!updJson || !updJson.ok || !Array.isArray(updJson.result)) {
+          var knownErrFallback = resolveKnownChatIdForRecipientClient(recipientTarget);
+          if (knownErrFallback) {
+            return { ok: true, foundChatId: knownErrFallback, botUsername: botUsername, checkedUpdatesCount: 0, fromKnownChats: true };
+          }
           return { ok: false, foundChatId: '', botUsername: botUsername, checkedUpdatesCount: 0, error: (updJson && updJson.description) || 'Telegram getUpdates failed' };
         }
         var foundChatId = '';
@@ -6499,8 +6503,16 @@
             break;
           }
         }
+        if (!foundChatId) {
+          var knownFallback = resolveKnownChatIdForRecipientClient(recipientTarget);
+          if (knownFallback) foundChatId = knownFallback;
+        }
         return { ok: true, foundChatId: foundChatId, botUsername: botUsername, checkedUpdatesCount: updJson.result.length };
       } catch (eUpd) {
+        var knownCatchFallback = resolveKnownChatIdForRecipientClient(recipientTarget);
+        if (knownCatchFallback) {
+          return { ok: true, foundChatId: knownCatchFallback, botUsername: botUsername, checkedUpdatesCount: 0, fromKnownChats: true };
+        }
         return { ok: false, foundChatId: '', botUsername: botUsername, checkedUpdatesCount: 0, error: (eUpd && eUpd.message) || 'Telegram network error' };
       }
     }
@@ -6605,8 +6617,12 @@
         deliverNotificationToTelegramDirect(notif, input.explicitTelegramToken).then(function (tgRes) {
           if (tgRes && (tgRes.sent || tgRes.error)) {
             notif.telegramSent = Boolean(tgRes.sent);
-            if (tgRes.error && !tgRes.sent) notif.telegramError = tgRes.error;
-            else if (tgRes.sent) notif.telegramError = '';
+            if (tgRes.sent) {
+              notif.telegramSentAt = new Date().toISOString();
+              notif.telegramError = '';
+            } else if (tgRes.error) {
+              notif.telegramError = tgRes.error;
+            }
             saveNotificationsLocal();
             broadcastNotificationsLocalSync();
             pushNotificationsToSupabase();
@@ -9406,6 +9422,18 @@
               if (state.adminConfig.telegramKnownChats.length > 20) state.adminConfig.telegramKnownChats = state.adminConfig.telegramKnownChats.slice(0, 20);
               saveAdminState();
               pushSharedSecurityState('tg_known_chat');
+            }
+            var ntfCfg = getNotifyConfig();
+            if (!ntfCfg.recipientChatId && isActorSameAsRecipientClient({
+              actor: tgHandle,
+              label: tgActor,
+              telegramUsername: tgUsername,
+              telegramId: tgUserId
+            }, ntfCfg.recipientTarget || 'abe6599')) {
+              ntfCfg.recipientChatId = tgChatId;
+              saveAdminState();
+              pushSharedSecurityState('tg_auto_chatid');
+              if (hasBackendApiServer()) syncNotifyConfigToServer({ recipientChatId: tgChatId });
             }
           }
           maybeSyncTelegramTokenToNotifyServer(bot.telegramToken);
@@ -22760,6 +22788,21 @@
       var tokMasked = cfg.telegramBotTokenMasked || (localClientTok ? maskClientTelegramToken(localClientTok) : '');
       var tgReady = Boolean(hasBotTok && cfg.recipientChatId);
       var firstBotToken = (state.bots || []).find(function (b) { return b && b.telegramToken; });
+      var tgSentItems = list.filter(function (n) { return n && n.telegramSent; });
+      var lastTgItem = tgSentItems[0] || null;
+      var tgDeliverySummary = '';
+      if (tgReady && cfg.telegramEnabled !== false) {
+        tgDeliverySummary = '<div style="font-size:11px;color:#065F46;background:#DCFCE7;padding:5px 8px;border-radius:7px;margin-top:2px;">' +
+          '<strong>Telegram Delivery: READY (Instant)</strong> &mdash; @' + esc(String(target).replace(/^@/, '')) + ' receives Telegram messages immediately on App Open, Table Open, Add, Edit &amp; Delete' +
+          (tgSentItems.length > 0 ? (' &middot; Sent: <strong>' + tgSentItems.length + '</strong> (Last: ' + esc(formatRealDateTime(lastTgItem.telegramSentAt || lastTgItem.timestamp)) + ')') : '') +
+        '</div>';
+      } else if (cfg.telegramEnabled === false) {
+        tgDeliverySummary = '<div style="font-size:11px;color:#475569;background:#E2E8F0;padding:5px 8px;border-radius:7px;margin-top:2px;">Telegram Delivery is currently paused. Enable <strong>Send Telegram Alert</strong> in Method Setup.</div>';
+      } else if (!hasBotTok) {
+        tgDeliverySummary = '<div style="font-size:11px;color:#92400E;background:#FEF3C7;padding:5px 8px;border-radius:7px;margin-top:2px;"><strong>Telegram Setup Needed (Step 1 of 2):</strong> Open <strong>Method Setup &amp; Telegram</strong> below, paste your @BotFather Bot Token, then ask @' + esc(String(target).replace(/^@/, '')) + ' to send <code>/start</code> to the bot.</div>';
+      } else {
+        tgDeliverySummary = '<div style="font-size:11px;color:#92400E;background:#FEF3C7;padding:5px 8px;border-radius:7px;margin-top:2px;"><strong>Telegram Setup Needed (Step 2 of 2):</strong> Ask <strong>@' + esc(String(target).replace(/^@/, '')) + '</strong> to send <code>/start</code> to your Telegram bot once, then click <strong>Auto-Find @' + esc(String(target).replace(/^@/, '')) + ' Chat ID</strong> in Method Setup.</div>';
+      }
 
       var statusBanner = m.statusMsg
         ? '<div style="padding:9px 12px;border-radius:10px;font-size:12px;font-weight:700;' +
@@ -22770,7 +22813,7 @@
 
       var summaryBar =
         '<div style="padding:11px 13px;background:#F0FDF4;border:1px solid #A7F3D0;border-radius:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
-          '<div style="display:flex;flex-direction:column;gap:4px;">' +
+          '<div style="display:flex;flex-direction:column;gap:4px;flex:1;min-width:240px;">' +
             '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">' +
               '<span style="font-size:12.5px;font-weight:800;color:#065F46;">Recipient: @' + esc(String(target).replace(/^@/, '')) + '</span>' +
               '<span class="pill-badge" style="background:' + (cfg.enabled !== false ? '#059669' : '#64748B') + ';color:#fff;font-size:10px;">' + (cfg.enabled !== false ? 'ACTIVE' : 'PAUSED') + '</span>' +
@@ -22781,6 +22824,7 @@
               'Chat ID: <strong>' + (cfg.recipientChatId ? esc(cfg.recipientChatId) : 'Not resolved yet') + '</strong> &middot; ' +
               'Browser Push: <strong>' + esc(browserPerm) + '</strong>' +
             '</div>' +
+            tgDeliverySummary +
           '</div>' +
           '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
             '<button type="button" id="ntf-toggle-device" class="btn ' + (isReceiver ? 'btn-dark-blue' : 'btn-outline') + '" style="padding:6px 10px;font-size:11.5px;">' +
@@ -22813,6 +22857,11 @@
                   var act = String(n.action || 'OPEN').toUpperCase();
                   var bCls = act === 'APP_OPEN' ? 'act-app_open' : act === 'ADD' ? 'act-add' : act === 'EDIT' ? 'act-edit' : act === 'DELETE' ? 'act-delete' : act === 'TEST' ? 'act-test' : 'act-open';
                   var actTxt = act === 'APP_OPEN' ? 'APP OPEN' : act;
+                  var tgBadge = n.telegramSent
+                    ? '<span style="font-size:10px;background:#DCFCE7;color:#166534;padding:1px 6px;border-radius:5px;font-weight:700;">TG Sent' + (n.telegramSentAt ? (' · ' + esc(timeAgo(n.telegramSentAt))) : '') + '</span>'
+                    : (n.telegramError
+                        ? '<span style="font-size:10px;background:#FEF3C7;color:#92400E;padding:1px 6px;border-radius:5px;font-weight:700;">TG Not Sent</span>'
+                        : '');
                   return '<div style="padding:10px 12px;border-radius:11px;border:1px solid ' + (!n.read ? '#FCD34D;background:#FFFBEB;' : '#E2E8F0;background:#fff;') + 'display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">' +
                     '<div style="min-width:0;flex:1;">' +
                       '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
@@ -22820,11 +22869,11 @@
                         '<strong style="font-size:12.5px;color:#0F172A;">' + esc(n.actor || 'User') + '</strong>' +
                         '<span style="font-size:10.5px;background:#EFF6FF;color:#1D4ED8;padding:1px 6px;border-radius:5px;font-weight:700;">' + esc(n.deviceLabel || n.source || 'Browser') + '</span>' +
                         (n.botName && n.botName !== 'Workspace' ? '<span style="font-size:10.5px;background:#F1F5F9;color:#334155;padding:1px 6px;border-radius:5px;font-weight:700;">' + esc(n.botName) + '</span>' : '') +
-                        (n.telegramSent ? '<span style="font-size:10px;background:#DCFCE7;color:#166534;padding:1px 6px;border-radius:5px;font-weight:700;">TG Sent</span>' : '') +
+                        tgBadge +
                         (!n.read ? '<span style="font-size:9.5px;background:#EF4444;color:#fff;padding:1px 6px;border-radius:999px;font-weight:800;">NEW</span>' : '') +
                       '</div>' +
                       '<div style="font-size:12px;color:#334155;margin-top:4px;line-height:1.4;">' + esc(n.summary || '') + '</div>' +
-                      '<div class="mono" style="font-size:10px;color:#64748B;margin-top:4px;">' + esc(formatRealDateTime(n.timestamp)) + ' (' + esc(timeAgo(n.timestamp)) + ')' + (n.telegramId ? (' &middot; TG:' + esc(n.telegramId)) : '') + (n.telegramError ? (' &middot; <span style="color:#DC2626;">TG Note: ' + esc(n.telegramError) + '</span>') : '') + '</div>' +
+                      '<div class="mono" style="font-size:10px;color:#64748B;margin-top:4px;">' + esc(formatRealDateTime(n.timestamp)) + ' (' + esc(timeAgo(n.timestamp)) + ')' + (n.telegramId ? (' &middot; TG:' + esc(n.telegramId)) : '') + (n.telegramSent && n.telegramSentAt ? (' &middot; <span style="color:#166534;">Received on @' + esc(String(n.recipient || target).replace(/^@/, '')) + ' Telegram at ' + esc(formatRealDateTime(n.telegramSentAt)) + '</span>') : '') + (n.telegramError ? (' &middot; <span style="color:#DC2626;">TG Note: ' + esc(n.telegramError) + '</span>') : '') + '</div>' +
                     '</div>' +
                     (!n.read ? '<button type="button" class="btn btn-outline ntf-read-one" data-nid="' + esc(n.id) + '" style="padding:4px 9px;font-size:10.5px;">Mark Read</button>' : '') +
                   '</div>';
@@ -22948,7 +22997,12 @@
             if (testNotif) {
               tgTestRes = await deliverNotificationToTelegramDirect(testNotif, draftTok);
               testNotif.telegramSent = Boolean(tgTestRes && tgTestRes.sent);
-              if (tgTestRes && tgTestRes.error && !tgTestRes.sent) testNotif.telegramError = tgTestRes.error;
+              if (tgTestRes && tgTestRes.sent) {
+                testNotif.telegramSentAt = new Date().toISOString();
+                testNotif.telegramError = '';
+              } else if (tgTestRes && tgTestRes.error) {
+                testNotif.telegramError = tgTestRes.error;
+              }
               saveNotificationsLocal();
               broadcastNotificationsLocalSync();
               pushNotificationsToSupabase();
