@@ -128,6 +128,7 @@ interface NotifyConfig {
   soundEnabled: boolean;
   browserPushEnabled: boolean;
   ignoreOwnActions: boolean;
+  quietPopupsDuringTableEdit: boolean;
   notifyOnAppOpen: boolean;
   notifyOnTableOpen: boolean;
   notifyOnAdd: boolean;
@@ -296,6 +297,7 @@ const DEFAULT_NOTIFY_CONFIG: NotifyConfig = {
   soundEnabled: true,
   browserPushEnabled: true,
   ignoreOwnActions: true,
+  quietPopupsDuringTableEdit: true,
   notifyOnAppOpen: true,
   notifyOnTableOpen: true,
   notifyOnAdd: true,
@@ -491,6 +493,7 @@ function normalizeNotifyConfig(raw: unknown, existing?: NotifyConfig): NotifyCon
     soundEnabled: typeof src.soundEnabled === 'boolean' ? src.soundEnabled : base.soundEnabled,
     browserPushEnabled: typeof src.browserPushEnabled === 'boolean' ? src.browserPushEnabled : base.browserPushEnabled,
     ignoreOwnActions: typeof src.ignoreOwnActions === 'boolean' ? src.ignoreOwnActions : base.ignoreOwnActions,
+    quietPopupsDuringTableEdit: typeof src.quietPopupsDuringTableEdit === 'boolean' ? src.quietPopupsDuringTableEdit : base.quietPopupsDuringTableEdit,
     notifyOnAppOpen: typeof src.notifyOnAppOpen === 'boolean' ? src.notifyOnAppOpen : base.notifyOnAppOpen,
     notifyOnTableOpen: typeof src.notifyOnTableOpen === 'boolean' ? src.notifyOnTableOpen : base.notifyOnTableOpen,
     notifyOnAdd: typeof src.notifyOnAdd === 'boolean' ? src.notifyOnAdd : base.notifyOnAdd,
@@ -512,6 +515,7 @@ function sanitizeNotifyConfigForClient(cfg?: NotifyConfig) {
     soundEnabled: c.soundEnabled,
     browserPushEnabled: c.browserPushEnabled,
     ignoreOwnActions: c.ignoreOwnActions,
+    quietPopupsDuringTableEdit: c.quietPopupsDuringTableEdit,
     notifyOnAppOpen: c.notifyOnAppOpen,
     notifyOnTableOpen: c.notifyOnTableOpen,
     notifyOnAdd: c.notifyOnAdd,

@@ -3838,6 +3838,7 @@
         soundEnabled: true,
         browserPushEnabled: true,
         ignoreOwnActions: true,
+        quietPopupsDuringTableEdit: true,
         notifyOnAppOpen: true,
         notifyOnTableOpen: true,
         notifyOnAdd: true,
@@ -6171,6 +6172,7 @@
         soundEnabled: raw.soundEnabled !== false,
         browserPushEnabled: raw.browserPushEnabled !== false,
         ignoreOwnActions: raw.ignoreOwnActions !== false,
+        quietPopupsDuringTableEdit: raw.quietPopupsDuringTableEdit !== false,
         notifyOnAppOpen: raw.notifyOnAppOpen !== false,
         notifyOnTableOpen: raw.notifyOnTableOpen !== false,
         notifyOnAdd: raw.notifyOnAdd !== false,
@@ -6376,9 +6378,30 @@
       }
     }
 
+    function shouldShowLiveBannerForNotification(notif) {
+      if (!notif || !isAccessUnlocked() || isCurrentUserRevoked() || !isThisDeviceNotifyReceiver()) return false;
+      var act = String(notif.action || '').toUpperCase();
+      if (act === 'TEST') return true;
+      var cfg = getNotifyConfig();
+      var myDevId = typeof getClientDeviceId === 'function' ? getClientDeviceId() : '';
+      if (notif.deviceId && myDevId && String(notif.deviceId) === String(myDevId)) {
+        return false;
+      }
+      if (cfg.ignoreOwnActions !== false && isActorSameAsRecipientClient(notif, cfg.recipientTarget)) {
+        return false;
+      }
+      if (cfg.quietPopupsDuringTableEdit !== false) {
+        if (state.activeBotId || state.editingCell) return false;
+        var ae = typeof document !== 'undefined' ? document.activeElement : null;
+        var tag = ae && ae.tagName ? String(ae.tagName).toUpperCase() : '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return false;
+      }
+      return true;
+    }
+
     function showLiveNotifyBanner(notif) {
       var root = document.getElementById('notify-banner-root');
-      if (!root || !notif || !isAccessUnlocked() || isCurrentUserRevoked()) return;
+      if (!root || !shouldShowLiveBannerForNotification(notif)) return;
       var act = String(notif.action || 'OPEN').toUpperCase();
       var badgeCls = act === 'APP_OPEN' ? 'act-app_open' : act === 'ADD' ? 'act-add' : act === 'EDIT' ? 'act-edit' : act === 'DELETE' ? 'act-delete' : act === 'TEST' ? 'act-test' : 'act-open';
       var actLabel = act === 'APP_OPEN' ? 'APP OPEN' : act;
@@ -6410,6 +6433,11 @@
             '<button type="button" id="ntf-banner-open" style="background:#10B981;color:#fff;font-size:11px;font-weight:800;padding:4px 10px;border-radius:7px;cursor:pointer;">Open Inbox</button>' +
           '</div>' +
         '</div>';
+      var cardEl = document.getElementById('notify-live-card');
+      if (cardEl) cardEl.onclick = function (e) {
+        if (e && e.target && e.target.id === 'ntf-banner-open') return;
+        root.innerHTML = '';
+      };
       var closeB = document.getElementById('ntf-banner-close');
       if (closeB) closeB.onclick = function () { root.innerHTML = ''; };
       var openB = document.getElementById('ntf-banner-open');
@@ -6421,7 +6449,7 @@
       state.notifyBannerTimer = setTimeout(function () {
         var r = document.getElementById('notify-banner-root');
         if (r) r.innerHTML = '';
-      }, 7500);
+      }, 4500);
     }
 
     function handleIncomingUserNotification(notif) {
@@ -6442,7 +6470,7 @@
         var typingSetup = ae && (ae.id === 'ntf-tg-token' || ae.id === 'ntf-tg-chatid' || ae.id === 'ntf-target');
         if (!typingSetup) renderNotificationsModal(state.modal);
       }
-      if (isThisDeviceNotifyReceiver()) {
+      if (shouldShowLiveBannerForNotification(notif)) {
         playNotifyChime();
         showBrowserPushNotification(notif);
         showLiveNotifyBanner(notif);
@@ -6480,7 +6508,7 @@
         if (opts && opts.triggerAlerts && newlyAdded.length > 0) {
           newlyAdded.forEach(function (nn) {
             state.seenNotifyIds[nn.id] = true;
-            if (isThisDeviceNotifyReceiver()) {
+            if (shouldShowLiveBannerForNotification(nn)) {
               playNotifyChime();
               showBrowserPushNotification(nn);
               showLiveNotifyBanner(nn);
@@ -10084,15 +10112,24 @@
 
     function detectSemanticReportColumns(cols) {
       var list = Array.isArray(cols) ? cols : [];
-      var findCol = function (re) {
-        return list.find(function (c) { return c && re.test(String(c.name || '')); }) || null;
+      var isDateOrBoolCol = function (c) {
+        if (!c) return true;
+        if (c.type === 'date' || c.type === 'checkbox') return true;
+        return /date|time|day|month|year|ቀን/i.test(String(c.name || ''));
+      };
+      var findCol = function (re, excludeDateBool) {
+        return list.find(function (c) {
+          if (!c) return false;
+          if (excludeDateBool && isDateOrBoolCol(c)) return false;
+          return re.test(String(c.name || ''));
+        }) || null;
       };
       return {
-        customerCol: findCol(/customer|client|buyer|merchant|shop|person|name|ደንበኛ|ስም/i) || list.find(function (c) { return c && c.type === 'text'; }) || null,
-        paidCol: findCol(/\bpaid\b|payment|pay|cash|deposit|received|ክፍያ|የተከፈለ/i),
-        creditCol: findCol(/credit|balance|remain|unpaid|debt|due|arrear|ቀሪ|ብድር/i),
-        totalCol: findCol(/total|amount|sum|sale|value|subtotal|ድምር|ጠቅላላ/i),
-        dateCol: list.find(function (c) { return c && c.type === 'date'; }) || findCol(/date|day|time|month|ቀን/i)
+        customerCol: findCol(/customer|client|buyer|merchant|shop|person|name|ደንበኛ|ስም/i, true) || list.find(function (c) { return c && c.type === 'text' && !isDateOrBoolCol(c); }) || null,
+        paidCol: findCol(/\bpaid\b|payment|pay|cash|deposit|received|ክፍያ|የተከፈለ/i, true),
+        creditCol: findCol(/credit|balance|remain|unpaid|debt|due|arrear|ቀሪ|ብድር/i, true),
+        totalCol: findCol(/total|amount|sum|sale|value|subtotal|ድምር|ጠቅላላ/i, true),
+        dateCol: list.find(function (c) { return c && c.type === 'date'; }) || findCol(/date|day|time|month|ቀን/i, false)
       };
     }
 
@@ -10256,14 +10293,23 @@
         return synthesizeFallbackChangeReport(act, updated, auditSummary, {});
       }
 
-      var refNew = focusNextRow || nextRows[0] || null;
+      var refNew = focusNextRow || null;
       var refOld = focusPrevRow || null;
       var refBotOld = prevBotPseudo;
 
-      var fmtValChange = function (colObj) {
-        if (!colObj) return '';
-        var vA = focusNextRow ? resolveReportCellDisplayValue(focusNextRow, colObj, updated) : (refNew ? resolveReportCellDisplayValue(refNew, colObj, updated) : '');
-        var vB = focusPrevRow ? resolveReportCellDisplayValue(focusPrevRow, colObj, refBotOld) : '';
+      var isLikelyDateText = function (s) {
+        var str = String(s || '').trim();
+        return /^\d{1,4}[\/\-]\d{1,2}[\/\-]\d{2,4}$/.test(str);
+      };
+
+      var fmtValChange = function (colObj, rejectDateValues) {
+        if (!colObj || (!refNew && !refOld)) return '';
+        var vA = refNew ? resolveReportCellDisplayValue(refNew, colObj, updated) : '';
+        var vB = refOld ? resolveReportCellDisplayValue(refOld, colObj, refBotOld) : '';
+        if (rejectDateValues) {
+          if (isLikelyDateText(vA)) vA = '';
+          if (isLikelyDateText(vB)) vB = '';
+        }
         if (vB && vA && vB !== vA) return vA + ' (was ' + vB + ')';
         return vA || vB || '';
       };
@@ -10272,11 +10318,11 @@
         action: act,
         botName: updated ? updated.name : 'Table',
         folder: updated ? (updated.folder || 'General') : 'General',
-        customer: fmtValChange(sem.customerCol) || (refNew ? getRowTitle(refNew, cols, updated) : (refOld ? getRowTitle(refOld, prevCols, refBotOld) : '')),
-        paid: fmtValChange(sem.paidCol),
-        credit: fmtValChange(sem.creditCol),
-        total: fmtValChange(sem.totalCol),
-        date: fmtValChange(sem.dateCol) || new Date().toISOString().slice(0, 10),
+        customer: fmtValChange(sem.customerCol, false) || (refNew ? getRowTitle(refNew, cols, updated) : (refOld ? getRowTitle(refOld, prevCols, refBotOld) : '')),
+        paid: fmtValChange(sem.paidCol, true),
+        credit: fmtValChange(sem.creditCol, true),
+        total: fmtValChange(sem.totalCol, true),
+        date: fmtValChange(sem.dateCol, false) || new Date().toISOString().slice(0, 10),
         summaryText: auditSummary || (act + ' in ' + (updated ? updated.name : 'Table')),
         items: items
       });
@@ -23433,6 +23479,7 @@
               '<label style="display:flex;align-items:center;justify-content:space-between;background:#fff;padding:7px 10px;border:1px solid #E2E8F0;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;"><span>Edit Data (EDIT)</span><input type="checkbox" id="ntf-ev-edit" ' + (cfg.notifyOnEdit !== false ? 'checked' : '') + ' /></label>' +
               '<label style="display:flex;align-items:center;justify-content:space-between;background:#fff;padding:7px 10px;border:1px solid #E2E8F0;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;"><span>Delete Data (DELETE)</span><input type="checkbox" id="ntf-ev-del" ' + (cfg.notifyOnDelete !== false ? 'checked' : '') + ' /></label>' +
               '<label style="display:flex;align-items:center;justify-content:space-between;background:#fff;padding:7px 10px;border:1px solid #E2E8F0;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;"><span>Only Other Users (Skip Own)</span><input type="checkbox" id="ntf-ignore-own" ' + (cfg.ignoreOwnActions !== false ? 'checked' : '') + ' /></label>' +
+              '<label style="display:flex;align-items:center;justify-content:space-between;background:#fff;padding:7px 10px;border:1px solid #E2E8F0;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;"><span>Quiet Popups While Editing in Table</span><input type="checkbox" id="ntf-quiet-table" ' + (cfg.quietPopupsDuringTableEdit !== false ? 'checked' : '') + ' /></label>' +
               '<label style="display:flex;align-items:center;justify-content:space-between;background:#fff;padding:7px 10px;border:1px solid #E2E8F0;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;"><span>Play Alert Chime Sound</span><input type="checkbox" id="ntf-sound" ' + (cfg.soundEnabled !== false ? 'checked' : '') + ' /></label>' +
               '<label style="display:flex;align-items:center;justify-content:space-between;background:#fff;padding:7px 10px;border:1px solid #E2E8F0;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;"><span>Browser Push Notifications</span><input type="checkbox" id="ntf-push" ' + (cfg.browserPushEnabled !== false ? 'checked' : '') + ' /></label>' +
             '</div>' +
@@ -23755,6 +23802,7 @@
             notifyOnEdit: Boolean(document.getElementById('ntf-ev-edit').checked),
             notifyOnDelete: Boolean(document.getElementById('ntf-ev-del').checked),
             ignoreOwnActions: Boolean(document.getElementById('ntf-ignore-own').checked),
+            quietPopupsDuringTableEdit: document.getElementById('ntf-quiet-table') ? Boolean(document.getElementById('ntf-quiet-table').checked) : true,
             soundEnabled: Boolean(document.getElementById('ntf-sound').checked),
             browserPushEnabled: Boolean(document.getElementById('ntf-push').checked),
             telegramEnabled: Boolean(document.getElementById('ntf-tg-en').checked),
