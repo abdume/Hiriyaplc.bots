@@ -13258,17 +13258,21 @@
       var prevFormulaCache = _activeFormulaEvalCache;
       _activeFormulaEvalCache = {};
       try {
-      var colSums = {};
-      bot.columns.forEach(function (c) {
-        if (c.type === 'amount' || c.type === 'number' || c.type === 'formula') {
-          var s = 0;
-          for (var riSum = 0; riSum < visibleRows.length; riSum++) {
-            var n = getRowColNumeric(visibleRows[riSum], c, bot, 0);
-            if (!isNaN(n)) s += n;
+      var colSums = (typeof computeTableFooterColumnSums === 'function')
+        ? computeTableFooterColumnSums(bot, visibleRows, Boolean(q), false)
+        : {};
+      if (typeof computeTableFooterColumnSums !== 'function') {
+        bot.columns.forEach(function (c) {
+          if (c.type === 'amount' || c.type === 'number' || c.type === 'formula') {
+            var s = 0;
+            for (var riSum = 0; riSum < visibleRows.length; riSum++) {
+              var n = getRowColNumeric(visibleRows[riSum], c, bot, 0);
+              if (!isNaN(n)) s += n;
+            }
+            colSums[c.id] = s;
           }
-          colSums[c.id] = s;
-        }
-      });
+        });
+      }
 
       var selCount = Object.keys(state.selectedRowIds).filter(function (k) { return state.selectedRowIds[k]; }).length;
       var statusBg = bot.botStatus === 'online' ? 'background:#10B981;color:#fff;' : 'background:#60A5FA;color:#0F172A;';
@@ -14237,12 +14241,19 @@
             tbodyElNow.insertAdjacentHTML('beforeend', rowHtml);
             refreshTableHeaderStats(visibleRows);
             if (hasPresetValues) {
+              var fastColSums = (typeof computeTableFooterColumnSums === 'function')
+                ? computeTableFooterColumnSums(bot, visibleRows, Boolean(state.tableSearchQuery), false)
+                : null;
               bot.columns.forEach(function (sumCol) {
                 if (sumCol.type !== 'amount' && sumCol.type !== 'number' && sumCol.type !== 'formula') return;
                 var total = 0;
-                for (var ri = 0; ri < visibleRows.length; ri++) {
-                  var n = getRowColNumeric(visibleRows[ri], sumCol, bot, 0);
-                  if (!isNaN(n)) total += n;
+                if (fastColSums && Object.prototype.hasOwnProperty.call(fastColSums, sumCol.id)) {
+                  total = fastColSums[sumCol.id];
+                } else {
+                  for (var ri = 0; ri < visibleRows.length; ri++) {
+                    var n = getRowColNumeric(visibleRows[ri], sumCol, bot, 0);
+                    if (!isNaN(n)) total += n;
+                  }
                 }
                 var formattedTot = formatNumericValue(total, sumCol);
                 var el = document.querySelector('[data-sum-val-col="' + sumCol.id + '"]');
@@ -14473,11 +14484,15 @@
         var sheetDet = (typeof detectLedgerColumns === 'function') ? detectLedgerColumns(bot) : null;
         var custColSheet = sheetDet ? sheetDet.custCol : ((typeof getTableCustomerCol === 'function') ? getTableCustomerCol(bot) : null);
         var rowCustName = custColSheet ? ((typeof normalizeCustomerLabel === 'function') ? normalizeCustomerLabel(rowObj[custColSheet.id]) : String(rowObj[custColSheet.id] || '').trim()) : '';
+        if (!rowCustName && custColSheet && typeof resolveRowInheritedCustomer === 'function') {
+          rowCustName = resolveRowInheritedCustomer(bot, rowObj, sheetDet);
+        }
         var custStmtCardHtml = '';
         if (rowCustName && typeof buildCustomerLedgerData === 'function') {
           var custSheetData = buildCustomerLedgerData({
             folder: bot.folder || 'General',
             botId: bot.id,
+            includeAllCustomerTables: true,
             customer: rowCustName,
             calendarMode: state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian'
           });
@@ -16467,18 +16482,28 @@
                 draftParsed = isNaN(dn) ? '' : dn;
               }
             }
+            var draftVisibleRows = visibleRows.map(function (vr) {
+              if (vr.id === state.editingCell.rowId) {
+                var copyR = Object.assign({}, vr);
+                copyR[editColNorm.id] = draftParsed;
+                return copyR;
+              }
+              return vr;
+            });
+            var liveColSums = (typeof computeTableFooterColumnSums === 'function')
+              ? computeTableFooterColumnSums(bot, draftVisibleRows, Boolean(state.tableSearchQuery), true)
+              : null;
             bot.columns.forEach(function (sumCol) {
               if (sumCol.type !== 'amount' && sumCol.type !== 'number' && sumCol.type !== 'formula') return;
               var total = 0;
-              visibleRows.forEach(function (vr) {
-                var targetRow = vr;
-                if (vr.id === state.editingCell.rowId) {
-                  targetRow = Object.assign({}, vr);
-                  targetRow[editColNorm.id] = draftParsed;
-                }
-                var n = getRowColNumeric(targetRow, sumCol, bot, 0);
-                if (!isNaN(n)) total += n;
-              });
+              if (liveColSums && Object.prototype.hasOwnProperty.call(liveColSums, sumCol.id)) {
+                total = liveColSums[sumCol.id];
+              } else {
+                draftVisibleRows.forEach(function (targetRow) {
+                  var n = getRowColNumeric(targetRow, sumCol, bot, 0);
+                  if (!isNaN(n)) total += n;
+                });
+              }
               var formattedLive = formatNumericValue(total, sumCol);
               var el = document.querySelector('[data-sum-val-col="' + sumCol.id + '"]');
               if (el) el.textContent = formattedLive;
@@ -21070,6 +21095,8 @@
           };
         };
 
+        var lastNamedRepCust = '';
+        var prevRepHadData = false;
         bot.rows.forEach(function (row, idx) {
           var hasUserData = bot.columns.some(function (c) {
             var v = row[c.id];
@@ -21087,7 +21114,10 @@
             }
             return v !== undefined && v !== null && String(v).trim() !== '';
           });
-          if (!hasUserData) return;
+          if (!hasUserData) {
+            prevRepHadData = false;
+            return;
+          }
 
           var fallbackIso = row._updatedAt || row._createdAt || bot.updatedAt || new Date().toISOString();
           var dateCandidates = [];
@@ -21133,7 +21163,13 @@
           }
           var rowDateCol = primaryEntry.col;
 
-          var cname = cnameCol && row[cnameCol.id] !== undefined && row[cnameCol.id] !== '' ? String(row[cnameCol.id]) : (bot.name + ' #' + (idx + 1));
+          var rawRepCust = cnameCol && row[cnameCol.id] !== undefined && row[cnameCol.id] !== null ? String(row[cnameCol.id]).trim() : '';
+          var inheritedRepCust = (!rawRepCust && cnameCol && typeof shouldInheritPrevCustomer === 'function')
+            ? shouldInheritPrevCustomer(row, detRep, bot, lastNamedRepCust, prevRepHadData)
+            : '';
+          if (rawRepCust) lastNamedRepCust = rawRepCust;
+          prevRepHadData = true;
+          var cname = rawRepCust || inheritedRepCust || (bot.name + ' #' + (idx + 1));
           var qual = qualCol && row[qualCol.id] !== undefined && row[qualCol.id] !== '' ? String(row[qualCol.id]) : '';
           if (!qual) {
             var extras = [];
@@ -21231,12 +21267,15 @@
             if (fbTotRep > 0) totVal = fbTotRep;
           }
           var hasBalCell = Boolean(balCol && (row[balCol.id] !== undefined && row[balCol.id] !== '' || balCol.type === 'formula'));
+          var isColOnlyRep = Boolean(typeof isCollectionOnlyBot === 'function' && isCollectionOnlyBot(bot, detRep));
           var balVal = hasBalCell
             ? colNum(balCol)
-            : (totVal > 0 && (paidCol || prodCalcRep.hasProductPrice) && (!totCol || !paidCol || totCol.id !== paidCol.id) ? Math.max(0, roundEtb2(totVal - paidVal)) : 0);
+            : (isColOnlyRep
+                ? 0
+                : (totVal > 0 && (!totCol || !paidCol || totCol.id !== paidCol.id) ? Math.max(0, roundEtb2(totVal - paidVal)) : 0));
           if (totVal <= 0 && !balCol) totVal = paidVal > 0 ? paidVal : rowNumFormulaSum;
           if (totVal <= 0 && balCol) totVal = roundEtb2(paidVal + balVal);
-          if (paidVal <= 0 && totVal > 0 && !balCol && !paidCol && !prodCalcRep.hasProductPrice) paidVal = totVal;
+          if (isColOnlyRep && paidVal <= 0 && totVal > 0) paidVal = totVal;
           var st = balVal > 0.01 && paidVal > 0 ? 'Partial' : balVal > 0.01 ? 'Unpaid' : 'Paid in Full';
 
           items.push({
@@ -25455,8 +25494,13 @@
       ) || cols.find(function (c) { return c.type === 'date' && (!payDateCol || c.id !== payDateCol.id); }) || null;
 
       var genericTotalCol = saleAmtCol || findCol(
-        ['total amount', 'grand total', 'total price', 'total sales', 'invoice', 'total', 'sales', 'sale', 'debit', 'amount', 'birr', 'etb', 'sum'],
-        [/\btotal\b|grand|invoice|\bamount\b|\bsum\b/i, /\bdebit\b|\bbirr\b|\betb\b/i],
+        ['total amount', 'grand total', 'total price', 'total sales', 'total formula', 'invoice', 'total', 'sales', 'sale', 'debit'],
+        [/\btotal\b|grand|invoice|\bsales?\b|\bdebit\b/i],
+        exclForNoteAndTotal,
+        true
+      ) || findCol(
+        ['amount', 'birr', 'etb', 'sum'],
+        [/\bamount\b|\bsum\b|\bbirr\b|\betb\b/i],
         exclForNoteAndTotal,
         true
       ) || cols.find(function (c) {
@@ -25559,6 +25603,92 @@
     function hasCustomerStatementSupport(bot) {
       if (!bot || isBotTombstoned(bot)) return false;
       return Boolean(getTableCustomerCol(bot));
+    }
+
+    function hasStatementFinancialSupport(bot) {
+      if (!bot || isBotTombstoned(bot)) return false;
+      var d = detectLedgerColumns(bot);
+      if (isStockOrProductionOnlyBot(bot, d)) return false;
+      if (d && d.custCol) return true;
+      return Boolean(d && (d.balCol || d.saleAmtCol || d.genericTotalCol || d.hasProductPriceCols || d.payAmtCol));
+    }
+
+    function rowHasStatementCellData(row, bot) {
+      if (!row || !bot || !Array.isArray(bot.columns)) return false;
+      if (Array.isArray(row._paymentHistory) && row._paymentHistory.length > 0) return true;
+      return bot.columns.some(function (c) {
+        if (!c) return false;
+        var v = row[c.id];
+        if (c.type === 'checkbox') return Boolean(v);
+        if (c.type === 'date') {
+          return (c.autoInsertDate !== true || row._dateEdited === true) && v !== undefined && v !== null && String(v).trim() !== '';
+        }
+        if (c.type === 'formula') {
+          var fv = getRowColNumeric(row, c, bot, 0);
+          return (v !== undefined && v !== null && String(v).trim() !== '') || (!isNaN(fv) && fv !== 0);
+        }
+        return v !== undefined && v !== null && String(v).trim() !== '';
+      });
+    }
+
+    function shouldInheritPrevCustomer(row, det, bot, prevCustomer, prevRowHadData) {
+      if (!row || !det || !det.custCol || !prevCustomer) return '';
+      var curCust = normalizeCustomerLabel(row[det.custCol.id]);
+      if (curCust) return '';
+      if (!rowHasStatementCellData(row, bot)) return '';
+      if (prevRowHadData) return prevCustomer;
+
+      var typeRaw = det.typeCol ? String(row[det.typeCol.id] || '').trim() : '';
+      var activeSaleCol = det.saleAmtCol || det.genericTotalCol;
+      var sAmt = activeSaleCol ? readLedgerNumericCell(row, activeSaleCol, bot) : 0;
+      if (sAmt === 0 && row._ledgerKind !== 'payment' && det.hasProductPriceCols) {
+        var prodC = computeRowProductCredit(row, det, bot);
+        if (prodC.hasProductPrice) sAmt = prodC.credit;
+      }
+      var pAmt = det.payAmtCol ? readLedgerNumericCell(row, det.payAmtCol, bot) : 0;
+      var pDateRaw = det.payDateCol ? String(row[det.payDateCol.id] || '').trim() : '';
+      if (pAmt === 0 && pDateRaw && (!det.payDateCol || det.payDateCol.type !== 'date') && typeof extractAmountFromMixedCell === 'function') {
+        var dateOnlyP = typeof hasExplicitDatePattern === 'function' && hasExplicitDatePattern(pDateRaw) && !/(?:etb|birr|paid\s*[:=]|pay\s*[:=]|amt\s*[:=]|ብር)/i.test(pDateRaw);
+        if (!dateOnlyP) {
+          var pInl = extractAmountFromMixedCell(pDateRaw, det.payDateCol, row, bot);
+          if (!isNaN(pInl) && pInl > 0) pAmt = pInl;
+        }
+      }
+      var balVal = det.balCol ? readLedgerNumericCell(row, det.balCol, bot) : 0;
+      var isPayOrAdj = Boolean(
+        row._ledgerKind === 'payment' ||
+        /^payment/i.test(typeRaw) ||
+        (pAmt > 0 && sAmt === 0) ||
+        balVal < 0 ||
+        (Array.isArray(row._paymentHistory) && row._paymentHistory.length > 0 && sAmt === 0)
+      );
+      return isPayOrAdj ? prevCustomer : '';
+    }
+
+    function resolveRowInheritedCustomer(bot, targetRow, det) {
+      if (!bot || !targetRow) return '';
+      det = det || detectLedgerColumns(bot);
+      if (!det || !det.custCol) return '';
+      var direct = normalizeCustomerLabel(targetRow[det.custCol.id]);
+      if (direct) return direct;
+      var rows = Array.isArray(bot.rows) ? bot.rows : [];
+      var lastCust = '';
+      var prevHadData = false;
+      for (var i = 0; i < rows.length; i++) {
+        var r = rows[i];
+        if (!r) continue;
+        if (r.id === targetRow.id) {
+          return shouldInheritPrevCustomer(r, det, bot, lastCust, prevHadData);
+        }
+        var rc = normalizeCustomerLabel(r[det.custCol.id]);
+        if (rc) {
+          lastCust = rc;
+          prevHadData = true;
+        } else {
+          prevHadData = rowHasStatementCellData(r, bot);
+        }
+      }
+      return '';
     }
 
     function readLedgerNumericCell(row, col, bot) {
@@ -25722,9 +25852,10 @@
       return ledgerBot;
     }
 
-    function resolveLedgerRowMeta(row, det, bot, origIdx) {
+    function resolveLedgerRowMeta(row, det, bot, origIdx, fallbackCustomerName) {
       if (!row || !det) return null;
-      var custRaw = det.custCol ? String(row[det.custCol.id] || '').trim() : '';
+      var custRaw = det.custCol ? normalizeCustomerLabel(row[det.custCol.id]) : '';
+      if (!custRaw && fallbackCustomerName) custRaw = normalizeCustomerLabel(fallbackCustomerName);
       var typeRaw = det.typeCol ? String(row[det.typeCol.id] || '').trim() : '';
       var sDateRaw = det.saleDateCol ? String(row[det.saleDateCol.id] || '').trim() : (det.genericDateCol ? String(row[det.genericDateCol.id] || '').trim() : '');
       var pDateRaw = det.payDateCol ? String(row[det.payDateCol.id] || '').trim() : '';
@@ -25750,10 +25881,11 @@
       var utcDayMs = Date.UTC(dMeta.gy, dMeta.gm - 1, dMeta.gd);
       var createdMs = Date.parse(row._createdAt || row._updatedAt || '') || 0;
       var txSeq = typeof row._txSeq === 'number' ? row._txSeq : origIdx;
+      var defaultCust = !det.custCol ? (normalizeCustomerLabel(bot && bot.name) || 'General Account') : 'Walk-in Customer';
 
       return {
         row: row,
-        custKey: (custRaw || 'Walk-in Customer').toLowerCase(),
+        custKey: (custRaw || defaultCust).toLowerCase(),
         isPayment: isPayment,
         saleAmount: isPayment ? 0 : roundEtb2(sAmt),
         paidAmount: isPayment ? roundEtb2(pAmt) : 0,
@@ -25774,9 +25906,21 @@
 
       var populated = [];
       var emptyRows = [];
+      var lastNamedCust = '';
+      var prevRowHadData = false;
       for (var i = 0; i < bot.rows.length; i++) {
         var r = bot.rows[i];
-        var meta = resolveLedgerRowMeta(r, det, bot, i);
+        var directCust = (r && det.custCol) ? normalizeCustomerLabel(r[det.custCol.id]) : '';
+        var inheritedCust = (!directCust && r && det.custCol)
+          ? shouldInheritPrevCustomer(r, det, bot, lastNamedCust, prevRowHadData)
+          : '';
+        if (directCust) {
+          lastNamedCust = directCust;
+          prevRowHadData = true;
+        } else {
+          prevRowHadData = rowHasStatementCellData(r, bot);
+        }
+        var meta = resolveLedgerRowMeta(r, det, bot, i, inheritedCust);
         if (!meta) {
           if (det.balCol.type !== 'formula') r[det.balCol.id] = '';
           emptyRows.push(r);
@@ -26299,7 +26443,7 @@
       return Object.assign({ ok: true, dateStr: storedDateStr, amount: amtNum }, res);
     }
 
-    function extractLedgerEntriesFromRow(row, det, bot, origIdx) {
+    function extractLedgerEntriesFromRow(row, det, bot, origIdx, fallbackCustomerName) {
       var out = [];
       if (!row || !det) return out;
       var custRaw = det.custCol ? normalizeCustomerLabel(row[det.custCol.id]) : '';
@@ -26394,7 +26538,7 @@
         }
       }
       var allColsSummary = summaryParts.join(' · ');
-      var custName = custRaw || 'Walk-in Customer';
+      var custName = custRaw || normalizeCustomerLabel(fallbackCustomerName) || (!det.custCol ? (normalizeCustomerLabel(bot && bot.name) || 'General Account') : 'Walk-in Customer');
       var fileRowNum = origIdx + 1;
       var createdMs = Date.parse(row._createdAt || '') || 0;
       var baseSeq = typeof row._txSeq === 'number' ? row._txSeq : origIdx;
@@ -26421,7 +26565,7 @@
       );
 
       if (shouldSplit) {
-        if (sAmt > 0 || sDateRaw) {
+        if (sAmt > 0 || (sDateRaw && pAmt === 0 && normHist.length === 0)) {
           var sMetaBoth = parseFlexibleDateMeta(sDateRaw, row._createdAt || bot.updatedAt, det.saleDateCol || det.genericDateCol, preferEth);
           var saleCols = cloneAllRowColsList(rawRowCols);
           var saleDateColId = det.saleDateCol ? det.saleDateCol.id : (det.genericDateCol ? det.genericDateCol.id : null);
@@ -26603,7 +26747,7 @@
         if (!opts.includeLocked && !isBotUnlocked(b)) return false;
         if (botIdFilter && botIdFilter !== 'all') return b.id === botIdFilter;
         if (opts.includeAllCustomerTables) {
-          if (!hasCustomerStatementSupport(b)) return false;
+          if (!hasStatementFinancialSupport(b)) return false;
         } else if (!isLedgerBot(b)) {
           return false;
         }
@@ -26617,8 +26761,21 @@
       scopeBots.forEach(function (b) {
         var det = detectLedgerColumns(b);
         var rows = Array.isArray(b.rows) ? b.rows : [];
+        var lastNamedCust = '';
+        var prevRowHadData = false;
         for (var i = 0; i < rows.length; i++) {
-          var extracted = extractLedgerEntriesFromRow(rows[i], det, b, i);
+          var rowObj = rows[i];
+          var directCust = (rowObj && det.custCol) ? normalizeCustomerLabel(rowObj[det.custCol.id]) : '';
+          var inheritedCust = (!directCust && rowObj && det.custCol)
+            ? shouldInheritPrevCustomer(rowObj, det, b, lastNamedCust, prevRowHadData)
+            : '';
+          if (directCust) {
+            lastNamedCust = directCust;
+            prevRowHadData = true;
+          } else {
+            prevRowHadData = rowHasStatementCellData(rowObj, b);
+          }
+          var extracted = extractLedgerEntriesFromRow(rowObj, det, b, i, inheritedCust);
           for (var j = 0; j < extracted.length; j++) rawEntries.push(extracted[j]);
         }
       });
@@ -27214,6 +27371,51 @@
       return /የተሰበሰበ|collect|ገቢ|cash|receipt|income/i.test(nm) && !/sale|credit|order|ሽያጭ|ብድር/i.test(nm);
     }
 
+    function computeTableFooterColumnSums(bot, rows, hasSearchFilter, isDraftRows) {
+      var colSums = {};
+      if (!bot || !Array.isArray(bot.columns)) return colSums;
+      var targetRows = Array.isArray(rows) ? rows : [];
+      bot.columns.forEach(function (c) {
+        if (c && (c.type === 'amount' || c.type === 'number' || c.type === 'formula')) {
+          var s = 0;
+          for (var riSum = 0; riSum < targetRows.length; riSum++) {
+            var n = getRowColNumeric(targetRows[riSum], c, bot, 0);
+            if (!isNaN(n) && isFinite(n)) s += n;
+          }
+          colSums[c.id] = s;
+        }
+      });
+      var det = detectLedgerColumns(bot);
+      if (det && det.balCol && isRunningBalanceLedgerBot(bot, det) && Object.prototype.hasOwnProperty.call(colSums, det.balCol.id)) {
+        if (!hasSearchFilter && !isDraftRows) {
+          var calMode = state && state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
+          colSums[det.balCol.id] = computeBotRominbalceSummary(bot, calMode, true).remaining;
+        } else {
+          var activeSaleCol = det.saleAmtCol || det.genericTotalCol;
+          var netBal = 0;
+          for (var rbi = 0; rbi < targetRows.length; rbi++) {
+            var rr = targetRows[rbi];
+            if (!rr) continue;
+            var sV = activeSaleCol ? readLedgerNumericCell(rr, activeSaleCol, bot) : 0;
+            if (sV === 0 && rr._ledgerKind !== 'payment' && det.hasProductPriceCols) {
+              var pcR = computeRowProductCredit(rr, det, bot);
+              if (pcR.hasProductPrice) sV = pcR.credit;
+            }
+            var pV = det.payAmtCol ? readLedgerNumericCell(rr, det.payAmtCol, bot) : 0;
+            if (det.isDedicatedLedger) {
+              netBal = roundEtb2(netBal + sV - pV);
+            } else {
+              var typeStr = det.typeCol ? String(rr[det.typeCol.id] || '').trim() : '';
+              var isPayR = rr._ledgerKind === 'payment' || /^payment/i.test(typeStr);
+              netBal = roundEtb2(netBal + (isPayR ? 0 : sV) - pV);
+            }
+          }
+          colSums[det.balCol.id] = netBal;
+        }
+      }
+      return colSums;
+    }
+
     function computeDirectBotRominbalce(bot, includeLocked) {
       if (!bot || isBotTombstoned(bot) || (!includeLocked && !isBotUnlocked(bot))) return 0;
       var det = detectLedgerColumns(bot);
@@ -27244,11 +27446,12 @@
             }
             var pFb = det.payAmtCol ? readLedgerNumericCell(r, det.payAmtCol, bot) : 0;
             if (sFb > 0) sumBal = roundEtb2(sumBal + Math.max(0, roundEtb2(sFb - pFb)));
+            else if (pFb > 0) sumBal = roundEtb2(sumBal - pFb);
           }
         }
         return sumBal;
       }
-      if (activeSaleCol || det.hasProductPriceCols) {
+      if (activeSaleCol || det.hasProductPriceCols || det.payAmtCol) {
         for (var j = 0; j < rows.length; j++) {
           var row = rows[j];
           if (!row) continue;
@@ -27263,6 +27466,7 @@
           }
           var pV = det.payAmtCol ? readLedgerNumericCell(row, det.payAmtCol, bot) : 0;
           if (sV > 0) sumBal = roundEtb2(sumBal + Math.max(0, roundEtb2(sV - pV)));
+          else if (pV > 0) sumBal = roundEtb2(sumBal - pV);
         }
         return sumBal;
       }
@@ -27297,7 +27501,7 @@
       var activeSaleCol = det.saleAmtCol || det.genericTotalCol;
       var hasRunningBalCol = isRunningBalanceLedgerBot(bot, det);
 
-      if (hasCustomerStatementSupport(bot)) {
+      if (hasStatementFinancialSupport(bot)) {
         var d = buildCustomerLedgerData({
           folder: normalizeFolderName(bot.folder),
           botId: bot.id,
@@ -27312,16 +27516,8 @@
         if (!hasRunningBalCol && det.balCol) {
           bal = computeDirectBotRominbalce(bot, includeLocked);
           if (cred === 0 && bal !== 0) cred = roundEtb2(paid + bal);
-        } else if (Array.isArray(d.customerSummaries) && d.customerSummaries.length > 0) {
-          d.customerSummaries.forEach(function (cs) {
-            var cCred = Number(cs.totalCredit) || 0;
-            var cBal = Number(cs.outstandingBalance) || 0;
-            if (cCred > 0 && cBal > 0) {
-              bal = roundEtb2(bal + cBal);
-            }
-          });
         } else {
-          bal = Math.max(0, Number(d.outstandingBalance) || 0);
+          bal = roundEtb2(Number(d.outstandingBalance) || 0);
         }
 
         return {
@@ -28190,7 +28386,7 @@
       var folderLedgers = getFolderLedgerBots(m.folder);
       var allWorkspaceLedgers = getFolderLedgerBots('all');
       var folderCustTables = (state.bots || []).filter(function (b) {
-        if (!hasCustomerStatementSupport(b)) return false;
+        if (!hasStatementFinancialSupport(b)) return false;
         if (m.folder && m.folder !== 'all') {
           return normalizeFolderName(b.folder).toLowerCase() === String(m.folder).trim().toLowerCase();
         }
@@ -28216,7 +28412,7 @@
         }
       }
 
-      var activeBotId = m.botId || (availableLedgers.length === 1 ? availableLedgers[0].id : (availableLedgers[0] ? availableLedgers[0].id : 'all'));
+      var activeBotId = m.botId || (availableLedgers.length > 1 ? 'all' : (availableLedgers[0] ? availableLedgers[0].id : 'all'));
       if (activeBotId !== 'all' && !availableLedgers.some(function (b) { return b.id === activeBotId; })) {
         activeBotId = availableLedgers[0] ? availableLedgers[0].id : 'all';
       }
