@@ -190,6 +190,15 @@ interface UserNotificationRecord {
   pdfError?: string;
 }
 
+interface TelegramRecipientEntry {
+  id: string;
+  name: string;
+  telegramUsername?: string;
+  chatId?: string;
+  notes?: string;
+  createdAt?: string;
+}
+
 interface SharedSecurityState {
   accessCode: string;
   accessLockEnabled: boolean;
@@ -202,6 +211,10 @@ interface SharedSecurityState {
   folderLocks: Record<string, FolderLockEntry>;
   revokedUsers: Record<string, RevokedUserEntry>;
   telegramKnownChats: KnownTelegramChat[];
+  telegramRecipients?: TelegramRecipientEntry[];
+  folderTelegramRoutes?: Record<string, string[]>;
+  overdueAmharicHeader?: string;
+  overdueMinDays?: number;
   notifyConfig?: NotifyConfig;
   deletedFolders?: Record<string, { name?: string; deletedAt: string; deletedBy?: string }>;
   deletedBotIds?: Record<string, { folder?: string; deletedAt: string }>;
@@ -318,6 +331,10 @@ const DEFAULT_SECURITY_STATE: SharedSecurityState = {
   folderLocks: {},
   revokedUsers: {},
   telegramKnownChats: [],
+  telegramRecipients: [],
+  folderTelegramRoutes: {},
+  overdueAmharicHeader: 'ከ 10 ቀን በላይ ከወሰዱ የሆነቸዉ የልከፈሉ ሰም ዝርዝር በዚ ሰምንት መዝገት አለበቸዉ',
+  overdueMinDays: 10,
   notifyConfig: { ...DEFAULT_NOTIFY_CONFIG },
   deletedFolders: {},
   deletedBotIds: {},
@@ -548,6 +565,8 @@ function loadPersistedSecurityState(): SharedSecurityState {
           folderLocks: parsed.folderLocks && typeof parsed.folderLocks === 'object' ? parsed.folderLocks : {},
           revokedUsers: parsed.revokedUsers && typeof parsed.revokedUsers === 'object' ? parsed.revokedUsers : {},
           telegramKnownChats: Array.isArray(parsed.telegramKnownChats) ? parsed.telegramKnownChats : [],
+          telegramRecipients: Array.isArray(parsed.telegramRecipients) ? parsed.telegramRecipients : [],
+          folderTelegramRoutes: parsed.folderTelegramRoutes && typeof parsed.folderTelegramRoutes === 'object' ? parsed.folderTelegramRoutes : {},
           notifyConfig: normalizeNotifyConfig(parsed.notifyConfig),
           deletedFolders: parsed.deletedFolders && typeof parsed.deletedFolders === 'object' ? parsed.deletedFolders : {},
           deletedBotIds: parsed.deletedBotIds && typeof parsed.deletedBotIds === 'object' ? parsed.deletedBotIds : {},
@@ -1522,7 +1541,7 @@ function upsertServerTrackedUser(input: {
 
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/security-state', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -1585,6 +1604,21 @@ async function startServer(): Promise<void> {
       telegramKnownChats: Array.isArray(incoming.telegramKnownChats)
         ? incoming.telegramKnownChats
         : currentSecurityState.telegramKnownChats,
+      telegramRecipients: Array.isArray(incoming.telegramRecipients)
+        ? incoming.telegramRecipients
+        : currentSecurityState.telegramRecipients || [],
+      folderTelegramRoutes:
+        incoming.folderTelegramRoutes && typeof incoming.folderTelegramRoutes === 'object'
+          ? incoming.folderTelegramRoutes
+          : currentSecurityState.folderTelegramRoutes || {},
+      overdueAmharicHeader:
+        typeof incoming.overdueAmharicHeader === 'string' && incoming.overdueAmharicHeader.trim()
+          ? incoming.overdueAmharicHeader.trim()
+          : currentSecurityState.overdueAmharicHeader,
+      overdueMinDays:
+        typeof incoming.overdueMinDays === 'number' && Number.isFinite(incoming.overdueMinDays)
+          ? Math.max(1, Math.min(365, Math.floor(incoming.overdueMinDays)))
+          : currentSecurityState.overdueMinDays ?? 10,
       notifyConfig: incoming.notifyConfig
         ? normalizeNotifyConfig(incoming.notifyConfig, currentSecurityState.notifyConfig)
         : normalizeNotifyConfig(currentSecurityState.notifyConfig),
@@ -2253,6 +2287,291 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.post('/api/telegram/discover-users', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
+    const tokenInput = typeof body.telegramBotToken === 'string' ? sanitizeTelegramBotToken(body.telegramBotToken) : '';
+    const activeToken = tokenInput || cfg.telegramBotToken || '';
+    if (!activeToken) {
+      res.status(400).json({ ok: false, error: 'Please connect or enter a Telegram Bot Token first.' });
+      return;
+    }
+
+    try {
+      const meRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(activeToken)}/getMe`);
+      const meJson = (await meRes.json()) as { ok?: boolean; result?: { username?: string }; description?: string };
+      if (!meJson.ok) {
+        res.status(400).json({ ok: false, error: meJson.description || 'Telegram getMe failed' });
+        return;
+      }
+      const botUsername = meJson.result?.username ? `@${meJson.result.username}` : '';
+      const updRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(activeToken)}/getUpdates?limit=100`);
+      const updJson = (await updRes.json()) as {
+        ok?: boolean;
+        description?: string;
+        result?: Array<{
+          message?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; chat?: { id?: number; username?: string; title?: string; first_name?: string; last_name?: string } };
+          edited_message?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; chat?: { id?: number; username?: string; title?: string; first_name?: string; last_name?: string } };
+        }>;
+      };
+      if (!updJson.ok || !Array.isArray(updJson.result)) {
+        res.status(400).json({ ok: false, error: updJson.description || 'Telegram getUpdates failed', botUsername });
+        return;
+      }
+
+      const discoveredMap = new Map<string, { chatId: string; username: string; fullName: string; label: string }>();
+      for (const u of updJson.result) {
+        const msg = u.message || u.edited_message;
+        if (!msg) continue;
+        const from = msg.from || {};
+        const chat = msg.chat || {};
+        const cId = chat.id !== undefined ? String(chat.id) : (from.id !== undefined ? String(from.id) : '');
+        if (!cId) continue;
+        const uNameRaw = String(from.username || chat.username || '').replace(/^@/, '').trim();
+        const fullName = `${from.first_name || chat.first_name || ''} ${from.last_name || chat.last_name || ''}`.trim() || String(chat.title || '').trim();
+        const label = uNameRaw ? `@${uNameRaw} (${cId})` : (fullName ? `${fullName} (${cId})` : cId);
+        discoveredMap.set(cId, {
+          chatId: cId,
+          username: uNameRaw ? `@${uNameRaw}` : '',
+          fullName: fullName || (uNameRaw ? `@${uNameRaw}` : cId),
+          label,
+        });
+      }
+
+      const existingKnown = Array.isArray(currentSecurityState.telegramKnownChats) ? currentSecurityState.telegramKnownChats : [];
+      const mergedKnown = [...existingKnown];
+      for (const item of discoveredMap.values()) {
+        const idx = mergedKnown.findIndex((k) => String(k.chatId) === item.chatId);
+        const rec = { chatId: item.chatId, label: item.label, updatedAt: new Date().toISOString() };
+        if (idx >= 0) mergedKnown[idx] = rec;
+        else mergedKnown.unshift(rec);
+      }
+      currentSecurityState.telegramKnownChats = mergedKnown.slice(0, 50);
+      currentSecurityState.updatedAt = new Date().toISOString();
+      saveSecurityStateToDisk(currentSecurityState);
+      broadcastSecurityUpdate(currentSecurityState);
+
+      res.json({
+        ok: true,
+        botUsername,
+        checkedUpdatesCount: updJson.result.length,
+        discovered: Array.from(discoveredMap.values()),
+        knownChats: currentSecurityState.telegramKnownChats,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Telegram discovery failed' });
+    }
+  });
+
+  app.post('/api/telegram/send-overdue-report', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
+    const tokenInput = typeof body.telegramBotToken === 'string' ? sanitizeTelegramBotToken(body.telegramBotToken) : '';
+    const activeToken = tokenInput || cfg.telegramBotToken || '';
+    if (!activeToken) {
+      res.status(400).json({ ok: false, error: 'Telegram Bot Token is not configured yet. Connect your Bot Token first.' });
+      return;
+    }
+
+    const recipientsRaw = Array.isArray(body.recipients) ? body.recipients : [];
+    if (recipientsRaw.length === 0) {
+      res.status(400).json({ ok: false, error: 'Select at least one Telegram user recipient.' });
+      return;
+    }
+
+    const folderName = String(body.folderName || 'Selected Folder').trim();
+    const headerText = String(body.headerText || 'ከ 10 ቀን በላይ ከወሰዱ የሆነቸዉ የልከፈሉ ሰም ዝርዝር በዚ ሰምንት መዝገት አለበቸዉ').trim();
+    const messageText = String(body.messageText || '').trim();
+    const htmlDocument = typeof body.htmlDocument === 'string' ? body.htmlDocument : '';
+    const htmlFilename = String(body.htmlFilename || `overdue_${Date.now()}.html`).replace(/[^a-zA-Z0-9_.-]+/g, '_');
+    const imagesRaw = Array.isArray(body.imagesBase64) ? body.imagesBase64 : [];
+    const wantPhoto = body.sendPhoto !== false && imagesRaw.length > 0;
+    const wantMessage = body.sendMessage !== false && Boolean(messageText);
+    const wantDocument = body.sendDocument !== false && Boolean(htmlDocument);
+    const actor = String(body.actor || 'Admin').trim();
+
+    const splitTelegramChunks = (text: string, limit = 3900): string[] => {
+      if (text.length <= limit) return [text];
+      const out: string[] = [];
+      let remaining = text;
+      while (remaining.length > limit) {
+        let cut = remaining.lastIndexOf('\n', limit);
+        if (cut < Math.floor(limit * 0.4)) cut = limit;
+        out.push(remaining.slice(0, cut));
+        remaining = remaining.slice(cut).replace(/^\n+/, '');
+      }
+      if (remaining) out.push(remaining);
+      return out;
+    };
+
+    const results: Array<{
+      id: string;
+      name: string;
+      target: string;
+      chatId: string;
+      ok: boolean;
+      photoSent: boolean;
+      messageSent: boolean;
+      documentSent: boolean;
+      error?: string;
+    }> = [];
+
+    for (const rObj of recipientsRaw.slice(0, 30)) {
+      const rec = (rObj && typeof rObj === 'object' ? rObj : {}) as Record<string, unknown>;
+      const rId = String(rec.id || '');
+      const rName = String(rec.name || rec.telegramUsername || rec.chatId || 'User').trim();
+      const rUsername = String(rec.telegramUsername || '').trim();
+      let chatId = String(rec.chatId || '').trim();
+      const lookupTarget = rUsername || rName;
+
+      if (!chatId || !/^-?\d+$/.test(chatId)) {
+        chatId = resolveKnownChatIdForRecipient(lookupTarget);
+        if (!chatId && lookupTarget) {
+          const resolved = await resolveTelegramChatIdViaUpdates(activeToken, lookupTarget);
+          if (resolved.foundChatId) {
+            chatId = resolved.foundChatId;
+            saveSecurityStateToDisk(currentSecurityState);
+          }
+        }
+      }
+
+      if (!chatId) {
+        results.push({
+          id: rId,
+          name: rName,
+          target: lookupTarget,
+          chatId: '',
+          ok: false,
+          photoSent: false,
+          messageSent: false,
+          documentSent: false,
+          error: `Chat ID not linked for ${lookupTarget}. Ask them to send /start to your Telegram bot once, or enter their numeric Chat ID.`,
+        });
+        continue;
+      }
+
+      let photoSent = false;
+      let messageSent = false;
+      let documentSent = false;
+      const errs: string[] = [];
+
+      if (wantPhoto) {
+        for (let pi = 0; pi < imagesRaw.length; pi++) {
+          const imgItem = (imagesRaw[pi] && typeof imagesRaw[pi] === 'object' ? imagesRaw[pi] : {}) as Record<string, unknown>;
+          const b64Raw = String(imgItem.base64 || '').replace(/^data:image\/\w+;base64,/, '').trim();
+          if (!b64Raw) continue;
+          try {
+            const imgBuf = Buffer.from(b64Raw, 'base64');
+            const imgName = String(imgItem.filename || `overdue_table_${pi + 1}.png`).replace(/[^a-zA-Z0-9_.-]+/g, '_');
+            const captionText = String(imgItem.caption || `${headerText}\nFolder: ${folderName}${imagesRaw.length > 1 ? ` (Page ${pi + 1}/${imagesRaw.length})` : ''}`).slice(0, 1000);
+            const form = new FormData();
+            form.append('chat_id', chatId);
+            form.append('photo', new Blob([new Uint8Array(imgBuf)], { type: 'image/png' }), imgName);
+            form.append('caption', captionText);
+            const pRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(activeToken)}/sendPhoto`, {
+              method: 'POST',
+              body: form,
+            });
+            const pJson = (await pRes.json()) as { ok?: boolean; description?: string };
+            if (pJson.ok) {
+              photoSent = true;
+            } else {
+              errs.push(`Photo: ${pJson.description || 'sendPhoto failed'}`);
+            }
+          } catch (errPhoto) {
+            errs.push(`Photo: ${errPhoto instanceof Error ? errPhoto.message : 'sendPhoto error'}`);
+          }
+        }
+      }
+
+      if (wantMessage) {
+        const chunks = splitTelegramChunks(messageText);
+        for (const chunk of chunks) {
+          try {
+            const mRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(activeToken)}/sendMessage`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                chat_id: chatId,
+                text: chunk,
+              }),
+            });
+            const mJson = (await mRes.json()) as { ok?: boolean; description?: string };
+            if (mJson.ok) {
+              messageSent = true;
+            } else {
+              errs.push(`Message: ${mJson.description || 'sendMessage failed'}`);
+            }
+          } catch (errMsg) {
+            errs.push(`Message: ${errMsg instanceof Error ? errMsg.message : 'sendMessage error'}`);
+          }
+        }
+      }
+
+      if (wantDocument) {
+        try {
+          const docBuf = Buffer.from(htmlDocument, 'utf8');
+          const form = new FormData();
+          form.append('chat_id', chatId);
+          form.append('document', new Blob([new Uint8Array(docBuf)], { type: 'text/html; charset=utf-8' }), htmlFilename);
+          form.append('caption', `${headerText} · ${folderName}`.slice(0, 900));
+          const dRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(activeToken)}/sendDocument`, {
+            method: 'POST',
+            body: form,
+          });
+          const dJson = (await dRes.json()) as { ok?: boolean; description?: string };
+          if (dJson.ok) {
+            documentSent = true;
+          } else {
+            errs.push(`Document: ${dJson.description || 'sendDocument failed'}`);
+          }
+        } catch (errDoc) {
+          errs.push(`Document: ${errDoc instanceof Error ? errDoc.message : 'sendDocument error'}`);
+        }
+      }
+
+      results.push({
+        id: rId,
+        name: rName,
+        target: lookupTarget,
+        chatId,
+        ok: photoSent || messageSent || documentSent,
+        photoSent,
+        messageSent,
+        documentSent,
+        error: errs.length > 0 ? errs.join(' | ') : undefined,
+      });
+    }
+
+    const sentCount = results.filter((r) => r.ok).length;
+    if (sentCount > 0) {
+      const nowIso = new Date().toISOString();
+      if (!Array.isArray(activityStore.logs)) activityStore.logs = [];
+      activityStore.logs.unshift({
+        id: `log_overdue_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: nowIso,
+        actor,
+        action: 'TRANSMIT',
+        source: 'Admin',
+        botName: folderName,
+        summary: `Sent >${body.minDays || 10}d overdue table (${folderName}) to ${sentCount} Telegram user(s): ${results.filter((r) => r.ok).map((r) => r.target || r.name).join(', ')}`,
+      });
+      if (activityStore.logs.length > 500) activityStore.logs = activityStore.logs.slice(0, 500);
+      activityStore.updatedAt = nowIso;
+      saveActivityStoreToDisk(activityStore);
+      broadcastActivityUpdate(activityStore);
+    }
+
+    res.json({
+      ok: sentCount > 0,
+      sentCount,
+      totalRecipients: results.length,
+      results,
+    });
+  });
+
   const ttsInFlight = new Map<string, Promise<{ ok: true; audioBase64: string; mimeType: string; cached: boolean } | { ok: false; status: number; code?: string; error: string }>>();
 
   function stripLeadingId3v2(buf: Buffer): Buffer {
@@ -2717,6 +3036,34 @@ async function startServer(): Promise<void> {
     const publicDir = path.resolve(process.cwd(), 'public');
 
     app.use((req: Request, res: Response, next) => {
+      if (
+        process.env.DISABLE_HMR === 'true' &&
+        (req.path === '/@vite/client' || req.path === '/Hiriyaplc.bots/@vite/client')
+      ) {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.end(
+          [
+            'export class ErrorOverlay {}',
+            'export function createHotContext() {',
+            '  return { data: {}, accept() {}, acceptExports() {}, dispose() {}, prune() {}, decline() {}, invalidate() {}, on() {}, off() {}, send() {} };',
+            '}',
+            'export function injectQuery(url) { return url; }',
+            'export function updateStyle(id, content) {',
+            '  if (typeof document === "undefined") return;',
+            '  let s = document.querySelector(`style[data-vite-dev-id="${id}"]`);',
+            '  if (!s) { s = document.createElement("style"); s.setAttribute("data-vite-dev-id", id); document.head.appendChild(s); }',
+            '  s.textContent = content;',
+            '}',
+            'export function removeStyle(id) {',
+            '  if (typeof document === "undefined") return;',
+            '  const s = document.querySelector(`style[data-vite-dev-id="${id}"]`);',
+            '  if (s) s.remove();',
+            '}',
+          ].join('\n'),
+        );
+        return;
+      }
       if (req.path.endsWith('sw.js') || req.path.endsWith('dev-sw.js')) {
         res.setHeader('Service-Worker-Allowed', '/');
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -2749,14 +3096,17 @@ async function startServer(): Promise<void> {
       next();
     });
 
-    app.listen(PORT, '0.0.0.0', () => {
+    const httpServer = app.listen(PORT, '0.0.0.0', () => {
       console.log(`TableBot server listening on http://0.0.0.0:${PORT}`);
     });
 
     import('vite')
       .then(({ createServer: createViteServer }) =>
         createViteServer({
-          server: { middlewareMode: true },
+          server: {
+            middlewareMode: true,
+            hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+          },
           appType: 'spa',
         }),
       )
