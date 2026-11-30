@@ -19849,7 +19849,7 @@
       document.getElementById('fset-done-btn').onclick = closeModal;
       document.getElementById('fset-rename-btn').onclick = function () {
         var nextName = sanitizeUserText(document.getElementById('fset-rename-inp').value, 60);
-        if (nextName && nextName !== folder && renameFolderEverywhere(folder, nextName)) {
+        if (nextName && nextName !== folder && renameFolder(folder, nextName)) {
           state.selectedFolder = nextName;
           m.folder = nextName;
           renderFolderSettingsModal(m);
@@ -19952,14 +19952,56 @@
             }
           });
         }
+        if (state.adminConfig.folderTelegramRoutes && typeof state.adminConfig.folderTelegramRoutes === 'object') {
+          var newLowKey = newClean.toLowerCase();
+          var mergedRouteIds = Array.isArray(state.adminConfig.folderTelegramRoutes[newLowKey])
+            ? state.adminConfig.folderTelegramRoutes[newLowKey].slice()
+            : [];
+          Object.keys(state.adminConfig.folderTelegramRoutes).forEach(function (rk) {
+            if (String(rk || '').trim().toLowerCase() === oldLow) {
+              var oldArr = state.adminConfig.folderTelegramRoutes[rk];
+              if (Array.isArray(oldArr)) {
+                oldArr.forEach(function (rid) {
+                  if (rid && mergedRouteIds.indexOf(rid) === -1) mergedRouteIds.push(rid);
+                });
+              }
+              if (rk !== newLowKey) delete state.adminConfig.folderTelegramRoutes[rk];
+            }
+          });
+          if (mergedRouteIds.length > 0) {
+            state.adminConfig.folderTelegramRoutes[newLowKey] = mergedRouteIds;
+          }
+        }
         saveAdminState();
+      }
+      if (state.unlockedFolders && state.unlockedFolders[oldLow]) {
+        state.unlockedFolders[newClean.toLowerCase()] = state.unlockedFolders[oldLow];
+        delete state.unlockedFolders[oldLow];
+      }
+      if (state.folderOpenedAt && typeof state.folderOpenedAt === 'object') {
+        Object.keys(state.folderOpenedAt).forEach(function (fk) {
+          if (String(fk || '').trim().toLowerCase() === oldLow && fk !== newClean) {
+            state.folderOpenedAt[newClean] = state.folderOpenedAt[fk];
+            delete state.folderOpenedAt[fk];
+          }
+        });
+      }
+      if (state.collapsedFolders && typeof state.collapsedFolders === 'object') {
+        Object.keys(state.collapsedFolders).forEach(function (fk) {
+          if (String(fk || '').trim().toLowerCase() === oldLow && fk !== newClean) {
+            state.collapsedFolders[newClean] = state.collapsedFolders[fk];
+            delete state.collapsedFolders[fk];
+          }
+        });
       }
       if (String(state.selectedFolder || '').trim().toLowerCase() === oldLow) state.selectedFolder = newClean;
       if (String(state.dashReportFolder || '').trim().toLowerCase() === oldLow) state.dashReportFolder = newClean;
+      if (state.activeFolderMenuId && String(state.activeFolderMenuId).trim().toLowerCase() === oldLow) state.activeFolderMenuId = newClean;
       clearFolderTombstone(newClean, null);
       bumpAppPerfRev();
       saveBotsLocal();
       updatedBots.forEach(function (ub) { pushBotToSupabase(ub); });
+      pushSharedSecurityState('rename_folder');
       recordAudit('EDIT', updatedBots[0] || null, 'Renamed folder "' + oldClean + '" to "' + newClean + '"');
       showToast('Renamed folder to "' + newClean + '"');
       return true;
@@ -19970,6 +20012,17 @@
       var bot = !isFolder ? state.bots.find(function (x) { return x.id === m.botId; }) : null;
       if (!isFolder && !bot) { closeModal(); return; }
       var currentName = isFolder ? (m.folderName || '') : bot.name;
+      var finishOrReturn = function (newSavedName) {
+        if (m.returnModal && typeof m.returnModal === 'object') {
+          var ret = Object.assign({}, m.returnModal);
+          if (newSavedName && isFolder) ret.folder = newSavedName;
+          state.modal = ret;
+          renderApp();
+          return;
+        }
+        closeModal();
+        renderApp();
+      };
       var html = '<div class="modal-backdrop" id="m-bg"><div class="modal-card" style="max-width:410px;" id="m-card">' +
         '<header class="modal-header"><div style="display:flex;align-items:center;gap:8px;">' + icon('edit', 18) +
           '<h2 style="font-size:15.5px;font-weight:700;">' + (isFolder ? 'Rename Folder' : 'Rename Table') + '</h2></div>' +
@@ -19985,17 +20038,20 @@
           '</div>' +
         '</form></div></div>';
       document.getElementById('modal-root').innerHTML = html;
-      document.getElementById('m-bg').onclick = closeModal;
+      document.getElementById('m-bg').onclick = function () { finishOrReturn(''); };
       document.getElementById('m-card').onclick = function (e) { e.stopPropagation(); };
-      document.getElementById('ren-close').onclick = closeModal;
-      document.getElementById('ren-cancel').onclick = closeModal;
+      document.getElementById('ren-close').onclick = function () { finishOrReturn(''); };
+      document.getElementById('ren-cancel').onclick = function () { finishOrReturn(''); };
       var inp = document.getElementById('ren-input');
       if (inp) { inp.focus(); try { inp.select(); } catch (eSel) {} }
       document.getElementById('ren-form').onsubmit = function (e) {
         e.preventDefault();
         var nextVal = inp ? inp.value : '';
         var ok = isFolder ? renameFolder(currentName, nextVal) : renameBotTable(bot.id, nextVal);
-        if (ok) { closeModal(); renderApp(); }
+        if (ok) {
+          var savedClean = sanitizeUserText(nextVal, isFolder ? 80 : 100);
+          finishOrReturn(savedClean);
+        }
       };
     }
 
@@ -23911,7 +23967,7 @@
         document.querySelectorAll('.adm-ren-folder').forEach(function (btn) {
           btn.onclick = function () {
             var fn = btn.getAttribute('data-fn');
-            if (fn) openModal('rename_item', { kind: 'folder', folderName: fn });
+            if (fn) openModal('rename_item', { kind: 'folder', folderName: fn, returnModal: m });
           };
         });
         document.querySelectorAll('.adm-del-folder').forEach(function (btn) {
@@ -28255,8 +28311,15 @@
       var nowCtx = getReportNowContext(true);
       var todayUtcDayMs = nowCtx.utcDayMs;
 
+      var isSingleBotScope = typeof folderFilter === 'string' && folderFilter.indexOf('bot:') === 0;
+      var singleBotId = isSingleBotScope ? folderFilter.slice(4) : '';
+      var targetBotObj = isSingleBotScope
+        ? (state.bots || []).find(function (b) { return b && b.id === singleBotId && !isBotTombstoned(b); })
+        : null;
+
       var allMatchingBots = (state.bots || []).filter(function (b) {
         if (!b || isBotTombstoned(b)) return false;
+        if (isSingleBotScope) return b.id === singleBotId;
         if (folderFilter && folderFilter !== 'all') {
           if (normalizeFolderName(b.folder).toLowerCase() !== String(folderFilter).trim().toLowerCase()) return false;
         }
@@ -28451,7 +28514,9 @@
 
       return {
         folder: folderFilter,
-        folderDisplay: (!folderFilter || folderFilter === 'all') ? 'All Folders' : folderFilter,
+        folderDisplay: isSingleBotScope
+          ? (targetBotObj ? (targetBotObj.name + ' (' + normalizeFolderName(targetBotObj.folder) + ')') : 'Selected Table')
+          : ((!folderFilter || folderFilter === 'all') ? 'All Folders' : folderFilter),
         minDays: minDays,
         strictGreater: strictGreater,
         calendarMode: calendarMode,
@@ -29025,8 +29090,56 @@
     }
 
     function buildOverdueTelegramPanelHtml(m) {
-      var folders = getAllFolders();
-      if (!m.folder) m.folder = (state.selectedFolder && state.selectedFolder !== 'all') ? state.selectedFolder : (folders[0] || 'all');
+      var rawFolders = getAllFolders();
+      var activeBots = (state.bots || []).filter(function (b) { return b && !isBotTombstoned(b); });
+      var folderMetaMap = {};
+      rawFolders.forEach(function (fn) {
+        var fLow = fn.toLowerCase();
+        var botsIn = activeBots.filter(function (b) { return normalizeFolderName(b.folder).toLowerCase() === fLow; });
+        folderMetaMap[fLow] = {
+          name: fn,
+          bots: botsIn,
+          isGeneric: fLow === 'general' || fLow === 'imported excel' || fLow === 'import excel'
+        };
+      });
+      var folders = rawFolders.slice().sort(function (a, b) {
+        var ma = folderMetaMap[a.toLowerCase()] || { bots: [], isGeneric: false };
+        var mb = folderMetaMap[b.toLowerCase()] || { bots: [], isGeneric: false };
+        if (ma.isGeneric !== mb.isGeneric) return ma.isGeneric ? 1 : -1;
+        if ((mb.bots.length > 0) !== (ma.bots.length > 0)) return mb.bots.length > 0 ? 1 : -1;
+        return a.localeCompare(b);
+      });
+      var financialBots = activeBots.slice().sort(function (a, b) {
+        var fa = normalizeFolderName(a.folder).toLowerCase();
+        var fb = normalizeFolderName(b.folder).toLowerCase();
+        var ga = (fa === 'general' || fa === 'imported excel' || fa === 'import excel');
+        var gb = (fb === 'general' || fb === 'imported excel' || fb === 'import excel');
+        if (ga !== gb) return ga ? 1 : -1;
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      });
+
+      if (m.folder && m.folder !== 'all') {
+        if (String(m.folder).indexOf('bot:') === 0) {
+          var bidCheck = String(m.folder).slice(4);
+          if (!activeBots.some(function (b) { return b.id === bidCheck; })) m.folder = '';
+        } else {
+          var matchedExactFld = folders.find(function (f) { return f.toLowerCase() === String(m.folder).trim().toLowerCase(); });
+          if (matchedExactFld) m.folder = matchedExactFld;
+          else m.folder = '';
+        }
+      }
+      if (!m.folder) {
+        if (state.selectedFolder && state.selectedFolder !== 'all') {
+          var selExact = folders.find(function (f) { return f.toLowerCase() === String(state.selectedFolder).trim().toLowerCase(); });
+          m.folder = selExact || 'all';
+        } else {
+          var firstNamed = folders.find(function (f) {
+            var meta = folderMetaMap[f.toLowerCase()];
+            return meta && !meta.isGeneric && meta.bots.length > 0;
+          });
+          m.folder = firstNamed || 'all';
+        }
+      }
       if (m.minDays === undefined) m.minDays = (state.adminConfig && typeof state.adminConfig.overdueMinDays === 'number') ? state.adminConfig.overdueMinDays : 10;
       if (m.strictGreater === undefined) m.strictGreater = true;
       if (!m.calendarMode) m.calendarMode = state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
@@ -29065,9 +29178,14 @@
           var found = directory.find(function (u) { return u.id === rid; });
           return found ? (found.telegramUsername || found.name) : rid;
         });
-        var realFolderName = folders.find(function (f) { return f.toLowerCase() === fk.toLowerCase(); }) || (fk === 'all' ? 'All Folders' : fk);
-        return '<button type="button" class="ovtg-jump-folder" data-fld="' + esc(realFolderName) + '" style="padding:4px 9px;border-radius:8px;background:#EFF6FF;border:1px solid #93C5FD;color:#1E3A8A;font-size:11px;font-weight:700;cursor:pointer;">' +
-          '📁 ' + esc(realFolderName) + ' &rarr; ' + esc(recNames.join(', ')) +
+        var isBotRoute = fk.indexOf('bot:') === 0;
+        var matchedBotRoute = isBotRoute ? activeBots.find(function (b) { return ('bot:' + b.id).toLowerCase() === fk.toLowerCase(); }) : null;
+        var jumpVal = matchedBotRoute ? ('bot:' + matchedBotRoute.id) : (folders.find(function (f) { return f.toLowerCase() === fk.toLowerCase(); }) || (fk === 'all' ? 'all' : fk));
+        var realFolderName = matchedBotRoute
+          ? matchedBotRoute.name
+          : (jumpVal === 'all' ? 'All Folders' : jumpVal);
+        return '<button type="button" class="ovtg-jump-folder" data-fld="' + esc(jumpVal) + '" style="padding:4px 9px;border-radius:8px;background:#EFF6FF;border:1px solid #93C5FD;color:#1E3A8A;font-size:11px;font-weight:700;cursor:pointer;">' +
+          (isBotRoute ? '📄 ' : '📁 ') + esc(realFolderName) + ' &rarr; ' + esc(recNames.join(', ')) +
         '</button>';
       }).join('');
 
@@ -29092,14 +29210,37 @@
           '</div>'
         : '';
 
+      var canRenameSelected = Boolean(m.folder && m.folder !== 'all');
       var controlsHtml = '<div style="padding:12px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:12px;display:flex;flex-direction:column;gap:10px;">' +
-        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;">' +
-          '<div><label class="field-label">Select Folder (ፎልደር ምረጥ)</label><select id="ovtg-folder" class="form-select">' +
-            '<option value="all"' + (m.folder === 'all' ? ' selected' : '') + '>All Folders (' + folders.length + ')</option>' +
-            folders.map(function (fn) {
-              return '<option value="' + esc(fn) + '"' + (String(m.folder).toLowerCase() === fn.toLowerCase() ? ' selected' : '') + '>' + esc(fn) + '</option>';
-            }).join('') +
-          '</select></div>' +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:8px;">' +
+          '<div><label class="field-label">Select Folder or Table (ፎልደር / ሰንጠረዥ ምረጥ)</label>' +
+            '<div style="display:flex;gap:5px;align-items:center;">' +
+              '<select id="ovtg-folder" class="form-select" style="flex:1;min-width:0;">' +
+                '<option value="all"' + (m.folder === 'all' ? ' selected' : '') + '>All Folders (' + folders.length + ' folders · ' + activeBots.length + ' tables)</option>' +
+                '<optgroup label="Folders (ፎልደሮች)">' +
+                  folders.map(function (fn) {
+                    var meta = folderMetaMap[fn.toLowerCase()] || { bots: [] };
+                    var tblPreview = meta.bots.slice(0, 3).map(function (b) { return b.name; }).join(', ');
+                    var lockPrefix = isFolderLocked(fn) && !isFolderUnlocked(fn) ? '🔒 ' : '📁 ';
+                    var lbl = lockPrefix + fn + ' (' + meta.bots.length + (meta.bots.length === 1 ? ' table' : ' tables') + (tblPreview ? (': ' + tblPreview + (meta.bots.length > 3 ? '...' : '')) : '') + ')';
+                    return '<option value="' + esc(fn) + '"' + (String(m.folder).toLowerCase() === fn.toLowerCase() ? ' selected' : '') + '>' + esc(lbl) + '</option>';
+                  }).join('') +
+                '</optgroup>' +
+                (financialBots.length > 0
+                  ? '<optgroup label="Individual Tables / Renamed Sheets (ሰንጠረዦች)">' +
+                      financialBots.map(function (b) {
+                        var bVal = 'bot:' + b.id;
+                        var bFolder = normalizeFolderName(b.folder);
+                        var rowCnt = Array.isArray(b.rows) ? b.rows.length : 0;
+                        var lockPref = !isBotUnlocked(b) ? '🔒 ' : '📄 ';
+                        return '<option value="' + esc(bVal) + '"' + (m.folder === bVal ? ' selected' : '') + '>' + esc(lockPref + b.name + ' [' + bFolder + ' · ' + rowCnt + ' rows]') + '</option>';
+                      }).join('') +
+                    '</optgroup>'
+                  : '') +
+              '</select>' +
+              '<button type="button" id="ovtg-rename-btn" class="btn btn-outline" style="padding:7px 9px;font-size:11px;white-space:nowrap;" title="' + (canRenameSelected ? (String(m.folder).indexOf('bot:') === 0 ? 'Rename selected table' : 'Rename selected folder') : 'Select a folder or table to rename') + '"' + (canRenameSelected ? '' : ' disabled') + '>' + icon('edit', 13) + '</button>' +
+            '</div>' +
+          '</div>' +
           '<div><label class="field-label">Unpaid Days Age (ቀናት)</label><div style="display:flex;gap:5px;">' +
             '<select id="ovtg-cmp" class="form-select" style="width:82px;">' +
               '<option value="gt"' + (m.strictGreater ? ' selected' : '') + '>&gt; More than</option>' +
@@ -29223,6 +29364,16 @@
         m.folder = e.target.value || 'all';
         m.selectedRecipientIds = null;
         rerenderFn();
+      };
+      var renBtn = document.getElementById('ovtg-rename-btn');
+      if (renBtn) renBtn.onclick = function () {
+        if (!m.folder || m.folder === 'all') return;
+        if (String(m.folder).indexOf('bot:') === 0) {
+          var targetBid = String(m.folder).slice(4);
+          openModal('rename_item', { kind: 'bot', botId: targetBid, returnModal: m });
+        } else {
+          openModal('rename_item', { kind: 'folder', folderName: m.folder, returnModal: m });
+        }
       };
       var cmpSel = document.getElementById('ovtg-cmp');
       if (cmpSel) cmpSel.onchange = function (e) { m.strictGreater = e.target.value !== 'gte'; rerenderFn(); };
@@ -29439,9 +29590,18 @@
         var skippedEmpty = 0;
         var errs = [];
         try {
+          var activeSendBots = (state.bots || []).filter(function (b) { return b && !isBotTombstoned(b); });
           for (var i = 0; i < routeKeys.length; i++) {
             var rk = routeKeys[i];
-            var realFld = rk === 'all' ? 'all' : (allFlds.find(function (f) { return f.toLowerCase() === rk.toLowerCase(); }) || rk);
+            var realFld = rk;
+            if (rk === 'all') {
+              realFld = 'all';
+            } else if (rk.indexOf('bot:') === 0) {
+              var bRoute = activeSendBots.find(function (b) { return ('bot:' + b.id).toLowerCase() === rk.toLowerCase(); });
+              realFld = bRoute ? ('bot:' + bRoute.id) : rk;
+            } else {
+              realFld = allFlds.find(function (f) { return f.toLowerCase() === rk.toLowerCase(); }) || rk;
+            }
             var recIds = routes[rk] || [];
             var targets = dir.filter(function (u) { return recIds.indexOf(u.id) !== -1; });
             if (targets.length === 0) continue;
