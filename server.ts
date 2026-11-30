@@ -2715,6 +2715,25 @@ async function startServer(): Promise<void> {
     let viteMiddleware: ((req: Request, res: Response, next: (err?: unknown) => void) => void) | null = null;
     const indexHtmlPath = path.resolve(process.cwd(), 'index.html');
     const publicDir = path.resolve(process.cwd(), 'public');
+
+    app.use((req: Request, res: Response, next) => {
+      if (req.path.endsWith('sw.js') || req.path.endsWith('dev-sw.js')) {
+        res.setHeader('Service-Worker-Allowed', '/');
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      } else if (req.path.endsWith('manifest.webmanifest')) {
+        res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+      }
+      if (viteMiddleware) {
+        if (req.path === '/sw.js' || req.path === '/dev-sw.js' || req.path === '/Hiriyaplc.bots/sw.js') {
+          req.url = '/Hiriyaplc.bots/dev-sw.js?dev-sw';
+        } else if (req.path === '/manifest.webmanifest') {
+          req.url = '/Hiriyaplc.bots/manifest.webmanifest';
+        }
+      }
+      next();
+    });
+
     app.use(express.static(publicDir, { index: false }));
     app.use('/Hiriyaplc.bots', express.static(publicDir, { index: false }));
 
@@ -2751,6 +2770,15 @@ async function startServer(): Promise<void> {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     const publicDir = path.resolve(process.cwd(), 'public');
+    app.use((req: Request, res: Response, next) => {
+      if (req.path.endsWith('sw.js')) {
+        res.setHeader('Service-Worker-Allowed', '/');
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      } else if (req.path.endsWith('manifest.webmanifest')) {
+        res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      }
+      next();
+    });
     app.use('/Hiriyaplc.bots', express.static(distDir, { index: false }));
     app.use('/Hiriyaplc.bots', express.static(publicDir, { index: false }));
     app.use(express.static(distDir));

@@ -4,12 +4,21 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="referrer" content="no-referrer" />
+  <meta name="theme-color" content="#0F172A" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="TableBot" />
   <title>TableBot - Telegram Bot Manager &amp; Cloud Database</title>
   <meta name="description" content="Mobile-first Table Notes inspired Telegram Bot Manager &amp; Live Cloud Database with Supabase multi-device sync, spreadsheet data editor, and daily/weekly/monthly reports." />
   <meta property="og:title" content="TableBot - Telegram Bot Manager &amp; Cloud Database" />
   <meta property="og:description" content="Mobile-first Table Notes inspired Telegram Bot Manager &amp; Live Cloud Database with Supabase multi-device sync." />
   <meta property="og:type" content="website" />
   <meta name="twitter:card" content="summary_large_image" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./pwa-192x192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700;800&family=Noto+Sans+Ethiopic:wght@400;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
@@ -102,6 +111,37 @@
     .dot-syncing { background: #FBBF24; animation: pulse 1.2s infinite; }
     .dot-error { background: #F87171; }
     .dot-local { background: #34D399; }
+    .dot-offline { background: #F59E0B; box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35); }
+    .sync-pill.is-offline { background: rgba(245, 158, 11, 0.22); border-color: rgba(251, 191, 36, 0.65); color: #FEF3C7; }
+    .offline-status-banner {
+      background: linear-gradient(90deg, #78350F 0%, #92400E 100%);
+      color: #FEF3C7;
+      border-bottom: 1px solid rgba(251, 191, 36, 0.35);
+      padding: 6px 14px;
+      font-size: 11.5px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .offline-status-banner.is-pending-online {
+      background: linear-gradient(90deg, #1E3A8A 0%, #1D4ED8 100%);
+      color: #EFF6FF;
+      border-bottom-color: rgba(147, 197, 253, 0.45);
+    }
+    .offline-banner-btn {
+      background: rgba(255,255,255,0.18);
+      border: 1px solid rgba(255,255,255,0.35);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 800;
+      padding: 3px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .offline-banner-btn:hover { background: rgba(255,255,255,0.28); }
     @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
 
     /* Compact Single-Row Sub-Bar below Header */
@@ -5631,10 +5671,24 @@
         if (Array.isArray(arr)) arr.forEach(function (n) { if (n && n.id) map[n.id] = true; });
         return map;
       })(),
-      notifyBannerTimer: null
+      notifyBannerTimer: null,
+      pendingSyncCount: 0,
+      offlineReady: false,
+      swControlling: false,
+      pwaInstallPrompt: null,
+      isStandalonePwa: (function () {
+        try {
+          return Boolean((window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true);
+        } catch (e) { return false; }
+      })(),
+      isIosDevice: (function () {
+        try { return /iPad|iPhone|iPod/.test(navigator.userAgent || ''); } catch (e) { return false; }
+      })()
     };
     var botUndoBaseMap = {};
-    state.syncStatus = state.supabaseConfig.isConnected ? 'syncing' : 'local';
+    state.syncStatus = (typeof navigator !== 'undefined' && navigator.onLine === false)
+      ? 'offline'
+      : (state.supabaseConfig.isConnected ? 'syncing' : 'local');
     if (!state.adminConfig.cyberSecurityManager) state.adminConfig.cyberSecurityManager = 'Abdulfeta';
     if (!state.adminConfig.cyberSecurityTitle) state.adminConfig.cyberSecurityTitle = 'Manager of Cyber Security';
     if (!state.workspaceUsers.some(function (u) { return String(u.id).toLowerCase() === 'abdulfeta'; })) {
@@ -5769,6 +5823,7 @@
 
     function saveDeletedTombstones() {
       try { localStorage.setItem(STORAGE_DELETED_TOMBSTONES, JSON.stringify(state.deletedTombstones)); } catch (e) {}
+      if (typeof idbPutKv === 'function') idbPutKv(STORAGE_DELETED_TOMBSTONES, state.deletedTombstones);
     }
 
     function isFolderTombstoned(folderName) {
@@ -6048,14 +6103,7 @@
         try { syncChannel.postMessage({ type: 'SECURITY_SYNC', payload: payload, ts: Date.now() }); } catch (e) {}
       }
       if (hasBackendApiServer()) {
-        try {
-          await fetch('/api/security-state', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-            keepalive: true
-          });
-        } catch (e) { /* Standalone offline HTML without backend */ }
+        await queueOrPostApi('/api/security-state', payload, 'api_security_state');
       }
       pushSecurityConfigToSupabase(payload);
     }
@@ -6145,6 +6193,7 @@
       state.notifications = list;
       state.unreadNotifyCount = list.filter(function (n) { return n && !n.read; }).length;
       try { localStorage.setItem(STORAGE_NOTIFICATIONS, JSON.stringify(list)); } catch (e) {}
+      if (typeof idbPutKv === 'function') idbPutKv(STORAGE_NOTIFICATIONS, list);
       updateNotifyBellBadgesDom();
     }
 
@@ -7119,30 +7168,35 @@
 
     async function pushActivityLogToServer(entryOrEntries) {
       if (!hasBackendApiServer()) return;
-      try {
-        var idInfo = getClientIdentityDetails();
-        var arr = Array.isArray(entryOrEntries) ? entryOrEntries : [entryOrEntries];
-        await fetch('/api/activity/log', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          keepalive: true,
-          body: JSON.stringify({
-            actor: idInfo.actor,
-            deviceId: idInfo.deviceId,
-            deviceLabel: idInfo.deviceLabel,
-            platform: idInfo.platform,
-            source: idInfo.source,
-            telegramId: idInfo.telegramId,
-            telegramUsername: idInfo.telegramUsername,
-            telegramFullName: idInfo.telegramFullName,
-            entries: arr
-          })
-        });
-      } catch (e) {}
+      var idInfo = getClientIdentityDetails();
+      var arr = Array.isArray(entryOrEntries) ? entryOrEntries : [entryOrEntries];
+      var payload = {
+        actor: idInfo.actor,
+        deviceId: idInfo.deviceId,
+        deviceLabel: idInfo.deviceLabel,
+        platform: idInfo.platform,
+        source: idInfo.source,
+        telegramId: idInfo.telegramId,
+        telegramUsername: idInfo.telegramUsername,
+        telegramFullName: idInfo.telegramFullName,
+        entries: arr
+      };
+      var firstId = (arr[0] && arr[0].id) ? String(arr[0].id) : String(Date.now());
+      await queueOrPostApi('/api/activity/log', payload, 'api_log_' + firstId);
     }
 
     async function postServerBlockAction(payload) {
       if (!hasBackendApiServer()) return false;
+      if (!isAppOnline()) {
+        enqueueSyncItem({
+          id: 'api_block_' + String((payload && payload.target) || Date.now()),
+          kind: 'api_post',
+          url: '/api/activity/block',
+          method: 'POST',
+          body: payload
+        });
+        return false;
+      }
       try {
         var res = await fetch('/api/activity/block', {
           method: 'POST',
@@ -7150,14 +7204,33 @@
           keepalive: true,
           body: JSON.stringify(payload)
         });
-        if (!res || !res.ok) return false;
+        if (!res || !res.ok) {
+          if (!res || res.status >= 500) {
+            enqueueSyncItem({
+              id: 'api_block_' + String((payload && payload.target) || Date.now()),
+              kind: 'api_post',
+              url: '/api/activity/block',
+              method: 'POST',
+              body: payload
+            });
+          }
+          return false;
+        }
         var data = await res.json();
         if (data && data.ok) {
           if (data.state) applySharedSecurityState(data.state, { from: 'server_block', silent: true });
           mergeServerActivityState(data);
           return true;
         }
-      } catch (e) {}
+      } catch (e) {
+        enqueueSyncItem({
+          id: 'api_block_' + String((payload && payload.target) || Date.now()),
+          kind: 'api_post',
+          url: '/api/activity/block',
+          method: 'POST',
+          body: payload
+        });
+      }
       return false;
     }
 
@@ -7756,8 +7829,359 @@
       return parts.join('|');
     }
 
+    var STORAGE_OFFLINE_OUTBOX = 'tablebot_offline_outbox_v1';
+    var TB_IDB_NAME = 'TableBotOfflineDB';
+    var TB_IDB_VERSION = 1;
+    var _tbIdbPromise = null;
+    var _tbOutboxFlushInFlight = false;
+    var _tbOfflineOutboxMem = (function () {
+      var raw = loadJsonStorage(STORAGE_OFFLINE_OUTBOX, []);
+      return Array.isArray(raw) ? raw.filter(function (x) { return x && x.id; }) : [];
+    })();
+    if (typeof state !== 'undefined') state.pendingSyncCount = _tbOfflineOutboxMem.length;
+
+    function isAppOnline() {
+      try {
+        return typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+      } catch (e) { return true; }
+    }
+
+    function openOfflineIdb() {
+      if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+      if (_tbIdbPromise) return _tbIdbPromise;
+      _tbIdbPromise = new Promise(function (resolve) {
+        try {
+          var req = indexedDB.open(TB_IDB_NAME, TB_IDB_VERSION);
+          req.onupgradeneeded = function () {
+            var db = req.result;
+            if (!db.objectStoreNames.contains('kv_cache')) db.createObjectStore('kv_cache', { keyPath: 'key' });
+            if (!db.objectStoreNames.contains('sync_queue')) db.createObjectStore('sync_queue', { keyPath: 'id' });
+          };
+          req.onsuccess = function () { resolve(req.result); };
+          req.onerror = function () { resolve(null); };
+        } catch (e) { resolve(null); }
+      });
+      return _tbIdbPromise;
+    }
+
+    function idbPutKv(key, value) {
+      openOfflineIdb().then(function (db) {
+        if (!db) return;
+        try {
+          var tx = db.transaction('kv_cache', 'readwrite');
+          tx.objectStore('kv_cache').put({ key: String(key), value: value, updatedAt: Date.now() });
+        } catch (e) {}
+      });
+    }
+
+    function idbGetKv(key) {
+      return openOfflineIdb().then(function (db) {
+        if (!db) return null;
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction('kv_cache', 'readonly');
+            var req = tx.objectStore('kv_cache').get(String(key));
+            req.onsuccess = function () { resolve(req.result ? req.result.value : null); };
+            req.onerror = function () { resolve(null); };
+          } catch (e) { resolve(null); }
+        });
+      });
+    }
+
+    function persistOutboxMirror() {
+      try { localStorage.setItem(STORAGE_OFFLINE_OUTBOX, JSON.stringify(_tbOfflineOutboxMem.slice(0, 200))); } catch (e) {}
+      if (typeof state !== 'undefined') state.pendingSyncCount = _tbOfflineOutboxMem.length;
+    }
+
+    function requestSwBackgroundSync() {
+      try {
+        if (typeof navigator !== 'undefined' && navigator.serviceWorker && navigator.serviceWorker.ready) {
+          navigator.serviceWorker.ready.then(function (reg) {
+            if (reg && reg.sync && typeof reg.sync.register === 'function') {
+              reg.sync.register('tablebot-offline-sync').catch(function () {});
+            }
+          }).catch(function () {});
+        }
+      } catch (e) {}
+    }
+
+    function enqueueSyncItem(item) {
+      if (!item || !item.kind) return;
+      var id = String(item.id || (item.kind + '_' + Date.now() + '_' + Math.floor(Math.random() * 10000)));
+      var nowMs = Date.now();
+      var record = Object.assign({}, item, {
+        id: id,
+        createdAt: item.createdAt || nowMs,
+        updatedAt: nowMs
+      });
+
+      // Collapse conflicting upsert/delete operations for the same bot
+      if (record.kind === 'supabase_bot_upsert' && record.botId) {
+        var delId = 'sb_del_' + record.botId;
+        _tbOfflineOutboxMem = _tbOfflineOutboxMem.filter(function (x) { return x && x.id !== delId && x.id !== id; });
+        openOfflineIdb().then(function (db) {
+          if (!db) return;
+          try { db.transaction('sync_queue', 'readwrite').objectStore('sync_queue').delete(delId); } catch (e) {}
+        });
+      } else if (record.kind === 'supabase_bot_delete' && record.botId) {
+        var upId = 'sb_bot_' + record.botId;
+        _tbOfflineOutboxMem = _tbOfflineOutboxMem.filter(function (x) { return x && x.id !== upId && x.id !== id; });
+        openOfflineIdb().then(function (db) {
+          if (!db) return;
+          try { db.transaction('sync_queue', 'readwrite').objectStore('sync_queue').delete(upId); } catch (e) {}
+        });
+      } else {
+        _tbOfflineOutboxMem = _tbOfflineOutboxMem.filter(function (x) { return x && x.id !== id; });
+      }
+
+      _tbOfflineOutboxMem.push(record);
+      if (_tbOfflineOutboxMem.length > 200) _tbOfflineOutboxMem = _tbOfflineOutboxMem.slice(-200);
+      persistOutboxMirror();
+
+      openOfflineIdb().then(function (db) {
+        if (!db) return;
+        try {
+          var tx = db.transaction('sync_queue', 'readwrite');
+          tx.objectStore('sync_queue').put(record);
+        } catch (e) {}
+      });
+      requestSwBackgroundSync();
+      if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+    }
+
+    function removeSyncItemById(id) {
+      if (!id) return;
+      _tbOfflineOutboxMem = _tbOfflineOutboxMem.filter(function (x) { return x && x.id !== id; });
+      persistOutboxMirror();
+      openOfflineIdb().then(function (db) {
+        if (!db) return;
+        try {
+          var tx = db.transaction('sync_queue', 'readwrite');
+          tx.objectStore('sync_queue').delete(String(id));
+        } catch (e) {}
+      });
+      if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+    }
+
+    function listOfflineSyncItems() {
+      return openOfflineIdb().then(function (db) {
+        if (!db) return _tbOfflineOutboxMem.slice();
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction('sync_queue', 'readonly');
+            var req = tx.objectStore('sync_queue').getAll();
+            req.onsuccess = function () {
+              var idbItems = Array.isArray(req.result) ? req.result : [];
+              var byId = {};
+              idbItems.forEach(function (it) { if (it && it.id) byId[it.id] = it; });
+              _tbOfflineOutboxMem.forEach(function (it) {
+                if (it && it.id && (!byId[it.id] || (it.updatedAt || 0) >= (byId[it.id].updatedAt || 0))) {
+                  byId[it.id] = it;
+                }
+              });
+              var merged = Object.keys(byId).map(function (k) { return byId[k]; });
+              merged.sort(function (a, b) { return (a.createdAt || 0) - (b.createdAt || 0); });
+              _tbOfflineOutboxMem = merged;
+              persistOutboxMirror();
+              resolve(merged.slice());
+            };
+            req.onerror = function () { resolve(_tbOfflineOutboxMem.slice()); };
+          } catch (e) { resolve(_tbOfflineOutboxMem.slice()); }
+        });
+      });
+    }
+
+    function getQueuedDeleteBotIdsMap() {
+      var map = {};
+      _tbOfflineOutboxMem.forEach(function (it) {
+        if (it && it.kind === 'supabase_bot_delete' && it.botId) map[it.botId] = true;
+      });
+      return map;
+    }
+
+    async function queueOrPostApi(url, body, dedupeKey) {
+      if (!hasBackendApiServer()) return { ok: false, skipped: true };
+      var qId = dedupeKey || ('api_' + url.replace(/[^a-z0-9]/gi, '_') + '_' + Date.now());
+      if (!isAppOnline()) {
+        enqueueSyncItem({ id: qId, kind: 'api_post', url: url, method: 'POST', body: body });
+        return { ok: false, queued: true };
+      }
+      try {
+        var res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          keepalive: true
+        });
+        if (res && res.ok) {
+          removeSyncItemById(qId);
+          return { ok: true, response: res };
+        }
+        if (!res || res.status >= 500) {
+          enqueueSyncItem({ id: qId, kind: 'api_post', url: url, method: 'POST', body: body });
+          return { ok: false, queued: true };
+        }
+        return { ok: false, status: res.status };
+      } catch (e) {
+        enqueueSyncItem({ id: qId, kind: 'api_post', url: url, method: 'POST', body: body });
+        return { ok: false, queued: true };
+      }
+    }
+
+    async function flushOfflineSyncQueue(reason) {
+      if (_tbOutboxFlushInFlight) return { flushed: 0, remaining: _tbOfflineOutboxMem.length };
+      if (!isAppOnline()) {
+        state.syncStatus = 'offline';
+        if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+        return { flushed: 0, remaining: _tbOfflineOutboxMem.length };
+      }
+      _tbOutboxFlushInFlight = true;
+      var flushed = 0;
+      try {
+        var items = await listOfflineSyncItems();
+        if (!items.length) {
+          if (state.syncStatus === 'offline') {
+            state.syncStatus = state.supabaseConfig.isConnected ? 'syncing' : 'local';
+            if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+          }
+          return { flushed: 0, remaining: 0 };
+        }
+        state.syncStatus = 'syncing';
+        if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+
+        for (var i = 0; i < items.length; i++) {
+          if (!isAppOnline()) break;
+          var it = items[i];
+          if (!it || !it.id) continue;
+          if (it.kind === 'api_post' && it.url) {
+            if (!hasBackendApiServer()) {
+              removeSyncItemById(it.id);
+              continue;
+            }
+            try {
+              var res = await fetch(it.url, {
+                method: it.method || 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: it.body !== undefined ? JSON.stringify(it.body) : undefined
+              });
+              if (res && (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429))) {
+                removeSyncItemById(it.id);
+                flushed++;
+              }
+            } catch (eApi) {}
+          } else if (it.kind === 'supabase_security') {
+            if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
+            var okSec = await pushSecurityConfigToSupabase(it.payload || null, { fromQueue: true });
+            if (okSec) { removeSyncItemById(it.id); flushed++; }
+          } else if (it.kind === 'supabase_notifications') {
+            if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
+            var okNtf = await pushNotificationsToSupabase({ fromQueue: true });
+            if (okNtf) { removeSyncItemById(it.id); flushed++; }
+          } else if (it.kind === 'supabase_bot_delete' && it.botId) {
+            if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
+            var clientDel = getSbClient();
+            if (clientDel) {
+              try {
+                var sessD = await clientDel.auth.getSession();
+                if (sessD && sessD.data && sessD.data.session && sessD.data.session.user) {
+                  var delRes = await clientDel.from('user_bots').delete().eq('id', it.botId);
+                  if (!delRes.error) { removeSyncItemById(it.id); flushed++; }
+                }
+              } catch (eDel) {}
+            }
+          } else if (it.kind === 'supabase_bot_upsert' && it.botId) {
+            if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
+            var latestBot = (state.bots || []).find(function (b) { return b && b.id === it.botId; }) || it.bot;
+            if (!latestBot || isBotTombstoned(latestBot)) {
+              removeSyncItemById(it.id);
+              continue;
+            }
+            var okUp = await pushBotToSupabase(latestBot, { fromQueue: true });
+            if (okUp) { removeSyncItemById(it.id); flushed++; }
+          }
+        }
+        if (flushed > 0 && typeof showToast === 'function' && reason !== 'init' && reason !== 'boot') {
+          showToast('Back online — synced ' + flushed + ' offline change(s)');
+        }
+      } finally {
+        _tbOutboxFlushInFlight = false;
+        if (!isAppOnline()) state.syncStatus = 'offline';
+        else if (state.syncStatus === 'offline') state.syncStatus = state.supabaseConfig.isConnected ? 'synced' : 'local';
+        if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+      }
+      return { flushed: flushed, remaining: _tbOfflineOutboxMem.length };
+    }
+
+    function buildOfflineStatusBannerHtml() {
+      var online = isAppOnline();
+      var pending = Number(state.pendingSyncCount || _tbOfflineOutboxMem.length || 0);
+      if (online && pending <= 0) return '';
+      if (!online) {
+        return '<div class="offline-status-banner" id="offline-status-banner">' +
+          '<div style="display:flex;align-items:center;gap:8px;">' +
+            '<span class="sync-dot dot-offline"></span>' +
+            '<span>Offline Mode &mdash; Changes are saved locally' + (pending > 0 ? (' &middot; <strong>' + pending + ' queued to sync</strong>') : '') + '</span>' +
+          '</div>' +
+          '<span style="font-size:10.5px;opacity:0.9;">Auto-syncs when reconnected</span>' +
+        '</div>';
+      }
+      return '<div class="offline-status-banner is-pending-online" id="offline-status-banner">' +
+        '<div style="display:flex;align-items:center;gap:8px;">' +
+          '<span class="sync-dot dot-syncing"></span>' +
+          '<span><strong>' + pending + '</strong> offline change(s) ready to sync</span>' +
+        '</div>' +
+        '<button type="button" id="btn-offline-banner-sync" class="offline-banner-btn">Sync Now</button>' +
+      '</div>';
+    }
+
+    function canShowInstallPwaAction() {
+      if (state.isStandalonePwa) return false;
+      return Boolean(state.pwaInstallPrompt || state.isIosDevice);
+    }
+
+    async function triggerPwaInstallFlow() {
+      if (state.pwaInstallPrompt && typeof state.pwaInstallPrompt.prompt === 'function') {
+        try {
+          var promptEv = state.pwaInstallPrompt;
+          state.pwaInstallPrompt = null;
+          await promptEv.prompt();
+          var choice = await promptEv.userChoice;
+          if (choice && choice.outcome === 'accepted') {
+            showToast('Installing TableBot for offline access...');
+          }
+          renderApp();
+          return;
+        } catch (e) {}
+      }
+      openModal('install_guide');
+    }
+
+    async function hydrateOfflineCacheFromIdb() {
+      try {
+        await listOfflineSyncItems();
+        var cachedBots = await idbGetKv(STORAGE_BOTS);
+        if ((!state.bots || state.bots.length === 0) && Array.isArray(cachedBots) && cachedBots.length > 0) {
+          state.bots = cachedBots.map(sanitizeBotForSave);
+          saveBotsLocal();
+          purgeTombstonedDataFromState();
+          renderApp(true);
+        }
+        var cachedFolders = await idbGetKv(STORAGE_CUSTOM_FOLDERS);
+        if ((!state.customFolders || state.customFolders.length === 0) && Array.isArray(cachedFolders) && cachedFolders.length > 0) {
+          state.customFolders = cachedFolders;
+          saveCustomFolders();
+        }
+        idbPutKv(STORAGE_BOTS, state.bots || []);
+        idbPutKv(STORAGE_CUSTOM_FOLDERS, state.customFolders || []);
+        idbPutKv(STORAGE_ADMIN_CFG, state.adminConfig || {});
+        idbPutKv(STORAGE_NOTIFICATIONS, (state.notifications || []).slice(0, 200));
+        if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+      } catch (e) {}
+    }
+
     function saveBotsLocal() {
       try { localStorage.setItem(STORAGE_BOTS, JSON.stringify(state.bots)); } catch (e) {}
+      idbPutKv(STORAGE_BOTS, state.bots);
     }
 
     var _saveAdminTimer = null;
@@ -7772,6 +8196,9 @@
         localStorage.setItem(STORAGE_ADMIN_CFG, JSON.stringify(state.adminConfig));
         localStorage.setItem(STORAGE_TG_OFFSET, JSON.stringify(state.tgOffsets));
       } catch (e) {}
+      idbPutKv(STORAGE_ADMIN_CFG, state.adminConfig);
+      idbPutKv(STORAGE_USERS, state.workspaceUsers);
+      idbPutKv(STORAGE_AUDIT_LOGS, state.auditLogs.slice(0, 250));
     }
     function saveAdminState(opts) {
       if (opts && opts.defer) {
@@ -8307,6 +8734,11 @@
         localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(state.folderHistory));
         localStorage.setItem(STORAGE_DELETED_VAULT, JSON.stringify(state.deletedVault));
         localStorage.setItem(STORAGE_FOLDER_MANIFEST, JSON.stringify(state.folderManifest));
+        if (typeof idbPutKv === 'function') {
+          idbPutKv(STORAGE_FOLDER_HISTORY, state.folderHistory);
+          idbPutKv(STORAGE_DELETED_VAULT, state.deletedVault);
+          idbPutKv(STORAGE_FOLDER_MANIFEST, state.folderManifest);
+        }
       } catch (e) {
         // Trim oldest redundant MODIFIED snapshots first if localStorage quota is tight (keep DELETED/BACKUP/3m+)
         try {
@@ -8683,18 +9115,37 @@
       renderApp();
 
       if (state.supabaseConfig.isConnected && targetIds.length > 0) {
-        var sbClientForDel = getSbClient();
-        if (sbClientForDel && !state.authSession) {
-          try {
-            var sessR = await sbClientForDel.auth.getSession();
-            if (sessR && sessR.data && sessR.data.session && sessR.data.session.user) {
-              state.authSession = { id: sessR.data.session.user.id, email: sessR.data.session.user.email };
+        if (!isAppOnline()) {
+          targetIds.forEach(function (tid) {
+            enqueueSyncItem({ id: 'sb_del_' + tid, kind: 'supabase_bot_delete', botId: tid });
+          });
+        } else {
+          var sbClientForDel = getSbClient();
+          if (sbClientForDel && !state.authSession) {
+            try {
+              var sessR = await sbClientForDel.auth.getSession();
+              if (sessR && sessR.data && sessR.data.session && sessR.data.session.user) {
+                state.authSession = { id: sessR.data.session.user.id, email: sessR.data.session.user.email };
+              }
+            } catch (e0) {}
+          }
+          if (sbClientForDel && state.authSession) {
+            for (var di = 0; di < targetIds.length; di++) {
+              try {
+                var delFolderRes = await sbClientForDel.from('user_bots').delete().eq('id', targetIds[di]);
+                if (delFolderRes && delFolderRes.error) {
+                  enqueueSyncItem({ id: 'sb_del_' + targetIds[di], kind: 'supabase_bot_delete', botId: targetIds[di] });
+                } else {
+                  removeSyncItemById('sb_del_' + targetIds[di]);
+                }
+              } catch (e) {
+                enqueueSyncItem({ id: 'sb_del_' + targetIds[di], kind: 'supabase_bot_delete', botId: targetIds[di] });
+              }
             }
-          } catch (e0) {}
-        }
-        if (sbClientForDel && state.authSession) {
-          for (var di = 0; di < targetIds.length; di++) {
-            try { await sbClientForDel.from('user_bots').delete().eq('id', targetIds[di]); } catch (e) {}
+          } else {
+            targetIds.forEach(function (tid) {
+              enqueueSyncItem({ id: 'sb_del_' + tid, kind: 'supabase_bot_delete', botId: tid });
+            });
           }
         }
       }
@@ -8997,6 +9448,7 @@
 
     function saveCustomFolders() {
       try { localStorage.setItem(STORAGE_CUSTOM_FOLDERS, JSON.stringify(state.customFolders)); } catch (e) {}
+      if (typeof idbPutKv === 'function') idbPutKv(STORAGE_CUSTOM_FOLDERS, state.customFolders);
     }
 
     function getAllFolders() {
@@ -9163,28 +9615,43 @@
       } catch (e) { /* Optional table may not exist yet; local audit persists */ }
     }
 
-    async function pushSecurityConfigToSupabase(payload) {
+    async function pushSecurityConfigToSupabase(payload, opts) {
       if (!state.supabaseConfig.isConnected) return false;
+      var cfgPayload = payload || buildSecuritySyncPayload('supabase');
+      if (!isAppOnline()) {
+        if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_security', kind: 'supabase_security', payload: cfgPayload });
+        return false;
+      }
       var client = getSbClient();
       if (!client) return false;
       try {
         var sessRes = await client.auth.getSession();
         var user = sessRes && sessRes.data && sessRes.data.session && sessRes.data.session.user;
-        if (!user) return false;
+        if (!user) {
+          if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_security', kind: 'supabase_security', payload: cfgPayload });
+          return false;
+        }
         state.authSession = { id: user.id, email: user.email };
-        var cfgPayload = payload || buildSecuritySyncPayload('supabase');
-        await client.from('user_bots').upsert({
+        var resSec = await client.from('user_bots').upsert({
           id: SECURITY_BOT_ID,
           user_id: user.id,
           bot_data: cfgPayload,
           updated_at: cfgPayload.updatedAt || new Date().toISOString()
         });
+        if (resSec && resSec.error) {
+          if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_security', kind: 'supabase_security', payload: cfgPayload });
+          return false;
+        }
+        removeSyncItemById('sb_security');
         return true;
-      } catch (e) { return false; }
+      } catch (e) {
+        if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_security', kind: 'supabase_security', payload: cfgPayload });
+        return false;
+      }
     }
 
     async function pullSecurityConfigFromSupabase() {
-      if (!state.supabaseConfig.isConnected) return false;
+      if (!state.supabaseConfig.isConnected || !isAppOnline()) return false;
       var client = getSbClient();
       if (!client) return false;
       try {
@@ -9200,14 +9667,21 @@
       return false;
     }
 
-    async function pushNotificationsToSupabase() {
+    async function pushNotificationsToSupabase(opts) {
       if (!state.supabaseConfig.isConnected) return false;
+      if (!isAppOnline()) {
+        if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_notifications', kind: 'supabase_notifications' });
+        return false;
+      }
       var client = getSbClient();
       if (!client) return false;
       try {
         var sessRes = await client.auth.getSession();
         var user = sessRes && sessRes.data && sessRes.data.session && sessRes.data.session.user;
-        if (!user) return false;
+        if (!user) {
+          if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_notifications', kind: 'supabase_notifications' });
+          return false;
+        }
         state.authSession = { id: user.id, email: user.email };
         var nowIso = new Date().toISOString();
         var feedPayload = {
@@ -9215,14 +9689,22 @@
           notifications: (state.notifications || []).slice(0, 80),
           updatedAt: nowIso
         };
-        await client.from('user_bots').upsert({
+        var resNtf = await client.from('user_bots').upsert({
           id: NOTIFICATION_BOT_ID,
           user_id: user.id,
           bot_data: feedPayload,
           updated_at: nowIso
         });
+        if (resNtf && resNtf.error) {
+          if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_notifications', kind: 'supabase_notifications' });
+          return false;
+        }
+        removeSyncItemById('sb_notifications');
         return true;
-      } catch (e) { return false; }
+      } catch (e) {
+        if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_notifications', kind: 'supabase_notifications' });
+        return false;
+      }
     }
 
     var _sbPushTimers = {};
@@ -9233,6 +9715,12 @@
         saveBotsLocal();
       }
       broadcastLocalSync('bot_update');
+      if (state.supabaseConfig.isConnected && !isAppOnline()) {
+        enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: bot });
+        state.syncStatus = 'offline';
+        renderHeaderSyncOnly();
+        return;
+      }
       if (_sbPushTimers[bot.id]) clearTimeout(_sbPushTimers[bot.id]);
       _sbPushTimers[bot.id] = setTimeout(function () {
         delete _sbPushTimers[bot.id];
@@ -9240,11 +9728,17 @@
       }, 300);
     }
 
-    async function pushBotToSupabase(bot) {
+    async function pushBotToSupabase(bot, opts) {
       if (!bot) return false;
       sanitizeBotForSave(bot);
       broadcastLocalSync('bot_update');
       if (!state.supabaseConfig.isConnected) return false;
+      if (!isAppOnline()) {
+        if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: bot });
+        state.syncStatus = 'offline';
+        renderHeaderSyncOnly();
+        return false;
+      }
       var client = getSbClient();
       if (!client) return false;
       state.syncStatus = 'syncing';
@@ -9255,6 +9749,7 @@
         if (!user) {
           state.authSession = null;
           state.syncStatus = 'auth_required';
+          if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: bot });
           renderHeaderSyncOnly();
           return false;
         }
@@ -9270,22 +9765,30 @@
           updated_at: payloadBot.updatedAt
         });
         if (res.error) {
-          state.syncStatus = 'error';
+          if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: payloadBot });
+          state.syncStatus = isAppOnline() ? 'error' : 'offline';
           renderHeaderSyncOnly();
           return false;
         }
+        removeSyncItemById('sb_bot_' + bot.id);
         state.syncStatus = 'synced';
         state.lastSyncAt = new Date().toISOString();
         renderHeaderSyncOnly();
         return true;
       } catch (e) {
-        state.syncStatus = 'error';
+        if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: bot });
+        state.syncStatus = isAppOnline() ? 'error' : 'offline';
         renderHeaderSyncOnly();
         return false;
       }
     }
 
     async function pullAndMergeSupabase(reason) {
+      if (!isAppOnline()) {
+        state.syncStatus = 'offline';
+        renderHeaderSyncOnly();
+        return;
+      }
       if (!state.supabaseConfig.isConnected) {
         state.syncStatus = 'local';
         renderHeaderSyncOnly();
@@ -9353,8 +9856,9 @@
         var toPush = [];
         var toDeleteRemoteIds = [];
 
+        var queuedDelMap = getQueuedDeleteBotIdsMap();
         state.bots.forEach(function (lb) {
-          if (!lb || lb.id === SECURITY_BOT_ID || lb.id === NOTIFICATION_BOT_ID || isBotTombstoned(lb)) return;
+          if (!lb || lb.id === SECURITY_BOT_ID || lb.id === NOTIFICATION_BOT_ID || isBotTombstoned(lb) || queuedDelMap[lb.id]) return;
           localSeen[lb.id] = true;
           var rb = remoteMap[lb.id];
           if (!rb) {
@@ -9375,7 +9879,7 @@
         remoteRows.forEach(function (r) {
           var rb = r && r.bot_data;
           if (rb && rb.id && rb.id !== SECURITY_BOT_ID && rb.id !== NOTIFICATION_BOT_ID && !localSeen[rb.id]) {
-            if (isBotTombstoned(rb)) {
+            if (isBotTombstoned(rb) || queuedDelMap[rb.id]) {
               toDeleteRemoteIds.push(rb.id);
             } else {
               merged.push(rb);
@@ -9901,6 +10405,13 @@
     async function syncAllNow(reason) {
       if (isCurrentUserRevoked()) return;
       flushPendingPersist();
+      if (!isAppOnline()) {
+        state.syncStatus = 'offline';
+        renderHeaderSyncOnly();
+        if (reason === 'manual') showToast('Offline Mode — changes saved locally and queued to sync automatically.');
+        return;
+      }
+      await flushOfflineSyncQueue(reason || 'sync_all');
       await pullSharedSecurityState(reason || 'sync_all');
       if (state.supabaseConfig.isConnected) {
         await pullAndMergeSupabase(reason || 'auto');
@@ -9928,9 +10439,12 @@
       }, 6000);
     }
 
-    function renderHeaderSyncOnly() {
-      var pill = document.getElementById('sync-pill-badge');
-      if (!pill) return;
+    function getSyncBadgeMeta() {
+      var online = isAppOnline();
+      var pending = Number(state.pendingSyncCount || _tbOfflineOutboxMem.length || 0);
+      if (!online || state.syncStatus === 'offline') {
+        return { cls: 'dot-offline', pillExtra: ' is-offline', txt: 'Offline' + (pending > 0 ? (' · ' + pending) : '') };
+      }
       var cls = state.syncStatus === 'synced' ? 'dot-synced'
         : state.syncStatus === 'syncing' ? 'dot-syncing'
         : (state.syncStatus === 'error' || state.syncStatus === 'auth_required') ? 'dot-error'
@@ -9939,8 +10453,26 @@
         : state.syncStatus === 'syncing' ? 'Syncing...'
         : state.syncStatus === 'auth_required' ? 'Sign In Req'
         : state.syncStatus === 'error' ? 'Sync Error'
-        : 'Local';
-      pill.innerHTML = '<span class="sync-dot ' + cls + '"></span><span>' + txt + '</span>';
+        : (state.supabaseConfig.isConnected ? 'Cloud' : 'Local');
+      if (pending > 0 && state.syncStatus !== 'syncing') {
+        txt = txt + ' · ' + pending + ' queued';
+      }
+      return { cls: cls, pillExtra: '', txt: txt };
+    }
+
+    function renderHeaderSyncOnly() {
+      var meta = getSyncBadgeMeta();
+      var pill = document.getElementById('sync-pill-badge');
+      if (pill) {
+        pill.className = 'sync-pill' + meta.pillExtra;
+        pill.innerHTML = '<span class="sync-dot ' + meta.cls + '"></span><span>' + esc(meta.txt) + '</span>';
+      }
+      var slot = document.getElementById('offline-status-banner-slot');
+      if (slot) {
+        slot.innerHTML = buildOfflineStatusBannerHtml();
+        var bBtn = document.getElementById('btn-offline-banner-sync');
+        if (bBtn) bBtn.onclick = function () { syncAllNow('manual'); };
+      }
     }
 
     function cloneBotSnap(bot) {
@@ -10596,9 +11128,24 @@
         recordAudit('DELETE', target, 'Deleted bot table "' + target.name + '"');
         broadcastLocalSync('delete_bot');
         pushSharedSecurityState('delete_bot');
-        if (state.supabaseConfig.isConnected && state.authSession) {
-          var client = getSbClient();
-          if (client) { try { await client.from('user_bots').delete().eq('id', botId); } catch (e) {} }
+        if (state.supabaseConfig.isConnected) {
+          if (!isAppOnline() || !state.authSession) {
+            enqueueSyncItem({ id: 'sb_del_' + botId, kind: 'supabase_bot_delete', botId: botId });
+          } else {
+            var client = getSbClient();
+            if (client) {
+              try {
+                var delBotRes = await client.from('user_bots').delete().eq('id', botId);
+                if (delBotRes && delBotRes.error) {
+                  enqueueSyncItem({ id: 'sb_del_' + botId, kind: 'supabase_bot_delete', botId: botId });
+                } else {
+                  removeSyncItemById('sb_del_' + botId);
+                }
+              } catch (e) {
+                enqueueSyncItem({ id: 'sb_del_' + botId, kind: 'supabase_bot_delete', botId: botId });
+              }
+            }
+          }
         }
         showToast('Deleted "' + target.name + '" (saved in Backup & Restore Vault)');
         renderApp();
@@ -11257,17 +11804,18 @@
 
       var totalTablesCount = activeAllBots.length;
 
-      var dotCls = state.syncStatus === 'synced' ? 'dot-synced' : state.syncStatus === 'syncing' ? 'dot-syncing' : (state.syncStatus === 'error' || state.syncStatus === 'auth_required') ? 'dot-error' : 'dot-local';
-      var dotTxt = state.syncStatus === 'synced' ? 'Live Cloud' : state.syncStatus === 'syncing' ? 'Syncing...' : state.syncStatus === 'auth_required' ? 'Sign In Req' : state.syncStatus === 'error' ? 'Sync Error' : 'Live Cloud';
+      var syncMeta = getSyncBadgeMeta();
+      var showInstallBtn = canShowInstallPwaAction();
 
       var html = '<header class="app-header"><div class="header-inner">' +
         '<div class="header-left">' +
           '<button class="icon-btn" id="btn-open-drawer" aria-label="Menu">' + icon('menu', 21) + '</button>' +
           '<span class="header-brand-mark">TB</span>' +
           '<span style="font-weight:800;font-size:17px;letter-spacing:-0.02em;color:#fff;">TableBot</span>' +
-          '<button id="sync-pill-badge" class="sync-pill" title="Cloud account &amp; sync" style="cursor:pointer;"><span class="sync-dot ' + dotCls + '"></span><span>' + dotTxt + '</span></button>' +
+          '<button id="sync-pill-badge" class="sync-pill' + syncMeta.pillExtra + '" title="Cloud account &amp; offline sync status" style="cursor:pointer;"><span class="sync-dot ' + syncMeta.cls + '"></span><span>' + esc(syncMeta.txt) + '</span></button>' +
         '</div>' +
         '<div class="header-right">' +
+          (showInstallBtn ? '<button type="button" class="header-action-btn" id="btn-dash-install" title="Install TableBot app for offline use" style="background:rgba(16,185,129,0.28);border-color:rgba(110,231,183,0.55);padding:4px 9px;min-height:30px;font-size:11px;">' + icon('download', 13) + '<span>Install</span></button>' : '') +
           '<button type="button" class="notify-bell-btn' + ((state.unreadNotifyCount || 0) > 0 ? ' has-unread' : '') + '" id="btn-dash-notify" title="Notifications -&gt; ' + esc(getNotifyConfig().recipientTarget || 'abe6599') + '">' +
             icon('bell', 17) +
             '<span class="notify-bell-badge" id="btn-dash-notify-badge" style="display:' + ((state.unreadNotifyCount || 0) > 0 ? 'inline-block' : 'none') + ';">' + ((state.unreadNotifyCount || 0) > 99 ? '99+' : (state.unreadNotifyCount || 0)) + '</span>' +
@@ -11301,6 +11849,7 @@
       }
 
       html += '</header>';
+      html += '<div id="offline-status-banner-slot">' + buildOfflineStatusBannerHtml() + '</div>';
       html += '<div class="desk-shell">';
 
       html += '<aside class="desk-sidebar" aria-label="Desktop Workspace Navigation">' +
@@ -11356,6 +11905,9 @@
         '</div>' +
         '<div class="desk-sb-divider"></div>' +
         '<div class="desk-sb-nav">' +
+          (showInstallBtn ? '<button type="button" class="desk-sb-btn" id="sb-nav-install" style="color:#047857;background:#ECFDF5;">' +
+            '<span class="desk-sb-btn-left">' + icon('download', 15) + '<span class="truncate">Install Offline App</span></span>' +
+          '</button>' : '') +
           '<button type="button" class="desk-sb-btn" id="sb-nav-help">' +
             '<span class="desk-sb-btn-left">' + icon('info', 15) + '<span class="truncate">Help &amp; Guide</span></span>' +
           '</button>' +
@@ -12524,6 +13076,12 @@
       if (sbNtf) sbNtf.onclick = function () { openModal('notifications', { tab: 'inbox' }); };
       var sbHlp = document.getElementById('sb-nav-help');
       if (sbHlp) sbHlp.onclick = function () { openModal('help'); };
+      var sbInst = document.getElementById('sb-nav-install');
+      if (sbInst) sbInst.onclick = function () { triggerPwaInstallFlow(); };
+      var dashInst = document.getElementById('btn-dash-install');
+      if (dashInst) dashInst.onclick = function () { triggerPwaInstallFlow(); };
+      var offBannerSync = document.getElementById('btn-offline-banner-sync');
+      if (offBannerSync) offBannerSync.onclick = function () { syncAllNow('manual'); };
       var sbAddFld = document.getElementById('sb-btn-add-folder');
       if (sbAddFld) sbAddFld.onclick = function () { openModal('add_folder'); };
     }
@@ -13346,6 +13904,7 @@
         '</div></div>';
       }
       html += '</header>';
+      html += '<div id="offline-status-banner-slot">' + buildOfflineStatusBannerHtml() + '</div>';
 
       var isDesktopVp = typeof window !== 'undefined' ? ((window.innerWidth || 1024) >= 900) : true;
       var isFitDesktop = Boolean(isDesktopVp && state.tableDesktopFit !== false);
@@ -14014,6 +14573,8 @@
       var tLangBtn = document.getElementById('btn-table-lang');
       if (tLangBtn) tLangBtn.onclick = toggleLanguage;
       document.getElementById('btn-table-sync').onclick = function () { syncAllNow('manual'); };
+      var tblOffSync = document.getElementById('btn-offline-banner-sync');
+      if (tblOffSync) tblOffSync.onclick = function () { syncAllNow('manual'); };
       document.getElementById('btn-table-history').onclick = function () { openModal('file_history', { botId: bot.id }); };
       document.getElementById('btn-table-reports').onclick = function () { openModal('reports', { folder: bot.folder || 'General' }); };
       var openFileLedgerModal = function () {
@@ -16826,9 +17387,11 @@
       var cfg = state.supabaseConfig;
       var loggedIn = Boolean(state.authSession && state.authSession.email);
       var activeEmail = (state.authSession && state.authSession.email) ? state.authSession.email : getCurrentActor();
-      var dotCls = state.syncStatus === 'synced' ? 'dot-synced' : state.syncStatus === 'syncing' ? 'dot-syncing' : (state.syncStatus === 'error' || state.syncStatus === 'auth_required') ? 'dot-error' : 'dot-local';
-      var dotTxt = state.syncStatus === 'synced' ? 'Live Cloud' : state.syncStatus === 'syncing' ? 'Syncing...' : state.syncStatus === 'auth_required' ? 'Sign In Req' : state.syncStatus === 'error' ? 'Sync Error' : 'Live Cloud';
+      var syncMetaDr = getSyncBadgeMeta();
+      var dotCls = syncMetaDr.cls;
+      var dotTxt = syncMetaDr.txt;
       var blockedCount = state.workspaceUsers.filter(function (u) { return u.blocked; }).length;
+      var showInstallDr = canShowInstallPwaAction();
 
       root.innerHTML = '<div class="drawer-backdrop" id="drawer-bg">' +
         '<div class="drawer-panel" id="drawer-panel">' +
@@ -16842,15 +17405,16 @@
               '</div>' +
             '</div>' +
             '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px;">' +
-              '<span class="sync-pill"><span class="sync-dot ' + dotCls + '"></span><span>' + dotTxt + '</span></span>' +
+              '<span class="sync-pill' + syncMetaDr.pillExtra + '"><span class="sync-dot ' + dotCls + '"></span><span>' + esc(dotTxt) + '</span></span>' +
               '<button type="button" id="drawer-auth-btn" class="btn" style="padding:5px 11px;font-size:11.5px;background:' + (loggedIn ? '#DC2626' : '#10B981') + ';color:#fff;">' +
                 icon(loggedIn ? 'logout' : 'login', 13) + '<span>' + (loggedIn ? 'Logout' : 'Login') + '</span>' +
               '</button>' +
             '</div>' +
           '</div>' +
           '<div class="drawer-nav">' +
-            '<button class="drawer-item" data-nav="account"><span class="drawer-item-left"><span style="background:#ECFDF5;color:#047857;padding:5px;border-radius:7px;display:inline-flex;">' + icon('cloud', 17) + '</span><span><div><div style="font-weight:800;">Account</div><div style="font-size:11px;color:#64748B;">' + esc(activeEmail) + ' · ' + dotTxt + '</div></div></span></span>' +
+            '<button class="drawer-item" data-nav="account"><span class="drawer-item-left"><span style="background:#ECFDF5;color:#047857;padding:5px;border-radius:7px;display:inline-flex;">' + icon('cloud', 17) + '</span><span><div><div style="font-weight:800;">Account</div><div style="font-size:11px;color:#64748B;">' + esc(activeEmail) + ' · ' + esc(dotTxt) + '</div></div></span></span>' +
               '<span class="sync-dot ' + dotCls + '"></span></button>' +
+            (showInstallDr ? '<button class="drawer-item" id="drawer-install-app"><span class="drawer-item-left"><span style="background:#ECFDF5;color:#047857;padding:5px;border-radius:7px;display:inline-flex;">' + icon('download', 17) + '</span><span><div><div style="font-weight:800;">Install Offline App</div><div style="font-size:11px;color:#64748B;">Use TableBot offline &amp; auto-sync</div></div></span></span><span class="pill-badge" style="background:#10B981;color:#fff;font-size:10px;">PWA</span></button>' : '') +
             '<button class="drawer-item" id="drawer-voice-name-btn"><span class="drawer-item-left"><span style="background:#FFFBEB;color:#B45309;padding:5px;border-radius:7px;display:inline-flex;">' + icon('user', 17) + '</span><span><div><div style="font-weight:800;">Voice Called Name</div><div style="font-size:11px;color:#64748B;">' + esc((getActiveGreetingUser() && getActiveGreetingUser().displayName) || 'Tap to set your name') + '</div></div></span></span><span class="pill-badge" style="background:#FEF3C7;color:#92400E;font-size:10px;">Edit</span></button>' +
             '<button class="drawer-item" data-nav="import_excel"><span class="drawer-item-left"><span style="background:#ECFDF5;color:#047857;padding:5px;border-radius:7px;display:inline-flex;">' + icon('excel', 17) + '</span><span><div><div style="font-weight:800;">Import Excel</div><div style="font-size:11px;color:#64748B;">Import .xlsx, .xls or .csv into tables</div></div></span></span></button>' +
             '<button class="drawer-item" data-nav="backup"><span class="drawer-item-left"><span style="background:#F0FDFA;color:#0F766E;padding:5px;border-radius:7px;display:inline-flex;">' + icon('history', 17) + '</span><span><div><div style="font-weight:800;">Backup &amp; Restore</div><div style="font-size:11px;color:#64748B;">Export backup, version history &amp; trash</div></div></span></span>' +
@@ -16887,6 +17451,8 @@
       document.getElementById('drawer-panel').onclick = function (e) { e.stopPropagation(); };
       document.getElementById('drawer-close').onclick = function () { state.drawerOpen = false; renderDrawer(); };
       document.getElementById('drawer-lang-toggle').onclick = toggleLanguage;
+      var drInstBtn = document.getElementById('drawer-install-app');
+      if (drInstBtn) drInstBtn.onclick = function () { state.drawerOpen = false; renderDrawer(); triggerPwaInstallFlow(); };
       if (typeof syncAppHistoryAndBackBtn === 'function') syncAppHistoryAndBackBtn();
       var drawerVoiceNameBtn = document.getElementById('drawer-voice-name-btn');
       if (drawerVoiceNameBtn) drawerVoiceNameBtn.onclick = function () {
@@ -17540,6 +18106,25 @@
       else if (m.type === 'row_payment_history') renderRowPaymentHistoryModal(m);
       else if (m.type === 'create_ledger_in_folder') renderCreateLedgerModal(m);
       else if (m.type === 'notifications') renderNotificationsModal(m);
+      else if (m.type === 'install_guide') renderInstallGuideModal();
+    }
+
+    function renderInstallGuideModal() {
+      var html = '<div class="modal-backdrop" id="m-bg"><div class="modal-card narrow" style="max-width:420px;" id="m-card">' +
+        '<header class="modal-header"><div style="display:flex;align-items:center;gap:8px;">' + icon('download', 19) + '<h2 style="font-size:15.5px;font-weight:700;">Install TableBot Offline App</h2></div>' +
+          '<button class="icon-btn" id="inst-close">' + icon('close', 18) + '</button></header>' +
+        '<div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">' +
+          '<p style="font-size:12.5px;color:#334155;line-height:1.5;">Install TableBot on your device for instant offline table editing and automatic sync once your connection is restored.</p>' +
+          (state.isIosDevice
+            ? '<div style="background:#EFF6FF;border:1px solid #BFDBFE;border-radius:12px;padding:12px;font-size:12px;color:#1E3A8A;line-height:1.5;"><strong>iPhone / iPad Safari Steps:</strong><br/>1. Tap the <strong>Share</strong> icon in Safari&apos;s toolbar.<br/>2. Scroll down and tap <strong>Add to Home Screen</strong>.<br/>3. Tap <strong>Add</strong> to launch TableBot offline anytime.</div>'
+            : '<div style="background:#ECFDF5;border:1px solid #A7F3D0;border-radius:12px;padding:12px;font-size:12px;color:#065F46;line-height:1.5;">Use your browser menu &rarr; <strong>Install App</strong> or <strong>Add to Home Screen</strong> to install TableBot.</div>') +
+          '<button type="button" id="inst-ok" class="btn btn-dark-blue" style="width:100%;">Got it</button>' +
+        '</div></div></div>';
+      document.getElementById('modal-root').innerHTML = html;
+      document.getElementById('m-bg').onclick = closeModal;
+      document.getElementById('m-card').onclick = function (e) { e.stopPropagation(); };
+      document.getElementById('inst-close').onclick = closeModal;
+      document.getElementById('inst-ok').onclick = closeModal;
     }
 
     function renderTelegramFolderModal(m) {
@@ -23892,7 +24477,7 @@
           saveNotificationsLocal();
           broadcastNotificationsLocalSync();
           if (hasBackendApiServer()) {
-            try { await fetch('/api/notifications/mark-read', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ all: true }) }); } catch (e) {}
+            await queueOrPostApi('/api/notifications/mark-read', { all: true }, 'api_ntf_read_all');
           } else {
             pushNotificationsToSupabase();
           }
@@ -23904,7 +24489,7 @@
           saveNotificationsLocal();
           broadcastNotificationsLocalSync();
           if (hasBackendApiServer()) {
-            try { await fetch('/api/notifications/clear', { method: 'POST' }); } catch (e) {}
+            await queueOrPostApi('/api/notifications/clear', {}, 'api_ntf_clear');
           } else {
             pushNotificationsToSupabase();
           }
@@ -23925,7 +24510,7 @@
             saveNotificationsLocal();
             broadcastNotificationsLocalSync();
             if (hasBackendApiServer()) {
-              try { await fetch('/api/notifications/mark-read', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: nid }) }); } catch (e) {}
+              await queueOrPostApi('/api/notifications/mark-read', { id: nid }, 'api_ntf_read_' + nid);
             } else {
               pushNotificationsToSupabase();
             }
@@ -25151,10 +25736,16 @@
       pushActivityHeartbeat(1, fromBfCache ? 'APP_OPEN' : 'OPEN', fromBfCache ? { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: psFmt.fullText } : null);
       if (state.adminConfig.autoSyncOnOpen) syncAllNow('pageshow');
     });
+    window.addEventListener('offline', function () {
+      state.syncStatus = 'offline';
+      renderHeaderSyncOnly();
+      showToast('Offline Mode — edits are saved locally and queued to sync');
+    });
     window.addEventListener('online', function () {
-      pullSharedSecurityState('online');
-      pushActivityHeartbeat(1);
+      state.syncStatus = state.supabaseConfig.isConnected ? 'syncing' : 'local';
+      renderHeaderSyncOnly();
       syncAllNow('online');
+      pushActivityHeartbeat(1);
     });
     window.addEventListener('storage', function (e) {
       if (e.key === STORAGE_NOTIFICATIONS) {
@@ -27204,14 +27795,14 @@
           '<td style="text-align:right;font-family:monospace;">' + esc(formatStmtNumber(data.outstandingBalance)) + '</td><td></td></tr></tfoot></table>';
       }
 
-      return '<!doctype html><html><head><meta charset="UTF-8"><title>Customer Account Ledger - ' + esc(custTitle) + '</title>' +
+      return '<!doctype html><' + 'html><' + 'head><meta charset="UTF-8"><title>Customer Account Ledger - ' + esc(custTitle) + '</title>' +
         '<style>body{font-family:Inter,Arial,sans-serif;padding:28px;color:#0F172A;font-size:12px;}h1{margin:0 0 4px;font-size:18px;color:#0F172A;}' +
         '.sub{color:#475569;font-size:12px;margin-bottom:14px;}.kpis{display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap;}' +
         '.kpi{flex:1;min-width:150px;border:1px solid #CBD5E1;border-radius:8px;padding:10px 12px;background:#F8FAFC;}' +
         '.kpi-l{font-size:10px;text-transform:uppercase;color:#64748B;font-weight:700;}.kpi-v{font-size:16px;font-weight:800;margin-top:4px;font-family:monospace;}' +
         'table{width:100%;border-collapse:collapse;font-size:11.5px;}th,td{border:1px solid #CBD5E1;padding:7px 8px;}th{background:#F1F5F9;text-align:left;font-weight:800;}' +
-        'tfoot td{background:#EFF6FF;font-weight:800;}@media print{.np{display:none;}}</style></head>' +
-        '<body>' +
+        'tfoot td{background:#EFF6FF;font-weight:800;}@media print{.np{display:none;}}</style><' + '/head>' +
+        '<' + 'body>' +
         '<h1>Hiriya Salt Production PLC &middot; MA’ED Table Salt</h1>' +
         '<div class="sub"><strong>Customer Account Ledger Statement</strong> &middot; Folder: <strong>' + esc(folderTitle) + '</strong> &middot; Customer: <strong>' + esc(custTitle) + '</strong> &middot; View: <strong>' + esc(viewLabel) + '</strong> &middot; Date Range: <strong>' + esc(rangeTitle) + '</strong> &middot; Calendar: ' + esc(calTag) + ' &middot; Generated: ' + esc(genDate) + '</div>' +
         '<div class="kpis">' +
@@ -27221,7 +27812,7 @@
           '<div class="kpi"><div class="kpi-l">Rominbalce</div><div class="kpi-v" style="color:#B45309;">' + esc(formatEtbAmount(data.outstandingBalance)) + '</div></div>' +
         '</div>' +
         tableHtml +
-        '</body></html>';
+        '<' + '/body><' + '/html>';
     }
 
     function exportCustomerLedgerPdf(data, filterInfo) {
@@ -29417,12 +30008,85 @@
       getSbClient();
       openModal('supabase', { recoveryMode: true, authTab: 'recovery', statusType: 'success', statusMsg: 'Password recovery link detected. Enter your new password below.' });
     }
+    function registerTableBotServiceWorker() {
+      if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+      navigator.serviceWorker.addEventListener('message', function (ev) {
+        var msg = ev && ev.data ? ev.data : {};
+        if (msg.type === 'TB_TRIGGER_SYNC' && isAppOnline()) {
+          syncAllNow('sw_sync');
+        }
+      });
+
+      var doRegister = async function () {
+        var swUrl = './sw.js';
+        var regOpts = { scope: '/' };
+        try {
+          var probe = await fetch(swUrl, { cache: 'no-store' });
+          if (probe && probe.ok) {
+            var txt = await probe.text();
+            if (/^\s*(import|export)\b/m.test(txt)) {
+              regOpts.type = 'module';
+            }
+          }
+        } catch (eProbe) {}
+        try {
+          var reg = await navigator.serviceWorker.register(swUrl, regOpts);
+          state.offlineReady = true;
+          state.swControlling = Boolean(navigator.serviceWorker.controller);
+          var warmTarget = function (worker) {
+            if (!worker) return;
+            try {
+              var assetUrls = Object.keys(BRAND_ASSETS || {}).map(function (k) { return BRAND_ASSETS[k]; });
+              worker.postMessage({ type: 'TB_WARM_SHELL', urls: assetUrls });
+            } catch (eW) {}
+          };
+          if (reg.active) warmTarget(reg.active);
+          if (reg.waiting) {
+            try { reg.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch (eSk) {}
+          }
+          reg.addEventListener('updatefound', function () {
+            var nw = reg.installing;
+            if (!nw) return;
+            nw.addEventListener('statechange', function () {
+              if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+                try { nw.postMessage({ type: 'SKIP_WAITING' }); } catch (eSk2) {}
+              } else if (nw.state === 'activated') {
+                state.swControlling = true;
+                warmTarget(nw);
+              }
+            });
+          });
+          if (_tbOfflineOutboxMem.length > 0 && reg.sync && typeof reg.sync.register === 'function') {
+            reg.sync.register('tablebot-offline-sync').catch(function () {});
+          }
+        } catch (eReg) {
+          // Graceful fallback if SW is unavailable in restricted contexts
+        }
+      };
+      if (document.readyState === 'complete') doRegister();
+      else window.addEventListener('load', doRegister);
+    }
+
+    window.addEventListener('beforeinstallprompt', function (e) {
+      e.preventDefault();
+      state.pwaInstallPrompt = e;
+      if (isAccessUnlocked() && !isCurrentUserRevoked()) renderApp();
+    });
+    window.addEventListener('appinstalled', function () {
+      state.pwaInstallPrompt = null;
+      state.isStandalonePwa = true;
+      showToast('TableBot installed — ready for offline use!');
+      if (isAccessUnlocked() && !isCurrentUserRevoked()) renderApp();
+    });
+
+    registerTableBotServiceWorker();
+    hydrateOfflineCacheFromIdb();
     pullSharedSecurityState('boot');
     var bootOpenFmt = formatAppOpenTimestamp(state.appOpenedAt);
     pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: bootOpenFmt.fullText });
     pullServerActivityState('boot');
     syncAllNow('boot');
-    if (state.auditLogs.length > 0) {
+    if (state.auditLogs.length > 0 && isAppOnline()) {
       pushActivityLogToServer(state.auditLogs.slice(0, 30).map(function (lg) {
         return Object.assign({}, lg, { skipNotify: true });
       }));
