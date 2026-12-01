@@ -725,14 +725,23 @@ function resolveKnownChatIdForRecipient(target: string): string {
   const cleanTarget = normalizeHandleKey(target);
   if (!cleanTarget) return '';
   const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
-  if (cfg.recipientChatId && /^-?\d+$/.test(cfg.recipientChatId)) return cfg.recipientChatId;
+  const cfgTargetKey = normalizeHandleKey(cfg.recipientTarget);
+  if (
+    cfg.recipientChatId &&
+    /^-?\d+$/.test(cfg.recipientChatId) &&
+    ((cfgTargetKey && cleanTarget === cfgTargetKey) || normalizeHandleKey(cfg.recipientChatId) === cleanTarget)
+  ) {
+    return cfg.recipientChatId;
+  }
   if (/^-?\d+$/.test(target.trim())) return target.trim();
 
   const known = currentSecurityState.telegramKnownChats || [];
   const hitKnown = known.find((kc) => {
     const lbl = normalizeHandleKey(kc.label);
     const noPar = normalizeHandleKey(stripParens(kc.label));
-    return lbl === cleanTarget || noPar === cleanTarget || normalizeHandleKey(kc.chatId) === cleanTarget;
+    const atM = String(kc.label || '').match(/@([a-zA-Z0-9_]+)/);
+    const atHandle = atM ? normalizeHandleKey(atM[1]) : '';
+    return lbl === cleanTarget || noPar === cleanTarget || (atHandle && atHandle === cleanTarget) || normalizeHandleKey(kc.chatId) === cleanTarget;
   });
   if (hitKnown && hitKnown.chatId) return String(hitKnown.chatId);
 

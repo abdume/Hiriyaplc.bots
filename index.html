@@ -6605,10 +6605,15 @@
 
     function resolveKnownChatIdForRecipientClient(target) {
       var cfg = getNotifyConfig();
-      if (cfg.recipientChatId && /^-?\d+$/.test(String(cfg.recipientChatId).trim())) {
+      var cleanTarget = normalizeNotifyHandle(target);
+      var cfgTargetKey = normalizeNotifyHandle(cfg.recipientTarget);
+      if (
+        cfg.recipientChatId &&
+        /^-?\d+$/.test(String(cfg.recipientChatId).trim()) &&
+        (!cleanTarget || (cfgTargetKey && cleanTarget === cfgTargetKey) || normalizeNotifyHandle(cfg.recipientChatId) === cleanTarget)
+      ) {
         return String(cfg.recipientChatId).trim();
       }
-      var cleanTarget = normalizeNotifyHandle(target);
       if (!cleanTarget) return '';
       if (/^-?\d+$/.test(String(target || '').trim())) return String(target).trim();
       var known = Array.isArray(state.adminConfig.telegramKnownChats) ? state.adminConfig.telegramKnownChats : [];
@@ -6617,7 +6622,9 @@
         if (!kc || !kc.chatId) continue;
         var lbl = normalizeNotifyHandle(kc.label);
         var noPar = normalizeNotifyHandle(String(kc.label || '').replace(/\s*\([^)]*\)\s*$/, ''));
-        if (lbl === cleanTarget || noPar === cleanTarget || normalizeNotifyHandle(kc.chatId) === cleanTarget) {
+        var atM = String(kc.label || '').match(/@([a-zA-Z0-9_]+)/);
+        var atHandle = atM ? normalizeNotifyHandle(atM[1]) : '';
+        if (lbl === cleanTarget || noPar === cleanTarget || (atHandle && atHandle === cleanTarget) || normalizeNotifyHandle(kc.chatId) === cleanTarget) {
           return String(kc.chatId);
         }
       }
@@ -12112,10 +12119,19 @@
 
         var folderLatestIso = getFolderLatestUpdatedAt(folderBotsAll, state.appOpenedAt);
         var folderStamp = timeAgo(folderLatestIso);
+        var assignedRecs = typeof getAssignedRecipientsForScope === 'function' ? getAssignedRecipientsForScope(f) : [];
+        var assignedLabel = assignedRecs.length > 0
+          ? assignedRecs.map(function (r) { return r.telegramUsername || r.name || r.chatId; }).slice(0, 2).join(', ') + (assignedRecs.length > 2 ? (' +' + (assignedRecs.length - 2)) : '')
+          : '';
         fHtml += '</div>' +
           '<div class="card-footer">' +
             '<span class="card-time-stamp" data-live-ago="' + esc(folderLatestIso || '') + '" title="Last updated">' + icon('clock', 11) + '<span>' + esc(folderStamp) + '</span></span>' +
-            '<span class="quick-table-btn" title="' + (isSel ? 'Close Folder' : 'Open Folder') + '">' + icon(needsUnlock ? 'lock' : 'sheetNote', 16) + '</span>' +
+            '<div style="display:inline-flex;align-items:center;gap:5px;">' +
+              (assignedRecs.length > 0
+                ? '<button type="button" class="folder-mini-btn" data-send-assigned-folder="' + esc(f) + '" style="padding:3px 7px;font-size:10.5px;background:#ECFDF5;border-color:#6EE7B7;color:#065F46;font-weight:800;" title="Send &gt;10d overdue table for ' + esc(f) + ' to ' + esc(assignedLabel) + '">' + icon('send', 12) + '<span class="truncate" style="max-width:86px;">' + esc(assignedLabel) + '</span></button>'
+                : '') +
+              '<span class="quick-table-btn" title="' + (isSel ? 'Close Folder' : 'Open Folder') + '">' + icon(needsUnlock ? 'lock' : 'sheetNote', 16) + '</span>' +
+            '</div>' +
           '</div>' +
         '</div>';
         return fHtml;
@@ -12346,6 +12362,12 @@
             '<button type="button" class="folder-mini-btn" id="btn-folder-versions" style="background:rgba(16,185,129,0.28);border-color:rgba(167,243,208,0.5);color:#fff;" title="File Versions &amp; History">' + icon('history', 12) + '<span>Versions</span></button>' +
             '<button type="button" class="folder-mini-btn" id="btn-folder-add-col" style="background:rgba(59,130,246,0.34);border-color:rgba(191,219,254,0.55);color:#fff;" title="Add Column to table(s) in this folder">' + icon('plus', 12) + '<span>Add Column</span></button>' +
             '<button type="button" class="folder-mini-btn" data-ledger-folder="' + esc(selFolder) + '" style="background:rgba(16,185,129,0.34);border-color:rgba(167,243,208,0.6);color:#fff;" title="Customer Account Ledger &amp; Running Balance in this folder">' + icon('ledger', 12) + '<span>Ledger</span></button>' +
+            (function () {
+              var selAssigned = typeof getAssignedRecipientsForScope === 'function' ? getAssignedRecipientsForScope(selFolder) : [];
+              if (selAssigned.length === 0) return '';
+              var selNames = selAssigned.map(function (r) { return r.telegramUsername || r.name || r.chatId; }).slice(0, 2).join(', ');
+              return '<button type="button" class="folder-mini-btn" data-send-assigned-folder="' + esc(selFolder) + '" style="background:linear-gradient(135deg,#10B981,#059669);border-color:rgba(167,243,208,0.8);color:#fff;font-weight:800;" title="Send &gt;10d overdue table to assigned Telegram user(s): ' + esc(selNames) + '">' + icon('send', 12) + '<span>Send &rarr; ' + esc(selNames) + '</span></button>';
+            })() +
             '<button type="button" class="folder-mini-btn" data-report-folder="' + esc(selFolder) + '" style="background:rgba(255,255,255,0.16);border-color:rgba(255,255,255,0.3);color:#fff;" title="Folder Reports">' + icon('chart', 12) + '<span>Report</span></button>' +
             '<button type="button" class="folder-icon-btn on-dark" id="btn-folder-search" title="Search tables in ' + esc(selFolder) + '" style="' + (state.folderSearchOpen ? 'background:rgba(255,255,255,0.32);border-color:#fff;' : '') + '">' + icon('search', 16) + '</button>' +
             '<button type="button" class="folder-icon-btn on-dark" id="btn-folder-settings" title="Folder Settings">' + icon('settings', 16) + '</button>' +
@@ -12958,6 +12980,15 @@
       };
       var addFldBtn = document.getElementById('btn-add-folder');
       if (addFldBtn) addFldBtn.onclick = function () { openModal('add_folder'); };
+      document.querySelectorAll('[data-send-assigned-folder]').forEach(function (btn) {
+        btn.onclick = function (e) {
+          if (e && e.stopPropagation) e.stopPropagation();
+          var fn = btn.getAttribute('data-send-assigned-folder');
+          if (fn && typeof quickSendAssignedOverdueForFolder === 'function') {
+            quickSendAssignedOverdueForFolder(fn);
+          }
+        };
+      });
       document.querySelectorAll('[data-folder-menu]').forEach(function (btn) {
         btn.onclick = function (e) {
           e.stopPropagation();
@@ -28143,6 +28174,7 @@
 
       var addEntry = function (entry, isSaved) {
         if (!entry) return;
+        var entryId = String(entry.id || '').trim();
         var chatId = String(entry.chatId || '').trim();
         var uname = entry.telegramUsername ? normalizeTelegramHandleClean(entry.telegramUsername) : '';
         if (uname && /^-?\d+$/.test(uname)) {
@@ -28151,18 +28183,21 @@
         }
         var key = chatId
           ? ('cid:' + chatId)
-          : (uname ? ('un:' + uname.toLowerCase()) : ('nm:' + String(entry.name || entry.id || '').trim().toLowerCase()));
+          : (uname ? ('un:' + uname.toLowerCase()) : ('nm:' + String(entry.name || entryId || '').trim().toLowerCase()));
         if (!key || key === 'nm:') return;
+        var resolvedId = entryId || ('tgr_' + key.replace(/[^a-z0-9_-]+/gi, '_'));
         if (byKey[key]) {
           var existing = byKey[key];
           if (!existing.chatId && chatId) existing.chatId = chatId;
           if (!existing.telegramUsername && uname) existing.telegramUsername = uname;
           if (isSaved) existing.isSaved = true;
           if (entry.notes && !existing.notes) existing.notes = entry.notes;
+          if (resolvedId && existing.aliases.indexOf(resolvedId) === -1) existing.aliases.push(resolvedId);
           return;
         }
         var rec = {
-          id: String(entry.id || ('tgr_' + key.replace(/[^a-z0-9_-]+/gi, '_'))),
+          id: resolvedId,
+          aliases: resolvedId ? [resolvedId] : [],
           name: String(entry.name || uname || chatId || 'Telegram User').trim(),
           telegramUsername: uname,
           chatId: chatId,
@@ -28208,9 +28243,10 @@
       // 4. Workspace tracked Telegram users
       (state.workspaceUsers || []).forEach(function (wu) {
         if (!wu) return;
-        if (!wu.telegramId && !wu.telegramUsername && wu.source !== 'Telegram' && wu.platform !== 'Telegram') return;
+        var actorAt = (wu.actor && /^@[a-zA-Z0-9_]+$/.test(String(wu.actor).trim())) ? String(wu.actor).trim() : '';
+        if (!wu.telegramId && !wu.telegramUsername && !actorAt && wu.source !== 'Telegram' && wu.platform !== 'Telegram') return;
         var tid = wu.telegramId ? String(wu.telegramId).trim() : '';
-        var tun = wu.telegramUsername ? String(wu.telegramUsername).trim() : '';
+        var tun = wu.telegramUsername ? String(wu.telegramUsername).trim() : actorAt;
         var tName = wu.telegramFullName || wu.label || wu.actor || tun || tid;
         addEntry({
           id: 'ws_' + (tid || String(wu.id || '').replace(/[^a-z0-9_-]+/gi, '_')),
@@ -28221,7 +28257,50 @@
         }, false);
       });
 
+      // 5. Telegram users recorded in recent Audit Logs
+      (state.auditLogs || []).slice(0, 120).forEach(function (lg) {
+        if (!lg) return;
+        if (!lg.telegramId && !lg.telegramUsername) return;
+        var tid = lg.telegramId ? String(lg.telegramId).trim() : '';
+        var tun = lg.telegramUsername ? String(lg.telegramUsername).trim() : '';
+        var tName = lg.telegramFullName || lg.actor || tun || tid;
+        addEntry({
+          id: 'log_' + (tid || String(tun).replace(/[^a-z0-9_-]+/gi, '_')),
+          name: tName,
+          telegramUsername: tun,
+          chatId: tid,
+          notes: 'Recent Telegram Activity'
+        }, false);
+      });
+
       return out;
+    }
+
+    function recipientMatchesRouteIds(rec, routeIds) {
+      if (!rec || !Array.isArray(routeIds) || routeIds.length === 0) return false;
+      var ids = Array.isArray(rec.aliases) && rec.aliases.length > 0 ? rec.aliases.slice() : [];
+      if (rec.id && ids.indexOf(rec.id) === -1) ids.push(rec.id);
+      for (var i = 0; i < routeIds.length; i++) {
+        var rid = String(routeIds[i] || '').trim();
+        if (!rid) continue;
+        if (ids.indexOf(rid) !== -1) return true;
+        var low = rid.toLowerCase();
+        if (rec.chatId && (rid === String(rec.chatId) || low === ('cid:' + String(rec.chatId).toLowerCase()))) return true;
+        if (rec.telegramUsername && (low === rec.telegramUsername.toLowerCase() || low === ('un:' + rec.telegramUsername.toLowerCase()))) return true;
+      }
+      return false;
+    }
+
+    function getFolderDisplayLabelForKey(folderOrBotKey) {
+      var raw = String(folderOrBotKey || '').trim();
+      if (!raw || raw.toLowerCase() === 'all') return 'All Folders';
+      if (raw.toLowerCase().indexOf('bot:') === 0) {
+        var bid = raw.slice(4);
+        var bObj = (state.bots || []).find(function (b) { return b && b.id && ('bot:' + b.id).toLowerCase() === raw.toLowerCase() && !isBotTombstoned(b); });
+        return bObj ? (bObj.name + ' (' + normalizeFolderName(bObj.folder) + ')') : ('Table ' + bid);
+      }
+      var allFlds = typeof getAllFolders === 'function' ? getAllFolders() : [];
+      return allFlds.find(function (f) { return f.toLowerCase() === raw.toLowerCase(); }) || raw;
     }
 
     function getFolderAssignedRecipientIds(folderName) {
@@ -28229,7 +28308,19 @@
       var key = String(folderName || 'all').trim().toLowerCase();
       if (Array.isArray(routes[key])) return routes[key].slice();
       var exact = Object.keys(routes).find(function (k) { return k.toLowerCase() === key; });
-      return (exact && Array.isArray(routes[exact])) ? routes[exact].slice() : [];
+      if (exact && Array.isArray(routes[exact])) return routes[exact].slice();
+      return [];
+    }
+
+    function getAssignedRecipientsForScope(folderOrBotKey) {
+      var dir = getTelegramRecipientsDirectory();
+      var ids = getFolderAssignedRecipientIds(folderOrBotKey);
+      if (ids.length === 0 && String(folderOrBotKey || '').toLowerCase().indexOf('bot:') === 0) {
+        var bObj = (state.bots || []).find(function (b) { return b && ('bot:' + b.id).toLowerCase() === String(folderOrBotKey).toLowerCase() && !isBotTombstoned(b); });
+        if (bObj) ids = getFolderAssignedRecipientIds(normalizeFolderName(bObj.folder));
+      }
+      if (ids.length === 0) return [];
+      return dir.filter(function (u) { return recipientMatchesRouteIds(u, ids); });
     }
 
     function setFolderAssignedRecipientIds(folderName, recipientIds) {
@@ -28249,6 +28340,85 @@
         delete state.adminConfig.folderTelegramRoutes[key];
       }
       pushSharedSecurityState('overdue_folder_routes');
+    }
+
+    async function quickSendAssignedOverdueForFolder(folderOrBotKey) {
+      var targetScope = String(folderOrBotKey || 'all').trim() || 'all';
+      var dispLabel = getFolderDisplayLabelForKey(targetScope);
+      var targets = getAssignedRecipientsForScope(targetScope);
+      var nCfg = getNotifyConfig();
+      var hasTok = Boolean(nCfg.hasTelegramBotToken || getEffectiveClientTelegramToken());
+      if (targets.length === 0) {
+        openModal('overdue_telegram', {
+          folder: targetScope,
+          statusType: 'error',
+          statusMsg: 'No Telegram user assigned to "' + dispLabel + '" yet. Select a Telegram user and click "Save Folder -> User Assignment".'
+        });
+        return;
+      }
+      if (!hasTok) {
+        openModal('overdue_telegram', {
+          folder: targetScope,
+          statusType: 'error',
+          statusMsg: 'Connect a Telegram Bot Token first before sending "' + dispLabel + '".'
+        });
+        return;
+      }
+      var minDaysVal = (state.adminConfig && typeof state.adminConfig.overdueMinDays === 'number') ? state.adminConfig.overdueMinDays : 10;
+      var calModeVal = state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
+      var rep = buildFolderOverdueReportData({
+        folder: targetScope,
+        minDays: minDaysVal,
+        strictGreater: true,
+        calendarMode: calModeVal
+      });
+      if (rep.lockedFolders && rep.lockedFolders.length > 0 && rep.scopeBotsCount === 0) {
+        openModal('overdue_telegram', {
+          folder: targetScope,
+          statusType: 'error',
+          statusMsg: 'Folder "' + rep.lockedFolders[0] + '" is locked. Unlock it first to send overdue data.'
+        });
+        return;
+      }
+      if (rep.totalOverdueCustomers === 0) {
+        openModal('overdue_telegram', {
+          folder: targetScope,
+          statusType: 'ok',
+          statusMsg: 'No unpaid customers older than ' + minDaysVal + ' days in "' + dispLabel + '". Adjust days filter if needed.'
+        });
+        return;
+      }
+      var recSummary = targets.map(function (t) { return t.telegramUsername || t.name || t.chatId; }).join(', ');
+      showToast('Sending "' + dispLabel + '" (>' + minDaysVal + 'd) to ' + recSummary + '...');
+      try {
+        var res = await sendOverdueReportToTelegramUsers({
+          report: rep,
+          recipients: targets,
+          headerText: getOverdueHeaderText(),
+          groupingMode: 'customer',
+          sendPhoto: true,
+          sendMessage: true,
+          sendDocument: true
+        });
+        var failed = (res.results || []).filter(function (r) { return !r.ok; });
+        if (res.sentCount > 0 && failed.length === 0) {
+          showToast('Sent "' + dispLabel + '" (' + rep.totalOverdueCustomers + ' customers) to ' + recSummary);
+        } else {
+          openModal('overdue_telegram', {
+            folder: targetScope,
+            statusType: res.sentCount > 0 ? 'ok' : 'error',
+            statusMsg: res.sentCount > 0
+              ? ('Sent to ' + res.sentCount + '/' + res.totalRecipients + ' user(s). Note: ' + failed.map(function (f) { return f.target + ': ' + (f.error || 'failed'); }).join('; '))
+              : (failed.map(function (f) { return f.target + ': ' + (f.error || 'failed'); }).join(' | ') || 'Telegram send failed.')
+          });
+        }
+      } catch (err) {
+        openModal('overdue_telegram', {
+          folder: targetScope,
+          statusType: 'error',
+          statusMsg: err && err.message ? err.message : 'Telegram send failed'
+        });
+      }
     }
 
     function extractRowProductsSummary(rawRow, det, bot) {
@@ -29151,10 +29321,11 @@
 
       var directory = getTelegramRecipientsDirectory();
       var assignedIds = getFolderAssignedRecipientIds(m.folder);
+      var assignedMatches = directory.filter(function (u) { return recipientMatchesRouteIds(u, assignedIds); });
       if (!m.selectedRecipientIds) {
         m.selectedRecipientIds = {};
-        if (assignedIds.length > 0) {
-          assignedIds.forEach(function (id) { m.selectedRecipientIds[id] = true; });
+        if (assignedMatches.length > 0) {
+          assignedMatches.forEach(function (u) { m.selectedRecipientIds[u.id] = true; });
         } else if (directory[0]) {
           m.selectedRecipientIds[directory[0].id] = true;
         }
@@ -29175,7 +29346,7 @@
       var routesMap = (state.adminConfig && state.adminConfig.folderTelegramRoutes) || {};
       var routeBadges = Object.keys(routesMap).filter(function (k) { return Array.isArray(routesMap[k]) && routesMap[k].length > 0; }).map(function (fk) {
         var recNames = routesMap[fk].map(function (rid) {
-          var found = directory.find(function (u) { return u.id === rid; });
+          var found = directory.find(function (u) { return recipientMatchesRouteIds(u, [rid]); });
           return found ? (found.telegramUsername || found.name) : rid;
         });
         var isBotRoute = fk.indexOf('bot:') === 0;
@@ -29184,16 +29355,29 @@
         var realFolderName = matchedBotRoute
           ? matchedBotRoute.name
           : (jumpVal === 'all' ? 'All Folders' : jumpVal);
-        return '<button type="button" class="ovtg-jump-folder" data-fld="' + esc(jumpVal) + '" style="padding:4px 9px;border-radius:8px;background:#EFF6FF;border:1px solid #93C5FD;color:#1E3A8A;font-size:11px;font-weight:700;cursor:pointer;">' +
-          (isBotRoute ? '📄 ' : '📁 ') + esc(realFolderName) + ' &rarr; ' + esc(recNames.join(', ')) +
-        '</button>';
+        var isCurRoute = String(m.folder || '').toLowerCase() === String(jumpVal).toLowerCase();
+        return '<div style="display:inline-flex;align-items:center;gap:0;border-radius:9px;overflow:hidden;border:1px solid ' + (isCurRoute ? '#2563EB' : '#93C5FD') + ';background:#EFF6FF;">' +
+          '<button type="button" class="ovtg-jump-folder" data-fld="' + esc(jumpVal) + '" style="padding:4px 8px;border:none;background:transparent;color:#1E3A8A;font-size:11px;font-weight:700;cursor:pointer;">' +
+            (isBotRoute ? '📄 ' : '📁 ') + esc(realFolderName) + ' &rarr; ' + esc(recNames.join(', ')) +
+          '</button>' +
+          '<button type="button" class="ovtg-send-route-now" data-fld="' + esc(jumpVal) + '" title="Send overdue table for ' + esc(realFolderName) + ' to ' + esc(recNames.join(', ')) + '" style="display:inline-flex;align-items:center;gap:4px;padding:4px 8px;border:none;border-left:1px solid #93C5FD;background:#059669;color:#fff;font-size:10.5px;font-weight:800;cursor:pointer;"' + (m.sending ? ' disabled' : '') + '>' +
+            icon('send', 12) + '<span>Send</span>' +
+          '</button>' +
+        '</div>';
       }).join('');
 
       var statusBanner = m.statusMsg
-        ? '<div style="padding:10px 12px;border-radius:10px;font-size:12px;font-weight:700;' +
+        ? '<div style="padding:10px 12px;border-radius:10px;font-size:12px;font-weight:700;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' +
             (m.statusType === 'error'
               ? 'background:#FEF2F2;border:1px solid #FCA5A5;color:#B91C1C;'
-              : 'background:#ECFDF5;border:1px solid #A7F3D0;color:#065F46;') + '">' + esc(m.statusMsg) + '</div>'
+              : 'background:#ECFDF5;border:1px solid #A7F3D0;color:#065F46;') + '">' +
+            '<span>' + esc(m.statusMsg) + '</span>' +
+            (m.showBannerSendBtn && selectedRecipients.length > 0
+              ? '<button type="button" id="ovtg-banner-send-now" class="btn btn-green" style="padding:5px 11px;font-size:11.5px;display:inline-flex;align-items:center;gap:5px;"' + (m.sending || rowsList.length === 0 ? ' disabled' : '') + '>' +
+                  icon('send', 13) + '<span>Send to ' + esc(selectedRecipients.map(function (u) { return u.telegramUsername || u.name; }).slice(0, 2).join(', ')) + '</span>' +
+                '</button>'
+              : '') +
+          '</div>'
         : '';
 
       var lockedNotice = (report.lockedFolders && report.lockedFolders.length > 0)
@@ -29267,7 +29451,7 @@
           '<div style="font-size:11px;color:#334155;">Create or pick Telegram users below, assign which folder goes to which user, and send real overdue data.</div></div>' +
           '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
             '<button type="button" id="ovtg-scan-tg" class="btn btn-dark-blue" style="padding:5px 10px;font-size:11px;">' + (m.scanning ? 'Scanning...' : 'Scan Bot /start Chats') + '</button>' +
-            '<button type="button" id="ovtg-save-route" class="btn btn-green" style="padding:5px 10px;font-size:11px;">Save Folder &rarr; User Assignment</button>' +
+            '<button type="button" id="ovtg-save-route" class="btn btn-green" style="padding:5px 10px;font-size:11px;display:inline-flex;align-items:center;gap:5px;">' + icon('send', 12) + '<span>Save Folder &rarr; User Assignment</span></button>' +
           '</div>' +
         '</div>' +
         (routeBadges ? '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;"><span style="font-size:11px;font-weight:800;color:#1E3A8A;">Saved Assignments:</span>' + routeBadges + '</div>' : '') +
@@ -29279,10 +29463,10 @@
         '</div>' +
         '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:7px;max-height:190px;overflow-y:auto;">' +
           (directory.length === 0
-            ? '<div style="padding:12px;font-size:11.5px;color:#64748B;">No Telegram users yet. Create a user above or click "Scan Bot /start Chats".</div>'
+            ? '<div style="padding:12px;font-size:11.5px;color:#64748B;">No Telegram users yet. Enter Name / @username / Chat ID above or click "Scan Bot /start Chats".</div>'
             : directory.map(function (u) {
                 var isChecked = Boolean(m.selectedRecipientIds[u.id]);
-                var isAssigned = assignedIds.indexOf(u.id) !== -1;
+                var isAssigned = recipientMatchesRouteIds(u, assignedIds);
                 return '<label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-radius:9px;border:1px solid ' + (isChecked ? '#2563EB;background:#FFFFFF;box-shadow:0 1px 4px rgba(37,99,235,0.14);' : '#CBD5E1;background:#F8FAFC;') + 'cursor:pointer;">' +
                   '<input type="checkbox" class="ovtg-user-chk" data-uid="' + esc(u.id) + '" ' + (isChecked ? 'checked' : '') + ' style="margin-top:3px;width:16px;height:16px;" />' +
                   '<div style="min-width:0;flex:1;">' +
@@ -29346,10 +29530,10 @@
           '<label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="ovtg-fmt-doc" ' + (m.sendDocument ? 'checked' : '') + ' /><span>HTML Printable Table File</span></label>' +
         '</div>' +
         '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
-          '<button type="button" id="ovtg-send-now" class="btn btn-green" style="flex:1.4;min-width:220px;font-size:13px;"' + (m.sending || rowsList.length === 0 || selectedRecipients.length === 0 ? ' disabled' : '') + '>' +
-            (m.sending ? 'Sending Table to Telegram...' : ('Send Overdue Table to ' + selectedRecipients.length + ' Selected User(s)')) +
+          '<button type="button" id="ovtg-send-now" class="btn btn-green" style="flex:1.4;min-width:220px;font-size:13px;display:inline-flex;align-items:center;justify-content:center;gap:6px;"' + (m.sending || rowsList.length === 0 || selectedRecipients.length === 0 ? ' disabled' : '') + '>' +
+            icon('send', 14) + '<span>' + (m.sending ? 'Sending Table to Telegram...' : ('Send Overdue Table to ' + selectedRecipients.length + ' Selected User(s)')) + '</span>' +
           '</button>' +
-          '<button type="button" id="ovtg-send-all-assigned" class="btn btn-dark-blue" style="flex:1;min-width:190px;font-size:12px;"' + (m.sending ? ' disabled' : '') + '>Send Each Assigned Folder to Its Users</button>' +
+          '<button type="button" id="ovtg-send-all-assigned" class="btn btn-dark-blue" style="flex:1;min-width:190px;font-size:12px;display:inline-flex;align-items:center;justify-content:center;gap:6px;"' + (m.sending ? ' disabled' : '') + '>' + icon('send', 13) + '<span>Send Each Assigned Folder to Its Users</span></button>' +
           '<button type="button" id="ovtg-dl-png" class="btn btn-outline" style="font-size:11.5px;"' + (rowsList.length === 0 ? ' disabled' : '') + '>Download PNG</button>' +
           '<button type="button" id="ovtg-dl-html" class="btn btn-outline" style="font-size:11.5px;"' + (rowsList.length === 0 ? ' disabled' : '') + '>Download HTML</button>' +
         '</div>' +
@@ -29363,8 +29547,19 @@
       if (fldSel) fldSel.onchange = function (e) {
         m.folder = e.target.value || 'all';
         m.selectedRecipientIds = null;
+        m.showBannerSendBtn = false;
         rerenderFn();
       };
+      var nCfgAuto = getNotifyConfig();
+      var hasTokAuto = Boolean(nCfgAuto.hasTelegramBotToken || getEffectiveClientTelegramToken());
+      if (hasTokAuto && !window._ovtgAutoScannedOnce && !m.scanning && !m.sending) {
+        window._ovtgAutoScannedOnce = true;
+        discoverTelegramUsersFromBot().then(function (res) {
+          if (res && Array.isArray(res.discovered) && res.discovered.length > 0 && state.modal && (state.modal.type === 'overdue_telegram' || (state.modal.type === 'admin' && state.modal.tab === 'overdue_tg'))) {
+            rerenderFn();
+          }
+        }).catch(function () {});
+      }
       var renBtn = document.getElementById('ovtg-rename-btn');
       if (renBtn) renBtn.onclick = function () {
         if (!m.folder || m.folder === 'all') return;
@@ -29414,16 +29609,76 @@
         btn.onclick = function () {
           m.folder = btn.getAttribute('data-fld') || 'all';
           m.selectedRecipientIds = null;
+          m.showBannerSendBtn = false;
           rerenderFn();
         };
       });
+      document.querySelectorAll('.ovtg-send-route-now').forEach(function (btn) {
+        btn.onclick = async function () {
+          var targetFld = btn.getAttribute('data-fld') || 'all';
+          var routeDisp = getFolderDisplayLabelForKey(targetFld);
+          var targets = getAssignedRecipientsForScope(targetFld);
+          if (targets.length === 0) {
+            m.statusType = 'error';
+            m.statusMsg = 'No Telegram user found for "' + routeDisp + '". Select a Telegram user and click Save Folder -> User Assignment.';
+            rerenderFn();
+            return;
+          }
+          m.folder = targetFld;
+          m.selectedRecipientIds = {};
+          targets.forEach(function (u) { m.selectedRecipientIds[u.id] = true; });
+          m.sending = true;
+          m.statusMsg = '';
+          m.showBannerSendBtn = false;
+          rerenderFn();
+          try {
+            var rep = buildFolderOverdueReportData({
+              folder: targetFld,
+              minDays: m.minDays,
+              strictGreater: m.strictGreater,
+              calendarMode: m.calendarMode
+            });
+            if (rep.totalOverdueCustomers === 0) {
+              m.statusType = 'ok';
+              m.statusMsg = 'No unpaid customers older than ' + m.minDays + ' days in "' + routeDisp + '".';
+            } else {
+              var res = await sendOverdueReportToTelegramUsers({
+                report: rep,
+                recipients: targets,
+                headerText: m.headerText,
+                groupingMode: m.groupingMode,
+                sendPhoto: m.sendPhoto,
+                sendMessage: m.sendMessage,
+                sendDocument: m.sendDocument
+              });
+              var failed = (res.results || []).filter(function (r) { return !r.ok; });
+              var targetNames = targets.map(function (u) { return u.telegramUsername || u.name || u.chatId; }).join(', ');
+              if (res.sentCount > 0 && failed.length === 0) {
+                m.statusType = 'ok';
+                m.statusMsg = 'Sent "' + routeDisp + '" >' + rep.minDays + 'd overdue table (' + rep.totalOverdueCustomers + ' customers) to ' + targetNames + '.';
+              } else if (res.sentCount > 0) {
+                m.statusType = 'ok';
+                m.statusMsg = 'Sent to ' + res.sentCount + '/' + res.totalRecipients + ' user(s). Note: ' + failed.map(function (f) { return f.target + ': ' + (f.error || 'failed'); }).join('; ');
+              } else {
+                m.statusType = 'error';
+                m.statusMsg = failed.map(function (f) { return f.target + ': ' + (f.error || 'failed'); }).join(' | ') || 'Telegram send failed.';
+              }
+            }
+          } catch (err) {
+            m.statusType = 'error';
+            m.statusMsg = err && err.message ? err.message : 'Telegram send failed';
+          } finally {
+            m.sending = false;
+            rerenderFn();
+          }
+        };
+      });
 
-      var addUserBtn = document.getElementById('ovtg-add-user');
-      if (addUserBtn) addUserBtn.onclick = function () {
+      var tryCaptureDraftTelegramUser = function () {
         var nm = String((document.getElementById('ovtg-new-name') || {}).value || '').trim();
         var un = String((document.getElementById('ovtg-new-un') || {}).value || '').trim();
         var cid = String((document.getElementById('ovtg-new-cid') || {}).value || '').trim();
-        if (!nm && !un && !cid) { showToast('Enter a user name, @username, or Telegram Chat ID'); return; }
+        if (!nm && !un && !cid) return null;
         var cleanUn = un ? normalizeTelegramHandleClean(un) : '';
         if (cleanUn && /^-?\d+$/.test(cleanUn)) {
           if (!cid) cid = cleanUn;
@@ -29431,19 +29686,28 @@
         }
         var newId = 'tgr_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
         var list = getSavedTelegramRecipientsList();
-        list.unshift({
+        var newRec = {
           id: newId,
           name: nm || cleanUn || cid,
           telegramUsername: cleanUn,
           chatId: cid,
           createdAt: new Date().toISOString()
-        });
+        };
+        list.unshift(newRec);
         state.adminConfig.telegramRecipients = list;
         if (!m.selectedRecipientIds) m.selectedRecipientIds = {};
         m.selectedRecipientIds[newId] = true;
         pushSharedSecurityState('add_tg_recipient');
+        return newRec;
+      };
+
+      var addUserBtn = document.getElementById('ovtg-add-user');
+      if (addUserBtn) addUserBtn.onclick = function () {
+        var created = tryCaptureDraftTelegramUser();
+        if (!created) { showToast('Enter a user name, @username, or Telegram Chat ID'); return; }
         m.statusType = 'ok';
-        m.statusMsg = 'Created Telegram user "' + (nm || cleanUn || cid) + '" and selected for sending.';
+        m.statusMsg = 'Created Telegram user "' + created.name + '" and selected for sending.';
+        m.showBannerSendBtn = false;
         rerenderFn();
       };
 
@@ -29469,12 +29733,27 @@
 
       var saveRouteBtn = document.getElementById('ovtg-save-route');
       if (saveRouteBtn) saveRouteBtn.onclick = function () {
+        var draftUser = tryCaptureDraftTelegramUser();
         var selIds = Object.keys(m.selectedRecipientIds || {}).filter(function (k) { return m.selectedRecipientIds[k]; });
+        var folderDisp = getFolderDisplayLabelForKey(m.folder);
+        if (selIds.length === 0 && !draftUser && getFolderAssignedRecipientIds(m.folder).length === 0) {
+          m.statusType = 'error';
+          m.statusMsg = 'Select a Telegram user below (or enter Name / @username / Chat ID) before saving assignment for "' + folderDisp + '".';
+          m.showBannerSendBtn = false;
+          rerenderFn();
+          return;
+        }
         setFolderAssignedRecipientIds(m.folder, selIds);
+        var dirAfter = getTelegramRecipientsDirectory();
+        var assignedNames = dirAfter.filter(function (u) { return recipientMatchesRouteIds(u, selIds); }).map(function (u) {
+          return u.telegramUsername ? (u.name + ' (' + u.telegramUsername + ')') : (u.name + (u.chatId ? (' (' + u.chatId + ')') : ''));
+        });
         m.statusType = 'ok';
+        m.showBannerSendBtn = selIds.length > 0;
         m.statusMsg = selIds.length > 0
-          ? ('Assigned folder "' + (m.folder === 'all' ? 'All Folders' : m.folder) + '" to ' + selIds.length + ' Telegram user(s).')
-          : ('Cleared Telegram user assignment for "' + m.folder + '".');
+          ? ('Assigned "' + folderDisp + '" to ' + assignedNames.join(', ') + '. Click the Send icon anytime to deliver >' + m.minDays + 'd overdue data.')
+          : ('Cleared Telegram user assignment for "' + folderDisp + '".');
+        if (typeof renderDashboard === 'function' && !state.activeBotId) renderDashboard();
         rerenderFn();
       };
 
@@ -29534,12 +29813,13 @@
       };
 
       var sendNowBtn = document.getElementById('ovtg-send-now');
-      if (sendNowBtn) sendNowBtn.onclick = async function () {
+      var triggerSendSelectedNow = async function () {
         var dir = getTelegramRecipientsDirectory();
         var targets = dir.filter(function (u) { return m.selectedRecipientIds && m.selectedRecipientIds[u.id]; });
         if (targets.length === 0) { m.statusType = 'error'; m.statusMsg = 'Select at least one Telegram user.'; rerenderFn(); return; }
         m.sending = true;
         m.statusMsg = '';
+        m.showBannerSendBtn = false;
         rerenderFn();
         try {
           var res = await sendOverdueReportToTelegramUsers({
@@ -29552,9 +29832,10 @@
             sendDocument: m.sendDocument
           });
           var failed = (res.results || []).filter(function (r) { return !r.ok; });
+          var sentLabels = targets.map(function (t) { return t.telegramUsername || t.name || t.chatId; }).join(', ');
           if (res.sentCount > 0 && failed.length === 0) {
             m.statusType = 'ok';
-            m.statusMsg = 'Sent "' + m._lastReport.folderDisplay + '" >' + m._lastReport.minDays + 'd overdue table (' + m._lastReport.totalOverdueCustomers + ' customers) to ' + res.sentCount + ' Telegram user(s).';
+            m.statusMsg = 'Sent "' + m._lastReport.folderDisplay + '" >' + m._lastReport.minDays + 'd overdue table (' + m._lastReport.totalOverdueCustomers + ' customers) to ' + sentLabels + '.';
           } else if (res.sentCount > 0) {
             m.statusType = 'ok';
             m.statusMsg = 'Sent to ' + res.sentCount + '/' + res.totalRecipients + ' user(s). Note: ' + failed.map(function (f) { return f.target + ': ' + (f.error || 'failed'); }).join('; ');
@@ -29570,6 +29851,9 @@
           rerenderFn();
         }
       };
+      if (sendNowBtn) sendNowBtn.onclick = triggerSendSelectedNow;
+      var bannerSendBtn = document.getElementById('ovtg-banner-send-now');
+      if (bannerSendBtn) bannerSendBtn.onclick = triggerSendSelectedNow;
 
       var sendAllAssignedBtn = document.getElementById('ovtg-send-all-assigned');
       if (sendAllAssignedBtn) sendAllAssignedBtn.onclick = async function () {
@@ -29585,6 +29869,7 @@
         }
         m.sending = true;
         m.statusMsg = '';
+        m.showBannerSendBtn = false;
         rerenderFn();
         var sentFolders = 0;
         var skippedEmpty = 0;
@@ -29603,7 +29888,7 @@
               realFld = allFlds.find(function (f) { return f.toLowerCase() === rk.toLowerCase(); }) || rk;
             }
             var recIds = routes[rk] || [];
-            var targets = dir.filter(function (u) { return recIds.indexOf(u.id) !== -1; });
+            var targets = dir.filter(function (u) { return recipientMatchesRouteIds(u, recIds); });
             if (targets.length === 0) continue;
             var rep = buildFolderOverdueReportData({
               folder: realFld,
@@ -29622,7 +29907,7 @@
               sendDocument: m.sendDocument
             });
             if (res.sentCount > 0) sentFolders++;
-            (res.results || []).filter(function (r) { return !r.ok; }).forEach(function (f) { errs.push(realFld + ' -> ' + f.target + ': ' + (f.error || 'failed')); });
+            (res.results || []).filter(function (r) { return !r.ok; }).forEach(function (f) { errs.push(getFolderDisplayLabelForKey(realFld) + ' -> ' + f.target + ': ' + (f.error || 'failed')); });
           }
           m.statusType = errs.length > 0 && sentFolders === 0 ? 'error' : 'ok';
           m.statusMsg = 'Dispatched ' + sentFolders + ' assigned folder(s) to Telegram.' + (skippedEmpty ? (' (' + skippedEmpty + ' folder(s) had 0 overdue rows).') : '') + (errs.length ? (' Notes: ' + errs.join('; ')) : '');
