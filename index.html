@@ -3872,7 +3872,21 @@
       telegramRecipients: [],
       folderTelegramRoutes: {},
       overdueAmharicHeader: 'ከ 10 ቀን በላይ ከወሰዱ የሆነቸዉ የልከፈሉ ሰም ዝርዝር በዚ ሰምንት መዝገት አለበቸዉ',
+      overdueRedCardHeader: '🔴 ቀይ ካርድ (RED CARD) — ከ 20 ቀን በላይ በጣም የቆየባቸዉ፣ ያን ሳይዘጉ ቀጣይ ሽያጭ የማይሰጣቸዉ የልከፈሉ ስም ዝርዝር',
       overdueMinDays: 10,
+      overdueAutoSchedule: {
+        enabled: false,
+        frequency: 'daily',
+        dayOfWeek: 1,
+        sendTime: '08:30',
+        tierMode: 'both',
+        calendarMode: 'ethiopian',
+        groupingMode: 'customer',
+        enabledRoutes: {},
+        lastRunByKey: {},
+        lastAutoSentAt: '',
+        lastAutoSummary: ''
+      },
       notifyConfig: {
         enabled: true,
         recipientTarget: 'abe6599',
@@ -6001,7 +6015,9 @@
         telegramRecipients: Array.isArray(state.adminConfig.telegramRecipients) ? state.adminConfig.telegramRecipients : [],
         folderTelegramRoutes: (state.adminConfig.folderTelegramRoutes && typeof state.adminConfig.folderTelegramRoutes === 'object') ? state.adminConfig.folderTelegramRoutes : {},
         overdueAmharicHeader: state.adminConfig.overdueAmharicHeader || DEFAULT_ADMIN_CFG.overdueAmharicHeader,
+        overdueRedCardHeader: state.adminConfig.overdueRedCardHeader || DEFAULT_ADMIN_CFG.overdueRedCardHeader,
         overdueMinDays: typeof state.adminConfig.overdueMinDays === 'number' ? state.adminConfig.overdueMinDays : 10,
+        overdueAutoSchedule: state.adminConfig.overdueAutoSchedule || DEFAULT_ADMIN_CFG.overdueAutoSchedule,
         notifyConfig: sanitizeNotifyConfigForSync(state.adminConfig.notifyConfig),
         deletedFolders: tomb.folders || {},
         deletedBotIds: tomb.botIds || {},
@@ -6063,7 +6079,20 @@
       if (Array.isArray(remote.telegramRecipients)) state.adminConfig.telegramRecipients = remote.telegramRecipients;
       if (remote.folderTelegramRoutes && typeof remote.folderTelegramRoutes === 'object') state.adminConfig.folderTelegramRoutes = remote.folderTelegramRoutes;
       if (typeof remote.overdueAmharicHeader === 'string' && remote.overdueAmharicHeader.trim()) state.adminConfig.overdueAmharicHeader = remote.overdueAmharicHeader.trim();
+      if (typeof remote.overdueRedCardHeader === 'string' && remote.overdueRedCardHeader.trim()) state.adminConfig.overdueRedCardHeader = remote.overdueRedCardHeader.trim();
       if (typeof remote.overdueMinDays === 'number' && isFinite(remote.overdueMinDays)) state.adminConfig.overdueMinDays = Math.max(1, Math.min(365, Math.floor(remote.overdueMinDays)));
+      if (remote.overdueAutoSchedule && typeof remote.overdueAutoSchedule === 'object') {
+        var curSched = (state.adminConfig && state.adminConfig.overdueAutoSchedule) || {};
+        state.adminConfig.overdueAutoSchedule = Object.assign(
+          {},
+          DEFAULT_ADMIN_CFG.overdueAutoSchedule,
+          remote.overdueAutoSchedule,
+          {
+            enabledRoutes: Object.assign({}, (remote.overdueAutoSchedule.enabledRoutes && typeof remote.overdueAutoSchedule.enabledRoutes === 'object') ? remote.overdueAutoSchedule.enabledRoutes : {}),
+            lastRunByKey: Object.assign({}, curSched.lastRunByKey || {}, (remote.overdueAutoSchedule.lastRunByKey && typeof remote.overdueAutoSchedule.lastRunByKey === 'object') ? remote.overdueAutoSchedule.lastRunByKey : {})
+          }
+        );
+      }
       if (remote.notifyConfig && typeof remote.notifyConfig === 'object') {
         state.adminConfig.notifyConfig = Object.assign(
           {},
@@ -7084,7 +7113,7 @@
         }
       } else if (state.modal && state.modal.type === 'admin' && !state.modal._typingSearch) {
         var aeAdm = document.activeElement;
-        var typingAdm = aeAdm && (aeAdm.id === 'adm-search' || aeAdm.id === 'adm-block-inp' || aeAdm.id === 'ovtg-new-name' || aeAdm.id === 'ovtg-new-un' || aeAdm.id === 'ovtg-new-cid' || aeAdm.id === 'ovtg-header-inp' || aeAdm.id === 'ovtg-days');
+        var typingAdm = aeAdm && (aeAdm.id === 'adm-search' || aeAdm.id === 'adm-block-inp' || aeAdm.id === 'ovtg-new-name' || aeAdm.id === 'ovtg-new-un' || aeAdm.id === 'ovtg-new-cid' || aeAdm.id === 'ovtg-header-inp' || aeAdm.id === 'ovtg-days' || aeAdm.id === 'ovtg-auto-time' || aeAdm.id === 'ovtg-auto-freq' || aeAdm.id === 'ovtg-auto-dow' || aeAdm.id === 'ovtg-auto-tier');
         if (!typingAdm) {
           renderAdminModal(state.modal);
         }
@@ -9522,6 +9551,43 @@
       state.folderSearchOpen = false;
     }
 
+    function buildProductStatementColumns(id, calendarMode, customProdNames) {
+      var calMode = calendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
+      var prodNames = (Array.isArray(customProdNames) && customProdNames.length > 0)
+        ? customProdNames
+        : ['Miyawa', 'Mad250', 'Mad500', 'Kuntal'];
+      var prodSumExpr = prodNames.map(function (pn) { return '{' + pn + '}'; }).join(' + ');
+      var creditFormula = '=(' + prodSumExpr + ') * {Price}';
+      var columns = [
+        { id: 'col_l_cust_' + id, name: 'Customer Name', type: 'text', widthMultiplier: 1.4, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: true, italic: false, align: 'left', color: '#0F172A', bgColor: '#FFFFFF' }, includeInGraph: true },
+        { id: 'col_l_type_' + id, name: 'Type', type: 'text', widthMultiplier: 0.9, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: true, italic: false, align: 'center', color: '#0D47A1', bgColor: '#FFFFFF' }, includeInGraph: false },
+        { id: 'col_l_sdate_' + id, name: 'Sale Date', type: 'date', calendarType: calMode, dateFormat: 'dmy', autoInsertDate: false, widthMultiplier: 1.05, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#1E40AF', bgColor: '#FFFFFF' }, includeInGraph: false }
+      ];
+      prodNames.forEach(function (pn, pIdx) {
+        columns.push({
+          id: 'col_l_prod_' + pIdx + '_' + id,
+          name: pn,
+          type: 'number',
+          widthMultiplier: 0.88,
+          currency: 'None',
+          thousandSeparator: true,
+          decimals: 0,
+          style: { bold: true, italic: false, align: 'right', color: '#0F172A', bgColor: '#FFFFFF' },
+          includeInGraph: true
+        });
+      });
+      columns.push(
+        { id: 'col_l_price_' + id, name: 'Price', type: 'amount', widthMultiplier: 0.95, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#334155', bgColor: '#FFFFFF' }, includeInGraph: false },
+        { id: 'col_l_samt_' + id, name: 'Total Sale', type: 'formula', formulaExpr: creditFormula, widthMultiplier: 1.15, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#1E40AF', bgColor: '#EFF6FF' }, includeInGraph: true },
+        { id: 'col_l_pdate_' + id, name: 'Paid Date', type: 'date', calendarType: calMode, dateFormat: 'dmy', autoInsertDate: false, widthMultiplier: 1.05, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#047857', bgColor: '#FFFFFF' }, includeInGraph: false },
+        { id: 'col_l_pamt_' + id, name: 'Paid', type: 'amount', widthMultiplier: 1.1, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#047857', bgColor: '#FFFFFF' }, includeInGraph: true },
+        { id: 'col_l_rom_' + id, name: 'Rominbalce', type: 'formula', formulaExpr: '={Total Sale} - {Paid}', widthMultiplier: 1.2, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#B45309', bgColor: '#FFFBEB' }, includeInGraph: true },
+        { id: 'col_l_rbal_' + id, name: 'Running Balance', type: 'amount', widthMultiplier: 1.25, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#0F172A', bgColor: '#F8FAFC' }, includeInGraph: true },
+        { id: 'col_l_note_' + id, name: 'Reference / Note', type: 'text', widthMultiplier: 1.35, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#475569', bgColor: '#FFFFFF' }, includeInGraph: false }
+      );
+      return columns;
+    }
+
     function createCustomFolder(folderName, withStarterTable, withLedgerTable) {
       if (!guardWriteAction('Add Folder')) return false;
       var clean = sanitizeUserText(folderName, 80);
@@ -9540,13 +9606,16 @@
         createLedgerBotInFolder(clean, clean + ' Customer Ledger', 'ethiopian', true);
       }
       if (withStarterTable) {
-        var id = Date.now();
+        var id = Date.now() + Math.floor(Math.random() * 100);
         var actor = getCurrentActor();
+        var calMode = state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
         var starterBot = {
           id: 'bot_' + id,
           name: clean + ' Table',
-          description: 'Live folder table inside "' + clean + '"',
+          description: 'Product × Price Statement (Miyawa, Mad250, Mad500, Kuntal × Price -> Total Sale & Rominbalce)',
           folder: clean,
+          isLedgerTable: true,
+          ledgerCalendarMode: calMode,
           telegramToken: '',
           webhookUrl: '',
           webhookSecret: '',
@@ -9556,14 +9625,7 @@
           createdBy: actor,
           lastEditedBy: actor,
           updatedAt: new Date().toISOString(),
-          columns: [
-            { id: 'col_name_' + id, name: 'Name / User', type: 'text', widthMultiplier: 1.2, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: true, italic: false, align: 'left', color: '#0D47A1', bgColor: '#FFFFFF' }, includeInGraph: true },
-            { id: 'col_item_' + id, name: 'Item / Detail', type: 'text', widthMultiplier: 1.3, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#1E293B', bgColor: '#FFFFFF' }, includeInGraph: true },
-            { id: 'col_qty_' + id, name: 'Quantity', type: 'number', widthMultiplier: 0.9, currency: 'None', thousandSeparator: true, decimals: 0, style: { bold: true, italic: false, align: 'right', color: '#0D47A1', bgColor: '#FFFFFF' }, includeInGraph: true },
-            { id: 'col_amt_' + id, name: 'Amount', type: 'amount', widthMultiplier: 1.0, currency: 'None', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#E65100', bgColor: '#FFFFFF' }, includeInGraph: true },
-            { id: 'col_formula_' + id, name: 'Total Formula', type: 'formula', formulaExpr: 'Quantity * Amount', widthMultiplier: 1.1, currency: 'None', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#6D28D9', bgColor: '#FFFFFF' }, includeInGraph: true },
-            { id: 'col_date_' + id, name: 'Date', type: 'date', autoInsertDate: false, widthMultiplier: 1.1, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#64748B', bgColor: '#FFFFFF' }, includeInGraph: false }
-          ],
+          columns: buildProductStatementColumns(id, calMode),
           rows: []
         };
         state.bots.unshift(starterBot);
@@ -11059,11 +11121,14 @@
       if (clearFolderTombstone(targetFolder, null)) {
         pushSharedSecurityState('create_bot_folder');
       }
+      var calMode = state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
       var newBot = {
         id: 'bot_' + id,
         name: botName,
-        description: isBlank ? 'Quick-created blank spreadsheet table' : 'Telegram Bot & Live Table',
+        description: isBlank ? 'Quick-created blank spreadsheet table' : 'Product × Price Table (Miyawa, Mad250, Mad500, Kuntal × Price -> Total Sale & Rominbalce)',
         folder: targetFolder,
+        isLedgerTable: !isBlank,
+        ledgerCalendarMode: calMode,
         telegramToken: '',
         webhookUrl: '',
         webhookSecret: '',
@@ -11073,13 +11138,15 @@
         createdBy: actor,
         lastEditedBy: actor,
         updatedAt: new Date().toISOString(),
-        columns: [
-          { id: 'col_uid_' + id, name: 'User ID', type: 'text', widthMultiplier: 1.0, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#1E293B', bgColor: '#FFFFFF' }, includeInGraph: true },
-          { id: 'col_uname_' + id, name: 'Username', type: 'text', widthMultiplier: 1.1, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#0D47A1', bgColor: '#FFFFFF' }, includeInGraph: true },
-          { id: 'col_msg_' + id, name: 'Message', type: 'text', widthMultiplier: 1.5, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#1E293B', bgColor: '#FFFFFF' }, includeInGraph: false },
-          { id: 'col_amt_' + id, name: 'Amount', type: 'amount', widthMultiplier: 1.1, currency: 'None', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#E65100', bgColor: '#FFFFFF' }, includeInGraph: true },
-          { id: 'col_date_' + id, name: 'Date', type: 'date', autoInsertDate: false, widthMultiplier: 1.1, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#64748B', bgColor: '#FFFFFF' }, includeInGraph: false }
-        ],
+        columns: isBlank
+          ? [
+              { id: 'col_uid_' + id, name: 'User ID', type: 'text', widthMultiplier: 1.0, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#1E293B', bgColor: '#FFFFFF' }, includeInGraph: true },
+              { id: 'col_uname_' + id, name: 'Username', type: 'text', widthMultiplier: 1.1, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#0D47A1', bgColor: '#FFFFFF' }, includeInGraph: true },
+              { id: 'col_msg_' + id, name: 'Message', type: 'text', widthMultiplier: 1.5, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#1E293B', bgColor: '#FFFFFF' }, includeInGraph: false },
+              { id: 'col_amt_' + id, name: 'Amount', type: 'amount', widthMultiplier: 1.1, currency: 'None', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#E65100', bgColor: '#FFFFFF' }, includeInGraph: true },
+              { id: 'col_date_' + id, name: 'Date', type: 'date', autoInsertDate: false, widthMultiplier: 1.1, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#64748B', bgColor: '#FFFFFF' }, includeInGraph: false }
+            ]
+          : buildProductStatementColumns(id, calMode),
         rows: []
       };
       state.bots.unshift(newBot);
@@ -19485,10 +19552,10 @@
             '</div>' +
           '</div>' +
           '<label style="display:flex;align-items:center;gap:8px;padding:10px 12px;background:#ECFDF5;border:1px solid #A7F3D0;border-radius:10px;cursor:pointer;font-size:12px;font-weight:600;color:#065F46;">' +
-            '<input type="checkbox" id="af-ledger" checked /> Create Customer Statement Table inside this folder (Customer Name, Date, Products &times; Price, Total Sale, Paid, Rominbalce &amp; Running Balance)' +
+            '<input type="checkbox" id="af-ledger" checked /> Create Product Statement Table (Customer Name, Date, Miyawa, Mad250, Mad500, Kuntal, Price, Total Sale, Paid, Rominbalce &amp; Running Balance)' +
           '</label>' +
           '<label style="display:flex;align-items:center;gap:8px;padding:10px 12px;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:10px;cursor:pointer;font-size:12px;font-weight:600;color:#0D47A1;">' +
-            '<input type="checkbox" id="af-starter" /> Also create an extra generic starter table (User ID, Username, Message, Amount)' +
+            '<input type="checkbox" id="af-starter" /> Also create an extra folder table (Miyawa, Mad250, Mad500, Kuntal, Price, Total Sale, Paid, Rominbalce)' +
           '</label>' +
           '<div style="display:flex;gap:8px;">' +
             '<button type="button" id="af-cancel" class="btn btn-outline" style="flex:1;">Close</button>' +
@@ -26491,35 +26558,7 @@
       var nowIso = new Date().toISOString();
       var columns;
       if (templateMode === 'product_price') {
-        var prodSumExpr = prodNames.map(function (pn) { return '{' + pn + '}'; }).join(' + ');
-        var creditFormula = '=(' + prodSumExpr + ') * {Price}';
-        columns = [
-          { id: 'col_l_cust_' + id, name: 'Customer Name', type: 'text', widthMultiplier: 1.4, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: true, italic: false, align: 'left', color: '#0F172A', bgColor: '#FFFFFF' }, includeInGraph: true },
-          { id: 'col_l_type_' + id, name: 'Type', type: 'text', widthMultiplier: 0.9, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: true, italic: false, align: 'center', color: '#0D47A1', bgColor: '#FFFFFF' }, includeInGraph: false },
-          { id: 'col_l_sdate_' + id, name: 'Sale Date', type: 'date', calendarType: calMode, dateFormat: 'dmy', autoInsertDate: false, widthMultiplier: 1.05, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#1E40AF', bgColor: '#FFFFFF' }, includeInGraph: false }
-        ];
-        prodNames.forEach(function (pn, pIdx) {
-          columns.push({
-            id: 'col_l_prod_' + pIdx + '_' + id,
-            name: pn,
-            type: 'number',
-            widthMultiplier: 0.88,
-            currency: 'None',
-            thousandSeparator: true,
-            decimals: 0,
-            style: { bold: true, italic: false, align: 'right', color: '#0F172A', bgColor: '#FFFFFF' },
-            includeInGraph: true
-          });
-        });
-        columns.push(
-          { id: 'col_l_price_' + id, name: 'Price', type: 'amount', widthMultiplier: 0.95, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#334155', bgColor: '#FFFFFF' }, includeInGraph: false },
-          { id: 'col_l_samt_' + id, name: 'Total Sale', type: 'formula', formulaExpr: creditFormula, widthMultiplier: 1.15, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#1E40AF', bgColor: '#EFF6FF' }, includeInGraph: true },
-          { id: 'col_l_pdate_' + id, name: 'Paid Date', type: 'date', calendarType: calMode, dateFormat: 'dmy', autoInsertDate: false, widthMultiplier: 1.05, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#047857', bgColor: '#FFFFFF' }, includeInGraph: false },
-          { id: 'col_l_pamt_' + id, name: 'Paid', type: 'amount', widthMultiplier: 1.1, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#047857', bgColor: '#FFFFFF' }, includeInGraph: true },
-          { id: 'col_l_rom_' + id, name: 'Rominbalce', type: 'formula', formulaExpr: '={Total Sale} - {Paid}', widthMultiplier: 1.2, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#B45309', bgColor: '#FFFBEB' }, includeInGraph: true },
-          { id: 'col_l_rbal_' + id, name: 'Running Balance', type: 'amount', widthMultiplier: 1.25, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#0F172A', bgColor: '#F8FAFC' }, includeInGraph: true },
-          { id: 'col_l_note_' + id, name: 'Reference / Note', type: 'text', widthMultiplier: 1.35, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#475569', bgColor: '#FFFFFF' }, includeInGraph: false }
-        );
+        columns = buildProductStatementColumns(id, calMode, prodNames);
       } else {
         columns = [
           { id: 'col_l_cust_' + id, name: 'Customer Name', type: 'text', widthMultiplier: 1.4, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: true, italic: false, align: 'left', color: '#0F172A', bgColor: '#FFFFFF' }, includeInGraph: true },
@@ -28155,10 +28194,39 @@
     }
 
     var DEFAULT_OVERDUE_AMHARIC_HEADER = 'ከ 10 ቀን በላይ ከወሰዱ የሆነቸዉ የልከፈሉ ሰም ዝርዝር በዚ ሰምንት መዝገት አለበቸዉ';
+    var DEFAULT_OVERDUE_REDCARD_HEADER = '🔴 ቀይ ካርድ (RED CARD) — ከ 20 ቀን በላይ በጣም የቆየባቸዉ፣ ያን ሳይዘጉ ቀጣይ ሽያጭ የማይሰጣቸዉ የልከፈሉ ስም ዝርዝር';
 
-    function getOverdueHeaderText() {
+    function getOverdueHeaderText(isRedCard) {
+      if (isRedCard) {
+        var rch = state.adminConfig && state.adminConfig.overdueRedCardHeader;
+        return (rch && String(rch).trim()) ? String(rch).trim() : DEFAULT_OVERDUE_REDCARD_HEADER;
+      }
       var h = state.adminConfig && state.adminConfig.overdueAmharicHeader;
       return (h && String(h).trim()) ? String(h).trim() : DEFAULT_OVERDUE_AMHARIC_HEADER;
+    }
+
+    function getOverdueAutoScheduleConfig() {
+      var def = DEFAULT_ADMIN_CFG.overdueAutoSchedule;
+      var cur = (state.adminConfig && state.adminConfig.overdueAutoSchedule && typeof state.adminConfig.overdueAutoSchedule === 'object')
+        ? state.adminConfig.overdueAutoSchedule
+        : {};
+      var freq = (cur.frequency === 'weekly' || cur.frequency === '12h') ? cur.frequency : 'daily';
+      var tierMode = (cur.tierMode === '10d' || cur.tierMode === '20d') ? cur.tierMode : 'both';
+      var tm = /^\d{2}:\d{2}$/.test(String(cur.sendTime || '').trim()) ? String(cur.sendTime).trim() : def.sendTime;
+      var dow = (typeof cur.dayOfWeek === 'number' && isFinite(cur.dayOfWeek)) ? Math.max(0, Math.min(6, Math.floor(cur.dayOfWeek))) : 1;
+      return {
+        enabled: cur.enabled === true,
+        frequency: freq,
+        dayOfWeek: dow,
+        sendTime: tm,
+        tierMode: tierMode,
+        calendarMode: cur.calendarMode === 'gregorian' ? 'gregorian' : 'ethiopian',
+        groupingMode: cur.groupingMode === 'transactions' ? 'transactions' : 'customer',
+        enabledRoutes: (cur.enabledRoutes && typeof cur.enabledRoutes === 'object') ? Object.assign({}, cur.enabledRoutes) : {},
+        lastRunByKey: (cur.lastRunByKey && typeof cur.lastRunByKey === 'object') ? Object.assign({}, cur.lastRunByKey) : {},
+        lastAutoSentAt: cur.lastAutoSentAt || '',
+        lastAutoSummary: cur.lastAutoSummary || ''
+      };
     }
 
     function normalizeTelegramHandleClean(raw) {
@@ -28372,11 +28440,13 @@
       }
       var minDaysVal = (state.adminConfig && typeof state.adminConfig.overdueMinDays === 'number') ? state.adminConfig.overdueMinDays : 10;
       var calModeVal = state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
+      var isRedCardQuick = minDaysVal >= 20;
       var rep = buildFolderOverdueReportData({
         folder: targetScope,
         minDays: minDaysVal,
         strictGreater: true,
-        calendarMode: calModeVal
+        calendarMode: calModeVal,
+        isRedCardMode: isRedCardQuick
       });
       if (rep.lockedFolders && rep.lockedFolders.length > 0 && rep.scopeBotsCount === 0) {
         openModal('overdue_telegram', {
@@ -28400,7 +28470,7 @@
         var res = await sendOverdueReportToTelegramUsers({
           report: rep,
           recipients: targets,
-          headerText: getOverdueHeaderText(),
+          headerText: getOverdueHeaderText(isRedCardQuick),
           groupingMode: 'customer',
           sendPhoto: true,
           sendMessage: false,
@@ -28637,6 +28707,7 @@
             oldestDateDisplay = sDateDisp;
           }
 
+          var isRowRedCard = ageDays > 20 || (minDays >= 20 && ageDays >= 20);
           var rowRec = {
             folder: g.folder,
             botId: s.botId,
@@ -28648,6 +28719,7 @@
             saleDateEc: sDateEc,
             saleDateGc: sDateGc,
             daysOverdue: ageDays,
+            isRedCard: isRowRedCard,
             creditAmount: saleAmt,
             paidAmount: roundEtb2(paidTowardThis),
             paidDateDisplay: g.allPaidDates.join(', ') || '—',
@@ -28660,6 +28732,7 @@
         }
 
         if (qualifyingSales.length > 0) {
+          var isCustRedCard = maxDays > 20 || (minDays >= 20 && maxDays >= 20);
           overdueCustomers.push({
             folder: g.folder,
             tableNames: Object.keys(g.tableNamesMap).join(', '),
@@ -28667,6 +28740,7 @@
             products: prodSet.join(' | ') || '—',
             oldestSaleDateDisplay: oldestDateDisplay || '—',
             maxDaysOverdue: maxDays,
+            isRedCard: isCustRedCard,
             totalCredit: g.totalCredit,
             totalPaid: g.totalPaid,
             paidDatesDisplay: g.allPaidDates.join(', ') || '—',
@@ -28692,13 +28766,16 @@
       var sumPaid = 0;
       var sumRominbalce = 0;
       var sumOverduePortion = 0;
+      var redCardCount = 0;
       overdueCustomers.forEach(function (c) {
         sumCredit = roundEtb2(sumCredit + c.totalCredit);
         sumPaid = roundEtb2(sumPaid + c.totalPaid);
         sumRominbalce = roundEtb2(sumRominbalce + c.rominbalce);
         sumOverduePortion = roundEtb2(sumOverduePortion + c.overduePortion);
+        if (c.isRedCard) redCardCount++;
       });
 
+      var isRedCardModeFlag = Boolean(opts.isRedCardMode || minDays >= 20);
       return {
         folder: folderFilter,
         folderDisplay: isSingleBotScope
@@ -28706,6 +28783,8 @@
           : ((!folderFilter || folderFilter === 'all') ? 'All Folders' : folderFilter),
         minDays: minDays,
         strictGreater: strictGreater,
+        isRedCardMode: isRedCardModeFlag,
+        redCardCount: redCardCount,
         calendarMode: calendarMode,
         todayDisplay: formatLedgerDateDisplay({ gy: nowCtx.gy, gm: nowCtx.gm, gd: nowCtx.gd, ec: nowCtx.ec }, calendarMode, 'short'),
         sentTimeDisplay: nowCtx.liveClockLabel + ' · ' + new Date().toLocaleDateString('en-US'),
@@ -28811,7 +28890,8 @@
     }
 
     function renderOverdueTablePngPages(report, headerText, groupingMode) {
-      var hdr = (headerText && String(headerText).trim()) || getOverdueHeaderText();
+      var isRedCardReport = Boolean(report && (report.isRedCardMode || report.minDays >= 20));
+      var hdr = (headerText && String(headerText).trim()) || getOverdueHeaderText(isRedCardReport);
       var rows = groupingMode === 'transactions' ? (report.overdueRows || []) : (report.customers || []);
       if (typeof document === 'undefined' || !document.createElement) return [];
 
@@ -28907,6 +28987,7 @@
         var measuredRows = chunk.map(function (r, localIdx) {
           var globalNum = pIdx * ROWS_PER_PAGE + localIdx + 1;
           var daysVal = r.maxDaysOverdue !== undefined ? r.maxDaysOverdue : (r.daysOverdue || 0);
+          var rowRedCard = Boolean(r.isRedCard || daysVal > 20 || isRedCardReport);
           var creditVal = r.totalCredit !== undefined ? r.totalCredit : (r.creditAmount || 0);
           var paidVal = r.totalPaid !== undefined ? r.totalPaid : (r.paidAmount || 0);
           var paidDt = r.paidDatesDisplay || r.paidDateDisplay || '—';
@@ -28931,7 +29012,7 @@
             1,
             nameLines.length + subLines.length,
             prodLines.length,
-            2, // sale date + red overdue badge
+            2, // sale date + overdue / red card badge
             1 + paidDateLines.length
           );
           var rowH = Math.max(54, maxLinesCnt * 20 + 18);
@@ -28942,6 +29023,7 @@
             prodLines: prodLines,
             saleDt: saleDt,
             daysVal: daysVal,
+            rowRedCard: rowRedCard,
             creditStr: formatStmtNumber(creditVal),
             paidStr: formatStmtNumber(paidVal),
             paidDateLines: paidDateLines,
@@ -28965,7 +29047,7 @@
         ctx.scale(scale, scale);
 
         // Clean Soft Background
-        ctx.fillStyle = '#F1F5F9';
+        ctx.fillStyle = isRedCardReport ? '#FEF2F2' : '#F1F5F9';
         ctx.fillRect(0, 0, W, H);
 
         // Header Banner Card
@@ -28973,18 +29055,41 @@
         drawRoundRect(ctx, PAD, PAD, TABLE_W, bannerH, 14);
         ctx.clip();
         var grad = ctx.createLinearGradient(PAD, PAD, PAD + TABLE_W, PAD + bannerH);
-        grad.addColorStop(0, '#0F172A');
-        grad.addColorStop(0.6, '#064E3B');
-        grad.addColorStop(1, '#065F46');
+        if (isRedCardReport) {
+          grad.addColorStop(0, '#450A0A');
+          grad.addColorStop(0.55, '#7F1D1D');
+          grad.addColorStop(1, '#B91C1C');
+        } else {
+          grad.addColorStop(0, '#0F172A');
+          grad.addColorStop(0.6, '#064E3B');
+          grad.addColorStop(1, '#065F46');
+        }
         ctx.fillStyle = grad;
         ctx.fillRect(PAD, PAD, TABLE_W, bannerH);
 
         ctx.textAlign = 'left';
-        ctx.fillStyle = '#6EE7B7';
+        ctx.fillStyle = isRedCardReport ? '#FECACA' : '#6EE7B7';
         ctx.font = 'bold 12px "Noto Sans Ethiopic", Inter, Arial, sans-serif';
-        ctx.fillText('HIRIYA SALT PRODUCTION PLC · MA\'ED TABLE SALT', PAD + 20, PAD + 26);
+        ctx.fillText(isRedCardReport
+          ? 'HIRIYA SALT PRODUCTION PLC · 🔴 RED CARD ALERT (NO NEXT SALE UNTIL PAID)'
+          : 'HIRIYA SALT PRODUCTION PLC · MA\'ED TABLE SALT', PAD + 20, PAD + 26);
 
-        if (totalPages > 1) {
+        if (isRedCardReport) {
+          var rcBadgeTxt = totalPages > 1
+            ? ('🔴 RED CARD · ቀይ ካርድ · P' + (pIdx + 1) + '/' + totalPages)
+            : '🔴 RED CARD · ቀይ ካርድ';
+          ctx.font = 'bold 11.5px "Noto Sans Ethiopic", Inter, Arial, sans-serif';
+          var rcBadgeW = Math.min(310, Math.ceil(ctx.measureText(rcBadgeTxt).width) + 24);
+          ctx.fillStyle = '#DC2626';
+          drawRoundRect(ctx, PAD + TABLE_W - rcBadgeW - 18, PAD + 9, rcBadgeW, 24, 12);
+          ctx.fill();
+          ctx.strokeStyle = '#FCA5A5';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.textAlign = 'center';
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillText(rcBadgeTxt, PAD + TABLE_W - rcBadgeW / 2 - 18, PAD + 25);
+        } else if (totalPages > 1) {
           ctx.textAlign = 'right';
           ctx.fillStyle = 'rgba(255,255,255,0.18)';
           drawRoundRect(ctx, PAD + TABLE_W - 122, PAD + 10, 102, 22, 11);
@@ -28995,7 +29100,7 @@
         }
 
         ctx.textAlign = 'left';
-        ctx.fillStyle = '#FEF3C7';
+        ctx.fillStyle = isRedCardReport ? '#FFFFFF' : '#FEF3C7';
         ctx.font = 'bold 22px "Noto Sans Ethiopic", Inter, Arial, sans-serif';
         hdrLines.forEach(function (hl, hli) {
           ctx.fillText(hl, PAD + 20, PAD + 56 + hli * 30);
@@ -29006,12 +29111,19 @@
         var kpiGap = 10;
         var kpiW = (TABLE_W - 40 - kpiGap * 3) / 4;
         var timeOnlyStr = nowStr.indexOf('·') !== -1 ? nowStr.split('·').slice(1).join('·').trim() : nowStr;
-        var kpiItems = [
-          { lbl: 'FOLDER / TABLE', val: report.folderDisplay, accent: '#6EE7B7', bg: 'rgba(16,185,129,0.20)', border: 'rgba(110,231,183,0.45)' },
-          { lbl: 'FILTER & DATE', val: (report.strictGreater ? '> ' : '>= ') + report.minDays + 'd · ' + report.todayDisplay, accent: '#E2E8F0', bg: 'rgba(255,255,255,0.11)', border: 'rgba(255,255,255,0.22)' },
-          { lbl: 'CUSTOMERS & TIME', val: report.totalOverdueCustomers + ' Overdue · ' + timeOnlyStr, accent: '#93C5FD', bg: 'rgba(59,130,246,0.18)', border: 'rgba(147,197,253,0.35)' },
-          { lbl: 'TOTAL ROMINBALCE', val: formatEtbAmount(report.totalRominbalce), accent: '#FDE68A', bg: 'rgba(245,158,11,0.24)', border: 'rgba(252,211,77,0.65)' }
-        ];
+        var kpiItems = isRedCardReport
+          ? [
+              { lbl: 'FOLDER / TABLE', val: report.folderDisplay, accent: '#FECACA', bg: 'rgba(255,255,255,0.12)', border: 'rgba(254,202,202,0.45)' },
+              { lbl: 'RED CARD RULE', val: (report.strictGreater ? '> ' : '>= ') + report.minDays + 'd · ' + report.todayDisplay, accent: '#FEF08A', bg: 'rgba(220,38,38,0.35)', border: 'rgba(252,165,165,0.65)' },
+              { lbl: 'RED CARD LIST', val: report.totalOverdueCustomers + ' Stopped · ' + timeOnlyStr, accent: '#FFFFFF', bg: 'rgba(255,255,255,0.12)', border: 'rgba(255,255,255,0.28)' },
+              { lbl: 'TOTAL ROMINBALCE', val: formatEtbAmount(report.totalRominbalce), accent: '#FDE68A', bg: 'rgba(245,158,11,0.28)', border: 'rgba(252,211,77,0.75)' }
+            ]
+          : [
+              { lbl: 'FOLDER / TABLE', val: report.folderDisplay, accent: '#6EE7B7', bg: 'rgba(16,185,129,0.20)', border: 'rgba(110,231,183,0.45)' },
+              { lbl: 'FILTER & DATE', val: (report.strictGreater ? '> ' : '>= ') + report.minDays + 'd · ' + report.todayDisplay, accent: '#E2E8F0', bg: 'rgba(255,255,255,0.11)', border: 'rgba(255,255,255,0.22)' },
+              { lbl: 'CUSTOMERS & TIME', val: report.totalOverdueCustomers + ' Overdue · ' + timeOnlyStr, accent: '#93C5FD', bg: 'rgba(59,130,246,0.18)', border: 'rgba(147,197,253,0.35)' },
+              { lbl: 'TOTAL ROMINBALCE', val: formatEtbAmount(report.totalRominbalce), accent: '#FDE68A', bg: 'rgba(245,158,11,0.24)', border: 'rgba(252,211,77,0.65)' }
+            ];
         kpiItems.forEach(function (kp, ki) {
           var kx = PAD + 20 + ki * (kpiW + kpiGap);
           ctx.fillStyle = kp.bg;
@@ -29026,7 +29138,7 @@
           ctx.rect(kx + 8, kpiY + 4, kpiW - 16, kpiBoxH - 8);
           ctx.clip();
           ctx.textAlign = 'left';
-          ctx.fillStyle = 'rgba(255,255,255,0.72)';
+          ctx.fillStyle = 'rgba(255,255,255,0.75)';
           ctx.font = 'bold 10px Inter, Arial, sans-serif';
           ctx.fillText(kp.lbl, kx + 10, kpiY + 18);
           ctx.fillStyle = kp.accent;
@@ -29048,11 +29160,11 @@
         drawRoundRect(ctx, PAD, curY, TABLE_W, tableBodyTotalH, 12);
         ctx.clip();
 
-        ctx.fillStyle = '#1E293B';
+        ctx.fillStyle = isRedCardReport ? '#7F1D1D' : '#1E293B';
         ctx.fillRect(PAD, curY, TABLE_W, tableHeaderH);
-        // Amber accent header for Rominbalce column
+        // Accent header for Rominbalce column
         var romHdrX = PAD + TABLE_W - cols[6].w;
-        ctx.fillStyle = '#78350F';
+        ctx.fillStyle = isRedCardReport ? '#991B1B' : '#78350F';
         ctx.fillRect(romHdrX, curY, cols[6].w, tableHeaderH);
 
         var curX = PAD;
@@ -29083,19 +29195,23 @@
 
         // Data Rows
         measuredRows.forEach(function (mr, rIdx) {
-          ctx.fillStyle = (rIdx % 2 === 1) ? '#F8FAFC' : '#FFFFFF';
+          ctx.fillStyle = mr.rowRedCard
+            ? ((rIdx % 2 === 1) ? '#FEF2F2' : '#FFFBFB')
+            : ((rIdx % 2 === 1) ? '#F8FAFC' : '#FFFFFF');
           ctx.fillRect(PAD, curY, TABLE_W, mr.rowH);
 
           // Highlight Rominbalce column cell
           var romColX = PAD + TABLE_W - cols[6].w;
-          ctx.fillStyle = (rIdx % 2 === 1) ? '#FEF3C7' : '#FFFBEB';
+          ctx.fillStyle = mr.rowRedCard
+            ? ((rIdx % 2 === 1) ? '#FEE2E2' : '#FEF2F2')
+            : ((rIdx % 2 === 1) ? '#FEF3C7' : '#FFFBEB');
           ctx.fillRect(romColX, curY, cols[6].w, mr.rowH);
 
           // Bottom divider line
           ctx.beginPath();
           ctx.moveTo(PAD, curY + mr.rowH);
           ctx.lineTo(PAD + TABLE_W, curY + mr.rowH);
-          ctx.strokeStyle = '#E2E8F0';
+          ctx.strokeStyle = mr.rowRedCard ? '#FECACA' : '#E2E8F0';
           ctx.lineWidth = 1;
           ctx.stroke();
 
@@ -29109,7 +29225,7 @@
 
             if (ci === 0) {
               ctx.textAlign = 'center';
-              ctx.fillStyle = '#475569';
+              ctx.fillStyle = mr.rowRedCard ? '#B91C1C' : '#475569';
               ctx.font = 'bold 14px Inter, Arial, sans-serif';
               ctx.fillText(String(mr.globalNum), cx + c.w / 2, curY + 27);
             } else if (ci === 1) {
@@ -29142,14 +29258,14 @@
               ctx.font = 'bold 13.5px "Noto Sans Ethiopic", Inter, Arial, sans-serif';
               ctx.fillText(mr.saleDt, cx + 10, curY + 23);
 
-              var badgeTxt = mr.daysVal + ' days overdue';
-              ctx.font = 'bold 12px "Noto Sans Ethiopic", Inter, Arial, sans-serif';
-              var bw = Math.min(c.w - 20, Math.ceil(ctx.measureText(badgeTxt).width) + 14);
-              ctx.fillStyle = '#FEE2E2';
+              var badgeTxt = mr.rowRedCard ? (mr.daysVal + 'd RED CARD') : (mr.daysVal + ' days overdue');
+              ctx.font = 'bold 11.5px "Noto Sans Ethiopic", Inter, Arial, sans-serif';
+              var bw = Math.min(c.w - 16, Math.ceil(ctx.measureText(badgeTxt).width) + 12);
+              ctx.fillStyle = mr.rowRedCard ? '#DC2626' : '#FEE2E2';
               drawRoundRect(ctx, cx + 10, curY + 30, bw, 20, 5);
               ctx.fill();
-              ctx.fillStyle = '#B91C1C';
-              ctx.fillText(badgeTxt, cx + 17, curY + 44);
+              ctx.fillStyle = mr.rowRedCard ? '#FFFFFF' : '#B91C1C';
+              ctx.fillText(badgeTxt, cx + 16, curY + 44);
             } else if (ci === 4) {
               ctx.textAlign = 'right';
               ctx.fillStyle = '#1E40AF';
@@ -29169,12 +29285,12 @@
               }
             } else if (ci === 6) {
               ctx.textAlign = 'right';
-              ctx.fillStyle = '#92400E';
+              ctx.fillStyle = mr.rowRedCard ? '#991B1B' : '#92400E';
               ctx.font = 'bold 16px monospace';
               ctx.fillText(mr.romStr, cx + c.w - 10, curY + 26);
-              ctx.fillStyle = '#B45309';
+              ctx.fillStyle = mr.rowRedCard ? '#B91C1C' : '#B45309';
               ctx.font = 'bold 11px Inter, Arial, sans-serif';
-              ctx.fillText('ETB unpaid', cx + c.w - 10, curY + 43);
+              ctx.fillText(mr.rowRedCard ? 'RED CARD ETB' : 'ETB unpaid', cx + c.w - 10, curY + 43);
             }
             ctx.restore();
 
@@ -29183,7 +29299,7 @@
               ctx.beginPath();
               ctx.moveTo(cx, curY);
               ctx.lineTo(cx, curY + mr.rowH);
-              ctx.strokeStyle = ci === 5 ? '#FCD34D' : '#E2E8F0';
+              ctx.strokeStyle = ci === 5 ? (mr.rowRedCard ? '#FCA5A5' : '#FCD34D') : (mr.rowRedCard ? '#FECACA' : '#E2E8F0');
               ctx.lineWidth = 1;
               ctx.stroke();
             }
@@ -29193,22 +29309,22 @@
 
         // Totals Row on final page
         if (isLastPage) {
-          ctx.fillStyle = '#EFF6FF';
+          ctx.fillStyle = isRedCardReport ? '#FEF2F2' : '#EFF6FF';
           ctx.fillRect(PAD, curY, TABLE_W, totalsH);
-          ctx.fillStyle = '#FEF3C7';
+          ctx.fillStyle = isRedCardReport ? '#FEE2E2' : '#FEF3C7';
           ctx.fillRect(PAD + TABLE_W - cols[6].w, curY, cols[6].w, totalsH);
           ctx.beginPath();
           ctx.moveTo(PAD, curY);
           ctx.lineTo(PAD + TABLE_W, curY);
-          ctx.strokeStyle = '#60A5FA';
+          ctx.strokeStyle = isRedCardReport ? '#EF4444' : '#60A5FA';
           ctx.lineWidth = 2;
           ctx.stroke();
 
           var sumLeftW = cols[0].w + cols[1].w + cols[2].w + cols[3].w;
           ctx.textAlign = 'left';
-          ctx.fillStyle = '#1E3A8A';
+          ctx.fillStyle = isRedCardReport ? '#991B1B' : '#1E3A8A';
           ctx.font = 'bold 15px "Noto Sans Ethiopic", Inter, Arial, sans-serif';
-          ctx.fillText('TOTALS · ' + report.folderDisplay + ' (' + rows.length + ' overdue)', PAD + 14, curY + 29);
+          ctx.fillText((isRedCardReport ? '🔴 RED CARD TOTAL · ' : 'TOTALS · ') + report.folderDisplay + ' (' + rows.length + ' overdue)', PAD + 14, curY + 29);
 
           var xCred = PAD + sumLeftW;
           ctx.textAlign = 'right';
@@ -29221,7 +29337,7 @@
           ctx.fillText(formatStmtNumber(report.totalPaid), xPaid + cols[5].w - 10, curY + 29);
 
           var xRom = xPaid + cols[5].w;
-          ctx.fillStyle = '#92400E';
+          ctx.fillStyle = isRedCardReport ? '#991B1B' : '#92400E';
           ctx.font = 'bold 16px monospace';
           ctx.fillText(formatStmtNumber(report.totalRominbalce) + ' ETB', xRom + cols[6].w - 10, curY + 29);
           curY += totalsH;
@@ -29230,21 +29346,25 @@
 
         // Card Outer Stroke
         drawRoundRect(ctx, PAD, PAD + bannerH + 14, TABLE_W, tableBodyTotalH, 12);
-        ctx.strokeStyle = '#CBD5E1';
+        ctx.strokeStyle = isRedCardReport ? '#FCA5A5' : '#CBD5E1';
         ctx.lineWidth = 1.5;
         ctx.stroke();
 
         ctx.textAlign = 'left';
-        ctx.fillStyle = '#475569';
+        ctx.fillStyle = isRedCardReport ? '#991B1B' : '#475569';
         ctx.font = 'bold 11.5px Inter, Arial, sans-serif';
-        ctx.fillText('Hiriya Salt Production PLC · ' + report.folderDisplay + ' · Sent: ' + nowStr, PAD + 4, curY + 22);
+        ctx.fillText(
+          'Hiriya Salt Production PLC · ' + report.folderDisplay + ' · Sent: ' + nowStr + (isRedCardReport ? ' · 🔴 RED CARD (ቀይ ካርድ — No Next Sale Until Settled)' : ''),
+          PAD + 4,
+          curY + 22
+        );
 
         var dataUrl = canvas.toDataURL('image/png');
         var slug = String(report.folderDisplay || 'folder').replace(/[^a-zA-Z0-9_-]+/g, '_');
         pagesOut.push({
           base64: dataUrl.replace(/^data:image\/png;base64,/, ''),
           dataUrl: dataUrl,
-          filename: 'Overdue_' + report.minDays + 'd_' + slug + '_p' + (pIdx + 1) + '.png',
+          filename: (isRedCardReport ? 'RedCard_' : 'Overdue_') + report.minDays + 'd_' + slug + '_p' + (pIdx + 1) + '.png',
           caption: (hdr + '\nFolder: ' + report.folderDisplay + ' | Customers: ' + report.totalOverdueCustomers + ' | Rominbalce: ' + formatEtbAmount(report.totalRominbalce) + (totalPages > 1 ? (' (Page ' + (pIdx + 1) + '/' + totalPages + ')') : '')).slice(0, 980)
         });
       }
@@ -29425,6 +29545,191 @@
       return { ok: sentCnt > 0, sentCount: sentCnt, totalRecipients: results.length, results: results };
     }
 
+    function resolveRealFolderKeyFromRoute(rk, activeBots, allFlds) {
+      if (!rk || rk === 'all') return 'all';
+      if (rk.indexOf('bot:') === 0) {
+        var bRoute = activeBots.find(function (b) { return ('bot:' + b.id).toLowerCase() === rk.toLowerCase(); });
+        return bRoute ? ('bot:' + bRoute.id) : rk;
+      }
+      return allFlds.find(function (f) { return f.toLowerCase() === rk.toLowerCase(); }) || rk;
+    }
+
+    function computeOverdueAutoSlotKey(sched, nowDate) {
+      if (!sched) return null;
+      var now = nowDate instanceof Date ? nowDate : new Date();
+      var pad2 = function (n) { return (n < 10 ? '0' : '') + n; };
+      var parts = String(sched.sendTime || '08:30').split(':');
+      var parsedH = parseInt(parts[0], 10);
+      var parsedM = parseInt(parts[1], 10);
+      var targetH = Math.max(0, Math.min(23, isNaN(parsedH) ? 8 : parsedH));
+      var targetM = Math.max(0, Math.min(59, isNaN(parsedM) ? 30 : parsedM));
+      var nowMins = now.getHours() * 60 + now.getMinutes();
+      var targetMins = targetH * 60 + targetM;
+      var y = now.getFullYear();
+      var mo = pad2(now.getMonth() + 1);
+      var d = pad2(now.getDate());
+      var freq = sched.frequency || 'daily';
+
+      if (freq === 'weekly') {
+        var targetDow = (typeof sched.dayOfWeek === 'number' && isFinite(sched.dayOfWeek)) ? Math.max(0, Math.min(6, Math.floor(sched.dayOfWeek))) : 1;
+        if (now.getDay() !== targetDow || nowMins < targetMins) return null;
+        return 'weekly:' + y + '-' + mo + '-' + d + ':d' + targetDow + '@' + pad2(targetH) + ':' + pad2(targetM);
+      }
+      if (freq === '12h') {
+        var amH = targetH % 12;
+        var pmH = amH + 12;
+        if (nowMins >= pmH * 60 + targetM) {
+          return '12h:' + y + '-' + mo + '-' + d + ':PM@' + pad2(pmH) + ':' + pad2(targetM);
+        }
+        if (nowMins >= amH * 60 + targetM) {
+          return '12h:' + y + '-' + mo + '-' + d + ':AM@' + pad2(amH) + ':' + pad2(targetM);
+        }
+        return null;
+      }
+      if (nowMins < targetMins) return null;
+      return 'daily:' + y + '-' + mo + '-' + d + '@' + pad2(targetH) + ':' + pad2(targetM);
+    }
+
+    async function runOverdueAutoSchedulerTick(forceManual) {
+      if (window._ovtgAutoTickRunning) return { ok: false, skipped: true, reason: 'Already running' };
+      var sched = getOverdueAutoScheduleConfig();
+      if (!forceManual && !sched.enabled) return { ok: false, skipped: true, reason: 'Auto-send disabled' };
+      if (!isAccessUnlocked() || isCurrentUserRevoked()) return { ok: false, skipped: true, reason: 'Locked' };
+      if (!isAppOnline()) return { ok: false, skipped: true, reason: 'Offline' };
+
+      var nCfg = getNotifyConfig();
+      var hasTok = Boolean(nCfg.hasTelegramBotToken || getEffectiveClientTelegramToken());
+      if (!hasTok) {
+        return { ok: false, skipped: !forceManual, reason: 'Telegram Bot Token not configured' };
+      }
+
+      var now = new Date();
+      var slotKey = computeOverdueAutoSlotKey(sched, now) || (forceManual ? ('manual:' + now.toISOString().slice(0, 16)) : null);
+      if (!forceManual && !slotKey) return { ok: false, skipped: true, reason: 'Not due yet' };
+
+      var routes = (state.adminConfig && state.adminConfig.folderTelegramRoutes) || {};
+      var rawRouteKeys = Object.keys(routes).filter(function (k) { return Array.isArray(routes[k]) && routes[k].length > 0; });
+      var specificKeys = rawRouteKeys.filter(function (k) { return k !== 'all'; });
+      var candidateKeys = specificKeys.length > 0 ? specificKeys : rawRouteKeys;
+      var activeKeys = candidateKeys.filter(function (rk) {
+        var low = rk.toLowerCase();
+        return sched.enabledRoutes[low] !== false && sched.enabledRoutes[rk] !== false;
+      });
+      if (activeKeys.length === 0) {
+        return { ok: false, skipped: !forceManual, reason: 'No enabled folder -> Telegram user assignments for Auto-Send' };
+      }
+
+      var tiers = [];
+      if (sched.tierMode === '10d') {
+        tiers.push({ tier: '10d', minDays: 10, isRedCard: false });
+      } else if (sched.tierMode === '20d') {
+        tiers.push({ tier: '20d', minDays: 20, isRedCard: true });
+      } else {
+        tiers.push({ tier: '10d', minDays: 10, isRedCard: false });
+        tiers.push({ tier: '20d', minDays: 20, isRedCard: true });
+      }
+
+      window._ovtgAutoTickRunning = true;
+      var sentReports = 0;
+      var skippedEmpty = 0;
+      var errs = [];
+      var sentLabels = [];
+      var changedRunMap = false;
+
+      try {
+        var dir = getTelegramRecipientsDirectory();
+        var allFlds = getAllFolders();
+        var activeBots = (state.bots || []).filter(function (b) { return b && !isBotTombstoned(b); });
+
+        for (var i = 0; i < activeKeys.length; i++) {
+          var rk = activeKeys[i];
+          var realFld = resolveRealFolderKeyFromRoute(rk, activeBots, allFlds);
+          var recIds = routes[rk] || [];
+          var targets = dir.filter(function (u) { return recipientMatchesRouteIds(u, recIds); });
+          if (targets.length === 0) continue;
+
+          for (var ti = 0; ti < tiers.length; ti++) {
+            var tc = tiers[ti];
+            var runKey = rk.toLowerCase() + '::' + tc.tier;
+            if (!forceManual && sched.lastRunByKey[runKey] === slotKey) continue;
+
+            var rep = buildFolderOverdueReportData({
+              folder: realFld,
+              minDays: tc.minDays,
+              strictGreater: true,
+              calendarMode: sched.calendarMode || (state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian'),
+              isRedCardMode: tc.isRedCard
+            });
+            if ((rep.lockedFolders && rep.lockedFolders.length > 0 && rep.scopeBotsCount === 0) || rep.totalOverdueCustomers === 0) {
+              skippedEmpty++;
+              if (!forceManual && slotKey) {
+                sched.lastRunByKey[runKey] = slotKey;
+                changedRunMap = true;
+              }
+              continue;
+            }
+
+            var res = await sendOverdueReportToTelegramUsers({
+              report: rep,
+              recipients: targets,
+              headerText: getOverdueHeaderText(tc.isRedCard),
+              groupingMode: sched.groupingMode || 'customer',
+              sendPhoto: true,
+              sendMessage: false,
+              sendDocument: false
+            });
+            if (res.sentCount > 0) {
+              sentReports++;
+              sentLabels.push(getFolderDisplayLabelForKey(realFld) + (tc.isRedCard ? ' [>20d RED CARD]' : ' [>10d]'));
+              if (!forceManual && slotKey) {
+                sched.lastRunByKey[runKey] = slotKey;
+                changedRunMap = true;
+              }
+            }
+            (res.results || []).filter(function (r) { return !r.ok; }).forEach(function (f) {
+              errs.push(getFolderDisplayLabelForKey(realFld) + ' -> ' + f.target + ': ' + (f.error || 'failed'));
+            });
+          }
+        }
+
+        if (sentReports > 0 || changedRunMap) {
+          var keyList = Object.keys(sched.lastRunByKey || {});
+          if (keyList.length > 150) {
+            keyList.slice(0, keyList.length - 150).forEach(function (oldK) { delete sched.lastRunByKey[oldK]; });
+          }
+          if (sentReports > 0) {
+            sched.lastAutoSentAt = new Date().toISOString();
+            sched.lastAutoSummary = 'Auto-sent ' + sentReports + ' screenshot table(s): ' + sentLabels.slice(0, 4).join(', ');
+            showToast('Auto-sent ' + sentReports + ' overdue Telegram table(s)');
+          }
+          state.adminConfig.overdueAutoSchedule = sched;
+          pushSharedSecurityState('overdue_auto_sent');
+        }
+        return {
+          ok: errs.length === 0 || sentReports > 0,
+          sentCount: sentReports,
+          skippedEmpty: skippedEmpty,
+          errors: errs,
+          labels: sentLabels
+        };
+      } catch (e) {
+        return { ok: false, sentCount: sentReports, skippedEmpty: skippedEmpty, errors: [e && e.message ? e.message : 'Auto-send failed'] };
+      } finally {
+        window._ovtgAutoTickRunning = false;
+      }
+    }
+
+    function startOverdueAutoScheduler() {
+      if (window._ovtgAutoSchedulerStarted) return;
+      window._ovtgAutoSchedulerStarted = true;
+      setTimeout(function () {
+        runOverdueAutoSchedulerTick(false).catch(function () {});
+      }, 7000);
+      setInterval(function () {
+        runOverdueAutoSchedulerTick(false).catch(function () {});
+      }, 60000);
+    }
+
     function buildOverdueTelegramPanelHtml(m) {
       var rawFolders = getAllFolders();
       var activeBots = (state.bots || []).filter(function (b) { return b && !isBotTombstoned(b); });
@@ -29500,9 +29805,12 @@
       }
       if (m.minDays === undefined) m.minDays = (state.adminConfig && typeof state.adminConfig.overdueMinDays === 'number') ? state.adminConfig.overdueMinDays : 10;
       if (m.strictGreater === undefined) m.strictGreater = true;
+      if (m.redCardMode === undefined) m.redCardMode = (m.minDays >= 20);
+      var isRedCardMode = Boolean(m.redCardMode || m.minDays >= 20);
+      m.redCardMode = isRedCardMode;
       if (!m.calendarMode) m.calendarMode = state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
       if (!m.groupingMode) m.groupingMode = 'customer';
-      if (m.headerText === undefined) m.headerText = getOverdueHeaderText();
+      if (m.headerText === undefined) m.headerText = getOverdueHeaderText(isRedCardMode);
       m.sendPhoto = true;
       m.sendMessage = false;
       m.sendDocument = false;
@@ -29524,7 +29832,8 @@
         folder: m.folder,
         minDays: m.minDays,
         strictGreater: m.strictGreater,
-        calendarMode: m.calendarMode
+        calendarMode: m.calendarMode,
+        isRedCardMode: isRedCardMode
       });
       m._lastReport = report;
 
@@ -29591,7 +29900,15 @@
         : '';
 
       var canRenameSelected = Boolean(m.folder && m.folder !== 'all');
-      var controlsHtml = '<div style="padding:12px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:12px;display:flex;flex-direction:column;gap:10px;">' +
+      var controlsHtml = '<div style="padding:12px;background:' + (isRedCardMode ? '#FEF2F2' : '#F8FAFC') + ';border:1px solid ' + (isRedCardMode ? '#FCA5A5' : '#CBD5E1') + ';border-radius:12px;display:flex;flex-direction:column;gap:10px;">' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">' +
+          '<button type="button" id="ovtg-tier-10" class="btn" style="flex:1;min-width:200px;padding:8px 11px;font-size:12px;font-weight:800;border-radius:9px;border:2px solid ' + (!isRedCardMode ? '#059669' : '#CBD5E1') + ';background:' + (!isRedCardMode ? '#ECFDF5' : '#FFFFFF') + ';color:' + (!isRedCardMode ? '#065F46' : '#334155') + ';">' +
+            '🟡 &gt;10 Days Warning (መደበኛ &gt;10 ቀን)' +
+          '</button>' +
+          '<button type="button" id="ovtg-tier-20" class="btn" style="flex:1.25;min-width:250px;padding:8px 11px;font-size:12px;font-weight:800;border-radius:9px;border:2px solid ' + (isRedCardMode ? '#DC2626' : '#FCA5A5') + ';background:' + (isRedCardMode ? '#DC2626' : '#FFF1F2') + ';color:' + (isRedCardMode ? '#FFFFFF' : '#991B1B') + ';">' +
+            '🔴 &gt;20 Days RED CARD · ቀይ ካርድ (ያን ሳይዘጉ ቀጣይ ሽያጭ የማይሰጣቸዉ)' +
+          '</button>' +
+        '</div>' +
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:8px;">' +
           '<div><label class="field-label">Select Folder or Table (ፎልደር / ሰንጠረዥ ምረጥ)</label>' +
             '<div style="display:flex;gap:5px;align-items:center;">' +
@@ -29633,7 +29950,7 @@
             '<button type="button" id="ovtg-grp-btn" class="btn btn-outline" style="flex:1;font-size:11px;">' + (m.groupingMode === 'transactions' ? 'Per Row' : 'Per Customer') + '</button>' +
           '</div></div>' +
         '</div>' +
-        '<div><label class="field-label">Sent Table Header (የሚላከው ሰንጠረዥ ርዕስ)</label>' +
+        '<div><label class="field-label">' + (isRedCardMode ? '🔴 Red Card Table Header (የቀይ ካርድ ሰንጠረዥ ርዕስ)' : 'Sent Table Header (የሚላከው ሰንጠረዥ ርዕስ)') + '</label>' +
           '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
             '<input id="ovtg-header-inp" class="form-input" style="flex:1;min-width:240px;font-weight:700;" value="' + esc(m.headerText) + '" />' +
             '<button type="button" id="ovtg-save-hdr" class="btn btn-outline" style="font-size:11px;">Save Header</button>' +
@@ -29681,59 +29998,150 @@
         '</div>' +
       '</div>';
 
-      var previewBannerHtml = '<div style="padding:12px 14px;background:linear-gradient(135deg,#0F172A,#065F46);color:#fff;border-radius:12px;">' +
-        '<div style="font-size:10.5px;font-weight:700;color:#A7F3D0;">Hiriya Salt Production PLC &middot; Preview Table (' + esc(report.folderDisplay) + ')</div>' +
-        '<div style="font-size:15px;font-weight:800;color:#FEF3C7;margin-top:4px;line-height:1.4;">' + esc(m.headerText) + '</div>' +
+      var autoCfg = m._autoSched || getOverdueAutoScheduleConfig();
+      m._autoSched = autoCfg;
+      var savedRouteKeys = Object.keys(routesMap).filter(function (k) { return Array.isArray(routesMap[k]) && routesMap[k].length > 0; });
+      var specRouteKeys = savedRouteKeys.filter(function (k) { return k !== 'all'; });
+      var autoRouteListKeys = specRouteKeys.length > 0 ? specRouteKeys : savedRouteKeys;
+      var curFolderHasSavedRoute = m.folder && m.folder !== 'all' && getFolderAssignedRecipientIds(m.folder).length > 0;
+      var autoSendSectionHtml = '<div style="padding:12px;background:#F5F3FF;border:1px solid #C4B5FD;border-radius:12px;display:flex;flex-direction:column;gap:9px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<label style="display:flex;align-items:center;gap:8px;cursor:pointer;">' +
+            '<input type="checkbox" id="ovtg-auto-enabled" ' + (autoCfg.enabled ? 'checked' : '') + ' style="width:17px;height:17px;" />' +
+            '<div>' +
+              '<div style="font-size:13px;font-weight:800;color:#4C1D95;">Automatic Overdue Sender (Auto-Send Schedule)</div>' +
+              '<div style="font-size:11px;color:#5B21B6;">Automatically sends PNG table screenshots to assigned folder users at the scheduled time.</div>' +
+            '</div>' +
+          '</label>' +
+          '<div style="display:flex;align-items:center;gap:6px;">' +
+            '<span style="font-size:10.5px;font-weight:800;padding:3px 9px;border-radius:7px;' + (autoCfg.enabled ? 'background:#DCFCE7;color:#166534;border:1px solid #86EFAC;' : 'background:#E2E8F0;color:#475569;') + '">' + (autoCfg.enabled ? 'AUTO-SEND ON' : 'AUTO-SEND OFF') + '</span>' +
+          '</div>' +
+        '</div>' +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;">' +
+          '<div><label class="field-label">Frequency</label>' +
+            '<select id="ovtg-auto-freq" class="form-select">' +
+              '<option value="daily"' + (autoCfg.frequency === 'daily' ? ' selected' : '') + '>Every Day (Daily)</option>' +
+              '<option value="12h"' + (autoCfg.frequency === '12h' ? ' selected' : '') + '>Every 12 Hours</option>' +
+              '<option value="weekly"' + (autoCfg.frequency === 'weekly' ? ' selected' : '') + '>Weekly</option>' +
+            '</select>' +
+          '</div>' +
+          '<div><label class="field-label">Send Time</label>' +
+            '<input id="ovtg-auto-time" type="time" class="form-input mono" value="' + esc(autoCfg.sendTime || '08:30') + '" />' +
+          '</div>' +
+          (autoCfg.frequency === 'weekly'
+            ? '<div><label class="field-label">Weekday</label>' +
+                '<select id="ovtg-auto-dow" class="form-select">' +
+                  ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map(function (dn, di) {
+                    return '<option value="' + di + '"' + (autoCfg.dayOfWeek === di ? ' selected' : '') + '>' + dn + '</option>';
+                  }).join('') +
+                '</select>' +
+              '</div>'
+            : '') +
+          '<div><label class="field-label">Auto-Send Rule (Warning / Red Card)</label>' +
+            '<select id="ovtg-auto-tier" class="form-select">' +
+              '<option value="both"' + (autoCfg.tierMode === 'both' ? ' selected' : '') + '>Both: &gt;10d Warning &amp; &gt;20d RED CARD</option>' +
+              '<option value="20d"' + (autoCfg.tierMode === '20d' ? ' selected' : '') + '>🔴 Only &gt;20d RED CARD (ቀይ ካርድ)</option>' +
+              '<option value="10d"' + (autoCfg.tierMode === '10d' ? ' selected' : '') + '>🟡 Only &gt;10d Warning</option>' +
+            '</select>' +
+          '</div>' +
+        '</div>' +
+        '<div style="background:#fff;border:1px solid #DDD6FE;border-radius:9px;padding:8px 10px;display:flex;flex-direction:column;gap:6px;">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">' +
+            '<span style="font-size:11px;font-weight:800;color:#4C1D95;">Folders &amp; Users Included in Auto-Send:</span>' +
+            (!curFolderHasSavedRoute && m.folder !== 'all' && selectedRecipients.length > 0
+              ? '<button type="button" id="ovtg-auto-add-cur" class="btn btn-outline" style="padding:3px 9px;font-size:11px;border-color:#7C3AED;color:#5B21B6;">+ Add "' + esc(report.folderDisplay) + '" &rarr; ' + esc(selectedRecipients.map(function (u) { return u.telegramUsername || u.name; }).slice(0, 2).join(', ')) + '</button>'
+              : '') +
+          '</div>' +
+          (autoRouteListKeys.length === 0
+            ? '<div style="font-size:11px;color:#64748B;">Select a folder &amp; user(s) above and click <strong>Save Folder &rarr; User Assignment</strong>' + (m.folder !== 'all' && selectedRecipients.length > 0 ? ' (or click Save Auto-Send Schedule to auto-assign "' + esc(report.folderDisplay) + '")' : '') + '.</div>'
+            : '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+                autoRouteListKeys.map(function (rk) {
+                  var lowK = rk.toLowerCase();
+                  var isAutoOn = autoCfg.enabledRoutes[lowK] !== false && autoCfg.enabledRoutes[rk] !== false;
+                  var dispLbl = getFolderDisplayLabelForKey(rk);
+                  var rNames = (routesMap[rk] || []).map(function (rid) {
+                    var f = directory.find(function (u) { return recipientMatchesRouteIds(u, [rid]); });
+                    return f ? (f.telegramUsername || f.name) : rid;
+                  }).join(', ');
+                  return '<label style="display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:8px;border:1px solid ' + (isAutoOn ? '#7C3AED;background:#F5F3FF;' : '#CBD5E1;background:#F8FAFC;') + 'font-size:11px;font-weight:700;cursor:pointer;">' +
+                    '<input type="checkbox" class="ovtg-auto-route-chk" data-rkey="' + esc(lowK) + '" ' + (isAutoOn ? 'checked' : '') + ' />' +
+                    '<span>' + esc(dispLbl) + ' &rarr; ' + esc(rNames) + '</span>' +
+                  '</label>';
+                }).join('') +
+              '</div>') +
+        '</div>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<div style="font-size:11px;color:#475569;">' +
+            (autoCfg.lastAutoSentAt
+              ? ('Last Auto-Sent: <strong>' + esc(formatRealDateTime(autoCfg.lastAutoSentAt)) + '</strong>' + (autoCfg.lastAutoSummary ? (' · ' + esc(autoCfg.lastAutoSummary)) : ''))
+              : 'Not auto-sent yet') +
+          '</div>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+            '<button type="button" id="ovtg-auto-save" class="btn btn-primary" style="padding:6px 12px;font-size:11.5px;">Save Auto-Send Schedule</button>' +
+            '<button type="button" id="ovtg-auto-run-now" class="btn btn-dark-blue" style="padding:6px 12px;font-size:11.5px;display:inline-flex;align-items:center;gap:5px;"' + (m.sending ? ' disabled' : '') + '>' + icon('send', 12) + '<span>Run Auto-Send Now</span></button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+      var previewBannerHtml = '<div style="padding:12px 14px;background:' + (isRedCardMode ? 'linear-gradient(135deg,#450A0A,#991B1B)' : 'linear-gradient(135deg,#0F172A,#065F46)') + ';color:#fff;border-radius:12px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<div style="font-size:10.5px;font-weight:700;color:' + (isRedCardMode ? '#FECACA' : '#A7F3D0') + ';">' + (isRedCardMode ? 'Hiriya Salt Production PLC &middot; 🔴 RED CARD ALERT (' + esc(report.folderDisplay) + ')' : 'Hiriya Salt Production PLC &middot; Preview Table (' + esc(report.folderDisplay) + ')') + '</div>' +
+          (isRedCardMode ? '<span style="font-size:10.5px;font-weight:800;background:#DC2626;color:#fff;padding:2px 8px;border-radius:6px;border:1px solid #FCA5A5;">🔴 ቀይ ካርድ · NO NEXT SALE UNTIL SETTLED</span>' : '') +
+        '</div>' +
+        '<div style="font-size:15px;font-weight:800;color:' + (isRedCardMode ? '#FFFFFF' : '#FEF3C7') + ';margin-top:4px;line-height:1.4;">' + esc(m.headerText) + '</div>' +
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:10px;">' +
-          '<div style="background:rgba(255,255,255,0.12);border-radius:8px;padding:7px 9px;"><div style="font-size:10px;color:#CBD5E1;">Overdue (&gt;' + report.minDays + 'd)</div><div class="mono" style="font-size:15px;font-weight:800;">' + report.totalOverdueCustomers + ' Customers</div></div>' +
+          '<div style="background:rgba(255,255,255,0.12);border-radius:8px;padding:7px 9px;"><div style="font-size:10px;color:#CBD5E1;">' + (isRedCardMode ? '🔴 Red Card (&gt;' + report.minDays + 'd)' : 'Overdue (&gt;' + report.minDays + 'd)') + '</div><div class="mono" style="font-size:15px;font-weight:800;">' + report.totalOverdueCustomers + ' Customers</div></div>' +
           '<div style="background:rgba(255,255,255,0.12);border-radius:8px;padding:7px 9px;"><div style="font-size:10px;color:#BFDBFE;">Total Credit</div><div class="mono" style="font-size:15px;font-weight:800;color:#93C5FD;">' + esc(formatEtbAmount(report.totalCredit)) + '</div></div>' +
           '<div style="background:rgba(255,255,255,0.12);border-radius:8px;padding:7px 9px;"><div style="font-size:10px;color:#A7F3D0;">Total Paid</div><div class="mono" style="font-size:15px;font-weight:800;color:#6EE7B7;">' + esc(formatEtbAmount(report.totalPaid)) + '</div></div>' +
           '<div style="background:rgba(255,255,255,0.16);border:1px solid rgba(252,211,77,0.5);border-radius:8px;padding:7px 9px;"><div style="font-size:10px;color:#FDE68A;">Total Rominbalce</div><div class="mono" style="font-size:15px;font-weight:800;color:#FDE68A;">' + esc(formatEtbAmount(report.totalRominbalce)) + '</div></div>' +
         '</div>' +
       '</div>';
 
-      var tableHtml = '<div style="border:1px solid #CBD5E1;border-radius:12px;overflow:auto;max-height:300px;background:#fff;">' +
+      var tableHtml = '<div style="border:1px solid ' + (isRedCardMode ? '#FCA5A5' : '#CBD5E1') + ';border-radius:12px;overflow:auto;max-height:300px;background:#fff;">' +
         '<table class="report-table" style="min-width:860px;"><thead><tr>' +
-          '<th style="width:36px;text-align:center;">#</th><th>Name (ስም)</th><th>Folder / Table</th><th>Products (ምርቶች)</th><th>Date &amp; Days</th><th style="text-align:right;">Credit</th><th style="text-align:right;">Paid &amp; Date</th><th style="text-align:right;background:#FEF3C7;color:#92400E;">Rominbalce</th><th>All Data</th>' +
+          '<th style="width:36px;text-align:center;">#</th><th>Name (ስም)</th><th>Folder / Table</th><th>Products (ምርቶች)</th><th>Date &amp; Days</th><th style="text-align:right;">Credit</th><th style="text-align:right;">Paid &amp; Date</th><th style="text-align:right;background:' + (isRedCardMode ? '#FEE2E2;color:#991B1B;' : '#FEF3C7;color:#92400E;') + '">Rominbalce</th><th>All Data</th>' +
         '</tr></thead><tbody>' +
         (rowsList.length === 0
           ? '<tr><td colspan="9" style="text-align:center;padding:24px;color:#64748B;">No unpaid customers older than ' + report.minDays + ' days found in <strong>' + esc(report.folderDisplay) + '</strong>.</td></tr>'
           : rowsList.map(function (r, idx) {
               var daysVal = r.maxDaysOverdue !== undefined ? r.maxDaysOverdue : (r.daysOverdue || 0);
+              var rowRc = Boolean(r.isRedCard || daysVal > 20 || isRedCardMode);
               var creditVal = r.totalCredit !== undefined ? r.totalCredit : (r.creditAmount || 0);
               var paidVal = r.totalPaid !== undefined ? r.totalPaid : (r.paidAmount || 0);
               var paidDt = r.paidDatesDisplay || r.paidDateDisplay || '—';
               var saleDt = r.oldestSaleDateDisplay || r.saleDateDisplay || '—';
               var tblStr = r.tableNames || r.tableName || '—';
-              return '<tr>' +
-                '<td style="text-align:center;font-weight:700;">' + (idx + 1) + '</td>' +
+              return '<tr style="' + (rowRc ? 'background:#FEF2F2;' : '') + '">' +
+                '<td style="text-align:center;font-weight:700;' + (rowRc ? 'color:#B91C1C;' : '') + '">' + (idx + 1) + '</td>' +
                 '<td style="font-weight:800;color:#0F172A;">' + esc(r.customerName) + '</td>' +
                 '<td style="font-size:11px;"><strong>' + esc(r.folder) + '</strong><div style="color:#64748B;">' + esc(tblStr) + '</div></td>' +
                 '<td style="font-size:11.5px;">' + esc(r.products || '—') + '</td>' +
-                '<td style="white-space:nowrap;"><div>' + esc(saleDt) + '</div><span style="font-size:10.5px;background:#FEE2E2;color:#B91C1C;padding:1px 6px;border-radius:4px;font-weight:800;">' + daysVal + ' days</span></td>' +
+                '<td style="white-space:nowrap;"><div>' + esc(saleDt) + '</div>' + (rowRc
+                  ? '<span style="font-size:10.5px;background:#DC2626;color:#FFFFFF;padding:2px 6px;border-radius:4px;font-weight:800;">🔴 ' + daysVal + 'd RED CARD</span>'
+                  : '<span style="font-size:10.5px;background:#FEE2E2;color:#B91C1C;padding:1px 6px;border-radius:4px;font-weight:800;">' + daysVal + ' days</span>') + '</td>' +
                 '<td class="mono" style="text-align:right;color:#1E40AF;font-weight:700;">' + esc(formatStmtNumber(creditVal)) + '</td>' +
                 '<td class="mono" style="text-align:right;color:#047857;font-weight:700;"><div>' + esc(formatStmtNumber(paidVal)) + '</div><div style="font-size:10px;color:#64748B;font-family:sans-serif;">' + esc(paidDt) + '</div></td>' +
-                '<td class="mono" style="text-align:right;color:#B45309;font-weight:800;background:#FFFBEB;">' + esc(formatStmtNumber(r.rominbalce)) + '</td>' +
+                '<td class="mono" style="text-align:right;color:' + (rowRc ? '#991B1B;background:#FEE2E2;' : '#B45309;background:#FFFBEB;') + 'font-weight:800;">' + esc(formatStmtNumber(r.rominbalce)) + '</td>' +
                 '<td style="font-size:11px;color:#334155;max-width:240px;">' + esc(r.allData || '—') + '</td>' +
               '</tr>';
             }).join('')) +
         '</tbody></table></div>';
 
-      var sendActionsHtml = '<div style="padding:12px;background:#F0FDF4;border:1px solid #A7F3D0;border-radius:12px;display:flex;flex-direction:column;gap:9px;">' +
-        '<div style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:800;color:#065F46;">' +
-          '<span style="display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:7px;background:#DCFCE7;border:1px solid #86EFAC;">' + icon('send', 12) + '<span>Table Screenshot Only (PNG)</span></span>' +
+      var sendActionsHtml = '<div style="padding:12px;background:' + (isRedCardMode ? '#FEF2F2' : '#F0FDF4') + ';border:1px solid ' + (isRedCardMode ? '#FCA5A5' : '#A7F3D0') + ';border-radius:12px;display:flex;flex-direction:column;gap:9px;">' +
+        '<div style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:800;color:' + (isRedCardMode ? '#991B1B' : '#065F46') + ';">' +
+          '<span style="display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:7px;background:' + (isRedCardMode ? '#FEE2E2;border:1px solid #FCA5A5;' : '#DCFCE7;border:1px solid #86EFAC;') + '">' + icon('send', 12) + '<span>' + (isRedCardMode ? '🔴 RED CARD Screenshot Only (PNG)' : 'Table Screenshot Only (PNG)') + '</span></span>' +
           '<span style="font-size:11px;font-weight:600;color:#475569;">Sends only the folder table screenshot image to Telegram.</span>' +
         '</div>' +
         '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
-          '<button type="button" id="ovtg-send-now" class="btn btn-green" style="flex:1.4;min-width:230px;font-size:13px;display:inline-flex;align-items:center;justify-content:center;gap:6px;"' + (m.sending || rowsList.length === 0 || selectedRecipients.length === 0 ? ' disabled' : '') + '>' +
-            icon('send', 14) + '<span>' + (m.sending ? 'Sending Table Screenshot...' : ('Send ONLY "' + esc(report.folderDisplay) + '" Screenshot to ' + selectedRecipients.length + ' User(s)')) + '</span>' +
+          '<button type="button" id="ovtg-send-now" class="btn ' + (isRedCardMode ? 'btn-red' : 'btn-green') + '" style="flex:1.4;min-width:230px;font-size:13px;display:inline-flex;align-items:center;justify-content:center;gap:6px;"' + (m.sending || rowsList.length === 0 || selectedRecipients.length === 0 ? ' disabled' : '') + '>' +
+            icon('send', 14) + '<span>' + (m.sending ? 'Sending Table Screenshot...' : ('Send ONLY "' + esc(report.folderDisplay) + '" ' + (isRedCardMode ? 'RED CARD ' : '') + 'Screenshot to ' + selectedRecipients.length + ' User(s)')) + '</span>' +
           '</button>' +
           '<button type="button" id="ovtg-send-all-assigned" class="btn btn-dark-blue" style="flex:1;min-width:190px;font-size:12px;display:inline-flex;align-items:center;justify-content:center;gap:6px;"' + (m.sending ? ' disabled' : '') + '>' + icon('send', 13) + '<span>Send All Saved Folder Assignments</span></button>' +
           '<button type="button" id="ovtg-dl-png" class="btn btn-outline" style="font-size:11.5px;"' + (rowsList.length === 0 ? ' disabled' : '') + '>Download PNG</button>' +
         '</div>' +
       '</div>';
 
-      return statusBanner + allFolderWarn + tokenWarn + lockedNotice + controlsHtml + usersSectionHtml + previewBannerHtml + tableHtml + sendActionsHtml;
+      return statusBanner + allFolderWarn + tokenWarn + lockedNotice + controlsHtml + usersSectionHtml + autoSendSectionHtml + previewBannerHtml + tableHtml + sendActionsHtml;
     }
 
     function wireOverdueTelegramPanelEvents(m, rerenderFn) {
@@ -29764,12 +30172,43 @@
           openModal('rename_item', { kind: 'folder', folderName: m.folder, returnModal: m });
         }
       };
+      var tier10Btn = document.getElementById('ovtg-tier-10');
+      if (tier10Btn) tier10Btn.onclick = function () {
+        var prevDefRed = getOverdueHeaderText(true);
+        m.minDays = 10;
+        m.redCardMode = false;
+        if (!m.headerText || m.headerText.trim() === prevDefRed || m.headerText.trim() === DEFAULT_OVERDUE_REDCARD_HEADER) {
+          m.headerText = getOverdueHeaderText(false);
+        }
+        state.adminConfig.overdueMinDays = 10;
+        saveAdminState();
+        rerenderFn();
+      };
+      var tier20Btn = document.getElementById('ovtg-tier-20');
+      if (tier20Btn) tier20Btn.onclick = function () {
+        var prevDefStd = getOverdueHeaderText(false);
+        m.minDays = 20;
+        m.redCardMode = true;
+        if (!m.headerText || m.headerText.trim() === prevDefStd || m.headerText.trim() === DEFAULT_OVERDUE_AMHARIC_HEADER) {
+          m.headerText = getOverdueHeaderText(true);
+        }
+        state.adminConfig.overdueMinDays = 20;
+        saveAdminState();
+        rerenderFn();
+      };
       var cmpSel = document.getElementById('ovtg-cmp');
       if (cmpSel) cmpSel.onchange = function (e) { m.strictGreater = e.target.value !== 'gte'; rerenderFn(); };
       var daysInp = document.getElementById('ovtg-days');
       if (daysInp) daysInp.onchange = function (e) {
         var v = Math.max(1, Math.min(365, parseInt(e.target.value, 10) || 10));
+        var wasRed = Boolean(m.redCardMode);
         m.minDays = v;
+        m.redCardMode = (v >= 20);
+        if (m.redCardMode && !wasRed && (!m.headerText || m.headerText.trim() === getOverdueHeaderText(false))) {
+          m.headerText = getOverdueHeaderText(true);
+        } else if (!m.redCardMode && wasRed && (!m.headerText || m.headerText.trim() === getOverdueHeaderText(true))) {
+          m.headerText = getOverdueHeaderText(false);
+        }
         state.adminConfig.overdueMinDays = v;
         saveAdminState();
         rerenderFn();
@@ -29782,12 +30221,14 @@
       if (hdrInp) hdrInp.oninput = function (e) { m.headerText = e.target.value; };
       var saveHdrBtn = document.getElementById('ovtg-save-hdr');
       if (saveHdrBtn) saveHdrBtn.onclick = function () {
-        var txt = (hdrInp ? hdrInp.value : '').trim() || DEFAULT_OVERDUE_AMHARIC_HEADER;
+        var isRcHdr = Boolean(m.redCardMode || m.minDays >= 20);
+        var txt = (hdrInp ? hdrInp.value : '').trim() || (isRcHdr ? DEFAULT_OVERDUE_REDCARD_HEADER : DEFAULT_OVERDUE_AMHARIC_HEADER);
         m.headerText = txt;
-        state.adminConfig.overdueAmharicHeader = txt;
+        if (isRcHdr) state.adminConfig.overdueRedCardHeader = txt;
+        else state.adminConfig.overdueAmharicHeader = txt;
         pushSharedSecurityState('overdue_header');
         m.statusType = 'ok';
-        m.statusMsg = 'Saved table header across devices.';
+        m.statusMsg = isRcHdr ? 'Saved Red Card (>20d) table header across devices.' : 'Saved table header across devices.';
         rerenderFn();
       };
       var botSetupBtn = document.getElementById('ovtg-open-bot-setup');
@@ -29842,7 +30283,8 @@
               folder: targetFld,
               minDays: m.minDays,
               strictGreater: m.strictGreater,
-              calendarMode: m.calendarMode
+              calendarMode: m.calendarMode,
+              isRedCardMode: Boolean(m.redCardMode || m.minDays >= 20)
             });
             if (rep.totalOverdueCustomers === 0) {
               m.statusType = 'ok';
@@ -30010,7 +30452,8 @@
           folder: m.folder,
           minDays: m.minDays,
           strictGreater: m.strictGreater,
-          calendarMode: m.calendarMode
+          calendarMode: m.calendarMode,
+          isRedCardMode: Boolean(m.redCardMode || m.minDays >= 20)
         });
         m._lastReport = freshReport;
         if (freshReport.totalOverdueCustomers === 0) {
@@ -30098,7 +30541,8 @@
               folder: realFld,
               minDays: m.minDays,
               strictGreater: m.strictGreater,
-              calendarMode: m.calendarMode
+              calendarMode: m.calendarMode,
+              isRedCardMode: Boolean(m.redCardMode || m.minDays >= 20)
             });
             if (rep.totalOverdueCustomers === 0) { skippedEmpty++; continue; }
             var res = await sendOverdueReportToTelegramUsers({
@@ -30123,14 +30567,141 @@
           rerenderFn();
         }
       };
+
+      var readAutoSchedFromDom = function () {
+        var cur = m._autoSched ? Object.assign({}, m._autoSched) : getOverdueAutoScheduleConfig();
+        var enEl = document.getElementById('ovtg-auto-enabled');
+        var fqEl = document.getElementById('ovtg-auto-freq');
+        var tmEl = document.getElementById('ovtg-auto-time');
+        var dwEl = document.getElementById('ovtg-auto-dow');
+        var trEl = document.getElementById('ovtg-auto-tier');
+        if (enEl) cur.enabled = Boolean(enEl.checked);
+        if (fqEl && (fqEl.value === 'daily' || fqEl.value === 'weekly' || fqEl.value === '12h')) cur.frequency = fqEl.value;
+        if (tmEl && /^\d{2}:\d{2}$/.test(tmEl.value)) cur.sendTime = tmEl.value;
+        if (dwEl) {
+          var parsedDow = parseInt(dwEl.value, 10);
+          cur.dayOfWeek = Math.max(0, Math.min(6, isNaN(parsedDow) ? 1 : parsedDow));
+        }
+        if (trEl && (trEl.value === '10d' || trEl.value === '20d' || trEl.value === 'both')) cur.tierMode = trEl.value;
+        cur.calendarMode = m.calendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
+        cur.groupingMode = m.groupingMode === 'transactions' ? 'transactions' : 'customer';
+        var routeChks = document.querySelectorAll('.ovtg-auto-route-chk');
+        if (routeChks.length > 0) {
+          if (!cur.enabledRoutes || typeof cur.enabledRoutes !== 'object') cur.enabledRoutes = {};
+          routeChks.forEach(function (chk) {
+            var rkey = chk.getAttribute('data-rkey');
+            if (rkey) cur.enabledRoutes[rkey.toLowerCase()] = Boolean(chk.checked);
+          });
+        }
+        m._autoSched = cur;
+        return cur;
+      };
+
+      var autoEnEl = document.getElementById('ovtg-auto-enabled');
+      if (autoEnEl) autoEnEl.onchange = function () { readAutoSchedFromDom(); rerenderFn(); };
+      var autoFqEl = document.getElementById('ovtg-auto-freq');
+      if (autoFqEl) autoFqEl.onchange = function () { readAutoSchedFromDom(); rerenderFn(); };
+      var autoTmEl = document.getElementById('ovtg-auto-time');
+      if (autoTmEl) autoTmEl.onchange = function () { readAutoSchedFromDom(); };
+      var autoDwEl = document.getElementById('ovtg-auto-dow');
+      if (autoDwEl) autoDwEl.onchange = function () { readAutoSchedFromDom(); };
+      var autoTrEl = document.getElementById('ovtg-auto-tier');
+      if (autoTrEl) autoTrEl.onchange = function () { readAutoSchedFromDom(); };
+      document.querySelectorAll('.ovtg-auto-route-chk').forEach(function (chk) {
+        chk.onchange = function () { readAutoSchedFromDom(); rerenderFn(); };
+      });
+
+      var autoAddCurBtn = document.getElementById('ovtg-auto-add-cur');
+      if (autoAddCurBtn) autoAddCurBtn.onclick = function () {
+        var curSched = readAutoSchedFromDom();
+        var draftUser = tryCaptureDraftTelegramUser();
+        var selIds = Object.keys(m.selectedRecipientIds || {}).filter(function (k) { return m.selectedRecipientIds[k]; });
+        if (selIds.length === 0 && !draftUser) {
+          m.statusType = 'error';
+          m.statusMsg = 'Select at least one Telegram user first.';
+          rerenderFn();
+          return;
+        }
+        setFolderAssignedRecipientIds(m.folder, selIds);
+        if (!curSched.enabledRoutes) curSched.enabledRoutes = {};
+        curSched.enabledRoutes[String(m.folder).toLowerCase()] = true;
+        curSched.enabled = true;
+        state.adminConfig.overdueAutoSchedule = curSched;
+        m._autoSched = curSched;
+        pushSharedSecurityState('overdue_auto_add_cur');
+        m.statusType = 'ok';
+        m.statusMsg = 'Added "' + getFolderDisplayLabelForKey(m.folder) + '" to Auto-Send schedule.';
+        rerenderFn();
+      };
+
+      var autoSaveBtn = document.getElementById('ovtg-auto-save');
+      if (autoSaveBtn) autoSaveBtn.onclick = function () {
+        var curSched = readAutoSchedFromDom();
+        var routesNow = (state.adminConfig && state.adminConfig.folderTelegramRoutes) || {};
+        var savedKeysNow = Object.keys(routesNow).filter(function (k) { return k !== 'all' && Array.isArray(routesNow[k]) && routesNow[k].length > 0; });
+        var selIds = Object.keys(m.selectedRecipientIds || {}).filter(function (k) { return m.selectedRecipientIds[k]; });
+        if (m.folder && m.folder !== 'all' && selIds.length > 0 && getFolderAssignedRecipientIds(m.folder).length === 0 && savedKeysNow.length === 0) {
+          setFolderAssignedRecipientIds(m.folder, selIds);
+          if (!curSched.enabledRoutes) curSched.enabledRoutes = {};
+          curSched.enabledRoutes[String(m.folder).toLowerCase()] = true;
+        }
+        state.adminConfig.overdueAutoSchedule = curSched;
+        m._autoSched = curSched;
+        pushSharedSecurityState('overdue_auto_schedule');
+        m.statusType = 'ok';
+        m.statusMsg = curSched.enabled
+          ? ('Saved Auto-Send Schedule (' + curSched.frequency + ' at ' + curSched.sendTime + ', rule: ' + (curSched.tierMode === '20d' ? '>20d RED CARD' : (curSched.tierMode === '10d' ? '>10d Warning' : 'Both >10d & >20d RED CARD')) + ').')
+          : 'Saved Auto-Send Schedule (currently paused/OFF).';
+        rerenderFn();
+        if (curSched.enabled) {
+          runOverdueAutoSchedulerTick(false).catch(function () {});
+        }
+      };
+
+      var autoRunNowBtn = document.getElementById('ovtg-auto-run-now');
+      if (autoRunNowBtn) autoRunNowBtn.onclick = async function () {
+        var curSched = readAutoSchedFromDom();
+        var selIds = Object.keys(m.selectedRecipientIds || {}).filter(function (k) { return m.selectedRecipientIds[k]; });
+        if (m.folder && m.folder !== 'all' && selIds.length > 0 && getFolderAssignedRecipientIds(m.folder).length === 0) {
+          setFolderAssignedRecipientIds(m.folder, selIds);
+          if (!curSched.enabledRoutes) curSched.enabledRoutes = {};
+          curSched.enabledRoutes[String(m.folder).toLowerCase()] = true;
+        }
+        state.adminConfig.overdueAutoSchedule = curSched;
+        m._autoSched = curSched;
+        pushSharedSecurityState('overdue_auto_schedule');
+        m.sending = true;
+        m.statusMsg = '';
+        rerenderFn();
+        try {
+          var res = await runOverdueAutoSchedulerTick(true);
+          if (res.sentCount > 0) {
+            m.statusType = 'ok';
+            m.statusMsg = 'Auto-Sent ' + res.sentCount + ' PNG table(s): ' + (res.labels || []).join(', ') + (res.errors && res.errors.length ? (' | Notes: ' + res.errors.join('; ')) : '');
+          } else {
+            m.statusType = (res.errors && res.errors.length) || res.reason ? 'error' : 'ok';
+            m.statusMsg = (res.errors && res.errors.length)
+              ? res.errors.join('; ')
+              : (res.reason || ('Checked active folders: ' + (res.skippedEmpty || 0) + ' had 0 overdue rows matching selected rule.'));
+          }
+        } catch (err) {
+          m.statusType = 'error';
+          m.statusMsg = err && err.message ? err.message : 'Auto-send failed';
+        } finally {
+          m.sending = false;
+          m._autoSched = getOverdueAutoScheduleConfig();
+          rerenderFn();
+        }
+      };
     }
 
     function renderOverdueTelegramModal(m) {
+      var isRcHdr = Boolean(m && (m.redCardMode || m.minDays >= 20));
       var html = '<div class="modal-backdrop" id="m-bg"><div class="modal-card wide" style="max-width:1040px;" id="m-card">' +
-        '<header class="modal-header" style="background:linear-gradient(135deg,#0F172A,#065F46);">' +
+        '<header class="modal-header" style="background:' + (isRcHdr ? 'linear-gradient(135deg,#450A0A,#991B1B)' : 'linear-gradient(135deg,#0F172A,#065F46)') + ';">' +
           '<div style="display:flex;align-items:center;gap:10px;">' + icon('bot', 21) +
-            '<div><h2 style="font-size:15.5px;font-weight:800;">Overdue (&gt;10 Days) Folder &rarr; Telegram Table Sender</h2>' +
-            '<div style="font-size:11px;color:#A7F3D0;">Select Folder &middot; Assign Telegram Users &middot; Preview Real Rominbalce &amp; Products &middot; Send to Telegram</div></div>' +
+            '<div><h2 style="font-size:15.5px;font-weight:800;">Overdue (&gt;10d &amp; &gt;20d RED CARD) Folder &rarr; Telegram Sender</h2>' +
+            '<div style="font-size:11px;color:' + (isRcHdr ? '#FECACA' : '#A7F3D0') + ';">Select Folder &middot; Assign Users &middot; Auto-Send Schedule &middot; 🔴 &gt;20d ቀይ ካርድ &middot; PNG Screenshot Only</div></div>' +
           '</div>' +
           '<button class="icon-btn" id="ovtg-modal-close">' + icon('close', 18) + '</button>' +
         '</header>' +
@@ -32219,6 +32790,7 @@
     renderApp();
     startSharedSecurityEvents();
     startTelegramAutoPoll();
+    startOverdueAutoScheduler();
     startLiveDateWatcher();
     startActivityHeartbeatLoop();
     if (isAccessUnlocked() && window.location.hash && window.location.hash.indexOf('type=recovery') !== -1 && state.supabaseConfig.isConnected) {

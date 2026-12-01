@@ -214,7 +214,21 @@ interface SharedSecurityState {
   telegramRecipients?: TelegramRecipientEntry[];
   folderTelegramRoutes?: Record<string, string[]>;
   overdueAmharicHeader?: string;
+  overdueRedCardHeader?: string;
   overdueMinDays?: number;
+  overdueAutoSchedule?: {
+    enabled: boolean;
+    frequency: 'daily' | 'weekly' | '12h';
+    dayOfWeek: number;
+    sendTime: string;
+    tierMode: '10d' | '20d' | 'both';
+    calendarMode: 'ethiopian' | 'gregorian';
+    groupingMode: 'customer' | 'transactions';
+    enabledRoutes: Record<string, boolean>;
+    lastRunByKey: Record<string, string>;
+    lastAutoSentAt?: string;
+    lastAutoSummary?: string;
+  };
   notifyConfig?: NotifyConfig;
   deletedFolders?: Record<string, { name?: string; deletedAt: string; deletedBy?: string }>;
   deletedBotIds?: Record<string, { folder?: string; deletedAt: string }>;
@@ -334,7 +348,21 @@ const DEFAULT_SECURITY_STATE: SharedSecurityState = {
   telegramRecipients: [],
   folderTelegramRoutes: {},
   overdueAmharicHeader: 'ከ 10 ቀን በላይ ከወሰዱ የሆነቸዉ የልከፈሉ ሰም ዝርዝር በዚ ሰምንት መዝገት አለበቸዉ',
+  overdueRedCardHeader: '🔴 ቀይ ካርድ (RED CARD) — ከ 20 ቀን በላይ በጣም የቆየባቸዉ፣ ያን ሳይዘጉ ቀጣይ ሽያጭ የማይሰጣቸዉ የልከፈሉ ስም ዝርዝር',
   overdueMinDays: 10,
+  overdueAutoSchedule: {
+    enabled: false,
+    frequency: 'daily',
+    dayOfWeek: 1,
+    sendTime: '08:30',
+    tierMode: 'both',
+    calendarMode: 'ethiopian',
+    groupingMode: 'customer',
+    enabledRoutes: {},
+    lastRunByKey: {},
+    lastAutoSentAt: '',
+    lastAutoSummary: '',
+  },
   notifyConfig: { ...DEFAULT_NOTIFY_CONFIG },
   deletedFolders: {},
   deletedBotIds: {},
@@ -567,6 +595,25 @@ function loadPersistedSecurityState(): SharedSecurityState {
           telegramKnownChats: Array.isArray(parsed.telegramKnownChats) ? parsed.telegramKnownChats : [],
           telegramRecipients: Array.isArray(parsed.telegramRecipients) ? parsed.telegramRecipients : [],
           folderTelegramRoutes: parsed.folderTelegramRoutes && typeof parsed.folderTelegramRoutes === 'object' ? parsed.folderTelegramRoutes : {},
+          overdueRedCardHeader:
+            typeof parsed.overdueRedCardHeader === 'string' && parsed.overdueRedCardHeader.trim()
+              ? parsed.overdueRedCardHeader.trim()
+              : DEFAULT_SECURITY_STATE.overdueRedCardHeader,
+          overdueAutoSchedule:
+            parsed.overdueAutoSchedule && typeof parsed.overdueAutoSchedule === 'object'
+              ? {
+                  ...DEFAULT_SECURITY_STATE.overdueAutoSchedule!,
+                  ...parsed.overdueAutoSchedule,
+                  enabledRoutes:
+                    parsed.overdueAutoSchedule.enabledRoutes && typeof parsed.overdueAutoSchedule.enabledRoutes === 'object'
+                      ? parsed.overdueAutoSchedule.enabledRoutes
+                      : {},
+                  lastRunByKey:
+                    parsed.overdueAutoSchedule.lastRunByKey && typeof parsed.overdueAutoSchedule.lastRunByKey === 'object'
+                      ? parsed.overdueAutoSchedule.lastRunByKey
+                      : {},
+                }
+              : { ...DEFAULT_SECURITY_STATE.overdueAutoSchedule! },
           notifyConfig: normalizeNotifyConfig(parsed.notifyConfig),
           deletedFolders: parsed.deletedFolders && typeof parsed.deletedFolders === 'object' ? parsed.deletedFolders : {},
           deletedBotIds: parsed.deletedBotIds && typeof parsed.deletedBotIds === 'object' ? parsed.deletedBotIds : {},
@@ -1624,10 +1671,31 @@ async function startServer(): Promise<void> {
         typeof incoming.overdueAmharicHeader === 'string' && incoming.overdueAmharicHeader.trim()
           ? incoming.overdueAmharicHeader.trim()
           : currentSecurityState.overdueAmharicHeader,
+      overdueRedCardHeader:
+        typeof incoming.overdueRedCardHeader === 'string' && incoming.overdueRedCardHeader.trim()
+          ? incoming.overdueRedCardHeader.trim()
+          : (currentSecurityState.overdueRedCardHeader || DEFAULT_SECURITY_STATE.overdueRedCardHeader),
       overdueMinDays:
         typeof incoming.overdueMinDays === 'number' && Number.isFinite(incoming.overdueMinDays)
           ? Math.max(1, Math.min(365, Math.floor(incoming.overdueMinDays)))
           : currentSecurityState.overdueMinDays ?? 10,
+      overdueAutoSchedule:
+        incoming.overdueAutoSchedule && typeof incoming.overdueAutoSchedule === 'object'
+          ? {
+              ...(currentSecurityState.overdueAutoSchedule || DEFAULT_SECURITY_STATE.overdueAutoSchedule!),
+              ...incoming.overdueAutoSchedule,
+              enabledRoutes:
+                incoming.overdueAutoSchedule.enabledRoutes && typeof incoming.overdueAutoSchedule.enabledRoutes === 'object'
+                  ? incoming.overdueAutoSchedule.enabledRoutes
+                  : (currentSecurityState.overdueAutoSchedule?.enabledRoutes || {}),
+              lastRunByKey: {
+                ...(currentSecurityState.overdueAutoSchedule?.lastRunByKey || {}),
+                ...(incoming.overdueAutoSchedule.lastRunByKey && typeof incoming.overdueAutoSchedule.lastRunByKey === 'object'
+                  ? incoming.overdueAutoSchedule.lastRunByKey
+                  : {}),
+              },
+            }
+          : (currentSecurityState.overdueAutoSchedule || DEFAULT_SECURITY_STATE.overdueAutoSchedule!),
       notifyConfig: incoming.notifyConfig
         ? normalizeNotifyConfig(incoming.notifyConfig, currentSecurityState.notifyConfig)
         : normalizeNotifyConfig(currentSecurityState.notifyConfig),
