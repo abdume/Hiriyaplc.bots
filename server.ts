@@ -218,8 +218,9 @@ interface SharedSecurityState {
   overdueMinDays?: number;
   overdueAutoSchedule?: {
     enabled: boolean;
-    frequency: 'daily' | 'weekly' | '12h';
+    frequency: 'daily' | '4d' | 'weekly' | '12h';
     dayOfWeek: number;
+    anchorDate?: string;
     sendTime: string;
     tierMode: '10d' | '20d' | 'both';
     calendarMode: 'ethiopian' | 'gregorian';
@@ -354,6 +355,7 @@ const DEFAULT_SECURITY_STATE: SharedSecurityState = {
     enabled: false,
     frequency: 'daily',
     dayOfWeek: 1,
+    anchorDate: '',
     sendTime: '08:30',
     tierMode: 'both',
     calendarMode: 'ethiopian',
@@ -604,6 +606,10 @@ function loadPersistedSecurityState(): SharedSecurityState {
               ? {
                   ...DEFAULT_SECURITY_STATE.overdueAutoSchedule!,
                   ...parsed.overdueAutoSchedule,
+                  anchorDate:
+                    typeof parsed.overdueAutoSchedule.anchorDate === 'string'
+                      ? parsed.overdueAutoSchedule.anchorDate
+                      : '',
                   enabledRoutes:
                     parsed.overdueAutoSchedule.enabledRoutes && typeof parsed.overdueAutoSchedule.enabledRoutes === 'object'
                       ? parsed.overdueAutoSchedule.enabledRoutes
@@ -1684,6 +1690,10 @@ async function startServer(): Promise<void> {
           ? {
               ...(currentSecurityState.overdueAutoSchedule || DEFAULT_SECURITY_STATE.overdueAutoSchedule!),
               ...incoming.overdueAutoSchedule,
+              anchorDate:
+                typeof incoming.overdueAutoSchedule.anchorDate === 'string'
+                  ? incoming.overdueAutoSchedule.anchorDate
+                  : (currentSecurityState.overdueAutoSchedule?.anchorDate || ''),
               enabledRoutes:
                 incoming.overdueAutoSchedule.enabledRoutes && typeof incoming.overdueAutoSchedule.enabledRoutes === 'object'
                   ? incoming.overdueAutoSchedule.enabledRoutes

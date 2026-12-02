@@ -2850,6 +2850,9 @@
     var STORAGE_NOTIFICATIONS = 'tablebot_notifications_v1';
     var STORAGE_LOCAL_TG_NOTIFY_TOKEN = 'tablebot_local_tg_notify_token_v1';
     var SESSION_UNLOCK_KEY = 'tablebot_access_unlocked';
+    var STORAGE_DEVICE_UNLOCK_KEY = 'tablebot_device_unlock_v1';
+    var STORAGE_REMEMBER_UNLOCK_PREF = 'tablebot_remember_unlock_v1';
+    var STORAGE_SB_AUTH_ACTIVE = 'tablebot_sb_auth_active_v1';
     var SESSION_LOCK_ATTEMPTS_KEY = 'tb_lock_attempts_v1';
     var SESSION_LOCK_UNTIL_KEY = 'tb_lock_until_v1';
     var SESSION_FOLDER_UNLOCKS_KEY = 'tablebot_folder_unlocks_v1';
@@ -3878,6 +3881,7 @@
         enabled: false,
         frequency: 'daily',
         dayOfWeek: 1,
+        anchorDate: '',
         sendTime: '08:30',
         tierMode: 'both',
         calendarMode: 'ethiopian',
@@ -5749,9 +5753,53 @@
     function isAccessLockEnabled() {
       return state.adminConfig.accessLockEnabled !== false;
     }
+    function getRememberDeviceUnlockPref() {
+      try {
+        var raw = localStorage.getItem(STORAGE_REMEMBER_UNLOCK_PREF);
+        if (raw === '0') return false;
+        return true;
+      } catch (e) { return true; }
+    }
+    function setRememberDeviceUnlockPref(val) {
+      try { localStorage.setItem(STORAGE_REMEMBER_UNLOCK_PREF, val ? '1' : '0'); } catch (e) {}
+    }
+    function saveRememberedDeviceUnlock() {
+      try {
+        var payload = {
+          unlocked: true,
+          code: getConfiguredAccessCode(),
+          forceLockAt: String((state.adminConfig && state.adminConfig.forceLockAt) || ''),
+          at: Date.now()
+        };
+        localStorage.setItem(STORAGE_DEVICE_UNLOCK_KEY, JSON.stringify(payload));
+      } catch (e) {}
+    }
+    function clearRememberedDeviceUnlock() {
+      try { localStorage.removeItem(STORAGE_DEVICE_UNLOCK_KEY); } catch (e) {}
+    }
+    function hasValidRememberedDeviceUnlock() {
+      if (!getRememberDeviceUnlockPref()) return false;
+      try {
+        var raw = localStorage.getItem(STORAGE_DEVICE_UNLOCK_KEY);
+        if (!raw) return false;
+        var data = JSON.parse(raw);
+        if (!data || data.unlocked !== true) return false;
+        if (String(data.code || '') !== String(getConfiguredAccessCode())) return false;
+        var curForce = String((state.adminConfig && state.adminConfig.forceLockAt) || '');
+        if (String(data.forceLockAt || '') !== curForce) return false;
+        return true;
+      } catch (e) { return false; }
+    }
     function isAccessUnlocked() {
       if (!isAccessLockEnabled()) return true;
-      try { return sessionStorage.getItem(SESSION_UNLOCK_KEY) === '1'; } catch (e) { return false; }
+      try {
+        if (sessionStorage.getItem(SESSION_UNLOCK_KEY) === '1') return true;
+      } catch (e) {}
+      if (hasValidRememberedDeviceUnlock()) {
+        try { sessionStorage.setItem(SESSION_UNLOCK_KEY, '1'); } catch (e2) {}
+        return true;
+      }
+      return false;
     }
     function getLockFailedAttempts() {
       try { return Math.max(0, parseInt(sessionStorage.getItem(SESSION_LOCK_ATTEMPTS_KEY) || '0', 10) || 0); } catch (e) { return 0; }
@@ -5787,15 +5835,20 @@
         sessionStorage.removeItem(SESSION_LOCK_UNTIL_KEY);
       } catch (e) {}
     }
-    function unlockAppSession() {
+    function unlockAppSession(rememberChoice) {
       resetLockAttempts();
       try { sessionStorage.setItem(SESSION_UNLOCK_KEY, '1'); } catch (e) {}
+      var shouldRemember = typeof rememberChoice === 'boolean' ? rememberChoice : getRememberDeviceUnlockPref();
+      setRememberDeviceUnlockPref(shouldRemember);
+      if (shouldRemember) saveRememberedDeviceUnlock();
+      else clearRememberedDeviceUnlock();
     }
     function lockAppNow() {
       state.adminConfig.accessLockEnabled = true;
       state.adminConfig.forceLockAt = new Date().toISOString();
       resetLockAttempts();
       try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (e) {}
+      clearRememberedDeviceUnlock();
       pushSharedSecurityState('lock_now');
       state.drawerOpen = false;
       state.modal = null;
@@ -6114,6 +6167,7 @@
 
       if (fromOtherSession && (codeChanged || forceLockTriggered) && isAccessLockEnabled()) {
         try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (e) {}
+        clearRememberedDeviceUnlock();
         state.drawerOpen = false;
         state.modal = null;
         state.lockError = '';
@@ -8434,6 +8488,7 @@
       state.activeBotId = null;
       state.syncStatus = 'auth_required';
       try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (e3) {}
+      clearRememberedDeviceUnlock();
       state.revokedNotice = reason || ('Session for "' + cur + '" was logged out and access was revoked by Admin.');
     }
 
@@ -9643,6 +9698,44 @@
     }
 
     // Supabase Cloud Helpers (UMD global window.supabase)
+    function hasActiveSupabaseAuthIntent() {
+      try {
+        if (localStorage.getItem(STORAGE_SB_AUTH_ACTIVE) === '1') return true;
+        for (var i = 0; i < localStorage.length; i++) {
+          var k = localStorage.key(i) || '';
+          if (k.indexOf('sb-') === 0 && k.indexOf('-auth-token') !== -1 && localStorage.getItem(k)) return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+
+    async function ensureValidSupabaseSession(client) {
+      if (!client || !client.auth) return null;
+      try {
+        var sessRes = await client.auth.getSession();
+        var sess = sessRes && sessRes.data && sessRes.data.session;
+        if (sess && sess.user) {
+          var expSec = Number(sess.expires_at || 0);
+          if (expSec > 0 && expSec * 1000 < Date.now() + 60000 && typeof client.auth.refreshSession === 'function') {
+            try {
+              var refSoon = await client.auth.refreshSession();
+              if (refSoon && refSoon.data && refSoon.data.session && refSoon.data.session.user) {
+                return refSoon.data.session.user;
+              }
+            } catch (eRef1) {}
+          }
+          return sess.user;
+        }
+        if (typeof client.auth.refreshSession === 'function') {
+          var refRes = await client.auth.refreshSession();
+          if (refRes && refRes.data && refRes.data.session && refRes.data.session.user) {
+            return refRes.data.session.user;
+          }
+        }
+      } catch (e) {}
+      return null;
+    }
+
     function getSbClient() {
       if (state.sbClient) return state.sbClient;
       var cfg = state.supabaseConfig;
@@ -9656,6 +9749,7 @@
               state.authSession = session && session.user ? { id: session.user.id, email: session.user.email } : null;
               if (state.authSession && state.authSession.email) {
                 localStorage.setItem(STORAGE_SB_EMAIL, state.authSession.email);
+                try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eS) {}
                 state.supabaseConfig.userEmail = state.authSession.email;
               }
               if (event === 'PASSWORD_RECOVERY') {
@@ -9665,8 +9759,13 @@
               if (event === 'SIGNED_IN') {
                 recordAudit('AUTH', null, 'Signed in via Supabase (' + (state.authSession ? state.authSession.email : '') + ')', { source: 'Browser' });
                 pullAndMergeSupabase('auth_signin');
+              } else if ((event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED') && session && session.user) {
+                if (state.syncStatus === 'auth_required' || state.syncStatus === 'local') {
+                  pullAndMergeSupabase('auth_recovered');
+                }
               } else if (event === 'SIGNED_OUT') {
-                state.syncStatus = state.supabaseConfig.isConnected ? 'auth_required' : 'local';
+                try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eS2) {}
+                state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
                 renderApp();
               }
             });
@@ -9706,8 +9805,7 @@
       var client = getSbClient();
       if (!client) return false;
       try {
-        var sessRes = await client.auth.getSession();
-        var user = sessRes && sessRes.data && sessRes.data.session && sessRes.data.session.user;
+        var user = await ensureValidSupabaseSession(client);
         if (!user) {
           if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_security', kind: 'supabase_security', payload: cfgPayload });
           return false;
@@ -9736,8 +9834,7 @@
       var client = getSbClient();
       if (!client) return false;
       try {
-        var sessRes = await client.auth.getSession();
-        var user = sessRes && sessRes.data && sessRes.data.session && sessRes.data.session.user;
+        var user = await ensureValidSupabaseSession(client);
         if (!user) return false;
         state.authSession = { id: user.id, email: user.email };
         var res = await client.from('user_bots').select('id, bot_data, updated_at').eq('id', SECURITY_BOT_ID).maybeSingle();
@@ -9757,8 +9854,7 @@
       var client = getSbClient();
       if (!client) return false;
       try {
-        var sessRes = await client.auth.getSession();
-        var user = sessRes && sessRes.data && sessRes.data.session && sessRes.data.session.user;
+        var user = await ensureValidSupabaseSession(client);
         if (!user) {
           if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_notifications', kind: 'supabase_notifications' });
           return false;
@@ -9825,16 +9921,16 @@
       state.syncStatus = 'syncing';
       renderHeaderSyncOnly();
       try {
-        var sessRes = await client.auth.getSession();
-        var user = sessRes && sessRes.data && sessRes.data.session && sessRes.data.session.user;
+        var user = await ensureValidSupabaseSession(client);
         if (!user) {
           state.authSession = null;
-          state.syncStatus = 'auth_required';
+          state.syncStatus = (hasBackendApiServer() && !hasActiveSupabaseAuthIntent()) ? 'local' : 'auth_required';
           if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: bot });
           renderHeaderSyncOnly();
           return false;
         }
         state.authSession = { id: user.id, email: user.email };
+        try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSa) {}
         var payloadBot = Object.assign({}, bot, {
           lastEditedBy: bot.lastEditedBy || user.email || getCurrentActor(),
           updatedAt: bot.updatedAt || new Date().toISOString()
@@ -9882,16 +9978,16 @@
       state.syncStatus = 'syncing';
       renderHeaderSyncOnly();
       try {
-        var sessRes = await client.auth.getSession();
-        var user = sessRes && sessRes.data && sessRes.data.session && sessRes.data.session.user;
+        var user = await ensureValidSupabaseSession(client);
         if (!user) {
           state.authSession = null;
-          state.syncStatus = 'auth_required';
+          state.syncStatus = (hasBackendApiServer() && !hasActiveSupabaseAuthIntent()) ? 'local' : 'auth_required';
           state.syncInFlight = false;
           renderApp();
           return;
         }
         state.authSession = { id: user.id, email: user.email };
+        try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSa2) {}
         localStorage.setItem(STORAGE_SB_EMAIL, user.email || state.supabaseConfig.userEmail);
         state.supabaseConfig.userEmail = user.email || state.supabaseConfig.userEmail;
 
@@ -17623,9 +17719,10 @@
         } catch (e) {}
         if (state.sbUnsub) { try { state.sbUnsub(); } catch (e2) {} state.sbUnsub = null; }
         state.authSession = null;
+        try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eSa3) {}
         localStorage.setItem(STORAGE_SB_EMAIL, 'guest@tablebot.local');
         state.supabaseConfig = loadSupabaseConfig();
-        state.syncStatus = state.supabaseConfig.isConnected ? 'auth_required' : 'local';
+        state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
         recordAudit('AUTH', null, 'User logged out (' + prevActor + ')', { actor: prevActor, source: 'Browser' });
         state.drawerOpen = false; renderDrawer(); renderApp();
         showToast('Logged out successfully.');
@@ -17756,7 +17853,11 @@
               (state.lockError
                 ? '<div id="lock-err-msg" class="lock-error-box">' + icon('ban', 15) + '<span>' + esc(state.lockError) + '</span></div>'
                 : '') +
-              '<button type="submit" id="lock-submit-btn" class="btn btn-dark-blue" style="width:100%;margin-top:16px;padding:12px 16px;font-size:14px;"' + (isLockedOut ? ' disabled' : '') + '>' +
+              '<label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:12px;font-weight:700;color:#1E293B;cursor:pointer;justify-content:center;">' +
+                '<input type="checkbox" id="lock-remember-pc" ' + (getRememberDeviceUnlockPref() ? 'checked' : '') + ' style="width:16px;height:16px;accent-color:#0D47A1;" />' +
+                '<span>' + (isAm ? 'በዚህ ኮምፒውተር ላይ ክፍት ሆኖ ይቆይ (Keep unlocked on this PC)' : 'Keep signed in / unlocked on this PC when reopening') + '</span>' +
+              '</label>' +
+              '<button type="submit" id="lock-submit-btn" class="btn btn-dark-blue" style="width:100%;margin-top:12px;padding:12px 16px;font-size:14px;"' + (isLockedOut ? ' disabled' : '') + '>' +
                 icon('shield', 16) + '<span>' + esc(isLockedOut ? ('Locked (' + remLockSec + 's)') : btnTxt) + '</span>' +
               '</button>' +
               '<div id="lock-support-phone" style="margin-top:12px;padding:8px 12px;border-radius:10px;background:#EFF6FF;border:1px solid #BFDBFE;display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;font-size:12.5px;font-weight:700;color:#1E3A8A;">' +
@@ -17908,13 +18009,15 @@
             new Promise(function (resolve) { setTimeout(resolve, 1500); })
           ]);
         }
+        var remCheckEl = document.getElementById('lock-remember-pc');
+        var rememberPcChoice = remCheckEl ? Boolean(remCheckEl.checked) : getRememberDeviceUnlockPref();
         if (!isAccessLockEnabled()) {
           clearLockoutCountdownTimer();
           state.lockError = '';
           state.lockShake = false;
           stopDailyVoicePlayback(false);
           markAppOpenedNow(null, 'unlock');
-          unlockAppSession();
+          unlockAppSession(rememberPcChoice);
           renderApp();
           return;
         }
@@ -17942,7 +18045,7 @@
         state.lockShake = false;
         stopDailyVoicePlayback(false);
         var unlockFmt = markAppOpenedNow(null, 'unlock');
-        unlockAppSession();
+        unlockAppSession(rememberPcChoice);
         pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: unlockFmt.fullText });
         recordAudit('AUTH', null, 'Workspace unlocked with access code', { source: 'LockScreen', skipNotify: true });
         var unlockedUser = getActiveGreetingUser();
@@ -23729,7 +23832,8 @@
         var prev = getCurrentActor();
         try { var c = getSbClient(); if (c && c.auth) await c.auth.signOut(); } catch (e) {}
         state.authSession = null;
-        state.syncStatus = state.supabaseConfig.isConnected ? 'auth_required' : 'local';
+        try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eSa4) {}
+        state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
         recordAudit('AUTH', null, 'Logged out (' + prev + ')', { actor: prev, source: 'Browser' });
         m.statusType = 'success'; m.statusMsg = 'Logged out successfully.';
         renderApp(); renderSupabaseModal(m);
@@ -23756,6 +23860,7 @@
           } else {
             var res = mode === 'up' ? await client.auth.signUp({ email: em, password: pw }) : await client.auth.signInWithPassword({ email: em, password: pw });
             if (res.error) throw res.error;
+            try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSa5) {}
             m.statusType = 'success'; m.statusMsg = mode === 'up' ? 'Account created! Check email or sign in.' : 'Logged in as ' + em + ' — Cloud Sync Active!';
             await initSupabaseCloud();
           }
@@ -23766,6 +23871,7 @@
       document.getElementById('sb-signup').onclick = function () { doAuth('up'); };
       document.getElementById('sb-magic').onclick = function () { doAuth('magic'); };
       document.getElementById('sb-offline').onclick = function () {
+        try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eSa6) {}
         saveCfg('', '', document.getElementById('sb-email').value.trim() || 'offline-user@local.app');
         state.authSession = null; state.syncStatus = 'local'; closeModal(); renderApp(); showToast('Operating in Local Storage Mode');
       };
@@ -28210,14 +28316,16 @@
       var cur = (state.adminConfig && state.adminConfig.overdueAutoSchedule && typeof state.adminConfig.overdueAutoSchedule === 'object')
         ? state.adminConfig.overdueAutoSchedule
         : {};
-      var freq = (cur.frequency === 'weekly' || cur.frequency === '12h') ? cur.frequency : 'daily';
+      var freq = (cur.frequency === 'weekly' || cur.frequency === '12h' || cur.frequency === '4d') ? cur.frequency : 'daily';
       var tierMode = (cur.tierMode === '10d' || cur.tierMode === '20d') ? cur.tierMode : 'both';
       var tm = /^\d{2}:\d{2}$/.test(String(cur.sendTime || '').trim()) ? String(cur.sendTime).trim() : def.sendTime;
       var dow = (typeof cur.dayOfWeek === 'number' && isFinite(cur.dayOfWeek)) ? Math.max(0, Math.min(6, Math.floor(cur.dayOfWeek))) : 1;
+      var anchorDate = /^\d{4}-\d{2}-\d{2}$/.test(String(cur.anchorDate || '').trim()) ? String(cur.anchorDate).trim() : '';
       return {
         enabled: cur.enabled === true,
         frequency: freq,
         dayOfWeek: dow,
+        anchorDate: anchorDate,
         sendTime: tm,
         tierMode: tierMode,
         calendarMode: cur.calendarMode === 'gregorian' ? 'gregorian' : 'ethiopian',
@@ -29575,6 +29683,22 @@
         if (now.getDay() !== targetDow || nowMins < targetMins) return null;
         return 'weekly:' + y + '-' + mo + '-' + d + ':d' + targetDow + '@' + pad2(targetH) + ':' + pad2(targetM);
       }
+      if (freq === '4d') {
+        var localDayNum = Math.floor(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / 86400000);
+        var anchorDayNum = 0;
+        var anchorTag = 'epoch';
+        var rawAnchor = String(sched.anchorDate || '').trim();
+        var am = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawAnchor);
+        if (am) {
+          anchorDayNum = Math.floor(Date.UTC(parseInt(am[1], 10), parseInt(am[2], 10) - 1, parseInt(am[3], 10)) / 86400000);
+          anchorTag = rawAnchor;
+        }
+        var diffDays = localDayNum - anchorDayNum;
+        var cycleIdx = Math.floor(diffDays / 4);
+        var cycleStartDay = anchorDayNum + cycleIdx * 4;
+        if (localDayNum === cycleStartDay && nowMins < targetMins) return null;
+        return '4d:' + anchorTag + ':c' + cycleIdx + '@' + pad2(targetH) + ':' + pad2(targetM);
+      }
       if (freq === '12h') {
         var amH = targetH % 12;
         var pmH = amH + 12;
@@ -30022,6 +30146,7 @@
             '<select id="ovtg-auto-freq" class="form-select">' +
               '<option value="daily"' + (autoCfg.frequency === 'daily' ? ' selected' : '') + '>Every Day (Daily)</option>' +
               '<option value="12h"' + (autoCfg.frequency === '12h' ? ' selected' : '') + '>Every 12 Hours</option>' +
+              '<option value="4d"' + (autoCfg.frequency === '4d' ? ' selected' : '') + '>Every 4 Days (በየ 4 ቀኑ)</option>' +
               '<option value="weekly"' + (autoCfg.frequency === 'weekly' ? ' selected' : '') + '>Weekly</option>' +
             '</select>' +
           '</div>' +
@@ -30576,7 +30701,12 @@
         var dwEl = document.getElementById('ovtg-auto-dow');
         var trEl = document.getElementById('ovtg-auto-tier');
         if (enEl) cur.enabled = Boolean(enEl.checked);
-        if (fqEl && (fqEl.value === 'daily' || fqEl.value === 'weekly' || fqEl.value === '12h')) cur.frequency = fqEl.value;
+        if (fqEl && (fqEl.value === 'daily' || fqEl.value === '4d' || fqEl.value === 'weekly' || fqEl.value === '12h')) cur.frequency = fqEl.value;
+        if (cur.frequency === '4d' && !/^\d{4}-\d{2}-\d{2}$/.test(String(cur.anchorDate || '').trim())) {
+          var tdNow = new Date();
+          var padD2 = function (n) { return (n < 10 ? '0' : '') + n; };
+          cur.anchorDate = tdNow.getFullYear() + '-' + padD2(tdNow.getMonth() + 1) + '-' + padD2(tdNow.getDate());
+        }
         if (tmEl && /^\d{2}:\d{2}$/.test(tmEl.value)) cur.sendTime = tmEl.value;
         if (dwEl) {
           var parsedDow = parseInt(dwEl.value, 10);
@@ -30648,9 +30778,10 @@
         state.adminConfig.overdueAutoSchedule = curSched;
         m._autoSched = curSched;
         pushSharedSecurityState('overdue_auto_schedule');
+        var freqLabel = curSched.frequency === '4d' ? 'Every 4 Days' : (curSched.frequency === '12h' ? 'Every 12 Hours' : (curSched.frequency === 'weekly' ? 'Weekly' : 'Daily'));
         m.statusType = 'ok';
         m.statusMsg = curSched.enabled
-          ? ('Saved Auto-Send Schedule (' + curSched.frequency + ' at ' + curSched.sendTime + ', rule: ' + (curSched.tierMode === '20d' ? '>20d RED CARD' : (curSched.tierMode === '10d' ? '>10d Warning' : 'Both >10d & >20d RED CARD')) + ').')
+          ? ('Saved Auto-Send Schedule (' + freqLabel + ' at ' + curSched.sendTime + ', rule: ' + (curSched.tierMode === '20d' ? '>20d RED CARD' : (curSched.tierMode === '10d' ? '>10d Warning' : 'Both >10d & >20d RED CARD')) + ').')
           : 'Saved Auto-Send Schedule (currently paused/OFF).';
         rerenderFn();
         if (curSched.enabled) {
