@@ -21752,8 +21752,8 @@
             if (res2) return res2;
           }
         }
-        // 3. Numeric DD/MM/YYYY or MM/DD/YYYY (supports optional time + AM/PM)
-        var dmyM = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:[ T·,]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\s*(AM|PM))?)?$/i);
+        // 3. Numeric DD/MM/YYYY or MM/DD/YYYY (supports /, -, . and optional time + AM/PM)
+        var dmyM = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})(?:[ T·,]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\s*(AM|PM))?)?$/i);
         if (dmyM) {
           var p1 = parseInt(dmyM[1], 10);
           var p2 = parseInt(dmyM[2], 10);
@@ -21775,8 +21775,8 @@
           var res3g = buildFromGcParts(yr, gMon, gDay, hh3, mm3, ss3, Boolean(dmyM[4]), false, true);
           if (res3g) return res3g;
         }
-        // 4. Numeric YYYY-MM-DD or YYYY/MM/DD without timezone suffix
-        var ymdM = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:[ T·,]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\s*(AM|PM))?)?$/i);
+        // 4. Numeric YYYY-MM-DD or YYYY/MM/DD or YYYY.MM.DD without timezone suffix
+        var ymdM = s.match(/^(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})(?:[ T·,]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\s*(AM|PM))?)?$/i);
         if (ymdM) {
           var yVal = parseInt(ymdM[1], 10);
           var mVal = parseInt(ymdM[2], 10);
@@ -21794,6 +21794,24 @@
           var res4g = buildFromGcParts(yVal, mVal, dVal, yHh, yMm, ySs, Boolean(ymdM[4]), false, true);
           if (res4g) return res4g;
         }
+        // 4a. Excel serial date number (e.g. 46359 in Date column)
+        if (col && col.type === 'date' && /^\d{5}(?:\.\d+)?$/.test(s)) {
+          var xlSerial = parseFloat(s);
+          if (xlSerial >= 25000 && xlSerial <= 70000) {
+            var xlUtc = new Date(Date.UTC(1899, 11, 30) + Math.floor(xlSerial) * 86400000);
+            if (!isNaN(xlUtc.getTime())) {
+              var xlY = xlUtc.getUTCFullYear(), xlM = xlUtc.getUTCMonth() + 1, xlD = xlUtc.getUTCDate();
+              var xlTreatEth = isEcCol || ((preferEthiopian || !explicitGcCol) && xlY >= 1990 && xlY <= curEcYr + 2);
+              if (xlTreatEth) {
+                var gpXl = ethiopianToGregorianParts(xlY, xlM, xlD);
+                var resXlEth = buildFromGcParts(gpXl.year, gpXl.month, gpXl.day, 12, 0, 0, false, true, true);
+                if (resXlEth) return resXlEth;
+              }
+              var resXlGc = buildFromGcParts(xlY, xlM, xlD, 12, 0, 0, false, false, true);
+              if (resXlGc) return resXlGc;
+            }
+          }
+        }
         // 4b. Embedded date inside mixed text (e.g. "paid 12/03/2019 7000" or "cash 12 Hidar 2019 5000")
         var embNamedRe = /(?:^|\s)(\d{1,2})\s+([^\d\s\/\-]+)\s+(\d{4})(?:[ T·,]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\s*(AM|PM))?)?(?=\s|$|[,.])/ig;
         var embNamedM;
@@ -21806,7 +21824,7 @@
             if (embRes1) return embRes1;
           }
         }
-        var embYmdM = s.match(/(?:^|\s)(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:[ T·,]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\s*(AM|PM))?)?(?=\s|$|[,.])/i);
+        var embYmdM = s.match(/(?:^|\s)(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})(?:[ T·,]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\s*(AM|PM))?)?(?=\s|$|[,.])/i);
         if (embYmdM) {
           var eyY = parseInt(embYmdM[1], 10);
           var eyM = parseInt(embYmdM[2], 10);
@@ -21826,7 +21844,7 @@
             if (eyResG) return eyResG;
           }
         }
-        var embDmyM = s.match(/(?:^|\s)(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:[ T·,]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\s*(AM|PM))?)?(?=\s|$|[,.])/i);
+        var embDmyM = s.match(/(?:^|\s)(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})(?:[ T·,]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\s*(AM|PM))?)?(?=\s|$|[,.])/i);
         if (embDmyM) {
           var ep1 = parseInt(embDmyM[1], 10);
           var ep2 = parseInt(embDmyM[2], 10);
@@ -21982,14 +22000,38 @@
     function isFolderEthiopianCalendar(folderName, botFilterId) {
       if (state && state.reportCalendarMode === 'gregorian') return false;
       if (state && state.reportCalendarMode === 'ethiopian') return true;
+      var fldLow = (folderName && folderName !== 'all') ? normalizeFolderName(folderName).toLowerCase() : '';
       var list = state.bots.filter(function (b) {
-        if (isBotTombstoned(b)) return false;
+        if (!b || isBotTombstoned(b)) return false;
         if (botFilterId && botFilterId !== 'all' && b.id !== botFilterId) return false;
-        if (folderName && folderName !== 'all' && (b.folder || 'General') !== folderName) return false;
+        if (fldLow && normalizeFolderName(b.folder).toLowerCase() !== fldLow) return false;
         return true;
       });
-      return list.some(function (b) {
+      if (list.some(function (b) {
         return (b.columns || []).some(function (c) { return c.type === 'date' && isEthiopianCol(c); });
+      })) {
+        return true;
+      }
+      var curEcYr = gregorianPartsToEthiopian(new Date().getFullYear(), new Date().getMonth() + 1, new Date().getDate()).year;
+      return list.some(function (b) {
+        var dCols = (b.columns || []).filter(function (c) {
+          return c && (c.type === 'date' || /\bdate\b|ቀን/i.test(String(c.name || '')));
+        });
+        if (!dCols.length || !Array.isArray(b.rows)) return false;
+        var maxScan = Math.min(b.rows.length, 40);
+        for (var ri = 0; ri < maxScan; ri++) {
+          var row = b.rows[ri];
+          if (!row) continue;
+          for (var ci = 0; ci < dCols.length; ci++) {
+            var rv = String(row[dCols[ci].id] || '').trim();
+            if (!rv) continue;
+            var dm = parseFlexibleDateMeta(rv, undefined, dCols[ci], true);
+            if (dm && dm.parsedFromString && dm.isExplicitEth) return true;
+            var ym = rv.match(/(?:^|\D)(20\d{2})(?:\D|$)/);
+            if (ym && parseInt(ym[1], 10) >= 1990 && parseInt(ym[1], 10) <= curEcYr + 2) return true;
+          }
+        }
+        return false;
       });
     }
 
@@ -22041,6 +22083,25 @@
 
     var _reportItemsMemo = { fp: '', entries: {} };
     var _liveReportSummaryMemo = { fp: '', entries: {} };
+
+    function isExcelSummaryRow(row, bot, cnameCol) {
+      if (!row || !bot) return false;
+      var summaryNameRe = /^(?:total|grand\s*total|sub[\s-]*total|subtotal|overall\s*total|net\s*total|totals?|sum(?:\s+of\s+all)?|ድምር|ጠቅላላ(?:\s*ድምር)?|አጠቃላይ(?:\s*ድምር)?)[:.\-\s]*$/i;
+      var firstCol = cnameCol || (Array.isArray(bot.columns) ? bot.columns.find(function (c) { return c && (c.type === 'text' || !c.type); }) : null);
+      var lbl = firstCol && row[firstCol.id] !== undefined && row[firstCol.id] !== null ? String(row[firstCol.id]).trim() : '';
+      if (lbl && summaryNameRe.test(lbl)) return true;
+      var cols = Array.isArray(bot.columns) ? bot.columns : [];
+      for (var ci = 0; ci < cols.length; ci++) {
+        var c = cols[ci];
+        if (!c || (c.type && c.type !== 'text')) continue;
+        var v = row[c.id];
+        if (v !== undefined && v !== null) {
+          var s = String(v).trim();
+          if (s && summaryNameRe.test(s)) return true;
+        }
+      }
+      return false;
+    }
 
     function buildReportItems(botFilterId, useEthReportCal) {
       var preferEth = useEthReportCal !== undefined ? Boolean(useEthReportCal) : (state ? state.reportCalendarMode !== 'gregorian' : true);
@@ -22119,7 +22180,7 @@
 
         var colNameCounts = {};
         var botColMetaList = (bot.columns || []).map(function (c) {
-          var baseKey = String(c.name || 'Column').trim().toLowerCase() || 'column';
+          var baseKey = String(c.name || 'Column').trim().replace(/\s+/g, ' ').toLowerCase() || 'column';
           colNameCounts[baseKey] = (colNameCounts[baseKey] || 0) + 1;
           var occ = colNameCounts[baseKey];
           var colKey = occ === 1 ? baseKey : (baseKey + ' #' + occ);
@@ -22131,7 +22192,7 @@
           if (!c) return false;
           var cn = String(c.name || '').toLowerCase();
           return (totCol && c.id === totCol.id) || (paidCol && c.id === paidCol.id) || (balCol && c.id === balCol.id) ||
-            isPaidColName(cn) || isBalanceColName(cn) || /total|amount|price|invoice|birr|etb|cost|fee|sum/i.test(cn);
+            isPaidColName(cn) || isBalanceColName(cn) || /total|amount|price|invoice|birr|etb|cost|fee|sum|credit|debit|gross|net|subtotal|grand/i.test(cn);
         };
 
         var buildDateEntry = function (metaObj, colObj, fbIso, priority) {
@@ -22208,16 +22269,28 @@
             return;
           }
 
+          var isRepSummaryRow = (typeof isExcelSummaryRow === 'function')
+            ? isExcelSummaryRow(row, bot, cnameCol)
+            : /^(?:total|grand\s*total|sub[\s-]*total|subtotal|overall\s*total|net\s*total|totals?|sum(?:\s+of\s+all)?|ድምር|ጠቅላላ(?:\s*ድምር)?|አጠቃላይ(?:\s*ድምር)?)[:.\-\s]*$/i.test(String((cnameCol && row[cnameCol.id]) || '').trim());
+          if (isRepSummaryRow) {
+            prevRepHadData = false;
+            return;
+          }
+
           var fallbackIso = row._updatedAt || row._createdAt || bot.updatedAt || new Date().toISOString();
+          var isSecondaryDateCol = function (c) {
+            var cn = String(c && c.name || '');
+            return isPaidColName(cn) || /paid|payment|pay|settle|deposit|due|expir|remind|follow|ክፍያ/i.test(cn);
+          };
           var dateCandidates = [];
           allDateCols.forEach(function (c) {
             var rv = row[c.id];
             if (rv === undefined || rv === null || String(rv).trim() === '') return;
             var mObj = parseFlexibleDateMeta(rv, fallbackIso, c, preferEth);
             if (!mObj.parsedFromString) return;
-            var isPaidDateCol = isPaidColName(c.name) || /paid|payment|pay|settle|deposit|ክፍያ/i.test(String(c.name || ''));
+            var isSec = isSecondaryDateCol(c);
             var isExplicitEntry = (c.autoInsertDate !== true || row._dateEdited === true);
-            var prio = (isExplicitEntry ? 30 : 10) + (isPaidDateCol ? 8 : 0) + (isEthiopianCol(c) ? 2 : 0);
+            var prio = (!isSec ? 50 : 20) + (isExplicitEntry ? 10 : 0) + (isEthiopianCol(c) ? 2 : 0);
             dateCandidates.push(buildDateEntry(mObj, c, fallbackIso, prio));
           });
           textDateCols.forEach(function (c) {
@@ -22225,8 +22298,8 @@
             if (rv === undefined || rv === null || String(rv).trim() === '') return;
             var mObj = parseFlexibleDateMeta(rv, fallbackIso, c, preferEth);
             if (!mObj.parsedFromString) return;
-            var isPaidDateCol = isPaidColName(c.name) || /paid|payment|pay|settle|deposit|ክፍያ/i.test(String(c.name || ''));
-            dateCandidates.push(buildDateEntry(mObj, c, fallbackIso, isPaidDateCol ? 28 : 22));
+            var isSec = isSecondaryDateCol(c);
+            dateCandidates.push(buildDateEntry(mObj, c, fallbackIso, !isSec ? 40 : 18));
           });
           otherTextCols.forEach(function (c) {
             var rv = row[c.id];
@@ -22236,13 +22309,17 @@
             var mObj = parseFlexibleDateMeta(rvStr, fallbackIso, c, preferEth);
             if (!mObj.parsedFromString) return;
             var isPaidTxt = isPaidColName(c.name) || /\bpaid\b/i.test(rvStr);
-            dateCandidates.push(buildDateEntry(mObj, c, fallbackIso, isPaidTxt ? 24 : 18));
+            dateCandidates.push(buildDateEntry(mObj, c, fallbackIso, isPaidTxt ? 12 : 10));
           });
 
           dateCandidates.sort(function (a, b) {
             if (b.priority !== a.priority) return b.priority - a.priority;
             return b.parsedMs - a.parsedMs;
           });
+
+          var isExcelImportedRow = Boolean(bot.excelImportedAt || bot.excelSourceFileName || bot.isUpdatedExcel || /^xlr_/.test(String(row.id || '')));
+          var hasRowOwnTs = Boolean(row._updatedAt || row._createdAt);
+          var hasRealDate = Boolean(dateCandidates.length > 0 || (hasRowOwnTs && !isExcelImportedRow));
 
           var primaryEntry = dateCandidates[0] || null;
           if (!primaryEntry) {
@@ -22382,7 +22459,8 @@
             numFormulaSum: rowNumFormulaSum,
             allCols: allCols,
             status: st,
-            date: primaryEntry.dt,
+            date: hasRealDate ? primaryEntry.dt : 'No Date',
+            hasRealDate: hasRealDate,
             dateCol: rowDateCol || null,
             dateMetas: dateCandidates,
             isEthiopian: primaryEntry.isEth,
@@ -22571,6 +22649,7 @@
       var daysShort = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
       var map = {};
       items.forEach(function (it) {
+        if (it.hasRealDate === false) return;
         var key = it.ymd || getLocalYmd(parseFlexibleDate(it.date, it.rawUpdatedAt, it.dateCol, forceEth));
         var useEth = Boolean(forceEth || it.isEthiopian || isEthiopianCol(it.dateCol));
         if (!map[key]) {
@@ -22622,6 +22701,7 @@
       var per = period || 'all';
       var isAllFolders = (!folderFilter || folderFilter === 'all');
       var fld = isAllFolders ? 'all' : folderFilter;
+      var fldLow = isAllFolders ? '' : normalizeFolderName(fld).toLowerCase();
       var stF = statusFilter || 'all';
       var q = (search || '').trim().toLowerCase();
       var useEthCal = isFolderEthiopianCalendar(fld, botFilterId);
@@ -22659,7 +22739,7 @@
         }
         if (per === 'weekly') {
           var dayDiff = Math.round((todayUtcMs - mObj.utcDayMs) / 86400000);
-          return dayDiff >= -1 && dayDiff <= 6;
+          return dayDiff >= 0 && dayDiff <= 6;
         }
         if (useEthCal) {
           return itemEc.month === nowEc.month && itemEc.year === nowEc.year;
@@ -22669,7 +22749,7 @@
 
       var filtered = [];
       allItems.forEach(function (it) {
-        if (!isAllFolders && it.folder !== fld) return;
+        if (!isAllFolders && normalizeFolderName(it.folder).toLowerCase() !== fldLow) return;
         if (q) {
           var hitBase = it.customerName.toLowerCase().indexOf(q) !== -1 ||
             it.qualityOrQuantity.toLowerCase().indexOf(q) !== -1 ||
@@ -22698,31 +22778,7 @@
           filtered.push(it);
           return;
         }
-        var cands = (it.dateMetas && it.dateMetas.length > 0) ? it.dateMetas : null;
-        if (cands) {
-          var matched = cands.find(matchesPeriodMeta);
-          if (!matched) return;
-          filtered.push(Object.assign({}, it, {
-            date: matched.dt || it.date,
-            dateCol: matched.col || it.dateCol,
-            isEthiopian: Boolean(useEthCal || matched.isEth),
-            ec: matched.ec,
-            gy: matched.gy,
-            gm: matched.gm,
-            gd: matched.gd,
-            hours: matched.hours,
-            weekday: matched.weekday,
-            utcDayMs: matched.utcDayMs,
-            ethDmy: matched.ethDmy,
-            ethNamed: matched.ethNamed,
-            ethYmd: matched.ethYmd,
-            ethTimeStr: matched.ethTimeStr,
-            ymd: matched.ymd,
-            dmy: matched.dmy,
-            parsedMs: matched.parsedMs
-          }));
-          return;
-        }
+        if (it.hasRealDate === false) return;
         if (matchesPeriodMeta(it)) filtered.push(it);
       });
 
@@ -22740,7 +22796,7 @@
       var colMap = {};
       var colOrder = [];
       var ensureColMeta = function (c, forcedKey, forcedName) {
-        var key = forcedKey || c.colKey || String(c.name || 'Column').trim().toLowerCase() || 'column';
+        var key = forcedKey || c.colKey || String(c.name || 'Column').trim().replace(/\s+/g, ' ').toLowerCase() || 'column';
         var label = forcedName || c.name || 'Column';
         if (!colMap[key]) {
           var cleanCurr = (c.currency && c.currency !== 'None' && c.currency !== '$') ? c.currency : '';
@@ -22770,10 +22826,10 @@
         var bf = b.folder || 'General';
         if (!isBotUnlocked(b)) return;
         if (botFilterId && botFilterId !== 'all' && b.id !== botFilterId) return;
-        if (!isAllFolders && bf !== fld) return;
+        if (!isAllFolders && normalizeFolderName(bf).toLowerCase() !== fldLow) return;
         var bNameCnt = {};
         (b.columns || []).forEach(function (c) {
-          var bk = String(c.name || 'Column').trim().toLowerCase() || 'column';
+          var bk = String(c.name || 'Column').trim().replace(/\s+/g, ' ').toLowerCase() || 'column';
           bNameCnt[bk] = (bNameCnt[bk] || 0) + 1;
           var occ = bNameCnt[bk];
           var ck = occ === 1 ? bk : (bk + ' #' + occ);
@@ -22811,7 +22867,7 @@
         var bf = b.folder || 'General';
         if (!isBotUnlocked(b)) return false;
         if (botFilterId && botFilterId !== 'all' && b.id !== botFilterId) return false;
-        return isAllFolders || bf === fld;
+        return isAllFolders || normalizeFolderName(bf).toLowerCase() === fldLow;
       });
       var tableSummaries = folderBots.map(function (fb) {
         var tItems = filtered.filter(function (it) { return it.botId === fb.id; });
@@ -23057,12 +23113,13 @@
       if (m.menuOpen === undefined) m.menuOpen = false;
 
       var isAllFoldersScope = (m.folder === 'all');
+      var mFolderLow = isAllFoldersScope ? '' : normalizeFolderName(m.folder).toLowerCase();
       var folderScopeLabel = isAllFoldersScope ? 'All Folders' : m.folder;
       var folderBotsAll = state.bots.filter(function (b) {
         if (isBotTombstoned(b)) return false;
         var bf = b.folder || 'General';
         if (!isBotUnlocked(b)) return false;
-        return isAllFoldersScope || bf === m.folder;
+        return isAllFoldersScope || normalizeFolderName(bf).toLowerCase() === mFolderLow;
       });
       if (m.botId !== 'all' && !folderBotsAll.some(function (b) { return b.id === m.botId; })) {
         m.botId = 'all';
@@ -25189,28 +25246,28 @@
 
     function inferExcelColType(headerName, sampleValues) {
       var h = String(headerName || '').toLowerCase();
-      if (h.indexOf('date') !== -1 || h.indexOf('time') !== -1 || h.indexOf('day') !== -1 || h.indexOf('ቀን') !== -1) return 'date';
+      if (h.indexOf('date') !== -1 || h.indexOf('ቀን') !== -1 || (/\b(time|day)\b/i.test(h) && !/overdue|unpaid|count|num|age/i.test(h))) return 'date';
       if (h.indexOf('paid') !== -1 || h.indexOf('check') !== -1 || h.indexOf('done') !== -1 || h.indexOf('active') !== -1) {
         var boolHits = sampleValues.filter(function (v) { return typeof v === 'boolean' || /^(true|false|yes|no)$/i.test(String(v).trim()); }).length;
         if (boolHits > 0 && boolHits >= Math.ceil(sampleValues.length / 2)) return 'checkbox';
       }
       var nonEmpty = sampleValues.filter(function (v) { return v !== '' && v !== null && v !== undefined; });
-      if (nonEmpty.length === 0) return (h.indexOf('amount') !== -1 || h.indexOf('price') !== -1 || h.indexOf('total') !== -1 || h.indexOf('balance') !== -1) ? 'amount' : 'text';
+      if (nonEmpty.length === 0) return (/amount|price|cost|total|balance|credit|debit|romin|paid/i.test(h)) ? 'amount' : 'text';
       var curHits = 0, numHits = 0, dateHits = 0, boolHits2 = 0;
       nonEmpty.forEach(function (v) {
         if (typeof v === 'boolean' || /^(true|false|yes|no)$/i.test(String(v).trim())) boolHits2++;
         else if (v instanceof Date) dateHits++;
         else {
           var s = String(v).trim();
-          if (/^[$€£¥₹]/.test(s)) curHits++;
-          if (/^-?[$€£¥₹]?\s*[0-9,]+(\.[0-9]+)?$/.test(s)) numHits++;
-          else if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(s) || /^\d{1,2}[-/]\d{1,2}[-/]\d{2,4}(?:\s|$)/.test(s) || hasExplicitDatePattern(s)) dateHits++;
+          if (/^[$€£¥₹]|^(?:ETB|Birr)\b|\b(?:ETB|Birr)$/i.test(s)) curHits++;
+          if (/^-?(?:[$€£¥₹]|ETB|Birr|USD|EUR)?\s*[0-9,]+(\.[0-9]+)?\s*(?:ETB|Birr|USD|EUR)?$/i.test(s)) numHits++;
+          else if (/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/.test(s) || /^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}(?:\s|$)/.test(s) || hasExplicitDatePattern(s)) dateHits++;
         }
       });
       if (boolHits2 === nonEmpty.length) return 'checkbox';
       if (dateHits >= Math.ceil(nonEmpty.length * 0.6)) return 'date';
       if (numHits >= Math.ceil(nonEmpty.length * 0.7)) {
-        if (curHits > 0 || /amount|price|cost|total|paid|balance|revenue|fee|usd|eur/i.test(h)) return 'amount';
+        if (curHits > 0 || /amount|price|cost|total|paid|balance|romin|credit|debit|revenue|fee|usd|eur|etb|birr/i.test(h)) return 'amount';
         return 'number';
       }
       return 'text';
@@ -25249,7 +25306,16 @@
         var body = sh.aoa.slice(1).map(function (rowArr) {
           return headers.map(function (_, idx) {
             var val = rowArr[idx];
-            if (val instanceof Date && !isNaN(val.getTime())) return val.toISOString().slice(0, 16).replace('T', ' ');
+            if (val instanceof Date && !isNaN(val.getTime())) {
+              var yy = val.getFullYear();
+              var mm = String(val.getMonth() + 1).padStart(2, '0');
+              var dd = String(val.getDate()).padStart(2, '0');
+              var hh = val.getHours();
+              var mi = val.getMinutes();
+              return (hh === 0 && mi === 0)
+                ? (yy + '-' + mm + '-' + dd)
+                : (yy + '-' + mm + '-' + dd + ' ' + String(hh).padStart(2, '0') + ':' + String(mi).padStart(2, '0'));
+            }
             return val === undefined || val === null ? '' : val;
           });
         });
@@ -32202,10 +32268,13 @@
           return /item|product|quality|salt|ምርት|አይነት/i.test(cn);
         }) || null;
 
+        var isExcelBotWk = Boolean(bot.excelImportedAt || bot.excelSourceFileName || bot.isUpdatedExcel);
         var rows = Array.isArray(bot.rows) ? bot.rows : [];
         for (var i = 0; i < rows.length; i++) {
           var r = rows[i];
           if (!r) continue;
+          if (isExcelSummaryRow(r, bot, det.custCol)) continue;
+          var isExcelRowWk = Boolean(isExcelBotWk || /^xlr_/.test(String(r.id || '')));
           var typeRaw = det.typeCol ? String(r[det.typeCol.id] || '').trim() : '';
 
           // 1) 1-Week Paid Income (የሳምንት ገቢ) calculation
@@ -32214,12 +32283,12 @@
             for (var phi = 0; phi < payHist.length; phi++) {
               var pe = payHist[phi];
               if (!pe || !(pe.amount > 0)) continue;
-              var peFbIso = pe.isoAt || r._updatedAt || r._createdAt || bot.updatedAt || '';
+              var peFbIso = pe.isoAt || r._updatedAt || r._createdAt || '';
               var dmPayH = parseFlexibleDateMeta(pe.dateStr || '', peFbIso, payDateCol, useEth);
               if (!dmPayH || (!dmPayH.parsedFromString && !peFbIso)) continue;
               var peUtcMs = Date.UTC(dmPayH.gy, dmPayH.gm - 1, dmPayH.gd);
               var peDayDiff = Math.round((todayUtcMs - peUtcMs) / 86400000);
-              if (peDayDiff >= -1 && peDayDiff <= 6) {
+              if (peDayDiff >= 0 && peDayDiff <= 6) {
                 paidTxCount++;
                 totalPaid = roundEtb2(totalPaid + Math.max(0, pe.amount));
               }
@@ -32238,12 +32307,12 @@
               var rawPayDateEff = (payDateCol ? String(r[payDateCol.id] || '').trim() : '') ||
                 (det.genericDateCol ? String(r[det.genericDateCol.id] || '').trim() : '') ||
                 (det.saleDateCol ? String(r[det.saleDateCol.id] || '').trim() : '');
-              var payFbIso = r._updatedAt || r._createdAt || bot.updatedAt || '';
+              var payFbIso = (!isExcelRowWk && (r._updatedAt || r._createdAt)) ? (r._updatedAt || r._createdAt) : '';
               var dmPayRow = parseFlexibleDateMeta(rawPayDateEff, payFbIso, payDateCol, useEth);
               if (dmPayRow && (dmPayRow.parsedFromString || payFbIso)) {
                 var payUtcMs = Date.UTC(dmPayRow.gy, dmPayRow.gm - 1, dmPayRow.gd);
                 var payDayDiff = Math.round((todayUtcMs - payUtcMs) / 86400000);
-                if (payDayDiff >= -1 && payDayDiff <= 6) {
+                if (payDayDiff >= 0 && payDayDiff <= 6) {
                   paidTxCount++;
                   totalPaid = roundEtb2(totalPaid + Math.max(0, pAmtRow));
                 }
@@ -32291,12 +32360,12 @@
           if (rowQty <= 0 && sAmt <= 0) continue;
 
           var rawDateStr = saleDateCol ? String(r[saleDateCol.id] || '').trim() : '';
-          var fbIso = r._updatedAt || r._createdAt || bot.updatedAt || '';
+          var fbIso = (!isExcelRowWk && (r._updatedAt || r._createdAt)) ? (r._updatedAt || r._createdAt) : '';
           var dMeta = parseFlexibleDateMeta(rawDateStr, fbIso, saleDateCol, useEth);
           if (!dMeta || (!dMeta.parsedFromString && !fbIso)) continue;
           var rowUtcMs = Date.UTC(dMeta.gy, dMeta.gm - 1, dMeta.gd);
           var dayDiff = Math.round((todayUtcMs - rowUtcMs) / 86400000);
-          if (dayDiff < -1 || dayDiff > 6) continue;
+          if (dayDiff < 0 || dayDiff > 6) continue;
 
           txCount++;
           totalAmount = roundEtb2(totalAmount + Math.max(0, sAmt));
