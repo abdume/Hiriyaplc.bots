@@ -2,7 +2,8 @@
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Request, Response } from 'express';
+import crypto from 'node:crypto';
+import type { NextFunction, Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 
 interface TtsCacheEntry {
@@ -300,6 +301,104 @@ interface ActivityStore {
 
 const STATE_FILE = path.resolve(process.cwd(), '.tablebot-security.json');
 const ACTIVITY_FILE = path.resolve(process.cwd(), '.tablebot-activity.json');
+const RBAC_FILE = path.resolve(process.cwd(), '.tablebot-rbac.json');
+const WORKSPACE_FILE = path.resolve(process.cwd(), '.tablebot-workspace.json');
+
+export type RbacRole = 'admin' | 'manager' | 'staff';
+export type RbacStatus = 'active' | 'pending' | 'blocked';
+
+interface RbacUser {
+  id: string;
+  email: string;
+  username: string;
+  displayName: string;
+  role: RbacRole;
+  status: RbacStatus;
+  passwordHash: string;
+  passwordSalt: string;
+  blockExpiresAt: number | null;
+  blockedReason: string;
+  assignedFolders: string[];
+  assignedBotIds: string[];
+  assignedCustomers: string[];
+  telegramId: string;
+  telegramUsername: string;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt: string | null;
+}
+
+interface RbacStore {
+  users: RbacUser[];
+  updatedAt: string;
+}
+
+interface WorkspaceColumn {
+  id: string;
+  name?: string;
+  type?: string;
+  [k: string]: unknown;
+}
+
+interface WorkspaceRow {
+  id: string;
+  _assignedTo?: string;
+  _assignedUsers?: string[];
+  _owner?: string;
+  _actor?: string;
+  _customerName?: string;
+  [k: string]: unknown;
+}
+
+interface WorkspaceBot {
+  id: string;
+  name: string;
+  folder?: string;
+  description?: string;
+  columns: WorkspaceColumn[];
+  rows: WorkspaceRow[];
+  telegramToken?: string;
+  webhookUrl?: string;
+  webhookSecret?: string;
+  webhookActive?: boolean;
+  botStatus?: string;
+  isFavorite?: boolean;
+  isLedgerTable?: boolean;
+  ledgerCalendarMode?: string;
+  createdBy?: string;
+  lastEditedBy?: string;
+  updatedAt?: string;
+  _rev?: number;
+  [k: string]: unknown;
+}
+
+interface WorkspaceStore {
+  bots: WorkspaceBot[];
+  customFolders: string[];
+  updatedAt: string;
+}
+
+interface AuthSessionRecord {
+  token: string;
+  userId: string;
+  email: string;
+  role: RbacRole;
+  createdAt: number;
+  expiresAt: number;
+}
+
+interface SseTicketRecord {
+  userId: string;
+  role: RbacRole;
+  email: string;
+  expiresAt: number;
+}
+
+interface AuthenticatedRequest extends Request {
+  authUser?: RbacUser;
+  authToken?: string;
+}
+
 function resolveAppPort(): number {
   const idx = process.argv.indexOf('--port');
   if (idx !== -1 && process.argv[idx + 1]) {
@@ -574,11 +673,20 @@ function sanitizeNotifyConfigForClient(cfg?: NotifyConfig) {
   };
 }
 
-function sanitizeSecurityStateForClient(st: SharedSecurityState) {
-  return {
+function sanitizeSecurityStateForClient(st: SharedSecurityState, role: RbacRole = 'staff') {
+  const base = {
     ...st,
     notifyConfig: sanitizeNotifyConfigForClient(st.notifyConfig),
   };
+  if (role !== 'admin') {
+    return {
+      ...base,
+      accessCode: '',
+      cyberSecurityCode: '',
+      folderLocks: {},
+    };
+  }
+  return base;
 }
 
 function loadPersistedSecurityState(): SharedSecurityState {
@@ -658,11 +766,568 @@ function loadPersistedActivityStore(): ActivityStore {
   return createDefaultActivityStore();
 }
 
+function hashSecret(secret: string, saltHex?: string): { hash: string; salt: string } {
+  const salt = saltHex || crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(secret), salt, 64).toString('hex');
+  return { hash: derived, salt };
+}
+
+function verifySecret(secret: string, storedHash: string, storedSalt: string): boolean {
+  if (!secret || !storedHash || !storedSalt) return false;
+  try {
+    const derived = crypto.scryptSync(String(secret), storedSalt, 64);
+    const expected = Buffer.from(storedHash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeStringArray(arr: unknown, maxLen = 300): string[] {
+  if (!Array.isArray(arr)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of arr) {
+    const val = String(item === undefined || item === null ? '' : item).trim().slice(0, 120);
+    if (!val) continue;
+    const key = val.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(val);
+    if (out.length >= maxLen) break;
+  }
+  return out;
+}
+
+function normalizeRbacRole(raw: unknown): RbacRole {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'admin') return 'admin';
+  if (s === 'manager') return 'manager';
+  return 'staff';
+}
+
+function normalizeRbacStatus(raw: unknown): RbacStatus {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'blocked') return 'blocked';
+  if (s === 'pending') return 'pending';
+  return 'active';
+}
+
+function createDefaultRbacStore(adminEmail = 'umery1969@gmail.com'): RbacStore {
+  const nowIso = new Date().toISOString();
+  const cleanEmail = normKey(adminEmail) || 'umery1969@gmail.com';
+  return {
+    users: [
+      {
+        id: 'usr_primary_admin',
+        email: cleanEmail,
+        username: cleanEmail.split('@')[0] || 'admin',
+        displayName: 'Workspace Admin',
+        role: 'admin',
+        status: 'active',
+        passwordHash: '',
+        passwordSalt: '',
+        blockExpiresAt: null,
+        blockedReason: '',
+        assignedFolders: [],
+        assignedBotIds: [],
+        assignedCustomers: [],
+        telegramId: '',
+        telegramUsername: '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        lastLoginAt: null,
+      },
+    ],
+    updatedAt: nowIso,
+  };
+}
+
+function loadPersistedRbacStore(adminEmail = 'umery1969@gmail.com'): RbacStore {
+  try {
+    if (fs.existsSync(RBAC_FILE)) {
+      const raw = fs.readFileSync(RBAC_FILE, 'utf8');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<RbacStore>;
+        if (Array.isArray(parsed.users) && parsed.users.length > 0) {
+          const users: RbacUser[] = parsed.users.map((u) => ({
+            id: String(u.id || `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+            email: normKey(u.email),
+            username: normKey(u.username || (u.email ? String(u.email).split('@')[0] : '')),
+            displayName: String(u.displayName || u.username || u.email || 'User').trim().slice(0, 100),
+            role: normalizeRbacRole(u.role),
+            status: normalizeRbacStatus(u.status),
+            passwordHash: String(u.passwordHash || ''),
+            passwordSalt: String(u.passwordSalt || ''),
+            blockExpiresAt: typeof u.blockExpiresAt === 'number' ? u.blockExpiresAt : null,
+            blockedReason: String(u.blockedReason || ''),
+            assignedFolders: sanitizeStringArray(u.assignedFolders),
+            assignedBotIds: sanitizeStringArray(u.assignedBotIds),
+            assignedCustomers: sanitizeStringArray(u.assignedCustomers, 1000),
+            telegramId: String(u.telegramId || '').trim(),
+            telegramUsername: String(u.telegramUsername || '').trim(),
+            createdAt: String(u.createdAt || new Date().toISOString()),
+            updatedAt: String(u.updatedAt || new Date().toISOString()),
+            lastLoginAt: u.lastLoginAt ? String(u.lastLoginAt) : null,
+          }));
+          if (!users.some((u) => u.role === 'admin' && u.status === 'active')) {
+            const def = createDefaultRbacStore(adminEmail);
+            users.unshift(def.users[0]);
+          }
+          return { users, updatedAt: String(parsed.updatedAt || new Date().toISOString()) };
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load RBAC store:', err);
+  }
+  return createDefaultRbacStore(adminEmail);
+}
+
+function saveRbacStoreToDisk(next: RbacStore): void {
+  try {
+    const tmpFile = `${RBAC_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(tmpFile, RBAC_FILE);
+  } catch {
+    try {
+      fs.writeFileSync(RBAC_FILE, JSON.stringify(next, null, 2), 'utf8');
+    } catch (innerErr) {
+      console.error('Failed to persist RBAC store:', innerErr);
+    }
+  }
+}
+
+function loadPersistedWorkspaceStore(): WorkspaceStore {
+  try {
+    if (fs.existsSync(WORKSPACE_FILE)) {
+      const raw = fs.readFileSync(WORKSPACE_FILE, 'utf8');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<WorkspaceStore>;
+        return {
+          bots: Array.isArray(parsed.bots) ? (parsed.bots as WorkspaceBot[]) : [],
+          customFolders: sanitizeStringArray(parsed.customFolders),
+          updatedAt: String(parsed.updatedAt || new Date().toISOString()),
+        };
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load workspace store:', err);
+  }
+  return { bots: [], customFolders: [], updatedAt: new Date().toISOString() };
+}
+
+function saveWorkspaceStoreToDisk(next: WorkspaceStore): void {
+  try {
+    const tmpFile = `${WORKSPACE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(tmpFile, WORKSPACE_FILE);
+  } catch {
+    try {
+      fs.writeFileSync(WORKSPACE_FILE, JSON.stringify(next, null, 2), 'utf8');
+    } catch (innerErr) {
+      console.error('Failed to persist workspace store:', innerErr);
+    }
+  }
+}
+
 let currentSecurityState: SharedSecurityState = loadPersistedSecurityState();
 let activityStore: ActivityStore = loadPersistedActivityStore();
-const sseClients = new Set<Response>();
+let rbacStore: RbacStore = loadPersistedRbacStore(currentSecurityState.adminEmail);
+let workspaceStore: WorkspaceStore = loadPersistedWorkspaceStore();
+
+const activeSessions = new Map<string, AuthSessionRecord>();
+const sseTickets = new Map<string, SseTicketRecord>();
+const sseClients = new Map<Response, { userId: string; role: RbacRole; email: string }>();
 let lastHeartbeatBroadcastAt = 0;
 const recentAppOpenNotifyMap = new Map<string, number>();
+
+function sanitizeRbacUserForClient(u: RbacUser) {
+  return {
+    id: u.id,
+    email: u.email,
+    username: u.username,
+    displayName: u.displayName,
+    role: u.role,
+    status: u.status,
+    hasPassword: Boolean(u.passwordHash),
+    blockExpiresAt: u.blockExpiresAt,
+    blockedReason: u.blockedReason,
+    assignedFolders: u.assignedFolders || [],
+    assignedBotIds: u.assignedBotIds || [],
+    assignedCustomers: u.assignedCustomers || [],
+    telegramId: u.telegramId || '',
+    telegramUsername: u.telegramUsername || '',
+    createdAt: u.createdAt,
+    updatedAt: u.updatedAt,
+    lastLoginAt: u.lastLoginAt,
+  };
+}
+
+function getEnvAdminPasscode(): string {
+  return String(process.env.ADMIN_PASSCODE || '').trim();
+}
+
+function needsAdminBootstrapSetup(): boolean {
+  if (getEnvAdminPasscode()) return false;
+  const activeAdmins = rbacStore.users.filter((u) => u.role === 'admin' && u.status === 'active');
+  return activeAdmins.length === 0 || !activeAdmins.some((u) => Boolean(u.passwordHash));
+}
+
+function findRbacUserByIdentifier(identifier: string): RbacUser | undefined {
+  const clean = normKey(identifier).replace(/^@+/, '');
+  if (!clean) return undefined;
+  return rbacStore.users.find(
+    (u) =>
+      normKey(u.id) === clean ||
+      (u.email && normKey(u.email) === clean) ||
+      (u.username && normKey(u.username) === clean) ||
+      (u.telegramUsername && normalizeHandleKey(u.telegramUsername) === clean) ||
+      (u.telegramId && normKey(u.telegramId) === clean) ||
+      matchesIdentity(u.displayName, identifier),
+  );
+}
+
+function createAuthSession(user: RbacUser): AuthSessionRecord {
+  const token = crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  const sess: AuthSessionRecord = {
+    token,
+    userId: user.id,
+    email: user.email || user.username || user.id,
+    role: user.role,
+    createdAt: now,
+    expiresAt: now + 24 * 60 * 60 * 1000,
+  };
+  activeSessions.set(token, sess);
+  return sess;
+}
+
+function disconnectUserSessionsAndSse(userOrKeys: RbacUser | string[]): void {
+  const keySet = new Set<string>();
+  if (Array.isArray(userOrKeys)) {
+    userOrKeys.forEach((k) => k && keySet.add(normKey(k)));
+  } else if (userOrKeys) {
+    if (userOrKeys.id) keySet.add(normKey(userOrKeys.id));
+    if (userOrKeys.email) keySet.add(normKey(userOrKeys.email));
+    if (userOrKeys.username) keySet.add(normKey(userOrKeys.username));
+  }
+  for (const [tok, sess] of activeSessions.entries()) {
+    if (keySet.has(normKey(sess.userId)) || keySet.has(normKey(sess.email))) {
+      activeSessions.delete(tok);
+    }
+  }
+  for (const [tKey, tick] of sseTickets.entries()) {
+    if (keySet.has(normKey(tick.userId)) || keySet.has(normKey(tick.email))) {
+      sseTickets.delete(tKey);
+    }
+  }
+  for (const [clientRes, meta] of sseClients.entries()) {
+    if (keySet.has(normKey(meta.userId)) || keySet.has(normKey(meta.email))) {
+      try {
+        clientRes.write(`event: access_revoked\ndata: ${JSON.stringify({ reason: 'Access blocked or permissions changed' })}\n\n`);
+        clientRes.end();
+      } catch {
+        // ignore closed stream
+      }
+      sseClients.delete(clientRes);
+    }
+  }
+}
+
+function evaluateUserAccess(user: RbacUser): { allowed: boolean; code?: string; reason?: string; expiresAt?: number | null } {
+  cleanupExpiredServerBlocks();
+  if (user.status === 'blocked' && user.blockExpiresAt && Date.now() >= user.blockExpiresAt) {
+    user.status = 'active';
+    user.blockExpiresAt = null;
+    user.blockedReason = '';
+    user.updatedAt = new Date().toISOString();
+    saveRbacStoreToDisk(rbacStore);
+  }
+  if (user.status === 'blocked') {
+    return {
+      allowed: false,
+      code: 'USER_BLOCKED',
+      reason: user.blockedReason || 'Your account is blocked by Admin.',
+      expiresAt: user.blockExpiresAt || null,
+    };
+  }
+  if (user.status === 'pending') {
+    return {
+      allowed: false,
+      code: 'PENDING_APPROVAL',
+      reason: 'Account is waiting for Admin approval.',
+    };
+  }
+  const blk = getBlockStatusForIdentity({
+    actor: user.email || user.username || user.id,
+    telegramId: user.telegramId,
+    telegramUsername: user.telegramUsername,
+  });
+  if (blk.blocked) {
+    return {
+      allowed: false,
+      code: 'USER_BLOCKED',
+      reason: blk.reason || 'Your account is blocked by Admin.',
+      expiresAt: blk.expiresAt || null,
+    };
+  }
+  return { allowed: true };
+}
+
+function authenticateSession(req: Request, res: Response, next: NextFunction): void {
+  const authHdr = String(req.headers.authorization || '').trim();
+  const token = authHdr.toLowerCase().startsWith('bearer ') ? authHdr.slice(7).trim() : '';
+  if (!token) {
+    res.status(401).json({ ok: false, code: 'AUTH_REQUIRED', error: 'Authentication required' });
+    return;
+  }
+  const sess = activeSessions.get(token);
+  if (!sess || Date.now() > sess.expiresAt) {
+    if (sess) activeSessions.delete(token);
+    res.status(401).json({ ok: false, code: 'SESSION_EXPIRED', error: 'Session expired. Please sign in again.' });
+    return;
+  }
+  const user = rbacStore.users.find((u) => u.id === sess.userId);
+  if (!user) {
+    activeSessions.delete(token);
+    res.status(401).json({ ok: false, code: 'USER_NOT_FOUND', error: 'Account no longer exists.' });
+    return;
+  }
+  const access = evaluateUserAccess(user);
+  if (!access.allowed) {
+    disconnectUserSessionsAndSse(user);
+    res.status(403).json({
+      ok: false,
+      code: access.code || 'ACCESS_DENIED',
+      error: access.reason || 'Access denied',
+      expiresAt: access.expiresAt || null,
+    });
+    return;
+  }
+  sess.role = user.role;
+  (req as AuthenticatedRequest).authUser = user;
+  (req as AuthenticatedRequest).authToken = token;
+  next();
+}
+
+function requireRole(...roles: RbacRole[]) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const user = (req as AuthenticatedRequest).authUser;
+    if (!user) {
+      res.status(401).json({ ok: false, code: 'AUTH_REQUIRED', error: 'Authentication required' });
+      return;
+    }
+    if (!roles.includes(user.role)) {
+      res.status(403).json({ ok: false, code: 'FORBIDDEN_ROLE', error: 'Insufficient permissions for this action.' });
+      return;
+    }
+    next();
+  };
+}
+
+function normalizeFolderNameServer(raw: unknown): string {
+  const s = String(raw === undefined || raw === null ? '' : raw).trim();
+  return s || 'General';
+}
+
+function normalizeCustomerKeyServer(raw: unknown): string {
+  return String(raw === undefined || raw === null ? '' : raw).replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function detectCustomerColIdServer(bot: WorkspaceBot): string | null {
+  const cols = Array.isArray(bot?.columns) ? bot.columns : [];
+  for (const c of cols) {
+    if (!c || !c.id) continue;
+    const n = String(c.name || '').trim().toLowerCase();
+    if (!n) continue;
+    if (/sale\s*name|sales\s*name|salesperson|seller|ሻጭ|ሴልስ/i.test(n)) continue;
+    if (/customer|client|buyer|debtor|name|ስም|ደንበኛ|chat/i.test(n)) return c.id;
+  }
+  for (const c of cols) {
+    if (c && c.id && c.type === 'text') return c.id;
+  }
+  return null;
+}
+
+function extractRowCustomerNameServer(bot: WorkspaceBot, row: WorkspaceRow, inheritedFallback = ''): string {
+  if (!row || typeof row !== 'object') return '';
+  if (typeof row._customerName === 'string' && row._customerName.trim()) {
+    return row._customerName.trim();
+  }
+  const custColId = detectCustomerColIdServer(bot);
+  if (custColId && row[custColId] !== undefined && row[custColId] !== null) {
+    const val = String(row[custColId]).trim();
+    if (val) return val;
+  }
+  if (typeof (row as Record<string, unknown>).customerName === 'string') {
+    const cn = String((row as Record<string, unknown>).customerName).trim();
+    if (cn) return cn;
+  }
+  if (typeof (row as Record<string, unknown>).name === 'string') {
+    const nm = String((row as Record<string, unknown>).name).trim();
+    if (nm) return nm;
+  }
+  return inheritedFallback;
+}
+
+function isBotTombstonedServer(bot: WorkspaceBot): boolean {
+  if (!bot || !bot.id) return true;
+  if (currentSecurityState.deletedBotIds && currentSecurityState.deletedBotIds[bot.id]) return true;
+  const fLow = normalizeFolderNameServer(bot.folder).toLowerCase();
+  if (currentSecurityState.deletedFolders && currentSecurityState.deletedFolders[fLow]) return true;
+  return false;
+}
+
+function getRowEffectiveCustomers(bot: WorkspaceBot): Map<string, string> {
+  const map = new Map<string, string>();
+  const rows = Array.isArray(bot.rows) ? bot.rows : [];
+  let lastCust = '';
+  for (const r of rows) {
+    if (!r || !r.id) continue;
+    const direct = extractRowCustomerNameServer(bot, r, '');
+    if (direct) {
+      lastCust = direct;
+      map.set(r.id, direct);
+    } else {
+      map.set(r.id, lastCust);
+    }
+  }
+  return map;
+}
+
+function isRowAuthorizedForUser(bot: WorkspaceBot, row: WorkspaceRow, user: RbacUser, effectiveCustomerName?: string): boolean {
+  if (user.role === 'admin') return true;
+  const custName = effectiveCustomerName !== undefined ? effectiveCustomerName : extractRowCustomerNameServer(bot, row, '');
+  const custKey = normalizeCustomerKeyServer(custName);
+  const assignedCustKeys = new Set((user.assignedCustomers || []).map(normalizeCustomerKeyServer).filter(Boolean));
+  if (custKey && assignedCustKeys.has(custKey)) return true;
+
+  const userKeys = new Set(
+    [user.id, user.email, user.username, user.displayName, user.telegramId, user.telegramUsername]
+      .map((v) => normKey(v))
+      .filter(Boolean),
+  );
+  if (row._assignedTo && userKeys.has(normKey(row._assignedTo))) return true;
+  if (Array.isArray(row._assignedUsers) && row._assignedUsers.some((u) => userKeys.has(normKey(u)))) return true;
+  if (row._owner && userKeys.has(normKey(row._owner))) return true;
+
+  if (user.role === 'manager' && assignedCustKeys.size === 0) {
+    // Manager with folder/bot assignment and no further customer restriction sees all rows in assigned bot
+    return isBotInManagerScope(bot, user);
+  }
+  return false;
+}
+
+function isBotInManagerScope(bot: WorkspaceBot, user: RbacUser): boolean {
+  if (user.role === 'admin') return true;
+  const botIdMatch = (user.assignedBotIds || []).some((id) => normKey(id) === normKey(bot.id));
+  if (botIdMatch) return true;
+  const botFolderLow = normalizeFolderNameServer(bot.folder).toLowerCase();
+  const folderMatch = (user.assignedFolders || []).some((f) => normalizeFolderNameServer(f).toLowerCase() === botFolderLow);
+  return folderMatch;
+}
+
+function stripBotSecretsForRole(bot: WorkspaceBot, role: RbacRole): WorkspaceBot {
+  if (role === 'admin') return bot;
+  const { telegramToken: _t, webhookSecret: _s, ...safeBot } = bot;
+  return {
+    ...safeBot,
+    telegramToken: '',
+    webhookSecret: '',
+  };
+}
+
+function filterWorkspaceForUser(store: WorkspaceStore, user: RbacUser): { bots: WorkspaceBot[]; customFolders: string[] } {
+  const activeBots = (store.bots || []).filter((b) => b && !isBotTombstonedServer(b));
+  if (user.role === 'admin') {
+    const visibleFolders = (store.customFolders || []).filter((f) => {
+      const fl = normalizeFolderNameServer(f).toLowerCase();
+      return !(currentSecurityState.deletedFolders && currentSecurityState.deletedFolders[fl]);
+    });
+    return { bots: activeBots, customFolders: visibleFolders };
+  }
+
+  if (user.role === 'manager') {
+    const allowedBots: WorkspaceBot[] = [];
+    const allowedFoldersSet = new Set<string>();
+    for (const f of user.assignedFolders || []) {
+      const nf = normalizeFolderNameServer(f);
+      if (nf && !(currentSecurityState.deletedFolders && currentSecurityState.deletedFolders[nf.toLowerCase()])) {
+        allowedFoldersSet.add(nf);
+      }
+    }
+    const hasCustomerRestriction = (user.assignedCustomers || []).length > 0;
+    for (const bot of activeBots) {
+      if (!isBotInManagerScope(bot, user)) continue;
+      const effMap = getRowEffectiveCustomers(bot);
+      const filteredRows = hasCustomerRestriction
+        ? (bot.rows || []).filter((r) => isRowAuthorizedForUser(bot, r, user, effMap.get(r.id) || ''))
+        : (bot.rows || []);
+      allowedFoldersSet.add(normalizeFolderNameServer(bot.folder));
+      allowedBots.push(
+        stripBotSecretsForRole(
+          {
+            ...bot,
+            rows: filteredRows,
+          },
+          user.role,
+        ),
+      );
+    }
+    return { bots: allowedBots, customFolders: Array.from(allowedFoldersSet) };
+  }
+
+  // Staff: only bots containing at least 1 row assigned to them (and within assigned folders/bots if specified)
+  const hasExplicitBotOrFolderScope = (user.assignedFolders || []).length > 0 || (user.assignedBotIds || []).length > 0;
+  const staffBots: WorkspaceBot[] = [];
+  const staffFolders = new Set<string>();
+  for (const bot of activeBots) {
+    if (hasExplicitBotOrFolderScope && !isBotInManagerScope(bot, user)) continue;
+    const effMap = getRowEffectiveCustomers(bot);
+    const filteredRows = (bot.rows || []).filter((r) => isRowAuthorizedForUser(bot, r, user, effMap.get(r.id) || ''));
+    if (filteredRows.length === 0) continue;
+    staffFolders.add(normalizeFolderNameServer(bot.folder));
+    staffBots.push(
+      stripBotSecretsForRole(
+        {
+          ...bot,
+          rows: filteredRows,
+        },
+        user.role,
+      ),
+    );
+  }
+  return { bots: staffBots, customFolders: Array.from(staffFolders) };
+}
+
+function collectAvailableCustomersFromWorkspace(store: WorkspaceStore): string[] {
+  const out = new Set<string>();
+  for (const bot of store.bots || []) {
+    if (!bot || isBotTombstonedServer(bot)) continue;
+    for (const row of bot.rows || []) {
+      const cn = extractRowCustomerNameServer(bot, row, '');
+      if (cn && cn.length <= 100) out.add(cn);
+    }
+  }
+  return Array.from(out).sort((a, b) => a.localeCompare(b));
+}
+
+function collectAvailableFoldersFromWorkspace(store: WorkspaceStore): string[] {
+  const out = new Set<string>();
+  for (const f of store.customFolders || []) {
+    const nf = normalizeFolderNameServer(f);
+    if (nf && !(currentSecurityState.deletedFolders && currentSecurityState.deletedFolders[nf.toLowerCase()])) {
+      out.add(nf);
+    }
+  }
+  for (const b of store.bots || []) {
+    if (!b || isBotTombstonedServer(b)) continue;
+    out.add(normalizeFolderNameServer(b.folder));
+  }
+  return Array.from(out).sort((a, b) => a.localeCompare(b));
+}
 
 function saveSecurityStateToDisk(next: SharedSecurityState): void {
   try {
@@ -693,29 +1358,44 @@ function saveActivityStoreToDisk(next: ActivityStore): void {
 }
 
 function broadcastSecurityUpdate(payload: SharedSecurityState): void {
-  const safePayload = sanitizeSecurityStateForClient(payload);
-  const data = `event: security_update\ndata: ${JSON.stringify(safePayload)}\n\n`;
-  for (const client of sseClients) {
+  const adminMsg = `event: security_update\ndata: ${JSON.stringify(sanitizeSecurityStateForClient(payload, 'admin'))}\n\n`;
+  const restrictedMsg = `event: security_update\ndata: ${JSON.stringify(sanitizeSecurityStateForClient(payload, 'staff'))}\n\n`;
+  for (const [client, meta] of sseClients.entries()) {
     try {
-      client.write(data);
+      client.write(meta.role === 'admin' ? adminMsg : restrictedMsg);
     } catch {
       sseClients.delete(client);
     }
   }
 }
 
-function broadcastActivityUpdate(store: ActivityStore): void {
-  const unreadCount = (store.notifications || []).filter((n) => !n.read).length;
-  const data = `event: activity_update\ndata: ${JSON.stringify({
-    users: store.users,
-    logs: store.logs.slice(0, 250),
-    notifications: (store.notifications || []).slice(0, 120),
-    unreadCount,
+function filterActivityForRole(store: ActivityStore, userId: string, role: RbacRole, email: string) {
+  if (role === 'admin') {
+    const unreadCount = (store.notifications || []).filter((n) => !n.read).length;
+    return {
+      users: store.users,
+      logs: store.logs.slice(0, 250),
+      notifications: (store.notifications || []).slice(0, 120),
+      unreadCount,
+      updatedAt: store.updatedAt,
+    };
+  }
+  const ownUsers = store.users.filter((u) => matchesIdentity(u.id, email) || matchesIdentity(u.actor, email) || matchesIdentity(u.id, userId));
+  const ownLogs = store.logs.filter((l) => matchesIdentity(l.actor, email) || matchesIdentity(l.actor, userId)).slice(0, 60);
+  return {
+    users: ownUsers,
+    logs: ownLogs,
+    notifications: [],
+    unreadCount: 0,
     updatedAt: store.updatedAt,
-  })}\n\n`;
-  for (const client of sseClients) {
+  };
+}
+
+function broadcastActivityUpdate(store: ActivityStore): void {
+  for (const [client, meta] of sseClients.entries()) {
     try {
-      client.write(data);
+      const filtered = filterActivityForRole(store, meta.userId, meta.role, meta.email);
+      client.write(`event: activity_update\ndata: ${JSON.stringify(filtered)}\n\n`);
     } catch {
       sseClients.delete(client);
     }
@@ -729,7 +1409,20 @@ function broadcastUserNotification(notif: UserNotificationRecord): void {
     unreadCount,
     notifyConfig: sanitizeNotifyConfigForClient(currentSecurityState.notifyConfig),
   })}\n\n`;
-  for (const client of sseClients) {
+  for (const [client, meta] of sseClients.entries()) {
+    if (meta.role !== 'admin') continue;
+    try {
+      client.write(data);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function broadcastWorkspaceUpdate(): void {
+  const payload = JSON.stringify({ updatedAt: workspaceStore.updatedAt });
+  const data = `event: workspace_update\ndata: ${payload}\n\n`;
+  for (const [client] of sseClients.entries()) {
     try {
       client.write(data);
     } catch {
@@ -1605,13 +2298,813 @@ async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
 
-  app.get('/api/security-state', (_req: Request, res: Response) => {
+  // -------- Authentication & Session Endpoints --------
+  app.get('/api/auth/status', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     cleanupExpiredServerBlocks();
-    res.json({ ok: true, state: sanitizeSecurityStateForClient(currentSecurityState) });
+    const authHdr = String(req.headers.authorization || '').trim();
+    const token = authHdr.toLowerCase().startsWith('bearer ') ? authHdr.slice(7).trim() : '';
+    let authenticated = false;
+    let user: ReturnType<typeof sanitizeRbacUserForClient> | null = null;
+    if (token) {
+      const sess = activeSessions.get(token);
+      if (sess && Date.now() <= sess.expiresAt) {
+        const rbacU = rbacStore.users.find((u) => u.id === sess.userId);
+        if (rbacU && evaluateUserAccess(rbacU).allowed) {
+          authenticated = true;
+          user = sanitizeRbacUserForClient(rbacU);
+        }
+      }
+    }
+    res.json({
+      ok: true,
+      needsAdminBootstrap: needsAdminBootstrapSetup(),
+      envAdminPasscodeConfigured: Boolean(getEnvAdminPasscode()),
+      adminEmailHint: currentSecurityState.adminEmail || 'umery1969@gmail.com',
+      authenticated,
+      user,
+    });
   });
 
-  app.post('/api/security-state', (req: Request, res: Response) => {
+  app.post('/api/auth/bootstrap-admin', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!needsAdminBootstrapSetup()) {
+      res.status(403).json({ ok: false, error: 'Admin account is already initialized. Please sign in.' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const email = normKey(body.email || currentSecurityState.adminEmail || 'umery1969@gmail.com');
+    const password = String(body.password || '');
+    const displayName = String(body.displayName || 'Workspace Admin').trim().slice(0, 80);
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ ok: false, error: 'Enter a valid Admin email address.' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ ok: false, error: 'Password must be at least 6 characters.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const { hash, salt } = hashSecret(password);
+    let adminUser = rbacStore.users.find((u) => u.role === 'admin');
+    if (adminUser) {
+      adminUser.email = email;
+      adminUser.username = email.split('@')[0] || 'admin';
+      adminUser.displayName = displayName || adminUser.displayName;
+      adminUser.passwordHash = hash;
+      adminUser.passwordSalt = salt;
+      adminUser.status = 'active';
+      adminUser.updatedAt = nowIso;
+      adminUser.lastLoginAt = nowIso;
+    } else {
+      adminUser = {
+        id: 'usr_primary_admin',
+        email,
+        username: email.split('@')[0] || 'admin',
+        displayName,
+        role: 'admin',
+        status: 'active',
+        passwordHash: hash,
+        passwordSalt: salt,
+        blockExpiresAt: null,
+        blockedReason: '',
+        assignedFolders: [],
+        assignedBotIds: [],
+        assignedCustomers: [],
+        telegramId: '',
+        telegramUsername: '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        lastLoginAt: nowIso,
+      };
+      rbacStore.users.unshift(adminUser);
+    }
+    rbacStore.updatedAt = nowIso;
+    saveRbacStoreToDisk(rbacStore);
+    currentSecurityState.adminEmail = email;
+    saveSecurityStateToDisk(currentSecurityState);
+
+    const sess = createAuthSession(adminUser);
+    res.json({
+      ok: true,
+      token: sess.token,
+      user: sanitizeRbacUserForClient(adminUser),
+    });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    cleanupExpiredServerBlocks();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const identifier = String(body.identifier || body.email || body.username || '').trim();
+    const password = String(body.password || '');
+    if (!identifier || !password) {
+      res.status(400).json({ ok: false, error: 'Email/username and password are required.' });
+      return;
+    }
+
+    const user = findRbacUserByIdentifier(identifier);
+    if (!user) {
+      res.status(401).json({ ok: false, error: 'Invalid credentials or account not registered.' });
+      return;
+    }
+
+    const envPass = getEnvAdminPasscode();
+    let passwordValid = false;
+    if (user.passwordHash && user.passwordSalt) {
+      passwordValid = verifySecret(password, user.passwordHash, user.passwordSalt);
+    }
+    if (!passwordValid && user.role === 'admin' && envPass) {
+      const a = Buffer.from(password, 'utf8');
+      const b = Buffer.from(envPass, 'utf8');
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        passwordValid = true;
+      }
+    }
+
+    if (!passwordValid) {
+      res.status(401).json({ ok: false, error: 'Incorrect password.' });
+      return;
+    }
+
+    const access = evaluateUserAccess(user);
+    if (!access.allowed) {
+      res.status(403).json({
+        ok: false,
+        code: access.code || 'ACCESS_DENIED',
+        error: access.reason || 'Access denied.',
+        expiresAt: access.expiresAt || null,
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    user.lastLoginAt = nowIso;
+    user.updatedAt = nowIso;
+    saveRbacStoreToDisk(rbacStore);
+
+    const sess = createAuthSession(user);
+    res.json({
+      ok: true,
+      token: sess.token,
+      user: sanitizeRbacUserForClient(user),
+    });
+  });
+
+  app.post('/api/auth/register', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const email = normKey(body.email);
+    const displayName = String(body.displayName || '').trim().slice(0, 80);
+    const password = String(body.password || '');
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ ok: false, error: 'Password must be at least 6 characters.' });
+      return;
+    }
+    if (findRbacUserByIdentifier(email)) {
+      res.status(409).json({ ok: false, error: 'An account with this email already exists.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const { hash, salt } = hashSecret(password);
+    const newUser: RbacUser = {
+      id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      email,
+      username: email.split('@')[0] || email,
+      displayName: displayName || email.split('@')[0] || 'User',
+      role: 'staff',
+      status: 'pending',
+      passwordHash: hash,
+      passwordSalt: salt,
+      blockExpiresAt: null,
+      blockedReason: '',
+      assignedFolders: [],
+      assignedBotIds: [],
+      assignedCustomers: [],
+      telegramId: '',
+      telegramUsername: '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastLoginAt: null,
+    };
+    rbacStore.users.push(newUser);
+    rbacStore.updatedAt = nowIso;
+    saveRbacStoreToDisk(rbacStore);
+
+    if (!Array.isArray(activityStore.logs)) activityStore.logs = [];
+    activityStore.logs.unshift({
+      id: `log_reg_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: nowIso,
+      actor: email,
+      action: 'AUTH',
+      source: 'Registration',
+      platform: 'Browser',
+      botName: 'Workspace',
+      summary: `New access request registered by ${email} (Pending Admin approval)`,
+    });
+    saveActivityStoreToDisk(activityStore);
+    broadcastActivityUpdate(activityStore);
+
+    res.status(201).json({
+      ok: true,
+      pendingApproval: true,
+      message: 'Account requested. Please wait for Admin approval before signing in.',
+    });
+  });
+
+  app.post('/api/auth/supabase-exchange', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const accessToken = String(body.accessToken || '').trim();
+    const supabaseUrlRaw = String(body.supabaseUrl || '').trim();
+    const anonKey = String(body.anonKey || '').trim();
+    if (!accessToken || !supabaseUrlRaw || !anonKey) {
+      res.status(400).json({ ok: false, error: 'Missing Supabase token or project config.' });
+      return;
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(supabaseUrlRaw);
+    } catch {
+      res.status(400).json({ ok: false, error: 'Invalid Supabase URL.' });
+      return;
+    }
+    if (parsedUrl.protocol !== 'https:' || !/^[a-z0-9-]+\.supabase\.co$/i.test(parsedUrl.hostname)) {
+      res.status(400).json({ ok: false, error: 'Only verified https://*.supabase.co endpoints are allowed.' });
+      return;
+    }
+
+    try {
+      const sbRes = await fetch(`${parsedUrl.origin}/auth/v1/user`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          apikey: anonKey,
+        },
+      });
+      if (!sbRes.ok) {
+        res.status(401).json({ ok: false, error: 'Supabase token verification failed.' });
+        return;
+      }
+      const sbUser = (await sbRes.json()) as { id?: string; email?: string; user_metadata?: Record<string, unknown> };
+      const verifiedEmail = normKey(sbUser?.email);
+      if (!verifiedEmail) {
+        res.status(401).json({ ok: false, error: 'Verified Supabase user has no email.' });
+        return;
+      }
+
+      let rbacU = findRbacUserByIdentifier(verifiedEmail);
+      const nowIso = new Date().toISOString();
+      if (!rbacU) {
+        const isConfiguredAdmin = verifiedEmail === normKey(currentSecurityState.adminEmail);
+        rbacU = {
+          id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          email: verifiedEmail,
+          username: verifiedEmail.split('@')[0] || verifiedEmail,
+          displayName: String(sbUser.user_metadata?.full_name || verifiedEmail.split('@')[0] || verifiedEmail).slice(0, 80),
+          role: isConfiguredAdmin ? 'admin' : 'staff',
+          status: isConfiguredAdmin ? 'active' : 'pending',
+          passwordHash: '',
+          passwordSalt: '',
+          blockExpiresAt: null,
+          blockedReason: '',
+          assignedFolders: [],
+          assignedBotIds: [],
+          assignedCustomers: [],
+          telegramId: '',
+          telegramUsername: '',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          lastLoginAt: isConfiguredAdmin ? nowIso : null,
+        };
+        rbacStore.users.push(rbacU);
+        rbacStore.updatedAt = nowIso;
+        saveRbacStoreToDisk(rbacStore);
+      }
+
+      const access = evaluateUserAccess(rbacU);
+      if (!access.allowed) {
+        res.status(403).json({
+          ok: false,
+          code: access.code || 'ACCESS_DENIED',
+          error: access.reason || 'Access denied.',
+          expiresAt: access.expiresAt || null,
+        });
+        return;
+      }
+
+      rbacU.lastLoginAt = nowIso;
+      rbacU.updatedAt = nowIso;
+      saveRbacStoreToDisk(rbacStore);
+
+      const sess = createAuthSession(rbacU);
+      res.json({
+        ok: true,
+        token: sess.token,
+        user: sanitizeRbacUserForClient(rbacU),
+      });
+    } catch (err) {
+      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Supabase verification failed.' });
+    }
+  });
+
+  app.post('/api/auth/sse-ticket', authenticateSession, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const ticket = crypto.randomBytes(24).toString('hex');
+    sseTickets.set(ticket, {
+      userId: authUser.id,
+      role: authUser.role,
+      email: authUser.email || authUser.username || authUser.id,
+      expiresAt: Date.now() + 30_000,
+    });
+    res.json({ ok: true, ticket });
+  });
+
+  app.post('/api/auth/logout', authenticateSession, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const tok = (req as AuthenticatedRequest).authToken;
+    if (tok) activeSessions.delete(tok);
+    res.json({ ok: true });
+  });
+
+  // -------- Admin RBAC User & Permission Control Endpoints --------
+  app.get('/api/rbac/users', authenticateSession, requireRole('admin'), (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    cleanupExpiredServerBlocks();
+    const availableFolders = collectAvailableFoldersFromWorkspace(workspaceStore);
+    const availableBots = (workspaceStore.bots || [])
+      .filter((b) => b && !isBotTombstonedServer(b))
+      .map((b) => ({ id: b.id, name: b.name, folder: normalizeFolderNameServer(b.folder) }));
+    const availableCustomers = collectAvailableCustomersFromWorkspace(workspaceStore);
+    res.json({
+      ok: true,
+      users: rbacStore.users.map(sanitizeRbacUserForClient),
+      availableFolders,
+      availableBots,
+      availableCustomers,
+      updatedAt: rbacStore.updatedAt,
+    });
+  });
+
+  app.post('/api/rbac/users', authenticateSession, requireRole('admin'), (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const email = normKey(body.email);
+    const username = normKey(body.username || (email ? email.split('@')[0] : ''));
+    const displayName = String(body.displayName || username || email).trim().slice(0, 100);
+    const password = String(body.password || '');
+    const role = normalizeRbacRole(body.role);
+    const status = normalizeRbacStatus(body.status || 'active');
+    if (!email && !username) {
+      res.status(400).json({ ok: false, error: 'Email or username is required.' });
+      return;
+    }
+    if (findRbacUserByIdentifier(email || username)) {
+      res.status(409).json({ ok: false, error: 'User with this email or username already exists.' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ ok: false, error: 'Initial password must be at least 6 characters.' });
+      return;
+    }
+    const { hash, salt } = hashSecret(password);
+    const nowIso = new Date().toISOString();
+    const created: RbacUser = {
+      id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      email,
+      username,
+      displayName,
+      role,
+      status,
+      passwordHash: hash,
+      passwordSalt: salt,
+      blockExpiresAt: null,
+      blockedReason: '',
+      assignedFolders: sanitizeStringArray(body.assignedFolders),
+      assignedBotIds: sanitizeStringArray(body.assignedBotIds),
+      assignedCustomers: sanitizeStringArray(body.assignedCustomers, 1000),
+      telegramId: String(body.telegramId || '').trim(),
+      telegramUsername: String(body.telegramUsername || '').trim(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastLoginAt: null,
+    };
+    rbacStore.users.push(created);
+    rbacStore.updatedAt = nowIso;
+    saveRbacStoreToDisk(rbacStore);
+
+    const adminActor = (req as AuthenticatedRequest).authUser!;
+    activityStore.logs.unshift({
+      id: `log_rbac_add_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: nowIso,
+      actor: adminActor.email || adminActor.username,
+      action: 'AUTH',
+      source: 'Admin',
+      platform: 'Admin',
+      botName: 'Permissions',
+      summary: `Created ${role} user "${created.email || created.username}" (${created.assignedFolders.length} folder(s), ${created.assignedCustomers.length} customer(s))`,
+    });
+    saveActivityStoreToDisk(activityStore);
+    broadcastActivityUpdate(activityStore);
+
+    res.status(201).json({ ok: true, user: sanitizeRbacUserForClient(created) });
+  });
+
+  app.patch('/api/rbac/users/:userId', authenticateSession, requireRole('admin'), (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const targetId = String(req.params.userId || '').trim();
+    const target = rbacStore.users.find((u) => u.id === targetId);
+    if (!target) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    const adminActor = (req as AuthenticatedRequest).authUser!;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const nowIso = new Date().toISOString();
+
+    const nextRole = body.role !== undefined ? normalizeRbacRole(body.role) : target.role;
+    const nextStatus = body.status !== undefined ? normalizeRbacStatus(body.status) : target.status;
+
+    if (target.id === adminActor.id && (nextStatus === 'blocked' || nextRole !== 'admin')) {
+      res.status(400).json({ ok: false, error: 'You cannot block or demote your own active Admin account.' });
+      return;
+    }
+
+    const activeAdminsRemaining = rbacStore.users.filter((u) => u.id !== target.id && u.role === 'admin' && u.status === 'active').length;
+    if (activeAdminsRemaining === 0 && (nextRole !== 'admin' || nextStatus !== 'active')) {
+      res.status(400).json({ ok: false, error: 'At least one active Admin account must remain.' });
+      return;
+    }
+
+    if (typeof body.displayName === 'string' && body.displayName.trim()) {
+      target.displayName = body.displayName.trim().slice(0, 100);
+    }
+    if (typeof body.email === 'string' && body.email.trim()) {
+      target.email = normKey(body.email);
+    }
+    if (typeof body.username === 'string' && body.username.trim()) {
+      target.username = normKey(body.username);
+    }
+    if (typeof body.telegramId === 'string') target.telegramId = body.telegramId.trim();
+    if (typeof body.telegramUsername === 'string') target.telegramUsername = body.telegramUsername.trim();
+    if (Array.isArray(body.assignedFolders)) target.assignedFolders = sanitizeStringArray(body.assignedFolders);
+    if (Array.isArray(body.assignedBotIds)) target.assignedBotIds = sanitizeStringArray(body.assignedBotIds);
+    if (Array.isArray(body.assignedCustomers)) target.assignedCustomers = sanitizeStringArray(body.assignedCustomers, 1000);
+    if (typeof body.newPassword === 'string' && body.newPassword.length > 0) {
+      if (body.newPassword.length < 6) {
+        res.status(400).json({ ok: false, error: 'Password must be at least 6 characters.' });
+        return;
+      }
+      const { hash, salt } = hashSecret(body.newPassword);
+      target.passwordHash = hash;
+      target.passwordSalt = salt;
+    }
+
+    const prevStatus = target.status;
+    const prevRole = target.role;
+    target.role = nextRole;
+    target.status = nextStatus;
+
+    if (nextStatus === 'blocked') {
+      const durationMins = Number(body.durationMins) || 0;
+      target.blockExpiresAt = durationMins > 0 ? Date.now() + Math.round(durationMins * 60000) : null;
+      target.blockedReason = String(body.blockedReason || 'Blocked by Admin').trim().slice(0, 200);
+      if (!currentSecurityState.revokedUsers) currentSecurityState.revokedUsers = {};
+      for (const k of [target.email, target.username, target.telegramId, target.telegramUsername].filter(Boolean)) {
+        currentSecurityState.revokedUsers[normKey(k)] = {
+          at: nowIso,
+          reason: target.blockedReason,
+          expiresAt: target.blockExpiresAt,
+          durationMins,
+        };
+      }
+      saveSecurityStateToDisk(currentSecurityState);
+      disconnectUserSessionsAndSse(target);
+      broadcastSecurityUpdate(currentSecurityState);
+    } else if (nextStatus === 'active') {
+      target.blockExpiresAt = null;
+      target.blockedReason = '';
+      for (const rk of Object.keys(currentSecurityState.revokedUsers || {})) {
+        if (
+          (target.email && matchesIdentity(rk, target.email)) ||
+          (target.username && matchesIdentity(rk, target.username)) ||
+          (target.telegramId && matchesIdentity(rk, target.telegramId))
+        ) {
+          delete currentSecurityState.revokedUsers[rk];
+        }
+      }
+      saveSecurityStateToDisk(currentSecurityState);
+      broadcastSecurityUpdate(currentSecurityState);
+    }
+
+    if (prevRole !== nextRole || (prevStatus === 'active' && nextStatus !== 'active')) {
+      if (nextStatus !== 'active') disconnectUserSessionsAndSse(target);
+      else broadcastWorkspaceUpdate();
+    }
+
+    target.updatedAt = nowIso;
+    rbacStore.updatedAt = nowIso;
+    saveRbacStoreToDisk(rbacStore);
+
+    activityStore.logs.unshift({
+      id: `log_rbac_upd_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: nowIso,
+      actor: adminActor.email || adminActor.username,
+      action: nextStatus === 'blocked' ? 'BLOCK' : 'AUTH',
+      source: 'Admin',
+      platform: 'Admin',
+      botName: 'Permissions',
+      summary: `Updated "${target.email || target.username}": role=${target.role}, status=${target.status}, folders=${target.assignedFolders.length}, customers=${target.assignedCustomers.length}`,
+    });
+    saveActivityStoreToDisk(activityStore);
+    broadcastActivityUpdate(activityStore);
+
+    res.json({ ok: true, user: sanitizeRbacUserForClient(target) });
+  });
+
+  app.delete('/api/rbac/users/:userId', authenticateSession, requireRole('admin'), (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const targetId = String(req.params.userId || '').trim();
+    const adminActor = (req as AuthenticatedRequest).authUser!;
+    if (targetId === adminActor.id) {
+      res.status(400).json({ ok: false, error: 'You cannot delete your own active Admin account.' });
+      return;
+    }
+    const target = rbacStore.users.find((u) => u.id === targetId);
+    if (!target) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    if (target.role === 'admin' && rbacStore.users.filter((u) => u.role === 'admin' && u.status === 'active').length <= 1) {
+      res.status(400).json({ ok: false, error: 'Cannot delete the last active Admin account.' });
+      return;
+    }
+    disconnectUserSessionsAndSse(target);
+    rbacStore.users = rbacStore.users.filter((u) => u.id !== targetId);
+    rbacStore.updatedAt = new Date().toISOString();
+    saveRbacStoreToDisk(rbacStore);
+    res.json({ ok: true });
+  });
+
+  // -------- Server-Enforced Workspace Customer Data Endpoints --------
+  app.get('/api/workspace/data', authenticateSession, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const user = (req as AuthenticatedRequest).authUser!;
+    const filtered = filterWorkspaceForUser(workspaceStore, user);
+    res.json({
+      ok: true,
+      role: user.role,
+      user: sanitizeRbacUserForClient(user),
+      bots: filtered.bots,
+      customFolders: filtered.customFolders,
+      updatedAt: workspaceStore.updatedAt,
+    });
+  });
+
+  app.post('/api/workspace/seed', authenticateSession, requireRole('admin'), (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const incomingBots = Array.isArray(body.bots) ? (body.bots as WorkspaceBot[]) : [];
+    const incomingFolders = sanitizeStringArray(body.customFolders);
+
+    let addedBots = 0;
+    let addedRows = 0;
+    for (const ib of incomingBots) {
+      if (!ib || !ib.id || typeof ib.name !== 'string') continue;
+      if (isBotTombstonedServer(ib)) continue;
+      const existingIdx = workspaceStore.bots.findIndex((b) => b.id === ib.id);
+      if (existingIdx < 0) {
+        workspaceStore.bots.push({
+          ...ib,
+          folder: normalizeFolderNameServer(ib.folder),
+          columns: Array.isArray(ib.columns) ? ib.columns : [],
+          rows: Array.isArray(ib.rows) ? ib.rows : [],
+        });
+        addedBots++;
+      } else {
+        const cur = workspaceStore.bots[existingIdx];
+        const existingRowIds = new Set((cur.rows || []).map((r) => r.id));
+        const extraRows = (ib.rows || []).filter((r) => r && r.id && !existingRowIds.has(r.id));
+        if (extraRows.length > 0) {
+          cur.rows = [...(cur.rows || []), ...extraRows];
+          addedRows += extraRows.length;
+        }
+      }
+    }
+    const folderSet = new Set(workspaceStore.customFolders || []);
+    for (const f of incomingFolders) folderSet.add(normalizeFolderNameServer(f));
+    workspaceStore.customFolders = Array.from(folderSet);
+    if (addedBots > 0 || addedRows > 0 || incomingFolders.length > 0) {
+      workspaceStore.updatedAt = new Date().toISOString();
+      saveWorkspaceStoreToDisk(workspaceStore);
+      broadcastWorkspaceUpdate();
+    }
+    res.json({
+      ok: true,
+      addedBots,
+      addedRows,
+      totalBots: workspaceStore.bots.length,
+      updatedAt: workspaceStore.updatedAt,
+    });
+  });
+
+  app.post('/api/workspace/bot', authenticateSession, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const user = (req as AuthenticatedRequest).authUser!;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const incoming = (body.bot && typeof body.bot === 'object' ? body.bot : body) as WorkspaceBot;
+    if (!incoming || !incoming.id || typeof incoming.name !== 'string') {
+      res.status(400).json({ ok: false, error: 'Valid table payload with id and name is required.' });
+      return;
+    }
+
+    const incomingFolder = normalizeFolderNameServer(incoming.folder);
+    const existingIdx = workspaceStore.bots.findIndex((b) => b.id === incoming.id);
+    const existingBot = existingIdx >= 0 ? workspaceStore.bots[existingIdx] : null;
+    const nowIso = new Date().toISOString();
+
+    if (user.role === 'admin') {
+      const savedBot: WorkspaceBot = {
+        ...incoming,
+        folder: incomingFolder,
+        columns: Array.isArray(incoming.columns) ? incoming.columns : [],
+        rows: Array.isArray(incoming.rows) ? incoming.rows : [],
+        lastEditedBy: user.email || user.username,
+        updatedAt: nowIso,
+      };
+      if (existingIdx >= 0) workspaceStore.bots[existingIdx] = savedBot;
+      else workspaceStore.bots.unshift(savedBot);
+      if (!workspaceStore.customFolders.some((f) => f.toLowerCase() === incomingFolder.toLowerCase())) {
+        workspaceStore.customFolders.push(incomingFolder);
+      }
+      workspaceStore.updatedAt = nowIso;
+      saveWorkspaceStoreToDisk(workspaceStore);
+      broadcastWorkspaceUpdate();
+      res.json({ ok: true, bot: savedBot, updatedAt: nowIso });
+      return;
+    }
+
+    if (user.role === 'manager') {
+      const canTargetIncoming = isBotInManagerScope({ ...incoming, folder: incomingFolder }, user);
+      const canTargetExisting = existingBot ? isBotInManagerScope(existingBot, user) : canTargetIncoming;
+      if (!canTargetIncoming || !canTargetExisting) {
+        res.status(403).json({ ok: false, code: 'FORBIDDEN_FOLDER', error: 'You do not have permission to edit this folder or table.' });
+        return;
+      }
+      const hasCustomerRestriction = (user.assignedCustomers || []).length > 0;
+      const incomingRows = Array.isArray(incoming.rows) ? incoming.rows : [];
+      if (hasCustomerRestriction) {
+        const effIncoming = getRowEffectiveCustomers({ ...incoming, rows: incomingRows });
+        const unauthorizedIncoming = incomingRows.find((r) => !isRowAuthorizedForUser(incoming, r, user, effIncoming.get(r.id) || ''));
+        if (unauthorizedIncoming) {
+          res.status(403).json({ ok: false, code: 'FORBIDDEN_CUSTOMER', error: 'One or more rows belong to customers not assigned to you.' });
+          return;
+        }
+      }
+      let mergedRows = incomingRows;
+      if (existingBot && hasCustomerRestriction) {
+        const effExisting = getRowEffectiveCustomers(existingBot);
+        const preservedUnassignedRows = (existingBot.rows || []).filter(
+          (r) => !isRowAuthorizedForUser(existingBot, r, user, effExisting.get(r.id) || ''),
+        );
+        const incomingIdSet = new Set(incomingRows.map((r) => r.id));
+        mergedRows = [...incomingRows, ...preservedUnassignedRows.filter((r) => !incomingIdSet.has(r.id))];
+      }
+      const savedBot: WorkspaceBot = {
+        ...incoming,
+        folder: incomingFolder,
+        telegramToken: existingBot?.telegramToken || '',
+        webhookSecret: existingBot?.webhookSecret || '',
+        columns: Array.isArray(incoming.columns) ? incoming.columns : existingBot?.columns || [],
+        rows: mergedRows,
+        lastEditedBy: user.email || user.username,
+        updatedAt: nowIso,
+      };
+      if (existingIdx >= 0) workspaceStore.bots[existingIdx] = savedBot;
+      else workspaceStore.bots.unshift(savedBot);
+      workspaceStore.updatedAt = nowIso;
+      saveWorkspaceStoreToDisk(workspaceStore);
+      broadcastWorkspaceUpdate();
+      const filteredOut = filterWorkspaceForUser({ ...workspaceStore, bots: [savedBot] }, user);
+      res.json({ ok: true, bot: filteredOut.bots[0] || stripBotSecretsForRole(savedBot, 'manager'), updatedAt: nowIso });
+      return;
+    }
+
+    // Staff: cannot create tables, cannot alter columns or folder, and can only modify/add rows for their assigned customers
+    if (!existingBot) {
+      res.status(403).json({ ok: false, code: 'FORBIDDEN_CREATE_TABLE', error: 'Staff users cannot create new tables.' });
+      return;
+    }
+    if (normalizeFolderNameServer(existingBot.folder).toLowerCase() !== incomingFolder.toLowerCase()) {
+      res.status(403).json({ ok: false, code: 'FORBIDDEN_MOVE_FOLDER', error: 'Staff users cannot move tables between folders.' });
+      return;
+    }
+    const hasExplicitScope = (user.assignedFolders || []).length > 0 || (user.assignedBotIds || []).length > 0;
+    if (hasExplicitScope && !isBotInManagerScope(existingBot, user)) {
+      res.status(403).json({ ok: false, code: 'FORBIDDEN_TABLE', error: 'You are not assigned to this table.' });
+      return;
+    }
+
+    const incomingRows = Array.isArray(incoming.rows) ? incoming.rows : [];
+    const effIncoming = getRowEffectiveCustomers({ ...existingBot, rows: incomingRows });
+    for (const r of incomingRows) {
+      if (!isRowAuthorizedForUser(existingBot, r, user, effIncoming.get(r.id) || '')) {
+        res.status(403).json({ ok: false, code: 'FORBIDDEN_CUSTOMER_ROW', error: 'You can only view and manage customers explicitly assigned to you.' });
+        return;
+      }
+    }
+
+    const effExisting = getRowEffectiveCustomers(existingBot);
+    const untouchedRows = (existingBot.rows || []).filter(
+      (r) => !isRowAuthorizedForUser(existingBot, r, user, effExisting.get(r.id) || ''),
+    );
+    const incomingIdSet = new Set(incomingRows.map((r) => r.id));
+    const mergedRows = [...incomingRows, ...untouchedRows.filter((r) => !incomingIdSet.has(r.id))];
+
+    const savedBot: WorkspaceBot = {
+      ...existingBot,
+      rows: mergedRows,
+      lastEditedBy: user.email || user.username,
+      updatedAt: nowIso,
+    };
+    workspaceStore.bots[existingIdx] = savedBot;
+    workspaceStore.updatedAt = nowIso;
+    saveWorkspaceStoreToDisk(workspaceStore);
+    broadcastWorkspaceUpdate();
+
+    res.json({
+      ok: true,
+      bot: stripBotSecretsForRole({ ...savedBot, rows: incomingRows }, 'staff'),
+      updatedAt: nowIso,
+    });
+  });
+
+  app.post('/api/workspace/folder', authenticateSession, requireRole('admin', 'manager'), (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const user = (req as AuthenticatedRequest).authUser!;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const folderName = normalizeFolderNameServer(body.folderName);
+    if (!folderName) {
+      res.status(400).json({ ok: false, error: 'Folder name required.' });
+      return;
+    }
+    if (user.role === 'manager') {
+      const allowed = (user.assignedFolders || []).some((f) => normalizeFolderNameServer(f).toLowerCase() === folderName.toLowerCase());
+      if (!allowed) {
+        res.status(403).json({ ok: false, error: 'Managers can only manage folders explicitly assigned by Admin.' });
+        return;
+      }
+    }
+    if (!workspaceStore.customFolders.some((f) => f.toLowerCase() === folderName.toLowerCase())) {
+      workspaceStore.customFolders.push(folderName);
+      workspaceStore.updatedAt = new Date().toISOString();
+      saveWorkspaceStoreToDisk(workspaceStore);
+      broadcastWorkspaceUpdate();
+    }
+    res.json({ ok: true, folderName, updatedAt: workspaceStore.updatedAt });
+  });
+
+  app.delete('/api/workspace/bot/:botId', authenticateSession, requireRole('admin'), (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const botId = String(req.params.botId || '').trim();
+    const before = workspaceStore.bots.length;
+    workspaceStore.bots = workspaceStore.bots.filter((b) => b.id !== botId);
+    if (workspaceStore.bots.length !== before) {
+      workspaceStore.updatedAt = new Date().toISOString();
+      saveWorkspaceStoreToDisk(workspaceStore);
+      broadcastWorkspaceUpdate();
+    }
+    res.json({ ok: true, deleted: before !== workspaceStore.bots.length });
+  });
+
+  app.delete('/api/workspace/folder/:folderName', authenticateSession, requireRole('admin'), (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const folderName = normalizeFolderNameServer(req.params.folderName).toLowerCase();
+    workspaceStore.bots = workspaceStore.bots.filter((b) => normalizeFolderNameServer(b.folder).toLowerCase() !== folderName);
+    workspaceStore.customFolders = (workspaceStore.customFolders || []).filter((f) => normalizeFolderNameServer(f).toLowerCase() !== folderName);
+    workspaceStore.updatedAt = new Date().toISOString();
+    saveWorkspaceStoreToDisk(workspaceStore);
+    broadcastWorkspaceUpdate();
+    res.json({ ok: true });
+  });
+
+  // -------- Security State, SSE & Activity Endpoints (Session & Role Enforced) --------
+  app.get('/api/security-state', authenticateSession, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    cleanupExpiredServerBlocks();
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    res.json({ ok: true, state: sanitizeSecurityStateForClient(currentSecurityState, authUser.role) });
+  });
+
+  app.post('/api/security-state', authenticateSession, requireRole('admin'), (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const incoming = (req.body && typeof req.body === 'object' ? req.body : {}) as Partial<SharedSecurityState> & {
       force?: boolean;
@@ -1621,7 +3114,7 @@ async function startServer(): Promise<void> {
     const incTs = incoming.updatedAt ? Date.parse(incoming.updatedAt) || Date.now() : Date.now();
 
     if (!incoming.force && curTs > 0 && incTs < curTs) {
-      res.json({ ok: true, staleIgnored: true, state: sanitizeSecurityStateForClient(currentSecurityState) });
+      res.json({ ok: true, staleIgnored: true, state: sanitizeSecurityStateForClient(currentSecurityState, 'admin') });
       return;
     }
 
@@ -1739,26 +3232,37 @@ async function startServer(): Promise<void> {
     currentSecurityState = nextState;
     saveSecurityStateToDisk(currentSecurityState);
     broadcastSecurityUpdate(currentSecurityState);
-    res.json({ ok: true, state: sanitizeSecurityStateForClient(currentSecurityState) });
+    res.json({ ok: true, state: sanitizeSecurityStateForClient(currentSecurityState, 'admin') });
   });
 
   app.get('/api/security-events', (req: Request, res: Response) => {
+    const ticket = String(req.query.ticket || '').trim();
+    const tickRec = ticket ? sseTickets.get(ticket) : undefined;
+    if (ticket) sseTickets.delete(ticket);
+    if (!tickRec || Date.now() > tickRec.expiresAt) {
+      res.status(401).json({ ok: false, error: 'Valid SSE ticket required.' });
+      return;
+    }
+    const rbacUser = rbacStore.users.find((u) => u.id === tickRec.userId);
+    if (!rbacUser || !evaluateUserAccess(rbacUser).allowed) {
+      res.status(403).json({ ok: false, error: 'Access denied.' });
+      return;
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
     cleanupExpiredServerBlocks();
-    sseClients.add(res);
-    res.write(`event: security_update\ndata: ${JSON.stringify(sanitizeSecurityStateForClient(currentSecurityState))}\n\n`);
+    sseClients.set(res, {
+      userId: rbacUser.id,
+      role: rbacUser.role,
+      email: rbacUser.email || rbacUser.username || rbacUser.id,
+    });
+    res.write(`event: security_update\ndata: ${JSON.stringify(sanitizeSecurityStateForClient(currentSecurityState, rbacUser.role))}\n\n`);
     res.write(
-      `event: activity_update\ndata: ${JSON.stringify({
-        users: activityStore.users,
-        logs: activityStore.logs.slice(0, 250),
-        notifications: (activityStore.notifications || []).slice(0, 120),
-        unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
-        updatedAt: activityStore.updatedAt,
-      })}\n\n`,
+      `event: activity_update\ndata: ${JSON.stringify(filterActivityForRole(activityStore, rbacUser.id, rbacUser.role, rbacUser.email || rbacUser.username))}\n\n`,
     );
 
     const heartbeat = setInterval(() => {
@@ -1776,21 +3280,23 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.get('/api/activity-state', (req: Request, res: Response) => {
+  app.get('/api/activity-state', authenticateSession, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     cleanupExpiredServerBlocks();
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const blockStatus = getBlockStatusForIdentity({
-      actor: req.query.actor,
+      actor: authUser.email || authUser.username || authUser.id,
       deviceId: req.query.deviceId,
-      telegramId: req.query.telegramId,
-      telegramUsername: req.query.telegramUsername,
+      telegramId: authUser.telegramId || req.query.telegramId,
+      telegramUsername: authUser.telegramUsername || req.query.telegramUsername,
     });
+    const scoped = filterActivityForRole(activityStore, authUser.id, authUser.role, authUser.email || authUser.username);
     res.json({
       ok: true,
-      users: activityStore.users,
-      logs: activityStore.logs.slice(0, 250),
-      notifications: (activityStore.notifications || []).slice(0, 120),
-      unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
+      users: scoped.users,
+      logs: scoped.logs,
+      notifications: scoped.notifications,
+      unreadCount: scoped.unreadCount,
       notifyConfig: sanitizeNotifyConfigForClient(currentSecurityState.notifyConfig),
       updatedAt: activityStore.updatedAt,
       serverTime: new Date().toISOString(),
@@ -1798,17 +3304,18 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/activity/heartbeat', (req: Request, res: Response) => {
+  app.post('/api/activity/heartbeat', authenticateSession, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     cleanupExpiredServerBlocks();
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const uaInfo = parseUserAgent(req.headers['user-agent']);
     const ip = extractClientIp(req);
-    const actor = String(body.actor || '').trim();
+    const actor = authUser.email || authUser.username || authUser.id;
     const deviceId = String(body.deviceId || '').trim();
-    const telegramId = String(body.telegramId || '').trim();
-    const telegramUsername = String(body.telegramUsername || '').trim();
-    const telegramFullName = String(body.telegramFullName || '').trim();
+    const telegramId = authUser.telegramId || String(body.telegramId || '').trim();
+    const telegramUsername = authUser.telegramUsername || String(body.telegramUsername || '').trim();
+    const telegramFullName = String(body.telegramFullName || authUser.displayName || '').trim();
     const customDeviceLabel = String(body.deviceLabel || '').trim();
     const platform = telegramId ? 'Telegram' : String(body.platform || uaInfo.platform);
     const source = telegramId ? 'Telegram' : String(body.source || uaInfo.source);
@@ -1820,7 +3327,7 @@ async function startServer(): Promise<void> {
     if (actor || deviceId || telegramId) {
       const up = upsertServerTrackedUser({
         actor,
-        label: String(body.label || actor || ''),
+        label: authUser.displayName || actor,
         deviceId,
         deviceLabel: customDeviceLabel || uaInfo.deviceLabel,
         telegramId,
@@ -1833,11 +3340,11 @@ async function startServer(): Promise<void> {
       if (telegramFullName && up && up.user) up.user.telegramFullName = telegramFullName;
       isNew = up.isNew;
       if (appOpened || isNew) {
-        const displayActor = String(body.label || actor || deviceId || 'User');
+        const displayActor = authUser.displayName || actor;
         const createdNotif = maybeCreateUserNotification({
           action: 'APP_OPEN',
           actor: displayActor,
-          label: String(body.label || actor || ''),
+          label: authUser.displayName || actor,
           source,
           platform,
           deviceId,
@@ -1854,7 +3361,7 @@ async function startServer(): Promise<void> {
           activityStore.logs.unshift({
             id: `log_open_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
             timestamp: appOpenTime,
-            actor: displayActor,
+            actor: actor,
             action: 'AUTH',
             source,
             deviceId,
@@ -1881,24 +3388,27 @@ async function startServer(): Promise<void> {
       broadcastActivityUpdate(activityStore);
     }
 
+    const scoped = filterActivityForRole(activityStore, authUser.id, authUser.role, actor);
     res.json({
       ok: true,
       blockStatus,
-      users: activityStore.users,
-      logs: activityStore.logs.slice(0, 250),
-      notifications: (activityStore.notifications || []).slice(0, 120),
-      unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
-      securityState: sanitizeSecurityStateForClient(currentSecurityState),
+      users: scoped.users,
+      logs: scoped.logs,
+      notifications: scoped.notifications,
+      unreadCount: scoped.unreadCount,
+      securityState: sanitizeSecurityStateForClient(currentSecurityState, authUser.role),
       serverTime: new Date().toISOString(),
     });
   });
 
-  app.post('/api/activity/log', (req: Request, res: Response) => {
+  app.post('/api/activity/log', authenticateSession, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     cleanupExpiredServerBlocks();
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const uaInfo = parseUserAgent(req.headers['user-agent']);
     const ip = extractClientIp(req);
+    const verifiedActor = authUser.email || authUser.username || authUser.id;
 
     const rawEntries = Array.isArray(body.entries)
       ? body.entries
@@ -1912,11 +3422,11 @@ async function startServer(): Promise<void> {
       const e = item as Record<string, unknown>;
       const action = String(e.action || '').trim().toUpperCase();
       if (!action) continue;
-      const actor = String(e.actor || body.actor || '').trim();
+      const actor = verifiedActor;
       const deviceId = String(e.deviceId || body.deviceId || '').trim();
-      const telegramId = String(e.telegramId || body.telegramId || '').trim();
-      const telegramUsername = String(e.telegramUsername || body.telegramUsername || '').trim();
-      const telegramFullName = String(e.telegramFullName || body.telegramFullName || '').trim();
+      const telegramId = authUser.telegramId || String(e.telegramId || body.telegramId || '').trim();
+      const telegramUsername = authUser.telegramUsername || String(e.telegramUsername || body.telegramUsername || '').trim();
+      const telegramFullName = String(e.telegramFullName || body.telegramFullName || authUser.displayName || '').trim();
       const isTgSource = String(e.source || '').toLowerCase() === 'telegram' || Boolean(telegramId);
       const platform = isTgSource ? 'Telegram' : String(e.platform || body.platform || uaInfo.platform);
       const source = isTgSource ? 'Telegram' : String(e.source || body.source || uaInfo.source);
@@ -1933,7 +3443,7 @@ async function startServer(): Promise<void> {
         activityStore.logs.unshift({
           id: logId,
           timestamp: ts,
-          actor: actor || deviceId || 'Unknown',
+          actor,
           action,
           source,
           deviceId,
@@ -1958,7 +3468,7 @@ async function startServer(): Promise<void> {
         if (notifyAction && !e.skipNotify) {
           maybeCreateUserNotification({
             action: notifyAction,
-            actor: actor || deviceId || 'Unknown',
+            actor,
             source,
             platform,
             deviceId,
@@ -1976,22 +3486,21 @@ async function startServer(): Promise<void> {
         }
       }
 
-      if (actor || deviceId || telegramId) {
-        upsertServerTrackedUser({
-          actor,
-          deviceId,
-          deviceLabel,
-          telegramId,
-          telegramUsername,
-          platform,
-          source,
-          ip: isTgSource ? '' : ip,
-          action,
-          botName,
-          timestamp: ts,
-        });
-        changed = true;
-      }
+      upsertServerTrackedUser({
+        actor,
+        label: authUser.displayName || actor,
+        deviceId,
+        deviceLabel,
+        telegramId,
+        telegramUsername,
+        platform,
+        source,
+        ip: isTgSource ? '' : ip,
+        action,
+        botName,
+        timestamp: ts,
+      });
+      changed = true;
     }
 
     if (changed) {
@@ -2001,18 +3510,20 @@ async function startServer(): Promise<void> {
       broadcastActivityUpdate(activityStore);
     }
 
+    const scoped = filterActivityForRole(activityStore, authUser.id, authUser.role, verifiedActor);
     res.json({
       ok: true,
-      users: activityStore.users,
-      logs: activityStore.logs.slice(0, 250),
-      notifications: (activityStore.notifications || []).slice(0, 120),
-      unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
+      users: scoped.users,
+      logs: scoped.logs,
+      notifications: scoped.notifications,
+      unreadCount: scoped.unreadCount,
       updatedAt: activityStore.updatedAt,
     });
   });
 
-  app.post('/api/activity/block', (req: Request, res: Response) => {
+  app.post('/api/activity/block', authenticateSession, requireRole('admin'), (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const mode = String(body.mode || 'block').toLowerCase();
     const target = String(body.target || body.actor || '').trim();
@@ -2021,7 +3532,7 @@ async function startServer(): Promise<void> {
     const deviceIds = Array.isArray(body.deviceIds)
       ? body.deviceIds.map((d) => String(d || '').trim()).filter(Boolean)
       : [];
-    const byActor = String(body.byActor || 'Admin').trim();
+    const byActor = authUser.email || authUser.username || 'Admin';
     const durationMins = Number(body.durationMins) || 0;
     const reason = String(body.reason || 'Blocked & logged out by Admin / Cyber Security. All app data hidden.').trim();
     const nowIso = new Date().toISOString();
@@ -2032,7 +3543,19 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    // Collect any linked deviceIds/telegramIds from matching tracked users
+    if (
+      mode === 'block' &&
+      keysToMatch.some(
+        (k) =>
+          matchesIdentity(k, authUser.email) ||
+          matchesIdentity(k, authUser.username) ||
+          matchesIdentity(k, authUser.id),
+      )
+    ) {
+      res.status(400).json({ ok: false, error: 'You cannot block your own active Admin account.' });
+      return;
+    }
+
     const matchedUsers = activityStore.users.filter((u) =>
       keysToMatch.some(
         (k) =>
@@ -2055,6 +3578,17 @@ async function startServer(): Promise<void> {
       if (Array.isArray(mu.deviceIds)) mu.deviceIds.forEach((d) => d && expandedKeys.add(d));
     }
 
+    const matchedRbacUsers = rbacStore.users.filter((ru) =>
+      Array.from(expandedKeys).some(
+        (k) =>
+          matchesIdentity(ru.id, k) ||
+          matchesIdentity(ru.email, k) ||
+          matchesIdentity(ru.username, k) ||
+          (ru.telegramId && matchesIdentity(ru.telegramId, k)) ||
+          (ru.telegramUsername && matchesIdentity(ru.telegramUsername, k)),
+      ),
+    );
+
     if (mode === 'block') {
       const expiresAt = durationMins > 0 ? Date.now() + Math.round(durationMins * 60000) : null;
       if (!currentSecurityState.revokedUsers || typeof currentSecurityState.revokedUsers !== 'object') {
@@ -2068,6 +3602,16 @@ async function startServer(): Promise<void> {
           durationMins,
         };
       }
+      for (const ru of matchedRbacUsers) {
+        if (ru.id !== authUser.id) {
+          ru.status = 'blocked';
+          ru.blockExpiresAt = expiresAt;
+          ru.blockedReason = reason;
+          ru.updatedAt = nowIso;
+          disconnectUserSessionsAndSse(ru);
+        }
+      }
+      disconnectUserSessionsAndSse(Array.from(expandedKeys));
       if (matchedUsers.length > 0) {
         for (const mu of matchedUsers) {
           mu.blocked = true;
@@ -2121,6 +3665,12 @@ async function startServer(): Promise<void> {
           delete currentSecurityState.revokedUsers[rk];
         }
       }
+      for (const ru of matchedRbacUsers) {
+        ru.status = 'active';
+        ru.blockExpiresAt = null;
+        ru.blockedReason = '';
+        ru.updatedAt = nowIso;
+      }
       for (const mu of matchedUsers) {
         mu.blocked = false;
         mu.blockExpiresAt = null;
@@ -2166,6 +3716,10 @@ async function startServer(): Promise<void> {
       });
     }
 
+    if (matchedRbacUsers.length > 0) {
+      rbacStore.updatedAt = nowIso;
+      saveRbacStoreToDisk(rbacStore);
+    }
     if (activityStore.logs.length > 400) activityStore.logs = activityStore.logs.slice(0, 400);
     currentSecurityState.updatedAt = nowIso;
     currentSecurityState.updatedBy = byActor;
@@ -2179,13 +3733,13 @@ async function startServer(): Promise<void> {
 
     res.json({
       ok: true,
-      state: sanitizeSecurityStateForClient(currentSecurityState),
+      state: sanitizeSecurityStateForClient(currentSecurityState, 'admin'),
       users: activityStore.users,
       logs: activityStore.logs.slice(0, 250),
     });
   });
 
-  app.post('/api/activity/clear-logs', (_req: Request, res: Response) => {
+  app.post('/api/activity/clear-logs', authenticateSession, requireRole('admin'), (_req: Request, res: Response) => {
     activityStore.logs = [];
     activityStore.updatedAt = new Date().toISOString();
     saveActivityStoreToDisk(activityStore);
@@ -2193,8 +3747,19 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  app.get('/api/notifications', (_req: Request, res: Response) => {
+  app.get('/api/notifications', authenticateSession, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    if (authUser.role !== 'admin') {
+      res.json({
+        ok: true,
+        notifications: [],
+        unreadCount: 0,
+        notifyConfig: sanitizeNotifyConfigForClient(currentSecurityState.notifyConfig),
+        updatedAt: activityStore.updatedAt,
+      });
+      return;
+    }
     const list = (activityStore.notifications || []).slice(0, 200);
     const unreadCount = list.filter((n) => !n.read).length;
     res.json({
@@ -2206,7 +3771,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/notifications/config', (req: Request, res: Response) => {
+  app.post('/api/notifications/config', authenticateSession, requireRole('admin'), (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const prevCfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
@@ -2229,11 +3794,11 @@ async function startServer(): Promise<void> {
     res.json({
       ok: true,
       notifyConfig: sanitizeNotifyConfigForClient(nextCfg),
-      state: sanitizeSecurityStateForClient(currentSecurityState),
+      state: sanitizeSecurityStateForClient(currentSecurityState, 'admin'),
     });
   });
 
-  app.post('/api/notifications/mark-read', (req: Request, res: Response) => {
+  app.post('/api/notifications/mark-read', authenticateSession, requireRole('admin'), (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const id = typeof body.id === 'string' ? body.id.trim() : '';
@@ -2254,7 +3819,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, unreadCount, notifications: (activityStore.notifications || []).slice(0, 120) });
   });
 
-  app.post('/api/notifications/clear', (_req: Request, res: Response) => {
+  app.post('/api/notifications/clear', authenticateSession, requireRole('admin'), (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     activityStore.notifications = [];
     activityStore.updatedAt = new Date().toISOString();
@@ -2263,7 +3828,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, unreadCount: 0, notifications: [] });
   });
 
-  app.post('/api/notifications/resolve-telegram', async (req: Request, res: Response) => {
+  app.post('/api/notifications/resolve-telegram', authenticateSession, requireRole('admin'), async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
@@ -2305,11 +3870,12 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/notifications/test', async (req: Request, res: Response) => {
+  app.post('/api/notifications/test', authenticateSession, requireRole('admin'), async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
-    const actor = String(body.actor || 'Test Worker').trim();
+    const actor = authUser.email || authUser.username || 'Admin';
     const nowIso = new Date().toISOString();
     const todayStr = nowIso.slice(0, 10);
     const sampleChangeReport = sanitizeChangeReport(body.changeReport) || {
@@ -2374,14 +3940,14 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/telegram/discover-users', async (req: Request, res: Response) => {
+  app.post('/api/telegram/discover-users', authenticateSession, requireRole('admin'), async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
     const tokenInput = typeof body.telegramBotToken === 'string' ? sanitizeTelegramBotToken(body.telegramBotToken) : '';
     const activeToken = tokenInput || cfg.telegramBotToken || '';
     if (!activeToken) {
-      res.status(400).json({ ok: false, error: 'Please connect or enter a Telegram Bot Token first.' });
+      res.status(400).json({ ok: false, error: 'Please connect or enter a valid Telegram Bot Token first.' });
       return;
     }
 
@@ -2451,9 +4017,18 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/telegram/send-overdue-report', async (req: Request, res: Response) => {
+  app.post('/api/telegram/send-overdue-report', authenticateSession, requireRole('admin', 'manager'), async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const folderName = String(body.folderName || 'Selected Folder').trim();
+    if (authUser.role === 'manager') {
+      const allowed = (authUser.assignedFolders || []).some((f) => normalizeFolderNameServer(f).toLowerCase() === normalizeFolderNameServer(folderName).toLowerCase());
+      if (!allowed) {
+        res.status(403).json({ ok: false, error: 'You cannot send reports for an unassigned folder.' });
+        return;
+      }
+    }
     const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
     const tokenInput = typeof body.telegramBotToken === 'string' ? sanitizeTelegramBotToken(body.telegramBotToken) : '';
     const activeToken = tokenInput || cfg.telegramBotToken || '';
@@ -2468,7 +4043,6 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const folderName = String(body.folderName || 'Selected Folder').trim();
     const headerText = String(body.headerText || 'ከ 10 ቀን በላይ ከወሰዱ የሆነቸዉ የልከፈሉ ሰም ዝርዝር በዚ ሰምንት መዝገት አለበቸዉ').trim();
     const messageText = String(body.messageText || '').trim();
     const htmlDocument = typeof body.htmlDocument === 'string' ? body.htmlDocument : '';
@@ -2477,7 +4051,7 @@ async function startServer(): Promise<void> {
     const wantPhoto = body.sendPhoto !== false && imagesRaw.length > 0;
     const wantMessage = body.sendMessage !== false && Boolean(messageText);
     const wantDocument = body.sendDocument !== false && Boolean(htmlDocument);
-    const actor = String(body.actor || 'Admin').trim();
+    const actor = authUser.email || authUser.username || 'Admin';
 
     const splitTelegramChunks = (text: string, limit = 3900): string[] => {
       if (text.length <= limit) return [text];
@@ -2641,7 +4215,7 @@ async function startServer(): Promise<void> {
         timestamp: nowIso,
         actor,
         action: 'TRANSMIT',
-        source: 'Admin',
+        source: authUser.role === 'admin' ? 'Admin' : 'Manager',
         botName: folderName,
         summary: `Sent >${body.minDays || 10}d overdue table (${folderName}) to ${sentCount} Telegram user(s): ${results.filter((r) => r.ok).map((r) => r.target || r.name).join(', ')}`,
       });
@@ -3097,7 +4671,7 @@ async function startServer(): Promise<void> {
     res.status(200).send(audioBuf);
   });
 
-  app.post('/api/tts', async (req: Request, res: Response) => {
+  app.post('/api/tts', authenticateSession, async (req: Request, res: Response) => {
     const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
     const voiceName = typeof req.body?.voice === 'string' && req.body.voice.trim()
       ? req.body.voice.trim()

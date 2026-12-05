@@ -2869,20 +2869,116 @@
     var SECURITY_BOT_ID = '__tablebot_security_config__';
     var NOTIFICATION_BOT_ID = '__tablebot_notifications_feed__';
     var CLIENT_SESSION_ID = 'sess_' + Math.random().toString(36).slice(2) + '_' + Date.now();
+    var _tbMemAuthToken = '';
+    var _tbEventSource = null;
+    var _tbLegacySeededForAdmin = false;
+    var _tbPollTimerStarted = false;
+
+    function isServerAuthRequired() {
+      return typeof hasBackendApiServer === 'function' ? hasBackendApiServer() : (window.location.protocol === 'http:' || window.location.protocol === 'https:');
+    }
+    function getCurrentRbacUser() {
+      return (typeof state !== 'undefined' && state && state.serverAuth && state.serverAuth.authenticated && state.serverAuth.user)
+        ? state.serverAuth.user
+        : null;
+    }
+    function getCurrentRbacRole() {
+      if (!isServerAuthRequired()) return 'admin';
+      var u = getCurrentRbacUser();
+      return u ? String(u.role || 'staff').toLowerCase() : '';
+    }
+    function isRbacAdmin() { return getCurrentRbacRole() === 'admin'; }
+    function isRbacManager() { return getCurrentRbacRole() === 'manager'; }
+    function isRbacStaff() { return getCurrentRbacRole() === 'staff'; }
+    function canCurrentUserManageFolders() {
+      return isRbacAdmin() || isRbacManager();
+    }
+    function canCurrentUserCreateTable() {
+      return isRbacAdmin() || isRbacManager();
+    }
+    function canCurrentUserDeleteWorkspaceItem() {
+      return isRbacAdmin();
+    }
+    function getUserScopedStorageKey(baseKey) {
+      var u = getCurrentRbacUser();
+      if (u && u.id) return baseKey + '_u_' + String(u.id).replace(/[^a-zA-Z0-9_-]/g, '_');
+      return isServerAuthRequired() ? (baseKey + '_anon') : baseKey;
+    }
+    function closeAuthorizedSseStream() {
+      if (_tbEventSource) {
+        try { _tbEventSource.close(); } catch (e) {}
+        _tbEventSource = null;
+      }
+    }
+    function clearInMemoryWorkspaceData() {
+      if (typeof state === 'undefined' || !state) return;
+      state.bots = [];
+      state.customFolders = [];
+      state.activeBotId = null;
+      state.selectedFolder = 'all';
+      state.dashReportFolder = 'all';
+      state.auditLogs = [];
+      state.notifications = [];
+      state.unreadNotifyCount = 0;
+      state.seenNotifyIds = {};
+      state.folderHistory = [];
+      state.deletedVault = [];
+      state.rbacAdmin = { loading: false, users: [], availableFolders: [], availableBots: [], availableCustomers: [], editingUserId: '', search: '', error: '' };
+      if (typeof botUndoBaseMap === 'object') botUndoBaseMap = {};
+    }
+    async function apiFetch(url, opts) {
+      opts = opts || {};
+      var headers = Object.assign({}, opts.headers || {});
+      if (_tbMemAuthToken) {
+        headers['Authorization'] = 'Bearer ' + _tbMemAuthToken;
+      }
+      var fetchOpts = Object.assign({}, opts, { headers: headers, cache: 'no-store' });
+      var res = await fetch(url, fetchOpts);
+      if (res && res.status === 401 && !opts._allow401) {
+        _tbMemAuthToken = '';
+        closeAuthorizedSseStream();
+        if (typeof state !== 'undefined' && state && state.serverAuth) {
+          state.serverAuth.authenticated = false;
+          state.serverAuth.user = null;
+          state.serverAuth.statusCode = 'SESSION_EXPIRED';
+          clearInMemoryWorkspaceData();
+          if (typeof renderApp === 'function') renderApp(true);
+        }
+      } else if (res && res.status === 403 && !opts._allow403) {
+        try {
+          var errPayload = await res.clone().json();
+          if (errPayload && (errPayload.code === 'USER_BLOCKED' || errPayload.code === 'PENDING_APPROVAL')) {
+            _tbMemAuthToken = '';
+            closeAuthorizedSseStream();
+            if (typeof state !== 'undefined' && state && state.serverAuth) {
+              state.serverAuth.authenticated = false;
+              state.serverAuth.user = null;
+              state.serverAuth.statusCode = errPayload.code;
+              state.serverAuth.loginError = errPayload.error || '';
+              if (errPayload.code === 'USER_BLOCKED') {
+                state.serverBlockInfo = { blocked: true, expiresAt: errPayload.expiresAt || null };
+                state.revokedNotice = errPayload.error || 'Your account was blocked by Admin.';
+              }
+              clearInMemoryWorkspaceData();
+              if (typeof renderApp === 'function') renderApp(true);
+            }
+          }
+        } catch (eJson) {}
+      }
+      return res;
+    }
 
     var SQL_SETUP_SCRIPT =
-      '-- Run this in your Supabase SQL Editor:\n' +
+      '-- Run this in your Supabase SQL Editor (non-destructive, preserves existing data):\n' +
       'create table if not exists user_bots (\n' +
       '  id text primary key,\n' +
       '  user_id uuid references auth.users not null,\n' +
+      "  folder text default 'General',\n" +
       '  bot_data jsonb not null,\n' +
       '  updated_at timestamptz default now()\n' +
       ');\n\n' +
+      "alter table user_bots add column if not exists folder text default 'General';\n" +
       'alter table user_bots enable row level security;\n\n' +
-      'drop policy if exists "Users manage own bots" on user_bots;\n' +
-      'create policy "Users manage own bots" on user_bots\n' +
-      '  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);\n\n' +
-      '-- Admin Audit Logs & Realtime Sync:\n' +
       'create table if not exists bot_audit_logs (\n' +
       '  id text primary key,\n' +
       '  user_id uuid references auth.users not null,\n' +
@@ -2894,20 +2990,117 @@
       '  summary text,\n' +
       '  created_at timestamptz default now()\n' +
       ');\n\n' +
-      'alter table bot_audit_logs enable row level security;\n' +
+      'alter table bot_audit_logs enable row level security;\n\n' +
+      '-- Role & Data Assignment Control Table (Admin / Manager / Staff / Blocked):\n' +
+      'create table if not exists workspace_users (\n' +
+      '  id uuid primary key default gen_random_uuid(),\n' +
+      '  user_id uuid references auth.users,\n' +
+      '  email text unique not null,\n' +
+      "  display_name text not null default '',\n" +
+      "  role text not null default 'staff' check (role in ('admin', 'manager', 'staff')),\n" +
+      '  approved boolean not null default false,\n' +
+      '  blocked boolean not null default false,\n' +
+      '  block_expires_at timestamptz,\n' +
+      "  assigned_folders text[] not null default '{}',\n" +
+      "  assigned_bot_ids text[] not null default '{}',\n" +
+      "  assigned_customers text[] not null default '{}',\n" +
+      '  updated_at timestamptz default now()\n' +
+      ');\n\n' +
+      'alter table workspace_users enable row level security;\n\n' +
+      '-- Row-Level Customer Records Table (Strict Staff & Manager Isolation):\n' +
+      'create table if not exists customer_records (\n' +
+      '  id text primary key,\n' +
+      '  bot_id text not null,\n' +
+      '  owner_user_id uuid references auth.users not null,\n' +
+      "  folder text not null default 'General',\n" +
+      "  customer_name text not null default '',\n" +
+      "  assigned_actors text[] not null default '{}',\n" +
+      "  row_data jsonb not null default '{}'::jsonb,\n" +
+      '  updated_at timestamptz default now()\n' +
+      ');\n\n' +
+      'alter table customer_records enable row level security;\n\n' +
+      "insert into workspace_users (email, display_name, role, approved, blocked)\n" +
+      "values ('umery1969@gmail.com', 'Workspace Admin', 'admin', true, false)\n" +
+      'on conflict (email) do update\n' +
+      "  set role = 'admin', approved = true, blocked = false;\n\n" +
+      'create or replace function public.tb_is_blocked()\n' +
+      'returns boolean\n' +
+      'language sql stable security definer set search_path = public as $$\n' +
+      '  select coalesce((\n' +
+      '    select (not wu.approved or (wu.blocked and (wu.block_expires_at is null or wu.block_expires_at > now())))\n' +
+      '    from public.workspace_users wu\n' +
+      "    where wu.user_id = auth.uid() or lower(wu.email) = lower(coalesce(auth.jwt() ->> 'email', ''))\n" +
+      '    order by wu.updated_at desc limit 1\n' +
+      '  ), true);\n' +
+      '$$;\n\n' +
+      'create or replace function public.tb_current_role()\n' +
+      'returns text\n' +
+      'language sql stable security definer set search_path = public as $$\n' +
+      '  select case when public.tb_is_blocked() then \'none\' else coalesce((\n' +
+      '    select wu.role from public.workspace_users wu\n' +
+      "    where (wu.user_id = auth.uid() or lower(wu.email) = lower(coalesce(auth.jwt() ->> 'email', ''))) and wu.approved = true\n" +
+      "    order by wu.updated_at desc limit 1\n" +
+      "  ), 'none') end;\n" +
+      '$$;\n\n' +
+      'create or replace function public.tb_can_access_bot(p_bot_id text, p_folder text, p_owner uuid)\n' +
+      'returns boolean\n' +
+      'language sql stable security definer set search_path = public as $$\n' +
+      "  select not public.tb_is_blocked() and (\n" +
+      "    public.tb_current_role() = 'admin' or (\n" +
+      "      public.tb_current_role() = 'manager' and exists (\n" +
+      '        select 1 from public.workspace_users wu\n' +
+      "        where (wu.user_id = auth.uid() or lower(wu.email) = lower(coalesce(auth.jwt() ->> 'email', '')))\n" +
+      "          and (p_bot_id = any(wu.assigned_bot_ids) or lower(coalesce(p_folder, 'General')) = any(select lower(trim(f)) from unnest(wu.assigned_folders) as f))\n" +
+      '      )\n' +
+      '    )\n' +
+      '  );\n' +
+      '$$;\n\n' +
+      'create or replace function public.tb_can_access_customer(p_bot_id text, p_folder text, p_customer text, p_actors text[], p_owner uuid)\n' +
+      'returns boolean\n' +
+      'language sql stable security definer set search_path = public as $$\n' +
+      "  select not public.tb_is_blocked() and (\n" +
+      "    public.tb_current_role() = 'admin' or exists (\n" +
+      '      select 1 from public.workspace_users wu\n' +
+      "      where (wu.user_id = auth.uid() or lower(wu.email) = lower(coalesce(auth.jwt() ->> 'email', ''))) and wu.approved = true and (\n" +
+      "        (wu.role = 'manager' and (p_bot_id = any(wu.assigned_bot_ids) or lower(coalesce(p_folder, 'General')) = any(select lower(trim(f)) from unnest(wu.assigned_folders) as f))\n" +
+      "          and (cardinality(wu.assigned_customers) = 0 or lower(trim(coalesce(p_customer, ''))) = any(select lower(trim(c)) from unnest(wu.assigned_customers) as c)))\n" +
+      "        or (wu.role = 'staff'\n" +
+      "          and ((cardinality(wu.assigned_folders) = 0 and cardinality(wu.assigned_bot_ids) = 0) or p_bot_id = any(wu.assigned_bot_ids) or lower(coalesce(p_folder, 'General')) = any(select lower(trim(f)) from unnest(wu.assigned_folders) as f))\n" +
+      "          and (lower(trim(coalesce(p_customer, ''))) = any(select lower(trim(c)) from unnest(wu.assigned_customers) as c) or lower(coalesce(auth.jwt() ->> 'email', '')) = any(select lower(trim(a)) from unnest(coalesce(p_actors, '{}')) as a)))\n" +
+      '      )\n' +
+      '    )\n' +
+      '  );\n' +
+      '$$;\n\n' +
+      'drop policy if exists "Users manage own bots" on user_bots;\n' +
+      'drop policy if exists "RBAC read bots" on user_bots;\n' +
+      'drop policy if exists "RBAC write bots" on user_bots;\n' +
+      'drop policy if exists "RBAC update bots" on user_bots;\n' +
+      'drop policy if exists "RBAC delete bots" on user_bots;\n' +
+      "create policy \"RBAC read bots\" on user_bots for select using (public.tb_can_access_bot(id, coalesce(folder, bot_data ->> 'folder', 'General'), user_id));\n" +
+      "create policy \"RBAC write bots\" on user_bots for insert with check (public.tb_can_access_bot(id, coalesce(folder, bot_data ->> 'folder', 'General'), user_id));\n" +
+      "create policy \"RBAC update bots\" on user_bots for update using (public.tb_can_access_bot(id, coalesce(folder, bot_data ->> 'folder', 'General'), user_id)) with check (public.tb_can_access_bot(id, coalesce(folder, bot_data ->> 'folder', 'General'), user_id));\n" +
+      "create policy \"RBAC delete bots\" on user_bots for delete using (not public.tb_is_blocked() and public.tb_current_role() = 'admin');\n\n" +
+      'drop policy if exists "RBAC read workspace_users" on workspace_users;\n' +
+      'drop policy if exists "RBAC admin manage workspace_users" on workspace_users;\n' +
+      "create policy \"RBAC read workspace_users\" on workspace_users for select using (auth.uid() = user_id or lower(email) = lower(coalesce(auth.jwt() ->> 'email', '')) or public.tb_current_role() = 'admin');\n" +
+      "create policy \"RBAC admin manage workspace_users\" on workspace_users for all using (public.tb_current_role() = 'admin') with check (public.tb_current_role() = 'admin');\n\n" +
+      'drop policy if exists "RBAC read customer_records" on customer_records;\n' +
+      'drop policy if exists "RBAC insert customer_records" on customer_records;\n' +
+      'drop policy if exists "RBAC update customer_records" on customer_records;\n' +
+      'drop policy if exists "RBAC delete customer_records" on customer_records;\n' +
+      'create policy "RBAC read customer_records" on customer_records for select using (public.tb_can_access_customer(bot_id, folder, customer_name, assigned_actors, owner_user_id));\n' +
+      'create policy "RBAC insert customer_records" on customer_records for insert with check (public.tb_can_access_customer(bot_id, folder, customer_name, assigned_actors, owner_user_id));\n' +
+      'create policy "RBAC update customer_records" on customer_records for update using (public.tb_can_access_customer(bot_id, folder, customer_name, assigned_actors, owner_user_id)) with check (public.tb_can_access_customer(bot_id, folder, customer_name, assigned_actors, owner_user_id));\n' +
+      "create policy \"RBAC delete customer_records\" on customer_records for delete using (not public.tb_is_blocked() and (public.tb_current_role() = 'admin' or (public.tb_current_role() = 'manager' and public.tb_can_access_bot(bot_id, folder, owner_user_id))));\n\n" +
       'drop policy if exists "Users manage own audit logs" on bot_audit_logs;\n' +
-      'create policy "Users manage own audit logs" on bot_audit_logs\n' +
-      '  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);\n\n' +
-      'do $$\n' +
-      'begin\n' +
-      '  alter publication supabase_realtime add table user_bots;\n' +
-      'exception when duplicate_object then null;\n' +
-      'end $$;\n' +
-      'do $$\n' +
-      'begin\n' +
-      '  alter publication supabase_realtime add table bot_audit_logs;\n' +
-      'exception when duplicate_object then null;\n' +
-      'end $$;';
+      'drop policy if exists "RBAC read audit logs" on bot_audit_logs;\n' +
+      'drop policy if exists "RBAC insert audit logs" on bot_audit_logs;\n' +
+      "create policy \"RBAC read audit logs\" on bot_audit_logs for select using (not public.tb_is_blocked() and (public.tb_current_role() = 'admin' or auth.uid() = user_id));\n" +
+      'create policy "RBAC insert audit logs" on bot_audit_logs for insert with check (not public.tb_is_blocked() and auth.uid() = user_id);\n\n' +
+      'do $$\nbegin\n  alter publication supabase_realtime add table user_bots;\nexception when duplicate_object then null;\nend $$;\n' +
+      'do $$\nbegin\n  alter publication supabase_realtime add table customer_records;\nexception when duplicate_object then null;\nend $$;\n' +
+      'do $$\nbegin\n  alter publication supabase_realtime add table workspace_users;\nexception when duplicate_object then null;\nend $$;\n' +
+      'do $$\nbegin\n  alter publication supabase_realtime add table bot_audit_logs;\nexception when duplicate_object then null;\nend $$;';
 
     // Crisp inline SVG icons (zero external network dependency)
     var ICONS = {
@@ -3149,6 +3342,22 @@
 
     function loadBots() {
       var tomb = loadDeletedTombstonesRaw();
+      if (isServerAuthRequired()) {
+        var rbacU = getCurrentRbacUser();
+        if (!rbacU || !rbacU.id) return [];
+        try {
+          var scopedRaw = localStorage.getItem(getUserScopedStorageKey(STORAGE_BOTS));
+          if (scopedRaw !== null) {
+            var scopedParsed = JSON.parse(scopedRaw);
+            if (Array.isArray(scopedParsed)) {
+              return scopedParsed.filter(function (b) {
+                return b && b.id !== SECURITY_BOT_ID && b.id !== NOTIFICATION_BOT_ID && !isBotTombstonedWith(b, tomb);
+              });
+            }
+          }
+        } catch (eSc) {}
+        return [];
+      }
       try {
         var raw = localStorage.getItem(STORAGE_BOTS);
         if (raw !== null) {
@@ -3202,11 +3411,7 @@
 
     function getTelegramWebAppUser() {
       try {
-        var qs = new URLSearchParams(window.location.search || '');
-        var hashQs = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
-        var qId = qs.get('tg_id') || hashQs.get('tg_id') || '';
-        var qUser = qs.get('tg_user') || hashQs.get('tg_user') || qs.get('username') || hashQs.get('username') || '';
-        var qName = qs.get('tg_name') || hashQs.get('tg_name') || qs.get('first_name') || hashQs.get('first_name') || qs.get('name') || hashQs.get('name') || qs.get('user') || hashQs.get('user') || '';
+        // Security: Never trust spoofable URL query parameters (tg_id, tg_user, username, name, user) for identity.
         if (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initDataUnsafe && window.Telegram.WebApp.initDataUnsafe.user) {
           var tu = window.Telegram.WebApp.initDataUnsafe.user;
           if (tu && (tu.id || tu.first_name || tu.username)) {
@@ -3227,7 +3432,8 @@
             return sdkInfo;
           }
         }
-        // Parse tgWebAppData embedded in Telegram Mini App URL hash or search params
+        var qs = new URLSearchParams(window.location.search || '');
+        var hashQs = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
         var rawWebAppData = hashQs.get('tgWebAppData') || qs.get('tgWebAppData') || '';
         if (rawWebAppData) {
           var wdInfo = parseTelegramInitUserFromQueryString(rawWebAppData);
@@ -3235,18 +3441,6 @@
             try { localStorage.setItem(STORAGE_TG_WEB_USER, JSON.stringify(wdInfo)); } catch (eWd) {}
             return wdInfo;
           }
-        }
-        if (qId || qName || qUser) {
-          var cleanUser = String(qUser || '').trim().replace(/^@/, '');
-          var cleanName = String(qName || '').trim() || cleanUser;
-          var qInfo = {
-            id: String(qId || cleanUser || cleanName || 'tg').trim(),
-            username: cleanUser ? ('@' + cleanUser) : '',
-            firstName: cleanName,
-            lastName: ''
-          };
-          try { localStorage.setItem(STORAGE_TG_WEB_USER, JSON.stringify(qInfo)); } catch (e1) {}
-          return qInfo;
         }
         var savedRaw = localStorage.getItem(STORAGE_TG_WEB_USER);
         if (savedRaw) {
@@ -3654,50 +3848,29 @@
     }
 
     function getDefaultActorForDevice() {
-      var tgUser = getTelegramWebAppUser();
-      if (tgUser && tgUser.id) {
-        var tgName = tgUser.username || tgUser.firstName || ('TG-' + tgUser.id);
-        return tgName + ' (' + tgUser.id + ')';
+      if (typeof state !== 'undefined' && state && state.serverAuth && state.serverAuth.authenticated && state.serverAuth.user) {
+        return state.serverAuth.user.email || state.serverAuth.user.username || state.serverAuth.user.displayName || 'Authenticated-User';
       }
       try {
-        var storedGuest = localStorage.getItem(STORAGE_GUEST_ACTOR);
-        if (storedGuest && storedGuest.trim()) return storedGuest.trim();
-        var hasLegacyWorkspace = Boolean(localStorage.getItem(STORAGE_BOTS) || localStorage.getItem(STORAGE_AUDIT_LOGS));
-        if (hasLegacyWorkspace) return 'umery1969@gmail.com';
         var devInfo = detectClientDeviceInfo();
         var shortTag = getClientDeviceId().replace(/^dev_/, '').slice(-4).toUpperCase();
         var prefix = devInfo.platform === 'Phone'
           ? (devInfo.deviceLabel.indexOf('iPhone') !== -1 ? 'iPhone-User' : 'Android-Phone')
           : 'Browser-User';
-        var generated = prefix + '-' + shortTag;
-        localStorage.setItem(STORAGE_GUEST_ACTOR, generated);
-        return generated;
+        return prefix + '-' + shortTag;
       } catch (e) {
         return 'Browser-User';
       }
     }
 
     function loadSupabaseConfig() {
-      try {
-        var qs = new URLSearchParams(window.location.search || '');
-        var hashQs = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
-        var linkUrl = qs.get('sb_url') || hashQs.get('sb_url');
-        var linkKey = qs.get('sb_key') || hashQs.get('sb_key');
-        var linkEmail = qs.get('sb_email') || hashQs.get('sb_email');
-        if (linkUrl && linkKey) {
-          localStorage.setItem(STORAGE_SB_URL, linkUrl.trim());
-          localStorage.setItem(STORAGE_SB_KEY, linkKey.trim());
-          if (linkEmail) localStorage.setItem(STORAGE_SB_EMAIL, linkEmail.trim());
-          if (window.history && window.history.replaceState) {
-            window.history.replaceState({}, document.title, window.location.pathname);
-          }
-        }
-      } catch (e) {}
+      // Security: Never accept sb_url, sb_key, or sb_email overrides from URL query/hash parameters.
       var url = localStorage.getItem(STORAGE_SB_URL) || '';
       var key = localStorage.getItem(STORAGE_SB_KEY) || '';
       var storedEmail = '';
       try { storedEmail = (localStorage.getItem(STORAGE_SB_EMAIL) || '').trim(); } catch (e2) {}
-      var email = storedEmail || getDefaultActorForDevice();
+      var rbacU = typeof getCurrentRbacUser === 'function' ? getCurrentRbacUser() : null;
+      var email = (rbacU && rbacU.email) || storedEmail || getDefaultActorForDevice();
       return { url: url, anonKey: key, userEmail: email, isConnected: Boolean(url && key) };
     }
 
@@ -5591,10 +5764,33 @@
     var savedAdminCfg = loadJsonStorage(STORAGE_ADMIN_CFG, {});
     var state = {
       lang: localStorage.getItem(STORAGE_LANG) || 'en',
-      bots: loadBots(),
+      bots: isServerAuthRequired() ? [] : loadBots(),
       activeBotId: null,
       supabaseConfig: loadSupabaseConfig(),
       authSession: null,
+      serverAuth: {
+        loading: isServerAuthRequired(),
+        authenticated: false,
+        needsAdminBootstrap: false,
+        envAdminPasscodeConfigured: false,
+        adminEmailHint: 'umery1969@gmail.com',
+        user: null,
+        authTab: 'login',
+        statusCode: '',
+        loginError: '',
+        registerSuccess: '',
+        expiresAt: null
+      },
+      rbacAdmin: {
+        loading: false,
+        users: [],
+        availableFolders: [],
+        availableBots: [],
+        availableCustomers: [],
+        editingUserId: '',
+        search: '',
+        error: ''
+      },
       syncStatus: 'local',
       lastSyncAt: null,
       lastTgSyncAt: null,
@@ -5605,8 +5801,8 @@
       sbAuthSub: null,
       tgPollTimer: null,
       syncInFlight: false,
-      auditLogs: loadJsonStorage(STORAGE_AUDIT_LOGS, []),
-      workspaceUsers: loadJsonStorage(STORAGE_USERS, [
+      auditLogs: isServerAuthRequired() ? [] : loadJsonStorage(STORAGE_AUDIT_LOGS, []),
+      workspaceUsers: isServerAuthRequired() ? [] : loadJsonStorage(STORAGE_USERS, [
         { id: 'umery1969@gmail.com', label: 'umery1969@gmail.com', role: 'admin', source: 'Browser', blocked: false, adds: 0, edits: 0, deletes: 0, lastSeen: new Date().toISOString() },
         { id: 'abdulfeta', label: 'Abdulfeta (Manager of Cyber Security)', role: 'cyber_security_manager', source: 'Security', blocked: false, adds: 0, edits: 0, deletes: 0, lastSeen: new Date().toISOString() }
       ]),
@@ -5616,10 +5812,10 @@
         return mergedAdm;
       })(),
       tgOffsets: loadJsonStorage(STORAGE_TG_OFFSET, {}),
-      folderHistory: loadJsonStorage(STORAGE_FOLDER_HISTORY, []),
-      deletedVault: loadJsonStorage(STORAGE_DELETED_VAULT, []),
+      folderHistory: isServerAuthRequired() ? [] : loadJsonStorage(STORAGE_FOLDER_HISTORY, []),
+      deletedVault: isServerAuthRequired() ? [] : loadJsonStorage(STORAGE_DELETED_VAULT, []),
       folderManifest: loadJsonStorage(STORAGE_FOLDER_MANIFEST, {}),
-      customFolders: loadJsonStorage(STORAGE_CUSTOM_FOLDERS, []),
+      customFolders: isServerAuthRequired() ? [] : loadJsonStorage(STORAGE_CUSTOM_FOLDERS, []),
       deletedTombstones: loadDeletedTombstonesRaw(),
       // Dashboard filters
       searchOpen: false,
@@ -5762,6 +5958,9 @@
       return state.adminConfig.accessLockEnabled !== false;
     }
     function isAccessUnlocked() {
+      if (isServerAuthRequired()) {
+        if (!state || !state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken) return false;
+      }
       if (!isAccessLockEnabled()) return true;
       try {
         return sessionStorage.getItem(SESSION_UNLOCK_KEY) === '1';
@@ -6158,18 +6357,21 @@
         try { syncChannel.postMessage({ type: 'SECURITY_SYNC', payload: payload, ts: Date.now() }); } catch (e) {}
       }
       if (hasBackendApiServer()) {
-        await queueOrPostApi('/api/security-state', payload, 'api_security_state');
+        if (_tbMemAuthToken && isRbacAdmin()) {
+          await queueOrPostApi('/api/security-state', payload, 'api_security_state');
+        }
       }
-      pushSecurityConfigToSupabase(payload);
+      if (!hasBackendApiServer() || isRbacAdmin()) {
+        pushSecurityConfigToSupabase(payload);
+      }
     }
 
     async function pullSharedSecurityState(reason, timeoutMs) {
-      if (!hasBackendApiServer()) return false;
+      if (!hasBackendApiServer() || !_tbMemAuthToken) return false;
       try {
         var ctrl = (typeof AbortController !== 'undefined' && timeoutMs) ? new AbortController() : null;
         var timer = (ctrl && timeoutMs) ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, timeoutMs) : null;
-        var res = await fetch('/api/security-state?ts=' + Date.now(), {
-          cache: 'no-store',
+        var res = await apiFetch('/api/security-state?ts=' + Date.now(), {
           signal: ctrl ? ctrl.signal : undefined
         });
         if (timer) clearTimeout(timer);
@@ -6178,7 +6380,7 @@
         if (data && data.ok && data.state) {
           if (data.state.updatedAt) {
             return applySharedSecurityState(data.state, { from: reason || 'server' });
-          } else {
+          } else if (isRbacAdmin()) {
             var localTs = state.adminConfig.securityUpdatedAt ? (Date.parse(state.adminConfig.securityUpdatedAt) || 0) : 0;
             var hasTombstones = state.deletedTombstones && (Object.keys(state.deletedTombstones.folders || {}).length > 0 || Object.keys(state.deletedTombstones.botIds || {}).length > 0);
             if (localTs > 0 || getConfiguredAccessCode() !== '1234' || getCyberSecurityCode() !== '1234' || Object.keys(state.adminConfig.folderLocks || {}).length > 0 || Object.keys(state.adminConfig.botLocks || {}).length > 0 || hasTombstones) {
@@ -7003,8 +7205,9 @@
 
     async function syncNotifyConfigToServer(patch) {
       if (!hasBackendApiServer()) return null;
+      if (isServerAuthRequired() && (!_tbMemAuthToken || !isRbacAdmin())) return null;
       try {
-        var res = await fetch('/api/notifications/config', {
+        var res = await apiFetch('/api/notifications/config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(patch || {})
@@ -7027,6 +7230,7 @@
         setLocalClientTelegramToken(tk);
         return;
       }
+      if (isServerAuthRequired() && (!_tbMemAuthToken || !isRbacAdmin())) return;
       var cfg = getNotifyConfig();
       if (cfg.hasTelegramBotToken) return;
       await syncNotifyConfigToServer({ telegramBotToken: tk });
@@ -7125,7 +7329,7 @@
         if (!aeN || (aeN.id !== 'ntf-tg-token' && aeN.id !== 'ntf-tg-chatid' && aeN.id !== 'ntf-target')) {
           renderNotificationsModal(state.modal);
         }
-      } else if (state.modal && state.modal.type === 'admin' && !state.modal._typingSearch) {
+      } else if (state.modal && state.modal.type === 'admin' && !state.modal._typingSearch && state.modal.tab !== 'users') {
         var aeAdm = document.activeElement;
         var typingAdm = aeAdm && (aeAdm.id === 'adm-search' || aeAdm.id === 'adm-block-inp' || aeAdm.id === 'ovtg-new-name' || aeAdm.id === 'ovtg-new-un' || aeAdm.id === 'ovtg-new-cid' || aeAdm.id === 'ovtg-header-inp' || aeAdm.id === 'ovtg-days' || aeAdm.id === 'ovtg-auto-time' || aeAdm.id === 'ovtg-auto-freq' || aeAdm.id === 'ovtg-auto-dow' || aeAdm.id === 'ovtg-auto-tier');
         if (!typingAdm) {
@@ -7133,7 +7337,7 @@
         }
       } else if (state.modal && state.modal.type === 'cyber_control' && !state.modal.gateRecoveryOpen) {
         var cyInp = document.getElementById('cy-blk-inp');
-        if (document.activeElement !== cyInp && document.activeElement !== document.getElementById('cy-gate-inp')) {
+        if (document.activeElement !== cyInp && document.getElementById('cy-gate-inp') !== document.activeElement) {
           renderCyberControlModal(state.modal);
         }
       } else if (!state.activeBotId && !state.modal) {
@@ -7142,17 +7346,15 @@
     }
 
     async function pullServerActivityState(reason) {
-      if (!hasBackendApiServer()) return false;
+      if (!hasBackendApiServer() || !_tbMemAuthToken) return false;
       try {
         var dev = detectClientDeviceInfo();
-        var actor = getCurrentActor();
         var tgU = dev.telegramUser;
-        var qs = 'actor=' + encodeURIComponent(actor) +
-          '&deviceId=' + encodeURIComponent(dev.deviceId) +
+        var qs = 'deviceId=' + encodeURIComponent(dev.deviceId) +
           (tgU && tgU.id ? ('&telegramId=' + encodeURIComponent(tgU.id)) : '') +
           (tgU && tgU.username ? ('&telegramUsername=' + encodeURIComponent(tgU.username)) : '') +
           '&ts=' + Date.now();
-        var res = await fetch('/api/activity-state?' + qs, { cache: 'no-store' });
+        var res = await apiFetch('/api/activity-state?' + qs);
         if (!res || !res.ok) return false;
         var data = await res.json();
         if (data && data.ok) {
@@ -7187,6 +7389,7 @@
         }
         return false;
       }
+      if (!_tbMemAuthToken) return false;
       try {
         var now = Date.now();
         var delta = typeof explicitDeltaSec === 'number'
@@ -7194,7 +7397,7 @@
           : (state.lastHeartbeatAt > 0 ? Math.min(30, Math.max(0, Math.round((now - state.lastHeartbeatAt) / 1000))) : 5);
         state.lastHeartbeatAt = now;
         var opts = extraOpts || {};
-        var res = await fetch('/api/activity/heartbeat', {
+        var res = await apiFetch('/api/activity/heartbeat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           keepalive: true,
@@ -7229,7 +7432,7 @@
     }
 
     async function pushActivityLogToServer(entryOrEntries) {
-      if (!hasBackendApiServer()) return;
+      if (!hasBackendApiServer() || !_tbMemAuthToken) return;
       var idInfo = getClientIdentityDetails();
       var arr = Array.isArray(entryOrEntries) ? entryOrEntries : [entryOrEntries];
       var payload = {
@@ -7248,7 +7451,7 @@
     }
 
     async function postServerBlockAction(payload) {
-      if (!hasBackendApiServer()) return false;
+      if (!hasBackendApiServer() || !_tbMemAuthToken || !isRbacAdmin()) return false;
       if (!isAppOnline()) {
         enqueueSyncItem({
           id: 'api_block_' + String((payload && payload.target) || Date.now()),
@@ -7260,7 +7463,7 @@
         return false;
       }
       try {
-        var res = await fetch('/api/activity/block', {
+        var res = await apiFetch('/api/activity/block', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           keepalive: true,
@@ -7296,52 +7499,91 @@
       return false;
     }
 
-    function startSharedSecurityEvents() {
-      if (!hasBackendApiServer()) return;
-      if (typeof window.EventSource !== 'undefined') {
-        try {
-          var es = new EventSource('/api/security-events');
-          es.addEventListener('security_update', function (ev) {
-            try {
-              var remote = JSON.parse(ev.data);
-              applySharedSecurityState(remote, { from: 'sse' });
-              if (isCurrentUserRevoked()) renderApp(true);
-            } catch (e2) {}
-          });
-          es.addEventListener('activity_update', function (ev) {
-            try {
-              var act = JSON.parse(ev.data);
-              mergeServerActivityState(act);
-            } catch (e3) {}
-          });
-          es.addEventListener('user_notification', function (ev) {
-            try {
-              var payload = JSON.parse(ev.data);
-              if (payload && payload.notifyConfig && typeof payload.notifyConfig === 'object') {
-                state.adminConfig.notifyConfig = Object.assign(
-                  {},
-                  DEFAULT_ADMIN_CFG.notifyConfig,
-                  state.adminConfig.notifyConfig || {},
-                  sanitizeNotifyConfigForSync(payload.notifyConfig)
-                );
-                saveAdminState();
-              }
-              var notif = (payload && payload.notification) ? payload.notification : payload;
-              if (payload && typeof payload.unreadCount === 'number' && !notif) {
-                state.unreadNotifyCount = payload.unreadCount;
-                updateNotifyBellBadgesDom();
-              }
-              handleIncomingUserNotification(notif);
-            } catch (e4) {}
-          });
-        } catch (e) {}
+    var _tbSseConnecting = false;
+    async function startSharedSecurityEvents() {
+      if (!hasBackendApiServer() || !_tbMemAuthToken) return;
+      if (!_tbPollTimerStarted) {
+        _tbPollTimerStarted = true;
+        setInterval(function () {
+          if (!_tbMemAuthToken) return;
+          if (!document.hidden && (state.adminConfig.autoSyncOnOpen || isCurrentUserRevoked())) {
+            pullSharedSecurityState('poll');
+            pullServerActivityState('poll');
+          }
+        }, 7000);
       }
-      setInterval(function () {
-        if (!document.hidden && (!isAccessUnlocked() || state.adminConfig.autoSyncOnOpen || isCurrentUserRevoked())) {
-          pullSharedSecurityState('poll');
-          pullServerActivityState('poll');
+      if (typeof window.EventSource === 'undefined' || _tbSseConnecting) return;
+      _tbSseConnecting = true;
+      try {
+        closeAuthorizedSseStream();
+        var tRes = await apiFetch('/api/auth/sse-ticket', { method: 'POST' });
+        if (!tRes || !tRes.ok) {
+          _tbSseConnecting = false;
+          return;
         }
-      }, 5000);
+        var tData = await tRes.json();
+        if (!tData || !tData.ok || !tData.ticket) {
+          _tbSseConnecting = false;
+          return;
+        }
+        var es = new EventSource('/api/security-events?ticket=' + encodeURIComponent(tData.ticket));
+        _tbEventSource = es;
+        es.addEventListener('security_update', function (ev) {
+          try {
+            var remote = JSON.parse(ev.data);
+            applySharedSecurityState(remote, { from: 'sse' });
+            if (isCurrentUserRevoked()) renderApp(true);
+          } catch (e2) {}
+        });
+        es.addEventListener('activity_update', function (ev) {
+          try {
+            var act = JSON.parse(ev.data);
+            mergeServerActivityState(act);
+          } catch (e3) {}
+        });
+        es.addEventListener('workspace_update', function () {
+          if (_tbMemAuthToken && typeof pullServerWorkspaceData === 'function') {
+            pullServerWorkspaceData('sse');
+          }
+        });
+        es.addEventListener('access_revoked', function (ev) {
+          var reason = 'Your account was blocked or access was modified by Admin.';
+          try {
+            var p = JSON.parse(ev.data || '{}');
+            if (p && p.reason) reason = p.reason;
+          } catch (e5) {}
+          _tbMemAuthToken = '';
+          closeAuthorizedSseStream();
+          state.serverAuth.authenticated = false;
+          state.serverAuth.user = null;
+          state.serverAuth.statusCode = 'USER_BLOCKED';
+          state.serverBlockInfo = { blocked: true, reason: reason };
+          clearInMemoryWorkspaceData();
+          forceLogoutCurrentUser(reason);
+          renderApp(true);
+        });
+        es.addEventListener('user_notification', function (ev) {
+          try {
+            var payload = JSON.parse(ev.data);
+            if (payload && payload.notifyConfig && typeof payload.notifyConfig === 'object') {
+              state.adminConfig.notifyConfig = Object.assign(
+                {},
+                DEFAULT_ADMIN_CFG.notifyConfig,
+                state.adminConfig.notifyConfig || {},
+                sanitizeNotifyConfigForSync(payload.notifyConfig)
+              );
+              saveAdminState();
+            }
+            var notif = (payload && payload.notification) ? payload.notification : payload;
+            if (payload && typeof payload.unreadCount === 'number' && !notif) {
+              state.unreadNotifyCount = payload.unreadCount;
+              updateNotifyBellBadgesDom();
+            }
+            handleIncomingUserNotification(notif);
+          } catch (e4) {}
+        });
+      } catch (e) {}
+      _tbSseConnecting = false;
     }
 
     function verifyCyberRecoveryIdentity(verifier) {
@@ -8063,13 +8305,14 @@
 
     async function queueOrPostApi(url, body, dedupeKey) {
       if (!hasBackendApiServer()) return { ok: false, skipped: true };
+      if (isServerAuthRequired() && !_tbMemAuthToken) return { ok: false, skipped: true };
       var qId = dedupeKey || ('api_' + url.replace(/[^a-z0-9]/gi, '_') + '_' + Date.now());
       if (!isAppOnline()) {
         enqueueSyncItem({ id: qId, kind: 'api_post', url: url, method: 'POST', body: body });
         return { ok: false, queued: true };
       }
       try {
-        var res = await fetch(url, {
+        var res = await apiFetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
@@ -8124,8 +8367,11 @@
               removeSyncItemById(it.id);
               continue;
             }
+            if (isServerAuthRequired() && !_tbMemAuthToken) {
+              continue;
+            }
             try {
-              var res = await fetch(it.url, {
+              var res = await apiFetch(it.url, {
                 method: it.method || 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: it.body !== undefined ? JSON.stringify(it.body) : undefined
@@ -8136,6 +8382,7 @@
               }
             } catch (eApi) {}
           } else if (it.kind === 'supabase_security') {
+            if (isServerAuthRequired() && !isRbacAdmin()) { removeSyncItemById(it.id); continue; }
             if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
             if (!sbQUser) {
               if (_sbLastSessionStatus !== 'network') removeSyncItemById(it.id);
@@ -8144,6 +8391,7 @@
             var okSec = await pushSecurityConfigToSupabase(it.payload || null, { fromQueue: true });
             if (okSec) { removeSyncItemById(it.id); flushed++; }
           } else if (it.kind === 'supabase_notifications') {
+            if (isServerAuthRequired() && isRbacStaff()) { removeSyncItemById(it.id); continue; }
             if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
             if (!sbQUser) {
               if (_sbLastSessionStatus !== 'network') removeSyncItemById(it.id);
@@ -8152,6 +8400,7 @@
             var okNtf = await pushNotificationsToSupabase({ fromQueue: true });
             if (okNtf) { removeSyncItemById(it.id); flushed++; }
           } else if (it.kind === 'supabase_bot_delete' && it.botId) {
+            if (isServerAuthRequired() && !isRbacAdmin()) { removeSyncItemById(it.id); continue; }
             if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
             if (!sbQUser) {
               if (_sbLastSessionStatus !== 'network') removeSyncItemById(it.id);
@@ -8164,6 +8413,7 @@
               } catch (eDel) {}
             }
           } else if (it.kind === 'supabase_bot_upsert' && it.botId) {
+            if (isServerAuthRequired() && isRbacStaff()) { removeSyncItemById(it.id); continue; }
             if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
             var latestBot = (state.bots || []).find(function (b) { return b && b.id === it.botId; }) || it.bot;
             if (!latestBot || isBotTombstoned(latestBot)) {
@@ -8241,20 +8491,25 @@
     async function hydrateOfflineCacheFromIdb() {
       try {
         await listOfflineSyncItems();
-        var cachedBots = await idbGetKv(STORAGE_BOTS);
+        if (isServerAuthRequired() && (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken)) {
+          return;
+        }
+        var botsKey = getUserScopedStorageKey(STORAGE_BOTS);
+        var foldersKey = getUserScopedStorageKey(STORAGE_CUSTOM_FOLDERS);
+        var cachedBots = await idbGetKv(botsKey);
         if ((!state.bots || state.bots.length === 0) && Array.isArray(cachedBots) && cachedBots.length > 0) {
           state.bots = cachedBots.map(sanitizeBotForSave);
           saveBotsLocal();
           purgeTombstonedDataFromState();
           renderApp(true);
         }
-        var cachedFolders = await idbGetKv(STORAGE_CUSTOM_FOLDERS);
+        var cachedFolders = await idbGetKv(foldersKey);
         if ((!state.customFolders || state.customFolders.length === 0) && Array.isArray(cachedFolders) && cachedFolders.length > 0) {
           state.customFolders = cachedFolders;
           saveCustomFolders();
         }
-        idbPutKv(STORAGE_BOTS, state.bots || []);
-        idbPutKv(STORAGE_CUSTOM_FOLDERS, state.customFolders || []);
+        idbPutKv(botsKey, state.bots || []);
+        idbPutKv(foldersKey, state.customFolders || []);
         idbPutKv(STORAGE_ADMIN_CFG, state.adminConfig || {});
         idbPutKv(STORAGE_NOTIFICATIONS, (state.notifications || []).slice(0, 200));
         if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
@@ -8262,8 +8517,296 @@
     }
 
     function saveBotsLocal() {
-      try { localStorage.setItem(STORAGE_BOTS, JSON.stringify(state.bots)); } catch (e) {}
-      idbPutKv(STORAGE_BOTS, state.bots);
+      if (isServerAuthRequired() && (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken)) return;
+      var key = getUserScopedStorageKey(STORAGE_BOTS);
+      try { localStorage.setItem(key, JSON.stringify(state.bots)); } catch (e) {}
+      idbPutKv(key, state.bots);
+    }
+
+    async function logoutServerAccount(reasonMsg) {
+      if (hasBackendApiServer() && _tbMemAuthToken) {
+        try { await apiFetch('/api/auth/logout', { method: 'POST', _allow401: true }); } catch (e) {}
+      }
+      _tbMemAuthToken = '';
+      closeAuthorizedSseStream();
+      try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (e2) {}
+      try { sessionStorage.removeItem(SESSION_CYBER_UNLOCK_KEY); } catch (e3) {}
+      try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (e4) {}
+      try { var sbC = getSbClient(); if (sbC && sbC.auth) await sbC.auth.signOut(); } catch (e5) {}
+      state.authSession = null;
+      state.serverAuth = {
+        checked: true,
+        authenticated: false,
+        needsAdminBootstrap: Boolean(state.serverAuth && state.serverAuth.needsAdminBootstrap),
+        user: null,
+        authTab: 'login',
+        loginError: reasonMsg || '',
+        registerMsg: '',
+        statusCode: ''
+      };
+      clearInMemoryWorkspaceData();
+      state.drawerOpen = false;
+      state.modal = null;
+      renderApp(true);
+    }
+
+    async function pullServerWorkspaceData(reason) {
+      if (!hasBackendApiServer() || !_tbMemAuthToken) return false;
+      try {
+        var res = await apiFetch('/api/workspace/data?ts=' + Date.now());
+        if (!res || !res.ok) return false;
+        var data = await res.json();
+        if (!data || !data.ok) return false;
+        if (data.user) {
+          state.serverAuth.user = data.user;
+          state.serverAuth.authenticated = true;
+        }
+        var serverBots = Array.isArray(data.bots) ? data.bots.map(sanitizeBotForSave) : [];
+        var serverFolders = Array.isArray(data.customFolders) ? data.customFolders : [];
+
+        // Non-destructive first-time seed from legacy browser localStorage when Admin logs in and server store is empty
+        if (isRbacAdmin() && serverBots.length === 0 && serverFolders.length === 0 && !_tbLegacySeededForAdmin) {
+          _tbLegacySeededForAdmin = true;
+          var legacyBots = loadJsonStorage(STORAGE_BOTS, []);
+          if (!Array.isArray(legacyBots) || legacyBots.length === 0) {
+            try {
+              var idbLegacy = await idbGetKv(STORAGE_BOTS);
+              if (Array.isArray(idbLegacy)) legacyBots = idbLegacy;
+            } catch (eIdb) {}
+          }
+          var legacyFolders = loadJsonStorage(STORAGE_CUSTOM_FOLDERS, []);
+          if ((Array.isArray(legacyBots) && legacyBots.length > 0) || (Array.isArray(legacyFolders) && legacyFolders.length > 0)) {
+            var seedRes = await apiFetch('/api/workspace/seed', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ bots: legacyBots || [], customFolders: legacyFolders || [] })
+            });
+            if (seedRes && seedRes.ok) {
+              var reRes = await apiFetch('/api/workspace/data?ts=' + Date.now());
+              if (reRes && reRes.ok) {
+                var reData = await reRes.json();
+                if (reData && reData.ok) {
+                  serverBots = Array.isArray(reData.bots) ? reData.bots.map(sanitizeBotForSave) : serverBots;
+                  serverFolders = Array.isArray(reData.customFolders) ? reData.customFolders : serverFolders;
+                }
+              }
+            }
+          }
+        }
+
+        state.bots = serverBots;
+        state.customFolders = serverFolders;
+        purgeTombstonedDataFromState();
+        if (state.activeBotId && !state.bots.some(function (b) { return b && b.id === state.activeBotId; })) {
+          state.activeBotId = null;
+        }
+        if (state.selectedFolder && state.selectedFolder !== 'all') {
+          var allowedFolders = getAllFolders().map(function (f) { return String(f || '').toLowerCase(); });
+          if (allowedFolders.indexOf(String(state.selectedFolder).toLowerCase()) === -1) {
+            closeFocusedFolder();
+          }
+        }
+        (state.bots || []).forEach(function (nb) {
+          if (nb && nb.id && typeof cloneBotSnap === 'function') {
+            botUndoBaseMap[nb.id] = cloneBotSnap(nb);
+          }
+        });
+        bumpAppPerfRev();
+        saveBotsLocal();
+        saveCustomFolders();
+        if (reason !== 'silent') renderApp(true);
+        return true;
+      } catch (e) {}
+      return false;
+    }
+
+    async function pushBotToServerWorkspace(bot, opts) {
+      if (!hasBackendApiServer() || !_tbMemAuthToken || !bot || !bot.id) return false;
+      try {
+        var res = await apiFetch('/api/workspace/bot', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ bot: bot }),
+          _allow403: true
+        });
+        if (!res) return false;
+        if (res.status === 403) {
+          var errData = {};
+          try { errData = await res.json(); } catch (eJ) {}
+          if (errData && (errData.code === 'USER_BLOCKED' || errData.code === 'PENDING_APPROVAL')) {
+            _tbMemAuthToken = '';
+            closeAuthorizedSseStream();
+            state.serverAuth.authenticated = false;
+            state.serverAuth.user = null;
+            clearInMemoryWorkspaceData();
+            forceLogoutCurrentUser(errData.error || 'Access denied by Admin.');
+            renderApp(true);
+            return false;
+          }
+          showToast((errData && errData.error) ? errData.error : 'Access denied by server RBAC');
+          await pullServerWorkspaceData('revert_forbidden');
+          return false;
+        }
+        if (res.ok) {
+          var data = await res.json();
+          if (data && data.ok && data.bot && data.bot.id) {
+            var idx = state.bots.findIndex(function (b) { return b && b.id === data.bot.id; });
+            if (idx >= 0) {
+              state.bots[idx] = sanitizeBotForSave(data.bot);
+              saveBotsLocal();
+            }
+          }
+          return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+
+    async function syncServerFolder(folderName) {
+      if (!hasBackendApiServer() || !_tbMemAuthToken || !folderName) return false;
+      try {
+        var res = await apiFetch('/api/workspace/folder', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folderName: folderName }),
+          _allow403: true
+        });
+        if (res && res.status === 403) {
+          var d = {};
+          try { d = await res.json(); } catch (eJ) {}
+          showToast((d && d.error) || 'You cannot create/modify this folder');
+          await pullServerWorkspaceData('revert_folder_403');
+          return false;
+        }
+        return Boolean(res && res.ok);
+      } catch (e) { return false; }
+    }
+
+    async function deleteServerBot(botId) {
+      if (!hasBackendApiServer() || !_tbMemAuthToken || !botId) return false;
+      try {
+        var res = await apiFetch('/api/workspace/bot/' + encodeURIComponent(botId), { method: 'DELETE', _allow403: true });
+        return Boolean(res && res.ok);
+      } catch (e) { return false; }
+    }
+
+    async function deleteServerFolder(folderName) {
+      if (!hasBackendApiServer() || !_tbMemAuthToken || !folderName) return false;
+      try {
+        var res = await apiFetch('/api/workspace/folder/' + encodeURIComponent(folderName), { method: 'DELETE', _allow403: true });
+        return Boolean(res && res.ok);
+      } catch (e) { return false; }
+    }
+
+    async function exchangeSupabaseSessionWithServer(sbSession) {
+      if (!hasBackendApiServer() || !sbSession || !sbSession.access_token) return null;
+      var u = (state.supabaseConfig && state.supabaseConfig.url) || '';
+      var k = (state.supabaseConfig && state.supabaseConfig.anonKey) || '';
+      if (!u || !k) return null;
+      try {
+        var res = await fetch('/api/auth/supabase-exchange', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accessToken: sbSession.access_token, supabaseUrl: u, anonKey: k })
+        });
+        var data = await res.json();
+        if (res.ok && data && data.ok && data.token && data.user) {
+          _tbMemAuthToken = data.token;
+          state.serverAuth.checked = true;
+          state.serverAuth.authenticated = true;
+          state.serverAuth.user = data.user;
+          state.serverAuth.statusCode = '';
+          state.serverAuth.loginError = '';
+          return data;
+        }
+        return data;
+      } catch (e) {}
+      return null;
+    }
+
+    async function onServerAuthSuccess(opts) {
+      opts = opts || {};
+      if (!state.serverAuth) state.serverAuth = {};
+      state.serverAuth.checked = true;
+      state.serverAuth.authenticated = true;
+      state.serverAuth.needsAdminBootstrap = false;
+      state.serverAuth.loginError = '';
+      state.serverAuth.registerMsg = '';
+      state.serverAuth.statusCode = '';
+      state.lockError = '';
+      state.revokedNotice = '';
+      state.serverBlockInfo = { blocked: false, deviceBlocked: false };
+      if (state.serverAuth.user && state.serverAuth.user.email) {
+        try { localStorage.setItem(STORAGE_SB_EMAIL, state.serverAuth.user.email); } catch (eEm) {}
+        if (state.supabaseConfig) state.supabaseConfig.userEmail = state.serverAuth.user.email;
+      }
+      unlockAppSession();
+      renderApp(true);
+      await pullSharedSecurityState('auth_login', 2500);
+      await pullServerWorkspaceData('auth_login');
+      await hydrateOfflineCacheFromIdb();
+      await pullServerActivityState('auth_login');
+      startSharedSecurityEvents();
+      var loginOpenFmt = markAppOpenedNow(null, 'login');
+      pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: loginOpenFmt.fullText });
+      if (state.supabaseConfig && state.supabaseConfig.isConnected && isAppOnline()) {
+        pullAndMergeSupabase('auth_login').catch(function () {});
+      }
+      renderApp(true);
+    }
+
+    async function checkServerAuthStatusOnBoot() {
+      if (!isServerAuthRequired()) {
+        if (state.serverAuth) state.serverAuth.checked = true;
+        return false;
+      }
+      try {
+        var res = await fetch('/api/auth/status?ts=' + Date.now(), { cache: 'no-store' });
+        if (res && res.ok) {
+          var d = await res.json();
+          state.serverAuth.checked = true;
+          state.serverAuth.needsAdminBootstrap = Boolean(d && d.needsAdminBootstrap);
+          state.serverAuth.adminEmailHint = (d && d.adminEmailHint) || 'umery1969@gmail.com';
+          if (d && d.authenticated && d.user && _tbMemAuthToken) {
+            state.serverAuth.authenticated = true;
+            state.serverAuth.user = d.user;
+            await onServerAuthSuccess({ silent: true });
+            return true;
+          }
+        } else {
+          state.serverAuth.checked = true;
+        }
+      } catch (e) {
+        state.serverAuth.checked = true;
+      }
+      if (state.supabaseConfig && state.supabaseConfig.isConnected && !_tbMemAuthToken) {
+        try {
+          var sbClient = getSbClient();
+          if (sbClient && sbClient.auth && typeof sbClient.auth.getSession === 'function') {
+            var sessRes = await sbClient.auth.getSession();
+            var sbSess = sessRes && sessRes.data ? sessRes.data.session : null;
+            if (sbSess && sbSess.access_token) {
+              var ex = await exchangeSupabaseSessionWithServer(sbSess);
+              if (ex && ex.ok && ex.token && ex.user) {
+                await onServerAuthSuccess({ silent: true });
+                return true;
+              }
+              if (ex && (ex.code === 'USER_BLOCKED' || ex.code === 'PENDING_APPROVAL')) {
+                state.serverAuth.statusCode = ex.code;
+                state.serverAuth.loginError = ex.error || '';
+                if (ex.code === 'USER_BLOCKED') {
+                  state.serverBlockInfo = { blocked: true, expiresAt: ex.expiresAt || null };
+                  state.revokedNotice = ex.error || 'Your account was blocked by Admin.';
+                }
+                try { await sbClient.auth.signOut(); } catch (eSo) {}
+                try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eLs) {}
+              }
+            }
+          }
+        } catch (eSb) {}
+      }
+      renderApp(true);
+      return false;
     }
 
     var _saveAdminTimer = null;
@@ -8298,6 +8841,10 @@
     }
 
     function getCurrentActor() {
+      if (state.serverAuth && state.serverAuth.authenticated && state.serverAuth.user) {
+        var ru = state.serverAuth.user;
+        return ru.email || ru.username || ru.displayName || ru.id;
+      }
       if (state.authSession && state.authSession.email) return state.authSession.email;
       var tgU = getTelegramWebAppUser();
       if (tgU && tgU.id && (!state.supabaseConfig.userEmail || state.supabaseConfig.userEmail.indexOf(tgU.id) !== -1)) {
@@ -9114,6 +9661,10 @@
 
     async function deleteFolderWithBackup(folderName) {
       if (!guardWriteAction('Delete Folder')) return 0;
+      if (isServerAuthRequired() && !canCurrentUserDeleteWorkspaceItem()) {
+        showToast('Only Admin can delete folders');
+        return 0;
+      }
       var rawTarget = String(folderName === undefined || folderName === null ? '' : folderName);
       var cleanTarget = rawTarget.trim() || 'General';
       if (cleanTarget.toLowerCase() === 'all') return 0;
@@ -9194,6 +9745,9 @@
       saveVaultState();
       saveDeletedTombstones();
       broadcastLocalSync('delete_folder');
+      if (hasBackendApiServer() && _tbMemAuthToken) {
+        deleteServerFolder(cleanTarget);
+      }
       renderApp();
 
       if (state.supabaseConfig.isConnected && targetIds.length > 0) {
@@ -9523,8 +10077,10 @@
     }
 
     function saveCustomFolders() {
-      try { localStorage.setItem(STORAGE_CUSTOM_FOLDERS, JSON.stringify(state.customFolders)); } catch (e) {}
-      if (typeof idbPutKv === 'function') idbPutKv(STORAGE_CUSTOM_FOLDERS, state.customFolders);
+      if (isServerAuthRequired() && (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken)) return;
+      var key = getUserScopedStorageKey(STORAGE_CUSTOM_FOLDERS);
+      try { localStorage.setItem(key, JSON.stringify(state.customFolders)); } catch (e) {}
+      if (typeof idbPutKv === 'function') idbPutKv(key, state.customFolders);
     }
 
     function getAllFolders() {
@@ -9618,6 +10174,10 @@
 
     function createCustomFolder(folderName, withStarterTable, withLedgerTable) {
       if (!guardWriteAction('Add Folder')) return false;
+      if (isServerAuthRequired() && !canCurrentUserManageFolders()) {
+        showToast('Only Admin or authorized Managers can add folders');
+        return false;
+      }
       var clean = sanitizeUserText(folderName, 80);
       if (!clean || clean.toLowerCase() === 'all') { showToast('Please enter a valid folder name'); return false; }
       var existing = getAllFolders().find(function (f) { return f.toLowerCase() === clean.toLowerCase(); });
@@ -9627,6 +10187,7 @@
         state.customFolders.push(clean);
         saveCustomFolders();
       }
+      if (hasBackendApiServer() && _tbMemAuthToken) syncServerFolder(clean);
       if (cleared) pushSharedSecurityState('create_folder');
       bumpAppPerfRev();
       openFocusedFolder(clean);
@@ -9663,6 +10224,7 @@
         state.folderLastBotId[clean] = starterBot.id;
         saveBotsLocal();
         recordFolderSnapshot(starterBot, 'CREATED', 'Created folder "' + clean + '" with starter table "' + starterBot.name + '"', true);
+        if (hasBackendApiServer() && _tbMemAuthToken) pushBotToServerWorkspace(starterBot);
         pushBotToSupabase(starterBot);
       }
       recordAudit('ADD', null, 'Added folder "' + clean + '"' + (withLedgerTable ? ' with Customer Ledger' : '') + (withStarterTable ? ' with starter table' : ''));
@@ -10078,6 +10640,10 @@
       if (!bot) return false;
       sanitizeBotForSave(bot);
       broadcastLocalSync('bot_update');
+      if (isServerAuthRequired() && isRbacStaff()) {
+        // Staff cannot overwrite whole user_bots JSON blobs; server API / customer_records RLS enforces row-level isolation
+        return false;
+      }
       if (!state.supabaseConfig.isConnected) return false;
       if (!isAppOnline()) {
         if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: bot });
@@ -10111,6 +10677,7 @@
         var res = await client.from('user_bots').upsert({
           id: payloadBot.id,
           user_id: user.id,
+          folder: normalizeFolderName(payloadBot.folder),
           bot_data: payloadBot,
           updated_at: payloadBot.updatedAt
         });
@@ -10134,6 +10701,9 @@
     }
 
     async function pullAndMergeSupabase(reason) {
+      if (isServerAuthRequired() && (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken)) {
+        return;
+      }
       if (!isAppOnline()) {
         state.syncStatus = 'offline';
         renderHeaderSyncOnly();
@@ -10165,6 +10735,15 @@
         try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSa2) {}
         localStorage.setItem(STORAGE_SB_EMAIL, user.email || state.supabaseConfig.userEmail);
         state.supabaseConfig.userEmail = user.email || state.supabaseConfig.userEmail;
+
+        if (isServerAuthRequired() && !isRbacAdmin()) {
+          // Non-admin workspace data is enforced server-side via /api/workspace/data & customer_records RLS
+          state.syncStatus = 'synced';
+          state.lastSyncAt = new Date().toISOString();
+          state.syncInFlight = false;
+          renderHeaderSyncOnly();
+          return;
+        }
 
         var res = await client.from('user_bots').select('id, bot_data, updated_at').order('updated_at', { ascending: false });
         if (res.error) {
@@ -11287,6 +11866,7 @@
         }
       }
       Object.keys(latestBots).forEach(function (bid) {
+        if (hasBackendApiServer() && _tbMemAuthToken) pushBotToServerWorkspace(latestBots[bid]);
         scheduleSupabasePush(latestBots[bid], true);
       });
     }
@@ -11373,6 +11953,7 @@
         if (auditAction) {
           recordAudit(auditAction, updated, auditSummary || ('Updated ' + updated.name), computedChangeReport ? { changeReport: computedChangeReport } : undefined);
         }
+        if (hasBackendApiServer() && _tbMemAuthToken) pushBotToServerWorkspace(updated);
         scheduleSupabasePush(updated, true);
       }
       return true;
@@ -11381,6 +11962,10 @@
     // Instant Bot Creation (+ New Bot & Quick Blank Table)
     function createInstantBot(isBlank, overrideFolder) {
       if (!guardWriteAction('Create New Bot')) return;
+      if (isServerAuthRequired() && !canCurrentUserCreateTable()) {
+        showToast('Staff users cannot create new tables');
+        return;
+      }
       var names = {};
       state.bots.forEach(function (b) { names[b.name] = true; });
       var botName;
@@ -11439,6 +12024,7 @@
       saveBotsLocal();
       recordFolderSnapshot(newBot, 'CREATED', 'Created bot table "' + botName + '" in folder "' + targetFolder + '"', true);
       recordAudit('ADD', newBot, 'Created new bot table "' + botName + '"');
+      if (hasBackendApiServer() && _tbMemAuthToken) pushBotToServerWorkspace(newBot);
       pushBotToSupabase(newBot);
       state.activeBotId = newBot.id;
       state.selectedRowIds = {};
@@ -11452,6 +12038,10 @@
 
     async function deleteBot(botId) {
       if (!guardWriteAction('Delete Bot')) return;
+      if (isServerAuthRequired() && !canCurrentUserDeleteWorkspaceItem()) {
+        showToast('Only Admin can delete tables');
+        return;
+      }
       var target = state.bots.find(function (b) { return b.id === botId; });
       if (!target) return;
       requireCyberAuth('Delete Bot Table "' + target.name + '"', async function () {
@@ -11494,6 +12084,7 @@
         recordAudit('DELETE', target, 'Deleted bot table "' + target.name + '"');
         broadcastLocalSync('delete_bot');
         pushSharedSecurityState('delete_bot');
+        if (hasBackendApiServer() && _tbMemAuthToken) deleteServerBot(botId);
         if (state.supabaseConfig.isConnected) {
           if (!isAppOnline()) {
             enqueueSyncItem({ id: 'sb_del_' + botId, kind: 'supabase_bot_delete', botId: botId });
@@ -12176,12 +12767,20 @@
 
       var syncMeta = getSyncBadgeMeta();
       var showInstallBtn = canShowInstallPwaAction();
+      var rbacRole = getCurrentRbacRole();
+      var isAdm = isRbacAdmin();
+      var canCreateTbl = canCurrentUserCreateTable();
+      var canMgmtFolders = canCurrentUserManageFolders();
+      var canDelWs = canCurrentUserDeleteWorkspaceItem();
+      var srvUser = (state.serverAuth && state.serverAuth.authenticated && state.serverAuth.user) ? state.serverAuth.user : null;
+      var roleBadgeBg = isAdm ? '#FEF3C7;color:#92400E' : rbacRole === 'manager' ? '#DBEAFE;color:#1E40AF' : '#D1FAE5;color:#065F46';
 
       var html = '<header class="app-header"><div class="header-inner">' +
         '<div class="header-left">' +
           '<button class="icon-btn" id="btn-open-drawer" aria-label="Menu">' + icon('menu', 21) + '</button>' +
           '<span class="header-brand-mark">TB</span>' +
           '<span style="font-weight:800;font-size:17px;letter-spacing:-0.02em;color:#fff;">TableBot</span>' +
+          (srvUser ? '<span class="pill-badge" style="background:' + roleBadgeBg + ';font-size:10px;padding:2px 7px;font-weight:800;">' + esc(rbacRole.toUpperCase()) + '</span>' : '') +
           '<button id="sync-pill-badge" class="sync-pill' + syncMeta.pillExtra + '" title="Cloud account &amp; offline sync status" style="cursor:pointer;"><span class="sync-dot ' + syncMeta.cls + '"></span><span>' + esc(syncMeta.txt) + '</span></button>' +
         '</div>' +
         '<div class="header-right">' +
@@ -12223,6 +12822,13 @@
       html += '<div class="desk-shell">';
 
       html += '<aside class="desk-sidebar" aria-label="Desktop Workspace Navigation">' +
+        (srvUser ? '<div style="padding:8px 10px;margin-bottom:8px;border-radius:10px;background:#F8FAFC;border:1px solid #E2E8F0;">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">' +
+            '<span class="truncate" style="font-size:11.5px;font-weight:800;color:#0F172A;">' + esc(srvUser.displayName || srvUser.email || srvUser.username) + '</span>' +
+            '<span class="pill-badge" style="background:' + roleBadgeBg + ';font-size:9.5px;padding:1px 6px;font-weight:800;">' + esc(rbacRole.toUpperCase()) + '</span>' +
+          '</div>' +
+          '<div class="truncate" style="font-size:10px;color:#64748B;margin-top:2px;">' + esc(srvUser.email || srvUser.username) + '</div>' +
+        '</div>' : '') +
         '<div class="desk-sb-section-lbl"><span>Workspace</span></div>' +
         '<nav class="desk-sb-nav">' +
           '<button type="button" class="desk-sb-btn' + (state.selectedFolder === 'all' ? ' active' : '') + '" data-folder="all">' +
@@ -12239,21 +12845,24 @@
             '<span class="desk-sb-btn-left">' + icon('bell', 15) + '<span class="truncate">Alerts &rarr; ' + esc(getNotifyConfig().recipientTarget || 'abe6599') + '</span></span>' +
             '<span class="desk-sb-count" id="sb-notify-badge" style="' + ((state.unreadNotifyCount || 0) > 0 ? 'background:#EF4444;color:#fff;' : '') + '">' + (state.unreadNotifyCount || 0) + '</span>' +
           '</button>' +
-          '<button type="button" class="desk-sb-btn" id="sb-nav-overdue-tg">' +
+          (isAdm ? '<button type="button" class="desk-sb-btn" id="sb-nav-overdue-tg">' +
             '<span class="desk-sb-btn-left">' + icon('bot', 15) + '<span class="truncate">Overdue &gt;10d TG</span></span>' +
-          '</button>' +
-          '<button type="button" class="desk-sb-btn" id="sb-nav-import">' +
+          '</button>' : '') +
+          (canCreateTbl ? '<button type="button" class="desk-sb-btn" id="sb-nav-import">' +
             '<span class="desk-sb-btn-left">' + icon('excel', 15) + '<span class="truncate">' + esc(t('import_excel')) + '</span></span>' +
-          '</button>' +
-          '<button type="button" class="desk-sb-btn" id="sb-nav-backup">' +
+          '</button>' : '') +
+          (isAdm ? '<button type="button" class="desk-sb-btn" id="sb-nav-backup">' +
             '<span class="desk-sb-btn-left">' + icon('folder', 15) + '<span class="truncate">' + esc(t('backup_restore')) + '</span></span>' +
-          '</button>' +
-          '<button type="button" class="desk-sb-btn" id="sb-nav-admin">' +
+          '</button>' : '') +
+          (isAdm ? '<button type="button" class="desk-sb-btn" id="sb-nav-permissions" style="color:#0D47A1;background:#EFF6FF;">' +
+            '<span class="desk-sb-btn-left">' + icon('user', 15) + '<span class="truncate">Users &amp; Access</span></span>' +
+          '</button>' : '') +
+          (isAdm ? '<button type="button" class="desk-sb-btn" id="sb-nav-admin">' +
             '<span class="desk-sb-btn-left">' + icon('shield', 15) + '<span class="truncate">' + esc(t('admin')) + '</span></span>' +
-          '</button>' +
-          '<button type="button" class="desk-sb-btn" id="sb-nav-folder-lock">' +
+          '</button>' : '') +
+          (isAdm ? '<button type="button" class="desk-sb-btn" id="sb-nav-folder-lock">' +
             '<span class="desk-sb-btn-left">' + icon('lock', 15) + '<span class="truncate">Folder Lock</span></span>' +
-          '</button>' +
+          '</button>' : '') +
           '<button type="button" class="desk-sb-btn" id="sb-nav-cloud">' +
             '<span class="desk-sb-btn-left">' + icon('refresh', 15) + '<span class="truncate">Cloud Sync</span></span>' +
           '</button>' +
@@ -12261,7 +12870,7 @@
         '<div class="desk-sb-divider"></div>' +
         '<div class="desk-sb-section-lbl">' +
           '<span>Folders (' + folders.length + ')</span>' +
-          '<button type="button" id="sb-btn-add-folder" style="color:#0D47A1;font-weight:800;font-size:11px;cursor:pointer;">+ New</button>' +
+          (canMgmtFolders ? '<button type="button" id="sb-btn-add-folder" style="color:#0D47A1;font-weight:800;font-size:11px;cursor:pointer;">+ New</button>' : '') +
         '</div>' +
         '<div class="desk-sb-nav">' +
           folders.map(function (fn) {
@@ -12284,6 +12893,9 @@
           '<button type="button" class="desk-sb-btn" id="sb-nav-help">' +
             '<span class="desk-sb-btn-left">' + icon('info', 15) + '<span class="truncate">Help &amp; Guide</span></span>' +
           '</button>' +
+          (srvUser ? '<button type="button" class="desk-sb-btn" id="sb-nav-signout" style="color:#DC2626;">' +
+            '<span class="desk-sb-btn-left">' + icon('logout', 15) + '<span class="truncate">Sign Out</span></span>' +
+          '</button>' : '') +
         '</div>' +
       '</aside>';
 
@@ -12454,18 +13066,17 @@
         if (isMenuOpen) {
           fHtml += '<div class="dropdown-menu" data-stop-card="1">' +
             '<button type="button" class="dropdown-item" data-folder-menu-act="open" data-folder-name="' + esc(f) + '">' + icon('folder', 14) + '<span>Open Folder (' + folderBotsAll.length + ')</span></button>' +
-            '<button type="button" class="dropdown-item" data-folder-menu-act="rename" data-folder-name="' + esc(f) + '">' + icon('edit', 14) + '<span>Rename Folder</span></button>' +
-            '<button type="button" class="dropdown-item" data-folder-menu-act="add_table" data-folder-name="' + esc(f) + '">' + icon('plus', 14) + '<span>New Table Here</span></button>' +
-            '<button type="button" class="dropdown-item" data-folder-menu-act="import_excel" data-folder-name="' + esc(f) + '">' + icon('excel', 14) + '<span>Import Excel Here</span></button>' +
+            (canMgmtFolders ? '<button type="button" class="dropdown-item" data-folder-menu-act="rename" data-folder-name="' + esc(f) + '">' + icon('edit', 14) + '<span>Rename Folder</span></button>' : '') +
+            (canCreateTbl ? '<button type="button" class="dropdown-item" data-folder-menu-act="add_table" data-folder-name="' + esc(f) + '">' + icon('plus', 14) + '<span>New Table Here</span></button>' : '') +
+            (canCreateTbl ? '<button type="button" class="dropdown-item" data-folder-menu-act="import_excel" data-folder-name="' + esc(f) + '">' + icon('excel', 14) + '<span>Import Excel Here</span></button>' : '') +
             (fUndoTarget ? '<button type="button" class="dropdown-item" data-folder-menu-act="undo" data-folder-name="' + esc(f) + '">' + icon('undo', 14) + '<span>Undo Last Change</span></button>' : '') +
             (fRedoTarget ? '<button type="button" class="dropdown-item" data-folder-menu-act="redo" data-folder-name="' + esc(f) + '">' + icon('redo', 14) + '<span>Redo Change</span></button>' : '') +
-            '<button type="button" class="dropdown-item" data-folder-menu-act="create_code" data-folder-name="' + esc(f) + '">' + icon('key', 14) + '<span>' + (fLocked ? 'Set / Change Folder Code' : 'Create Folder Code') + '</span></button>' +
-            '<button type="button" class="dropdown-item" data-folder-menu-act="lock" data-folder-name="' + esc(f) + '">' + icon('lock', 14) + '<span>Folder Lock</span></button>' +
+            (isAdm ? '<button type="button" class="dropdown-item" data-folder-menu-act="create_code" data-folder-name="' + esc(f) + '">' + icon('key', 14) + '<span>' + (fLocked ? 'Set / Change Folder Code' : 'Create Folder Code') + '</span></button>' : '') +
+            (isAdm ? '<button type="button" class="dropdown-item" data-folder-menu-act="lock" data-folder-name="' + esc(f) + '">' + icon('lock', 14) + '<span>Folder Lock</span></button>' : '') +
             '<button type="button" class="dropdown-item" data-folder-menu-act="ledger" data-folder-name="' + esc(f) + '">' + icon('ledger', 14) + '<span>Customer Ledger</span></button>' +
-            '<button type="button" class="dropdown-item" data-folder-menu-act="overdue_tg" data-folder-name="' + esc(f) + '">' + icon('bot', 14) + '<span>Send &gt;10d Overdue (TG)</span></button>' +
+            (isAdm ? '<button type="button" class="dropdown-item" data-folder-menu-act="overdue_tg" data-folder-name="' + esc(f) + '">' + icon('bot', 14) + '<span>Send &gt;10d Overdue (TG)</span></button>' : '') +
             '<button type="button" class="dropdown-item" data-folder-menu-act="reports" data-folder-name="' + esc(f) + '">' + icon('chart', 14) + '<span>Folder Reports</span></button>' +
-            '<div style="border-top:1px solid #F1F5F9;margin:4px 0;"></div>' +
-            '<button type="button" class="dropdown-item danger" data-folder-menu-act="delete" data-folder-name="' + esc(f) + '">' + icon('trash', 14) + '<span>Delete Folder</span></button>' +
+            (canDelWs ? '<div style="border-top:1px solid #F1F5F9;margin:4px 0;"></div><button type="button" class="dropdown-item danger" data-folder-menu-act="delete" data-folder-name="' + esc(f) + '">' + icon('trash', 14) + '<span>Delete Folder</span></button>' : '') +
           '</div>';
         }
 
@@ -12500,10 +13111,10 @@
           '</div>' +
           '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">' +
             (state.selectedFolder !== 'all' ? '<button type="button" class="folder-mini-btn" data-folder="all">' + icon('grid', 12) + '<span>All Tables (' + totalTablesCount + ')</span></button>' : '') +
-            '<button type="button" class="folder-mini-btn primary" id="btn-dash-new-table" title="Create New Table">' + icon('plus', 13) + '<span>' + esc(t('add_table_folder')) + '</span></button>' +
-            '<button type="button" class="folder-mini-btn" id="btn-dash-new-ledger" style="background:#ECFDF5;border-color:#6EE7B7;color:#065F46;" title="Create Customer Account Ledger inside a Folder">' + icon('ledger', 13) + '<span>+ Ledger</span></button>' +
-            '<button type="button" class="folder-mini-btn" id="btn-dash-overdue-tg" style="background:#EFF6FF;border-color:#93C5FD;color:#1D4ED8;" title="Send >10 days overdue unpaid customers table to Telegram users">' + icon('bot', 13) + '<span>&gt;10d Telegram</span></button>' +
-            '<button type="button" class="add-folder-pill" id="btn-add-folder" title="Add, manage or delete folders">' + icon('plus', 13) + '<span>' + esc(t('add_folder')) + '</span></button>' +
+            (canCreateTbl ? '<button type="button" class="folder-mini-btn primary" id="btn-dash-new-table" title="Create New Table">' + icon('plus', 13) + '<span>' + esc(t('add_table_folder')) + '</span></button>' : '') +
+            (canCreateTbl ? '<button type="button" class="folder-mini-btn" id="btn-dash-new-ledger" style="background:#ECFDF5;border-color:#6EE7B7;color:#065F46;" title="Create Customer Account Ledger inside a Folder">' + icon('ledger', 13) + '<span>+ Ledger</span></button>' : '') +
+            (isAdm ? '<button type="button" class="folder-mini-btn" id="btn-dash-overdue-tg" style="background:#EFF6FF;border-color:#93C5FD;color:#1D4ED8;" title="Send >10 days overdue unpaid customers table to Telegram users">' + icon('bot', 13) + '<span>&gt;10d Telegram</span></button>' : '') +
+            (canMgmtFolders ? '<button type="button" class="add-folder-pill" id="btn-add-folder" title="Add, manage or delete folders">' + icon('plus', 13) + '<span>' + esc(t('add_folder')) + '</span></button>' : '') +
           '</div>' +
         '</div>';
 
@@ -12582,8 +13193,18 @@
         return sHtml;
       }
 
-      if (state.adminConfig.showDashboardActivity) {
+      if (state.adminConfig.showDashboardActivity && isAdm) {
         html += buildDashboardAuditStripHtml();
+      } else if (srvUser && !isAdm) {
+        var scopeFldCount = (srvUser.assignedFolders || []).length;
+        var scopeCustCount = (srvUser.assignedCustomers || []).length;
+        html += '<section style="margin-bottom:12px;padding:10px 14px;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">' +
+          '<div style="font-size:12px;color:#1E3A8A;">' +
+            '<strong>' + esc(rbacRole.toUpperCase()) + ' Access Scope:</strong> ' +
+            (scopeFldCount > 0 ? (scopeFldCount + ' assigned folder(s)') : 'Assigned tables') + ' &middot; ' +
+            (scopeCustCount > 0 ? (scopeCustCount + ' assigned customer(s): ' + esc((srvUser.assignedCustomers || []).slice(0, 5).join(', ')) + (scopeCustCount > 5 ? '…' : '')) : (rbacRole === 'manager' ? 'All customers in assigned folders' : 'No customers assigned yet — contact Admin')) +
+          '</div>' +
+        '</section>';
       }
 
       function renderBotCardHtml(b, accentColor, inOpenFolder) {
@@ -12604,14 +13225,13 @@
         if (state.activeCardMenuId === b.id) {
           cHtml += '<div class="dropdown-menu" data-stop-card="1">' +
             (typeof isLedgerBot === 'function' && isLedgerBot(b) ? '<button type="button" class="dropdown-item" data-menu-action="ledger" data-bot-id="' + esc(b.id) + '">' + icon('ledger', 14) + '<span>Open Ledger Statement</span></button>' : '') +
-            '<button type="button" class="dropdown-item" data-menu-action="lock_bot" data-bot-id="' + esc(b.id) + '">' + icon('lock', 14) + '<span>' + (cardBotLocked ? 'Lock / Change Table Code' : 'Lock / Set Table Code') + '</span></button>' +
-            '<button type="button" class="dropdown-item" data-menu-action="rename_quick" data-bot-id="' + esc(b.id) + '">' + icon('edit', 14) + '<span>Rename</span></button>' +
-            '<button type="button" class="dropdown-item" data-menu-action="rename" data-bot-id="' + esc(b.id) + '">' + icon('settings', 14) + '<span>Table Settings</span></button>' +
-            '<button type="button" class="dropdown-item" data-menu-action="dup" data-bot-id="' + esc(b.id) + '">' + icon('copy', 14) + '<span>Duplicate Table</span></button>' +
+            (isAdm ? '<button type="button" class="dropdown-item" data-menu-action="lock_bot" data-bot-id="' + esc(b.id) + '">' + icon('lock', 14) + '<span>' + (cardBotLocked ? 'Lock / Change Table Code' : 'Lock / Set Table Code') + '</span></button>' : '') +
+            (canCreateTbl ? '<button type="button" class="dropdown-item" data-menu-action="rename_quick" data-bot-id="' + esc(b.id) + '">' + icon('edit', 14) + '<span>Rename</span></button>' : '') +
+            (canCreateTbl ? '<button type="button" class="dropdown-item" data-menu-action="rename" data-bot-id="' + esc(b.id) + '">' + icon('settings', 14) + '<span>Table Settings</span></button>' : '') +
+            (canCreateTbl ? '<button type="button" class="dropdown-item" data-menu-action="dup" data-bot-id="' + esc(b.id) + '">' + icon('copy', 14) + '<span>Duplicate Table</span></button>' : '') +
             '<button type="button" class="dropdown-item" data-menu-action="history" data-bot-id="' + esc(b.id) + '">' + icon('history', 14) + '<span>File Version History</span></button>' +
             '<button type="button" class="dropdown-item" data-menu-action="csv" data-bot-id="' + esc(b.id) + '">' + icon('csv', 14) + '<span>Export CSV</span></button>' +
-            '<div style="border-top:1px solid #F1F5F9;margin:4px 0;"></div>' +
-            '<button type="button" class="dropdown-item danger" data-menu-action="del" data-bot-id="' + esc(b.id) + '">' + icon('trash', 14) + '<span>Delete Table</span></button>' +
+            (canDelWs ? '<div style="border-top:1px solid #F1F5F9;margin:4px 0;"></div><button type="button" class="dropdown-item danger" data-menu-action="del" data-bot-id="' + esc(b.id) + '">' + icon('trash', 14) + '<span>Delete Table</span></button>' : '') +
           '</div>';
         }
 
@@ -12734,11 +13354,11 @@
                 '<option value="24"' + (state.folderPageSize === 24 ? ' selected' : '') + ' style="color:#0F172A;">24/pg</option>' +
               '</select>' +
             '</div>' +
-            '<button type="button" class="folder-mini-btn" data-add-table-folder="' + esc(selFolder) + '" style="background:#fff;border-color:#fff;color:#0F172A;">' + icon('plus', 12) + '<span>Add Table</span></button>' +
-            '<button type="button" class="folder-mini-btn" id="btn-folder-import-excel" data-import-excel-folder="' + esc(selFolder) + '" style="background:rgba(16,185,129,0.34);border-color:rgba(167,243,208,0.65);color:#fff;" title="Import or Update Excel in ' + esc(selFolder) + '">' + icon('excel', 12) + '<span>Import Excel</span></button>' +
-            '<button type="button" class="folder-mini-btn" id="btn-rename-cur-folder" style="background:rgba(255,255,255,0.16);border-color:rgba(255,255,255,0.3);color:#fff;">' + icon('edit', 12) + '<span>Rename</span></button>' +
-            '<button type="button" class="folder-mini-btn" data-lock-folder="' + esc(selFolder) + '" style="background:rgba(255,255,255,0.16);border-color:rgba(255,255,255,0.3);color:#fff;">' + icon('lock', 12) + '<span>Lock</span></button>' +
-            '<button type="button" class="folder-mini-btn" id="btn-del-cur-folder" style="background:rgba(220,38,38,0.9);border-color:rgba(254,202,202,0.7);color:#fff;">' + icon('trash', 12) + '<span>Delete</span></button>' +
+            (canCreateTbl ? '<button type="button" class="folder-mini-btn" data-add-table-folder="' + esc(selFolder) + '" style="background:#fff;border-color:#fff;color:#0F172A;">' + icon('plus', 12) + '<span>Add Table</span></button>' : '') +
+            (canCreateTbl ? '<button type="button" class="folder-mini-btn" id="btn-folder-import-excel" data-import-excel-folder="' + esc(selFolder) + '" style="background:rgba(16,185,129,0.34);border-color:rgba(167,243,208,0.65);color:#fff;" title="Import or Update Excel in ' + esc(selFolder) + '">' + icon('excel', 12) + '<span>Import Excel</span></button>' : '') +
+            (canMgmtFolders ? '<button type="button" class="folder-mini-btn" id="btn-rename-cur-folder" style="background:rgba(255,255,255,0.16);border-color:rgba(255,255,255,0.3);color:#fff;">' + icon('edit', 12) + '<span>Rename</span></button>' : '') +
+            (isAdm ? '<button type="button" class="folder-mini-btn" data-lock-folder="' + esc(selFolder) + '" style="background:rgba(255,255,255,0.16);border-color:rgba(255,255,255,0.3);color:#fff;">' + icon('lock', 12) + '<span>Lock</span></button>' : '') +
+            (canDelWs ? '<button type="button" class="folder-mini-btn" id="btn-del-cur-folder" style="background:rgba(220,38,38,0.9);border-color:rgba(254,202,202,0.7);color:#fff;">' + icon('trash', 12) + '<span>Delete</span></button>' : '') +
           '</div>' +
         '</div>';
 
@@ -13485,6 +14105,8 @@
       if (sbBak) sbBak.onclick = function () { openModal('backup', { tab: 'vault' }); };
       var sbAdm = document.getElementById('sb-nav-admin');
       if (sbAdm) sbAdm.onclick = function () { openModal('admin', { tab: 'logs' }); };
+      var sbPerm = document.getElementById('sb-nav-permissions');
+      if (sbPerm) sbPerm.onclick = function () { openModal('admin', { tab: 'users' }); };
       var sbFlk = document.getElementById('sb-nav-folder-lock');
       if (sbFlk) sbFlk.onclick = function () { openModal('folder_lock'); };
       var sbCld = document.getElementById('sb-nav-cloud');
@@ -13500,6 +14122,8 @@
       };
       var sbHlp = document.getElementById('sb-nav-help');
       if (sbHlp) sbHlp.onclick = function () { openModal('help'); };
+      var sbSignout = document.getElementById('sb-nav-signout');
+      if (sbSignout) sbSignout.onclick = function () { logoutServerAccount('Signed out.'); };
       var sbInst = document.getElementById('sb-nav-install');
       if (sbInst) sbInst.onclick = function () { triggerPwaInstallFlow(); };
       var dashInst = document.getElementById('btn-dash-install');
@@ -14654,19 +15278,21 @@
           '<div style="position:relative;"><button class="toolbar-btn" id="tb-more">' + icon('dotsH', 19) + '<span>More</span></button>';
 
         if (state.showMoreMenu) {
+          var isAdmTbl = isRbacAdmin();
+          var canEditSchemaTbl = !isRbacStaff();
           html += '<div class="dropdown-menu" style="bottom:56px;top:auto;right:0;width:245px;">' +
             '<button class="dropdown-item" id="more-toggle-sigma">' + icon('chart', 15) + '<span>' + (state.sigmaFooterHidden ? 'Show Σ Live Totals Bar' : 'Hide Σ Live Totals Bar') + '</span></button>' +
             '<button class="dropdown-item" id="more-file-history">' + icon('history', 15) + '<span>File Version History</span></button>' +
             '<button class="dropdown-item" id="more-smart-paste">' + icon('clipboard', 15) + '<span>Paste / Phone File to Col or Cell</span></button>' +
-            '<button class="dropdown-item" id="more-import-excel">' + icon('excel', 15) + '<span>Update / Import Excel File</span></button>' +
-            '<button class="dropdown-item" id="more-backup-history">' + icon('folder', 15) + '<span>Folder Backup &amp; Missing</span></button>' +
-            '<button class="dropdown-item" id="more-admin">' + icon('shield', 15) + '<span>Admin Activity &amp; Transmit</span></button>' +
-            '<button class="dropdown-item" id="more-access-code">' + icon('lock', 15) + '<span>Lock Screen &amp; Change Code</span></button>' +
-            '<button class="dropdown-item" id="more-settings">' + icon('settings', 15) + '<span>Bot Settings / Rename</span></button>' +
+            (canEditSchemaTbl ? '<button class="dropdown-item" id="more-import-excel">' + icon('excel', 15) + '<span>Update / Import Excel File</span></button>' : '') +
+            (isAdmTbl ? '<button class="dropdown-item" id="more-backup-history">' + icon('folder', 15) + '<span>Folder Backup &amp; Missing</span></button>' : '') +
+            (isAdmTbl ? '<button class="dropdown-item" id="more-admin">' + icon('shield', 15) + '<span>Admin Activity &amp; Transmit</span></button>' : '') +
+            (isAdmTbl ? '<button class="dropdown-item" id="more-access-code">' + icon('lock', 15) + '<span>Lock Screen &amp; Change Code</span></button>' : '') +
+            (canEditSchemaTbl ? '<button class="dropdown-item" id="more-settings">' + icon('settings', 15) + '<span>Bot Settings / Rename</span></button>' : '') +
             '<button class="dropdown-item" id="more-reports">' + icon('chart', 15) + '<span>Daily/Weekly/Monthly Reports</span></button>' +
             '<button class="dropdown-item" id="more-ledger">' + icon('ledger', 15) + '<span>Customer Account Ledger</span></button>' +
             '<button class="dropdown-item" id="more-pivot">' + icon('pie', 15) + '<span>Pivot Summary Graph</span></button>' +
-            '<button class="dropdown-item danger" id="more-clear">' + icon('trash', 15) + '<span>Clear All Rows</span></button>' +
+            (isAdmTbl ? '<button class="dropdown-item danger" id="more-clear">' + icon('trash', 15) + '<span>Clear All Rows</span></button>' : '') +
           '</div>';
         }
         html += '</div></div>';
@@ -17776,7 +18402,8 @@
           openSmartPasteDialogForTargets(selectedCellsMeta, '', selectedCellsMeta && selectedCellsMeta.length ? 'cell' : 'column');
         };
         document.getElementById('more-file-history').onclick = function () { state.showMoreMenu = false; openModal('file_history', { botId: bot.id }); };
-        document.getElementById('more-import-excel').onclick = function () {
+        var moreImportEl = document.getElementById('more-import-excel');
+        if (moreImportEl) moreImportEl.onclick = function () {
           state.showMoreMenu = false;
           openModal('import_excel', {
             mode: 'new_only',
@@ -17786,15 +18413,20 @@
             lockedTargetBotId: bot.id
           });
         };
-        document.getElementById('more-backup-history').onclick = function () { state.showMoreMenu = false; openModal('backup', { tab: 'vault', folderFilter: bot.folder || 'General' }); };
-        document.getElementById('more-admin').onclick = function () { state.showMoreMenu = false; openModal('admin', { tab: 'logs' }); };
-        document.getElementById('more-access-code').onclick = function () { state.showMoreMenu = false; openModal('access_code'); };
-        document.getElementById('more-settings').onclick = function () { state.showMoreMenu = false; openModal('settings', { bot: bot }); };
+        var moreBakEl = document.getElementById('more-backup-history');
+        if (moreBakEl) moreBakEl.onclick = function () { state.showMoreMenu = false; openModal('backup', { tab: 'vault', folderFilter: bot.folder || 'General' }); };
+        var moreAdmEl = document.getElementById('more-admin');
+        if (moreAdmEl) moreAdmEl.onclick = function () { state.showMoreMenu = false; openModal('admin', { tab: 'logs' }); };
+        var moreAcEl = document.getElementById('more-access-code');
+        if (moreAcEl) moreAcEl.onclick = function () { state.showMoreMenu = false; openModal('access_code'); };
+        var moreSetEl = document.getElementById('more-settings');
+        if (moreSetEl) moreSetEl.onclick = function () { state.showMoreMenu = false; openModal('settings', { bot: bot }); };
         document.getElementById('more-reports').onclick = function () { state.showMoreMenu = false; openModal('reports'); };
         var moreLedgerBtn = document.getElementById('more-ledger');
         if (moreLedgerBtn) moreLedgerBtn.onclick = function () { state.showMoreMenu = false; openFileLedgerModal(); };
         document.getElementById('more-pivot').onclick = function () { state.showMoreMenu = false; openModal('pivot', { bot: bot }); };
-        document.getElementById('more-clear').onclick = function () {
+        var moreClrEl = document.getElementById('more-clear');
+        if (moreClrEl) moreClrEl.onclick = function () {
           state.showMoreMenu = false;
           if (!guardWriteAction('Clear All Rows')) return;
           requireCyberAuth('Clear All Rows from "' + bot.name + '"', function () {
@@ -17865,6 +18497,13 @@
       var dotTxt = syncMetaDr.txt;
       var blockedCount = state.workspaceUsers.filter(function (u) { return u.blocked; }).length;
       var showInstallDr = canShowInstallPwaAction();
+      var rbacUserDr = getCurrentRbacUser();
+      var rbacRoleDr = getCurrentRbacRole();
+      var drIsAdmin = !isServerAuthRequired() || isRbacAdmin();
+      var drCanCreate = !isServerAuthRequired() || canCurrentUserCreateTable();
+      var drDisplayEmail = (rbacUserDr && (rbacUserDr.displayName || rbacUserDr.email)) || activeEmail;
+      var drRoleLabel = (rbacRoleDr || 'staff').toUpperCase();
+      var drRoleBg = rbacRoleDr === 'admin' ? '#F59E0B' : (rbacRoleDr === 'manager' ? '#0284C7' : '#10B981');
 
       root.innerHTML = '<div class="drawer-backdrop" id="drawer-bg">' +
         '<div class="drawer-panel" id="drawer-panel">' +
@@ -17873,43 +18512,47 @@
             '<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">' +
               '<div class="drawer-avatar" style="margin-bottom:0;width:44px;height:44px;">' + icon('user', 24) + '</div>' +
               '<div style="min-width:0;flex:1;">' +
-                '<div style="font-size:10.5px;font-weight:800;text-transform:uppercase;color:#A7F3D0;">Account</div>' +
-                '<div class="truncate" style="font-weight:800;font-size:13.5px;color:#fff;">' + esc(activeEmail) + '</div>' +
+                '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                  '<span style="font-size:10.5px;font-weight:800;text-transform:uppercase;color:#A7F3D0;">Account</span>' +
+                  '<span class="pill-badge" style="background:' + drRoleBg + ';color:#fff;font-size:9.5px;padding:1px 6px;">' + esc(drRoleLabel) + '</span>' +
+                '</div>' +
+                '<div class="truncate" style="font-weight:800;font-size:13.5px;color:#fff;">' + esc(drDisplayEmail) + '</div>' +
               '</div>' +
             '</div>' +
             '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px;">' +
               '<span class="sync-pill' + syncMetaDr.pillExtra + '"><span class="sync-dot ' + dotCls + '"></span><span>' + esc(dotTxt) + '</span></span>' +
-              '<button type="button" id="drawer-auth-btn" class="btn" style="padding:5px 11px;font-size:11.5px;background:' + (loggedIn ? '#DC2626' : '#10B981') + ';color:#fff;">' +
-                icon(loggedIn ? 'logout' : 'login', 13) + '<span>' + (loggedIn ? 'Logout' : 'Login') + '</span>' +
+              '<button type="button" id="drawer-auth-btn" class="btn" style="padding:5px 11px;font-size:11.5px;background:' + ((loggedIn || isServerAuthRequired()) ? '#DC2626' : '#10B981') + ';color:#fff;">' +
+                icon((loggedIn || isServerAuthRequired()) ? 'logout' : 'login', 13) + '<span>' + ((loggedIn || isServerAuthRequired()) ? 'Logout' : 'Login') + '</span>' +
               '</button>' +
             '</div>' +
           '</div>' +
           '<div class="drawer-nav">' +
-            '<button class="drawer-item" data-nav="account"><span class="drawer-item-left"><span style="background:#ECFDF5;color:#047857;padding:5px;border-radius:7px;display:inline-flex;">' + icon('cloud', 17) + '</span><span><div><div style="font-weight:800;">Account</div><div style="font-size:11px;color:#64748B;">' + esc(activeEmail) + ' · ' + esc(dotTxt) + '</div></div></span></span>' +
+            (drIsAdmin ? '<button class="drawer-item" data-nav="rbac_users"><span class="drawer-item-left"><span style="background:#EFF6FF;color:#0D47A1;padding:5px;border-radius:7px;display:inline-flex;">' + icon('shield', 17) + '</span><span><div><div style="font-weight:800;">Users &amp; Access Control</div><div style="font-size:11px;color:#64748B;">Roles, customer assignments &amp; approvals</div></div></span></span><span class="pill-badge" style="background:#0D47A1;color:#fff;font-size:10px;">RBAC</span></button>' : '') +
+            '<button class="drawer-item" data-nav="account"><span class="drawer-item-left"><span style="background:#ECFDF5;color:#047857;padding:5px;border-radius:7px;display:inline-flex;">' + icon('cloud', 17) + '</span><span><div><div style="font-weight:800;">Account</div><div style="font-size:11px;color:#64748B;">' + esc(drDisplayEmail) + ' · ' + esc(dotTxt) + '</div></div></span></span>' +
               '<span class="sync-dot ' + dotCls + '"></span></button>' +
             (showInstallDr ? '<button class="drawer-item" id="drawer-install-app"><span class="drawer-item-left"><span style="background:#ECFDF5;color:#047857;padding:5px;border-radius:7px;display:inline-flex;">' + icon('download', 17) + '</span><span><div><div style="font-weight:800;">Install Offline App</div><div style="font-size:11px;color:#64748B;">Use TableBot offline &amp; auto-sync</div></div></span></span><span class="pill-badge" style="background:#10B981;color:#fff;font-size:10px;">PWA</span></button>' : '') +
             '<button class="drawer-item" id="drawer-voice-name-btn"><span class="drawer-item-left"><span style="background:#FFFBEB;color:#B45309;padding:5px;border-radius:7px;display:inline-flex;">' + icon('user', 17) + '</span><span><div><div style="font-weight:800;">Voice Called Name</div><div style="font-size:11px;color:#64748B;">' + esc((getActiveGreetingUser() && getActiveGreetingUser().displayName) || 'Tap to set your name') + '</div></div></span></span><span class="pill-badge" style="background:#FEF3C7;color:#92400E;font-size:10px;">Edit</span></button>' +
-            '<button class="drawer-item" data-nav="import_excel"><span class="drawer-item-left"><span style="background:#ECFDF5;color:#047857;padding:5px;border-radius:7px;display:inline-flex;">' + icon('excel', 17) + '</span><span><div><div style="font-weight:800;">Import Excel</div><div style="font-size:11px;color:#64748B;">Import .xlsx, .xls or .csv into tables</div></div></span></span></button>' +
-            '<button class="drawer-item" data-nav="backup"><span class="drawer-item-left"><span style="background:#F0FDFA;color:#0F766E;padding:5px;border-radius:7px;display:inline-flex;">' + icon('history', 17) + '</span><span><div><div style="font-weight:800;">Backup &amp; Restore</div><div style="font-size:11px;color:#64748B;">Export backup, version history &amp; trash</div></div></span></span>' +
-              (state.deletedVault.length ? '<span class="pill-badge" style="background:#D97706;color:#fff;font-size:10px;">' + state.deletedVault.length + '</span>' : '') + '</button>' +
+            (drCanCreate ? '<button class="drawer-item" data-nav="import_excel"><span class="drawer-item-left"><span style="background:#ECFDF5;color:#047857;padding:5px;border-radius:7px;display:inline-flex;">' + icon('excel', 17) + '</span><span><div><div style="font-weight:800;">Import Excel</div><div style="font-size:11px;color:#64748B;">Import .xlsx, .xls or .csv into tables</div></div></span></span></button>' : '') +
+            (drIsAdmin ? '<button class="drawer-item" data-nav="backup"><span class="drawer-item-left"><span style="background:#F0FDFA;color:#0F766E;padding:5px;border-radius:7px;display:inline-flex;">' + icon('history', 17) + '</span><span><div><div style="font-weight:800;">Backup &amp; Restore</div><div style="font-size:11px;color:#64748B;">Export backup, version history &amp; trash</div></div></span></span>' +
+              (state.deletedVault.length ? '<span class="pill-badge" style="background:#D97706;color:#fff;font-size:10px;">' + state.deletedVault.length + '</span>' : '') + '</button>' : '') +
             '<button class="drawer-item" data-nav="notifications"><span class="drawer-item-left"><span style="background:#FEF3C7;color:#B45309;padding:5px;border-radius:7px;display:inline-flex;">' + icon('bell', 17) + '</span><span><div><div style="font-weight:800;">Alerts &rarr; ' + esc(getNotifyConfig().recipientTarget || 'abe6599') + '</div><div style="font-size:11px;color:#64748B;">App open, add, edit &amp; Telegram alerts</div></div></span></span>' +
               '<span id="drawer-notify-badge" class="pill-badge" style="background:#EF4444;color:#fff;font-size:10px;display:' + ((state.unreadNotifyCount || 0) > 0 ? 'inline-block' : 'none') + ';">' + ((state.unreadNotifyCount || 0) > 99 ? '99+' : (state.unreadNotifyCount || 0)) + '</span></button>' +
-            '<button class="drawer-item" data-nav="overdue_telegram"><span class="drawer-item-left"><span style="background:#E0F2FE;color:#0369A1;padding:5px;border-radius:7px;display:inline-flex;">' + icon('bot', 17) + '</span><span><div><div style="font-weight:800;">Overdue &gt;10d Telegram</div><div style="font-size:11px;color:#64748B;">Send folder unpaid tables to TG users</div></div></span></span></button>' +
-            '<button class="drawer-item" data-nav="admin"><span class="drawer-item-left"><span style="background:#EFF6FF;color:#0D47A1;padding:5px;border-radius:7px;display:inline-flex;">' + icon('shield', 17) + '</span><span><div><div style="font-weight:800;">Admin</div><div style="font-size:11px;color:#64748B;">Access Code / PIN settings &amp; manage folders</div></div></span></span>' +
-              (blockedCount ? '<span class="pill-badge" style="background:#DC2626;font-size:10px;">' + blockedCount + '</span>' : '') + '</button>' +
+            (drIsAdmin ? '<button class="drawer-item" data-nav="overdue_telegram"><span class="drawer-item-left"><span style="background:#E0F2FE;color:#0369A1;padding:5px;border-radius:7px;display:inline-flex;">' + icon('bot', 17) + '</span><span><div><div style="font-weight:800;">Overdue &gt;10d Telegram</div><div style="font-size:11px;color:#64748B;">Send folder unpaid tables to TG users</div></div></span></span></button>' : '') +
+            (drIsAdmin ? '<button class="drawer-item" data-nav="admin"><span class="drawer-item-left"><span style="background:#EFF6FF;color:#0D47A1;padding:5px;border-radius:7px;display:inline-flex;">' + icon('shield', 17) + '</span><span><div><div style="font-weight:800;">Admin</div><div style="font-size:11px;color:#64748B;">Access Code / PIN settings &amp; manage folders</div></div></span></span>' +
+              (blockedCount ? '<span class="pill-badge" style="background:#DC2626;font-size:10px;">' + blockedCount + '</span>' : '') + '</button>' : '') +
             '<div style="border-top:1px solid #F1F5F9;margin:8px 0;"></div>' +
-            '<button class="drawer-item" data-nav="new_table"><span class="drawer-item-left"><span style="color:#0F766E">' + icon('plus', 19) + '</span><span>New Table</span></span></button>' +
-            '<button class="drawer-item" data-nav="add_folder"><span class="drawer-item-left"><span style="color:#D97706">' + icon('folder', 19) + '</span><span>Add Folder</span></span></button>' +
+            (drCanCreate ? '<button class="drawer-item" data-nav="new_table"><span class="drawer-item-left"><span style="color:#0F766E">' + icon('plus', 19) + '</span><span>New Table</span></span></button>' : '') +
+            (drCanCreate ? '<button class="drawer-item" data-nav="add_folder"><span class="drawer-item-left"><span style="color:#D97706">' + icon('folder', 19) + '</span><span>Add Folder</span></span></button>' : '') +
             '<button class="drawer-item" data-nav="all_bots"><span class="drawer-item-left"><span style="color:#0D47A1">' + icon('bot', 19) + '</span><span>All Tables &amp; Folders</span></span></button>' +
             '<button class="drawer-item" data-nav="ledger"><span class="drawer-item-left"><span style="color:#059669">' + icon('ledger', 19) + '</span><span>Customer Account Ledger</span></span></button>' +
             '<button class="drawer-item" data-nav="reports"><span class="drawer-item-left"><span style="color:#E65100">' + icon('chart', 19) + '</span><span>Reports</span></span></button>' +
             '<div style="border-top:1px solid #F1F5F9;margin:8px 0;"></div>' +
             '<button class="drawer-item" id="drawer-lang-toggle"><span class="drawer-item-left"><span style="color:#0F766E;font-weight:800;font-size:13px;">አማ/EN</span><span>Language / ቋንቋ</span></span><span class="pill-badge" style="background:#ECFDF5;color:#047857;font-size:10px;">' + (state.lang === 'am' ? 'አማ' : 'EN') + '</span></button>' +
-            '<button class="drawer-item" data-nav="telegram"><span class="drawer-item-left"><span style="color:#0288D1">' + icon('key', 19) + '</span><span>' + esc(t('telegram_nav')) + '</span></span></button>' +
-            '<button class="drawer-item" data-nav="telegram_folder"><span class="drawer-item-left"><span style="color:#0284C7">' + icon('folder', 19) + '</span><span>Telegram Folder</span></span><span class="pill-badge" style="background:#0284C7;color:#fff;font-size:10px;">' + esc(state.adminConfig.telegramDefaultFolder || 'General') + '</span></button>' +
-            '<button class="drawer-item" data-nav="cyber_control"><span class="drawer-item-left">' + assetImgHtml(BRAND_ASSETS.abdulfetaPhoto, 'abdulfeta-avatar abdulfeta-avatar-sm', state.adminConfig.cyberSecurityManager || 'Abdulfeta', 'Cyber Security') + '<span>Cyber Control (' + esc(state.adminConfig.cyberSecurityManager || 'Abdulfeta') + ')</span></span></button>' +
-            '<button class="drawer-item" data-nav="folder_lock"><span class="drawer-item-left"><span style="color:#B45309">' + icon('lock', 19) + '</span><span>Folder Lock</span></span></button>' +
-            '<button class="drawer-item" data-nav="access_code"><span class="drawer-item-left"><span style="color:#0D47A1">' + icon('lock', 19) + '</span><span>Access Code PIN</span></span></button>' +
+            (drIsAdmin ? '<button class="drawer-item" data-nav="telegram"><span class="drawer-item-left"><span style="color:#0288D1">' + icon('key', 19) + '</span><span>' + esc(t('telegram_nav')) + '</span></span></button>' : '') +
+            (drIsAdmin ? '<button class="drawer-item" data-nav="telegram_folder"><span class="drawer-item-left"><span style="color:#0284C7">' + icon('folder', 19) + '</span><span>Telegram Folder</span></span><span class="pill-badge" style="background:#0284C7;color:#fff;font-size:10px;">' + esc(state.adminConfig.telegramDefaultFolder || 'General') + '</span></button>' : '') +
+            (drIsAdmin ? '<button class="drawer-item" data-nav="cyber_control"><span class="drawer-item-left">' + assetImgHtml(BRAND_ASSETS.abdulfetaPhoto, 'abdulfeta-avatar abdulfeta-avatar-sm', state.adminConfig.cyberSecurityManager || 'Abdulfeta', 'Cyber Security') + '<span>Cyber Control (' + esc(state.adminConfig.cyberSecurityManager || 'Abdulfeta') + ')</span></span></button>' : '') +
+            (drCanCreate ? '<button class="drawer-item" data-nav="folder_lock"><span class="drawer-item-left"><span style="color:#B45309">' + icon('lock', 19) + '</span><span>Folder Lock</span></span></button>' : '') +
+            (drIsAdmin ? '<button class="drawer-item" data-nav="access_code"><span class="drawer-item-left"><span style="color:#0D47A1">' + icon('lock', 19) + '</span><span>Access Code PIN</span></span></button>' : '') +
             '<button class="drawer-item" data-nav="export_html"><span class="drawer-item-left"><span style="color:#E65100">' + icon('code', 19) + '</span><span>' + esc(t('export_html')) + '</span></span></button>' +
             '<button class="drawer-item" data-nav="settings"><span class="drawer-item-left"><span style="color:#64748B">' + icon('settings', 19) + '</span><span>' + esc(t('bot_settings')) + '</span></span></button>' +
             '<button class="drawer-item" data-nav="share"><span class="drawer-item-left"><span style="color:#64748B">' + icon('share', 19) + '</span><span>' + esc(t('share_app')) + '</span></span></button>' +
@@ -17917,7 +18560,7 @@
           '</div>' +
           '<div style="padding:14px;border-top:1px solid #E2E8F0;background:#F8FAFC;display:flex;gap:8px;flex-direction:column;">' +
             '<button class="btn btn-outline" id="drawer-lock-app" style="width:100%;color:#0D47A1;border-color:#93C5FD;background:#EFF6FF;">' + icon('lock', 15) + '<span>Lock Screen Now</span></button>' +
-            '<button class="btn btn-red" id="drawer-signout" style="width:100%;">' + icon(loggedIn ? 'logout' : 'login', 16) + '<span>' + (loggedIn ? 'Logout (' + esc(activeEmail) + ')' : 'Login / Switch Account') + '</span></button>' +
+            '<button class="btn btn-red" id="drawer-signout" style="width:100%;">' + icon((loggedIn || isServerAuthRequired()) ? 'logout' : 'login', 16) + '<span>' + ((loggedIn || isServerAuthRequired()) ? ('Sign Out (' + esc(drDisplayEmail) + ')') : 'Login / Switch Account') + '</span></button>' +
           '</div>' +
         '</div></div>';
 
@@ -17957,6 +18600,12 @@
       };
       document.getElementById('drawer-lock-app').onclick = lockAppNow;
       var handleDrawerAuthAction = async function () {
+        if (isServerAuthRequired()) {
+          state.drawerOpen = false;
+          renderDrawer();
+          await logoutServerAccount('Signed out.');
+          return;
+        }
         if (!loggedIn) {
           state.drawerOpen = false; renderDrawer();
           openModal('supabase', { authTab: 'login' });
@@ -17990,6 +18639,7 @@
           else if (v === 'cyber_control') openModal('cyber_control', { tab: 'control' });
           else if (v === 'notifications') openModal('notifications', { tab: 'inbox' });
           else if (v === 'overdue_telegram') openModal('overdue_telegram', { folder: (state.selectedFolder && state.selectedFolder !== 'all') ? state.selectedFolder : (state.activeBotId ? ('bot:' + state.activeBotId) : '') });
+          else if (v === 'rbac_users') openModal('admin', { tab: 'users' });
           else if (v === 'admin') openModal('admin', { tab: 'settings' });
           else if (v === 'access_code') openModal('access_code');
           else if (v === 'folder_lock') openModal('folder_lock');
@@ -18022,12 +18672,8 @@
     function renderLockScreen() {
       clearLockoutCountdownTimer();
       var isAm = state.lang === 'am';
-      var titleTxt = isAm ? 'የመግቢያ ኮድ ያስፈልጋል' : 'Access Code Required';
-      var subTxt = isAm
-        ? 'ወደ አቃፊዎች፣ ሰንጠረዦች እና ምናሌ ለመግባት የመግቢያ ኮድዎን ያስገቡ (ነባሪ: 1234)።'
-        : 'Enter your access code to unlock folders, tables, and menus (default: 1234).';
-      var btnTxt = isAm ? 'ክፈት' : 'Unlock App';
-      var placeholderTxt = isAm ? 'የመግቢያ ኮድ ያስገቡ...' : 'Enter access code (e.g. 1234)...';
+      var serverAuthReq = isServerAuthRequired();
+      var needsServerSignIn = serverAuthReq && (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken);
       var greetUser = getActiveGreetingUser();
       var dailyPrompt = getDailyAmharicWorkPrompt(new Date(), greetUser);
       var voiceKey = getLockVoiceSessionKey(new Date(), greetUser);
@@ -18038,6 +18684,284 @@
       }
       _dailyVoiceCtrl.sessionKey = voiceKey;
       var isListened = Boolean(state.dailyVoiceListened);
+
+      var leftPaneHtml =
+        '<div class="lock-left-pane">' +
+          '<div class="lock-brand-showcase">' +
+            '<div class="lock-brand-logos">' +
+              assetImgHtml(BRAND_ASSETS.logoWhiteStars, 'lock-hero-img', "MA'ED Salt — MIYAW 3A White Stars Crest", "MA'ED Salt — MIYAW 3A Crest") +
+              assetImgHtml(BRAND_ASSETS.logoGreenStars, 'lock-hero-img', "MA'ED Salt — MIYAW 3A Green Stars Emblem", "MA'ED Salt — MIYAW 3A Green Emblem") +
+              assetImgHtml(BRAND_ASSETS.maedSaltMiyaw, 'lock-hero-img', "Hiriya Salt Production PLC — MA'ED Salt Emblem", "MA'ED Salt — MIYAW 3A") +
+            '</div>' +
+            '<div class="lock-company-banner">' +
+              '<div class="lock-company-en">Hiriya Salt Production PLC · MA’ED Table Salt</div>' +
+              '<div class="lock-company-am">እንኳን ደህና መጡ</div>' +
+            '</div>' +
+          '</div>' +
+          '<div id="lock-voice-card" class="lock-voice-card' + (isListened ? ' is-listened' : '') + '">' +
+            '<div class="lock-voice-head">' +
+              '<span class="lock-voice-day-pill">📅 ' + esc(dailyPrompt.amDay) + ' · ' + esc(dailyPrompt.enDay) + '</span>' +
+              '<span id="lock-voice-status" class="lock-voice-status' + (isListened ? ' is-done' : '') + '">' + (isListened ? (isAm ? '✓ ተዳምጧል' : '✓ Ready') : (isAm ? 'ዕለታዊ ድምፅ' : 'Daily Voice')) + '</span>' +
+            '</div>' +
+            '<div id="lock-voice-text" class="lock-voice-text">' + esc(dailyPrompt.displayText) + '</div>' +
+            '<div id="lock-name-wrap" style="margin:8px 0;display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;">' +
+              ((!dailyPrompt.userName || state.editingLockName)
+                ? '<input id="lock-user-name-inp" type="text" value="' + esc(dailyPrompt.userName || '') + '" placeholder="' + (isAm ? 'ስምዎን ያስገቡ (ለምሳሌ shemse)...' : 'Your name (e.g. shemse)...') + '" style="flex:1;min-width:140px;max-width:210px;padding:6px 10px;border-radius:8px;border:1px solid #93C5FD;font-size:12px;background:#fff;color:#0F172A;outline:none;" />' +
+                  '<button type="button" id="lock-user-name-save" style="padding:6px 11px;border-radius:8px;background:#0F766E;color:#fff;font-size:11.5px;font-weight:700;">' + (isAm ? 'አስቀምጥና አዳምጥ' : 'Save & Speak') + '</button>' +
+                  (dailyPrompt.userName ? '<button type="button" id="lock-cancel-name-btn" style="padding:6px 8px;border-radius:8px;border:1px solid #CBD5E1;background:#fff;color:#64748B;font-size:11px;font-weight:700;">✕</button>' : '')
+                : '<span style="display:inline-flex;align-items:center;gap:6px;background:rgba(15,118,110,0.1);border:1px solid rgba(15,118,110,0.28);color:#065F46;padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:700;">' +
+                    '<span>👤 ' + esc(dailyPrompt.userName) + '</span>' +
+                    '<button type="button" id="lock-edit-name-btn" style="color:#0D47A1;text-decoration:underline;font-weight:800;font-size:11px;">' + (isAm ? 'ቀይር' : 'Change') + '</button>' +
+                  '</span>') +
+            '</div>' +
+            '<div class="lock-voice-progress"><div id="lock-voice-bar" class="lock-voice-bar" style="width:' + (isListened ? 100 : (_dailyVoiceCtrl.progress || 0)) + '%;"></div></div>' +
+            '<button type="button" id="lock-voice-play-btn" class="lock-voice-btn' + (isListened ? '' : ' is-enable-prompt') + '">' +
+              (isListened ? (isAm ? '🔁 ድምፁን እንደገና ያዳምጡ' : '🔁 Replay Daily Voice') : (isAm ? '🔊 ድምፅ ለመስማት ይንኩ · Tap to Enable Voice' : '🔊 Tap to Enable Voice')) +
+            '</button>' +
+          '</div>' +
+        '</div>';
+
+      if (needsServerSignIn) {
+        var sa = state.serverAuth || {};
+        var isBoot = Boolean(sa.needsAdminBootstrap);
+        var authTab = sa.authTab === 'register' ? 'register' : 'login';
+        var rightAuthHtml = '';
+        if (!sa.checked) {
+          rightAuthHtml =
+            '<div style="padding:28px 14px;text-align:center;">' +
+              '<div style="font-size:15px;font-weight:800;color:#0F172A;margin-bottom:6px;">Verifying Workspace Access...</div>' +
+              '<div style="font-size:12px;color:#64748B;">Checking authentication and role permissions on the server.</div>' +
+            '</div>';
+        } else if (isBoot) {
+          rightAuthHtml =
+            '<div style="display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:6px;">' +
+              '<span style="width:28px;height:28px;border-radius:999px;background:#FEF3C7;color:#B45309;display:inline-flex;align-items:center;justify-content:center;">' + icon('shield', 15) + '</span>' +
+              '<h1 style="font-size:18px;font-weight:800;color:#0F172A;">Initial Admin Setup</h1>' +
+            '</div>' +
+            '<p style="font-size:12px;color:#475569;margin-bottom:12px;line-height:1.45;">Create the primary Administrator account to secure workspace tables, customer data, and team access permissions.</p>' +
+            (sa.loginError ? '<div class="lock-error-box" style="margin-bottom:10px;">' + icon('ban', 15) + '<span>' + esc(sa.loginError) + '</span></div>' : '') +
+            '<form id="auth-bootstrap-form" style="display:flex;flex-direction:column;gap:9px;text-align:left;" autocomplete="off">' +
+              '<div><label class="field-label">Admin Email</label><input id="boot-email" type="email" class="form-input" value="' + esc(sa.adminEmailHint || 'umery1969@gmail.com') + '" required /></div>' +
+              '<div><label class="field-label">Display Name</label><input id="boot-name" type="text" class="form-input" value="Admin" placeholder="Administrator" required /></div>' +
+              '<div><label class="field-label">Admin Password (min 6 chars)</label><input id="boot-pass" type="password" class="form-input" minlength="6" placeholder="Choose strong password..." required /></div>' +
+              '<div><label class="field-label">Confirm Password</label><input id="boot-pass2" type="password" class="form-input" minlength="6" placeholder="Re-enter password..." required /></div>' +
+              '<button type="submit" id="auth-boot-btn" class="btn btn-dark-blue" style="width:100%;margin-top:4px;padding:11px 16px;">' + icon('shield', 15) + '<span>Create Admin Account &amp; Enter</span></button>' +
+            '</form>';
+        } else {
+          rightAuthHtml =
+            '<div style="display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:4px;">' +
+              '<span style="width:28px;height:28px;border-radius:999px;background:#EFF6FF;color:#0D47A1;display:inline-flex;align-items:center;justify-content:center;">' + icon('shield', 15) + '</span>' +
+              '<h1 style="font-size:18.5px;font-weight:800;color:#0F172A;">' + (isAm ? 'የተጠቃሚ መግቢያ' : 'Authorized Sign In') + '</h1>' +
+            '</div>' +
+            '<p style="font-size:12px;color:#64748B;margin-bottom:10px;line-height:1.45;">Sign in to view only the folders, tables, and customers assigned to your account.</p>' +
+            '<div style="display:flex;gap:6px;background:#F1F5F9;padding:4px;border-radius:10px;margin-bottom:11px;">' +
+              '<button type="button" id="auth-tab-login" class="btn" style="flex:1;padding:7px 10px;font-size:12px;background:' + (authTab === 'login' ? '#0D47A1;color:#fff;' : 'transparent;color:#475569;') + '">Sign In</button>' +
+              '<button type="button" id="auth-tab-register" class="btn" style="flex:1;padding:7px 10px;font-size:12px;background:' + (authTab === 'register' ? '#0D47A1;color:#fff;' : 'transparent;color:#475569;') + '">Request Access</button>' +
+            '</div>' +
+            (sa.statusCode === 'PENDING_APPROVAL'
+              ? '<div style="padding:10px 12px;background:#FFFBEB;border:1px solid #FCD34D;color:#92400E;border-radius:10px;font-size:12px;font-weight:700;margin-bottom:10px;text-align:left;">⏳ ' + esc(sa.loginError || 'Account is pending Admin approval and customer assignment.') + '</div>'
+              : (sa.loginError ? '<div class="lock-error-box" style="margin-bottom:10px;">' + icon('ban', 15) + '<span>' + esc(sa.loginError) + '</span></div>' : '')) +
+            (sa.registerMsg ? '<div style="padding:10px 12px;background:#ECFDF5;border:1px solid #6EE7B7;color:#065F46;border-radius:10px;font-size:12px;font-weight:700;margin-bottom:10px;text-align:left;">✓ ' + esc(sa.registerMsg) + '</div>' : '') +
+            (authTab === 'login'
+              ? '<form id="auth-login-form" style="display:flex;flex-direction:column;gap:10px;text-align:left;" autocomplete="off">' +
+                  '<div><label class="field-label" for="auth-ident-inp">Email or Username</label><input id="auth-ident-inp" type="text" class="form-input" placeholder="e.g. umery1969@gmail.com or username" value="' + esc(sa.lastIdent || '') + '" required autofocus /></div>' +
+                  '<div><label class="field-label" for="auth-pass-inp">Password</label>' +
+                    '<div style="display:flex;gap:8px;align-items:center;">' +
+                      '<input id="auth-pass-inp" type="' + (state.lockShowCode ? 'text' : 'password') + '" class="form-input" placeholder="Enter password..." required />' +
+                      '<button type="button" id="auth-eye-btn" class="btn btn-outline" style="padding:9px 11px;font-size:11.5px;white-space:nowrap;">' + (state.lockShowCode ? 'Hide' : 'Show') + '</button>' +
+                    '</div>' +
+                  '</div>' +
+                  '<button type="submit" id="auth-login-submit" class="btn btn-dark-blue" style="width:100%;padding:11px 16px;font-size:13.5px;margin-top:2px;">' + icon('login', 16) + '<span>Sign In to Workspace</span></button>' +
+                '</form>'
+              : '<form id="auth-register-form" style="display:flex;flex-direction:column;gap:9px;text-align:left;" autocomplete="off">' +
+                  '<div><label class="field-label" for="reg-name-inp">Full Name</label><input id="reg-name-inp" type="text" class="form-input" placeholder="e.g. Abdi / Sisay" required autofocus /></div>' +
+                  '<div><label class="field-label" for="reg-email-inp">Email</label><input id="reg-email-inp" type="email" class="form-input" placeholder="user@example.com" required /></div>' +
+                  '<div><label class="field-label" for="reg-pass-inp">Password (min 6 chars)</label><input id="reg-pass-inp" type="password" class="form-input" minlength="6" placeholder="Choose password..." required /></div>' +
+                  '<button type="submit" id="auth-reg-submit" class="btn btn-green" style="width:100%;padding:11px 16px;font-size:13.5px;margin-top:2px;">' + icon('user', 16) + '<span>Submit Access Request</span></button>' +
+                '</form>') +
+            '<div style="margin-top:12px;padding:8px 12px;border-radius:10px;background:#EFF6FF;border:1px solid #BFDBFE;display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;font-size:12px;font-weight:700;color:#1E3A8A;">' +
+              '<span>📞 Admin Support:</span><a href="tel:0927267750" class="mono" style="color:#0D47A1;font-weight:800;text-decoration:none;">0927 267 750</a>' +
+            '</div>';
+        }
+
+        var authHtml = '<div class="lock-screen">' +
+          '<div style="position:absolute;top:16px;right:16px;">' +
+            '<button type="button" id="lock-lang-btn" class="lang-toggle-btn">' + esc(t('lang_btn')) + '</button>' +
+          '</div>' +
+          '<div class="lock-card' + (state.lockShake ? ' shake' : '') + '">' +
+            '<div class="lock-desk-grid">' +
+              leftPaneHtml +
+              '<div class="lock-right-pane">' + rightAuthHtml + '</div>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+
+        document.getElementById('app').innerHTML = authHtml;
+        state.lockShake = false;
+
+        var langBtnA = document.getElementById('lock-lang-btn');
+        if (langBtnA) langBtnA.onclick = toggleLanguage;
+        var editNameBtnA = document.getElementById('lock-edit-name-btn');
+        if (editNameBtnA) editNameBtnA.onclick = function () { state.editingLockName = true; renderLockScreen(); };
+        var cancelNameBtnA = document.getElementById('lock-cancel-name-btn');
+        if (cancelNameBtnA) cancelNameBtnA.onclick = function () { state.editingLockName = false; renderLockScreen(); };
+        var saveNameBtnA = document.getElementById('lock-user-name-save');
+        if (saveNameBtnA) saveNameBtnA.onclick = function () {
+          var ni = document.getElementById('lock-user-name-inp');
+          if (!ni) return;
+          unlockAudioAndSpeechSync();
+          var savedN = setSavedUserGreetingName(ni.value);
+          state.editingLockName = false;
+          renderLockScreen();
+          if (savedN) startDailyVoicePlayback({ auto: false, fromGesture: true });
+        };
+        var playVoiceBtnA = document.getElementById('lock-voice-play-btn');
+        if (playVoiceBtnA) playVoiceBtnA.onclick = function () {
+          unlockAudioAndSpeechSync();
+          startDailyVoicePlayback({ auto: false, fromGesture: true });
+        };
+
+        var tabLoginBtn = document.getElementById('auth-tab-login');
+        if (tabLoginBtn) tabLoginBtn.onclick = function () { state.serverAuth.authTab = 'login'; state.serverAuth.loginError = ''; state.serverAuth.statusCode = ''; renderLockScreen(); };
+        var tabRegBtn = document.getElementById('auth-tab-register');
+        if (tabRegBtn) tabRegBtn.onclick = function () { state.serverAuth.authTab = 'register'; state.serverAuth.loginError = ''; state.serverAuth.registerMsg = ''; state.serverAuth.statusCode = ''; renderLockScreen(); };
+        var eyeAuthBtn = document.getElementById('auth-eye-btn');
+        if (eyeAuthBtn) eyeAuthBtn.onclick = function () {
+          var idV = (document.getElementById('auth-ident-inp') || {}).value || '';
+          var pwV = (document.getElementById('auth-pass-inp') || {}).value || '';
+          state.serverAuth.lastIdent = idV;
+          state.lockShowCode = !state.lockShowCode;
+          renderLockScreen();
+          var np = document.getElementById('auth-pass-inp');
+          if (np) { np.value = pwV; np.focus(); }
+        };
+
+        var bootForm = document.getElementById('auth-bootstrap-form');
+        if (bootForm) bootForm.onsubmit = async function (e) {
+          e.preventDefault();
+          var em = (document.getElementById('boot-email').value || '').trim();
+          var nm = (document.getElementById('boot-name').value || '').trim() || 'Admin';
+          var pw1 = document.getElementById('boot-pass').value || '';
+          var pw2 = document.getElementById('boot-pass2').value || '';
+          if (pw1 !== pw2) {
+            state.serverAuth.loginError = 'Passwords do not match.';
+            state.lockShake = true;
+            renderLockScreen();
+            return;
+          }
+          var bBtn = document.getElementById('auth-boot-btn');
+          if (bBtn) bBtn.disabled = true;
+          try {
+            var res = await fetch('/api/auth/bootstrap-admin', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ email: em, displayName: nm, password: pw1 })
+            });
+            var data = await res.json();
+            if (!res.ok || !data || !data.ok || !data.token) {
+              state.serverAuth.loginError = (data && data.error) || 'Failed to create Admin account.';
+              state.lockShake = true;
+              renderLockScreen();
+              return;
+            }
+            _tbMemAuthToken = data.token;
+            state.serverAuth.user = data.user;
+            showToast('Admin account created! Welcome, ' + (data.user.displayName || data.user.email));
+            await onServerAuthSuccess();
+          } catch (err) {
+            state.serverAuth.loginError = 'Network error creating Admin account.';
+            state.lockShake = true;
+            renderLockScreen();
+          }
+        };
+
+        var loginForm = document.getElementById('auth-login-form');
+        if (loginForm) loginForm.onsubmit = async function (e) {
+          e.preventDefault();
+          var ident = (document.getElementById('auth-ident-inp').value || '').trim();
+          var pw = document.getElementById('auth-pass-inp').value || '';
+          state.serverAuth.lastIdent = ident;
+          if (!ident || !pw) {
+            state.serverAuth.loginError = 'Enter your email/username and password.';
+            state.lockShake = true;
+            renderLockScreen();
+            return;
+          }
+          var lBtn = document.getElementById('auth-login-submit');
+          if (lBtn) lBtn.disabled = true;
+          try {
+            var res = await fetch('/api/auth/login', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ identifier: ident, password: pw })
+            });
+            var data = await res.json();
+            if (!res.ok || !data || !data.ok || !data.token) {
+              state.serverAuth.statusCode = (data && data.code) || '';
+              state.serverAuth.loginError = (data && data.error) || 'Invalid credentials.';
+              if (data && data.code === 'USER_BLOCKED') {
+                state.serverBlockInfo = { blocked: true, expiresAt: data.expiresAt || null };
+                state.revokedNotice = data.error || 'Account blocked by Admin.';
+              }
+              state.lockShake = true;
+              renderLockScreen();
+              return;
+            }
+            _tbMemAuthToken = data.token;
+            state.serverAuth.user = data.user;
+            stopDailyVoicePlayback(false);
+            showToast('Signed in as ' + (data.user.displayName || data.user.email) + ' (' + String(data.user.role || '').toUpperCase() + ')');
+            await onServerAuthSuccess();
+          } catch (err) {
+            state.serverAuth.loginError = 'Network error signing in.';
+            state.lockShake = true;
+            renderLockScreen();
+          }
+        };
+
+        var regForm = document.getElementById('auth-register-form');
+        if (regForm) regForm.onsubmit = async function (e) {
+          e.preventDefault();
+          var nm = (document.getElementById('reg-name-inp').value || '').trim();
+          var em = (document.getElementById('reg-email-inp').value || '').trim();
+          var pw = document.getElementById('reg-pass-inp').value || '';
+          var rBtn = document.getElementById('auth-reg-submit');
+          if (rBtn) rBtn.disabled = true;
+          try {
+            var res = await fetch('/api/auth/register', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ displayName: nm, email: em, password: pw })
+            });
+            var data = await res.json();
+            if (!res.ok || !data || !data.ok) {
+              state.serverAuth.loginError = (data && data.error) || 'Could not submit access request.';
+              state.lockShake = true;
+              renderLockScreen();
+              return;
+            }
+            state.serverAuth.authTab = 'login';
+            state.serverAuth.lastIdent = em;
+            state.serverAuth.loginError = '';
+            state.serverAuth.registerMsg = data.message || 'Access request submitted! Waiting for Admin approval.';
+            renderLockScreen();
+          } catch (err) {
+            state.serverAuth.loginError = 'Network error submitting request.';
+            state.lockShake = true;
+            renderLockScreen();
+          }
+        };
+
+        syncLockVoiceGateUi(false);
+        return;
+      }
+
+      var titleTxt = isAm ? 'የመግቢያ ኮድ ያስፈልጋል' : 'Access Code Required';
+      var subTxt = isAm
+        ? 'ወደ አቃፊዎች፣ ሰንጠረዦች እና ምናሌ ለመግባት የመግቢያ ኮድዎን ያስገቡ (ነባሪ: 1234)።'
+        : 'Enter your access code to unlock folders, tables, and menus (default: 1234).';
+      var btnTxt = isAm ? 'ክፈት' : 'Unlock App';
+      var placeholderTxt = isAm ? 'የመግቢያ ኮድ ያስገቡ...' : 'Enter access code (e.g. 1234)...';
       var remLockSec = getRemainingLockoutSec();
       var isLockedOut = remLockSec > 0;
       var failAttempts = getLockFailedAttempts();
@@ -18048,40 +18972,7 @@
         '</div>' +
         '<form id="lock-form" class="lock-card' + (state.lockShake ? ' shake' : '') + '" autocomplete="off">' +
           '<div class="lock-desk-grid">' +
-            '<div class="lock-left-pane">' +
-              '<div class="lock-brand-showcase">' +
-                '<div class="lock-brand-logos">' +
-                  assetImgHtml(BRAND_ASSETS.logoWhiteStars, 'lock-hero-img', "MA'ED Salt — MIYAW 3A White Stars Crest", "MA'ED Salt — MIYAW 3A Crest") +
-                  assetImgHtml(BRAND_ASSETS.logoGreenStars, 'lock-hero-img', "MA'ED Salt — MIYAW 3A Green Stars Emblem", "MA'ED Salt — MIYAW 3A Green Emblem") +
-                  assetImgHtml(BRAND_ASSETS.maedSaltMiyaw, 'lock-hero-img', "Hiriya Salt Production PLC — MA'ED Salt Emblem", "MA'ED Salt — MIYAW 3A") +
-                '</div>' +
-                '<div class="lock-company-banner">' +
-                  '<div class="lock-company-en">Hiriya Salt Production PLC · MA’ED Table Salt</div>' +
-                  '<div class="lock-company-am">እንኳን ደህና መጡ</div>' +
-                '</div>' +
-              '</div>' +
-              '<div id="lock-voice-card" class="lock-voice-card' + (isListened ? ' is-listened' : '') + '">' +
-                '<div class="lock-voice-head">' +
-                  '<span class="lock-voice-day-pill">📅 ' + esc(dailyPrompt.amDay) + ' · ' + esc(dailyPrompt.enDay) + '</span>' +
-                  '<span id="lock-voice-status" class="lock-voice-status' + (isListened ? ' is-done' : '') + '">' + (isListened ? (isAm ? '✓ ተዳምጧል' : '✓ Ready') : (isAm ? 'ዕለታዊ ድምፅ' : 'Daily Voice')) + '</span>' +
-                '</div>' +
-                '<div id="lock-voice-text" class="lock-voice-text">' + esc(dailyPrompt.displayText) + '</div>' +
-                '<div id="lock-name-wrap" style="margin:8px 0;display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;">' +
-                  ((!dailyPrompt.userName || state.editingLockName)
-                    ? '<input id="lock-user-name-inp" type="text" value="' + esc(dailyPrompt.userName || '') + '" placeholder="' + (isAm ? 'ስምዎን ያስገቡ (ለምሳሌ shemse)...' : 'Your name (e.g. shemse)...') + '" style="flex:1;min-width:140px;max-width:210px;padding:6px 10px;border-radius:8px;border:1px solid #93C5FD;font-size:12px;background:#fff;color:#0F172A;outline:none;" />' +
-                      '<button type="button" id="lock-user-name-save" style="padding:6px 11px;border-radius:8px;background:#0F766E;color:#fff;font-size:11.5px;font-weight:700;">' + (isAm ? 'አስቀምጥና አዳምጥ' : 'Save & Speak') + '</button>' +
-                      (dailyPrompt.userName ? '<button type="button" id="lock-cancel-name-btn" style="padding:6px 8px;border-radius:8px;border:1px solid #CBD5E1;background:#fff;color:#64748B;font-size:11px;font-weight:700;">✕</button>' : '')
-                    : '<span style="display:inline-flex;align-items:center;gap:6px;background:rgba(15,118,110,0.1);border:1px solid rgba(15,118,110,0.28);color:#065F46;padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:700;">' +
-                        '<span>👤 ' + esc(dailyPrompt.userName) + '</span>' +
-                        '<button type="button" id="lock-edit-name-btn" style="color:#0D47A1;text-decoration:underline;font-weight:800;font-size:11px;">' + (isAm ? 'ቀይር' : 'Change') + '</button>' +
-                      '</span>') +
-                '</div>' +
-                '<div class="lock-voice-progress"><div id="lock-voice-bar" class="lock-voice-bar" style="width:' + (isListened ? 100 : (_dailyVoiceCtrl.progress || 0)) + '%;"></div></div>' +
-                '<button type="button" id="lock-voice-play-btn" class="lock-voice-btn' + (isListened ? '' : ' is-enable-prompt') + '">' +
-                  (isListened ? (isAm ? '🔁 ድምፁን እንደገና ያዳምጡ' : '🔁 Replay Daily Voice') : (isAm ? '🔊 ድምፅ ለመስማት ይንኩ · Tap to Enable Voice' : '🔊 Tap to Enable Voice')) +
-                '</button>' +
-              '</div>' +
-            '</div>' +
+            leftPaneHtml +
             '<div class="lock-right-pane">' +
               '<div style="display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:4px;">' +
                 '<span style="width:28px;height:28px;border-radius:999px;background:#EFF6FF;color:#0D47A1;display:inline-flex;align-items:center;justify-content:center;">' + icon('lock', 15) + '</span>' +
@@ -18113,7 +19004,10 @@
               '</div>' +
               '<div style="margin-top:12px;font-size:11px;color:#64748B;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;border-top:1px dashed #E2E8F0;padding-top:10px;">' +
                 '<span style="display:inline-flex;align-items:center;gap:4px;">' + icon('shield', 12) + '<span>Session-protected access · 5 failed attempts = 60s lock</span></span>' +
-                '<button type="button" id="lock-sync-btn" style="font-size:11px;font-weight:800;color:#0D47A1;text-decoration:underline;">' + (isAm ? 'ኮድ አዘምን (Sync)' : 'Sync Latest Code') + '</button>' +
+                '<div style="display:flex;gap:10px;align-items:center;">' +
+                  (serverAuthReq ? '<button type="button" id="lock-signout-btn" style="font-size:11px;font-weight:800;color:#DC2626;text-decoration:underline;">Sign Out</button>' : '') +
+                  '<button type="button" id="lock-sync-btn" style="font-size:11px;font-weight:800;color:#0D47A1;text-decoration:underline;">' + (isAm ? 'ኮድ አዘምን (Sync)' : 'Sync Latest Code') + '</button>' +
+                '</div>' +
               '</div>' +
             '</div>' +
           '</div>' +
@@ -18122,6 +19016,9 @@
 
       document.getElementById('app').innerHTML = html;
       state.lockShake = false;
+
+      var pinSignoutBtn = document.getElementById('lock-signout-btn');
+      if (pinSignoutBtn) pinSignoutBtn.onclick = function () { logoutServerAccount(''); };
 
       if (isLockedOut) {
         _lockoutCountdownTimer = setInterval(function () {
@@ -18311,56 +19208,37 @@
       var dev = detectClientDeviceInfo();
       var tgU = dev.telegramUser;
       var strictDevBlocked = isCurrentDeviceStrictlyBlocked();
-      var canGuestFallback = !strictDevBlocked && !isActorBlocked('guest@tablebot.local');
+      var serverModeRev = isServerAuthRequired();
       var expAt = state.serverBlockInfo && state.serverBlockInfo.expiresAt ? state.serverBlockInfo.expiresAt : null;
       var html = '<div class="lock-screen" style="background:linear-gradient(135deg,#450A0A 0%,#7F1D1D 52%,#1E293B 100%);">' +
         '<div class="lock-card" style="max-width:440px;">' +
           '<div class="lock-icon-ring" style="background:#FEE2E2;color:#DC2626;">' + icon('ban', 30) + '</div>' +
           '<h1 style="font-size:20px;font-weight:800;color:#991B1B;margin-bottom:6px;">Access Blocked &amp; Data Hidden</h1>' +
           '<p style="font-size:12.5px;color:#475569;margin-bottom:14px;line-height:1.5;">' +
-            esc(state.revokedNotice || ('Your user ("' + cur + '") was blocked or transmitted out by Admin / Cyber Security. You have been logged out and all app data is hidden.')) +
+            esc(state.revokedNotice || ('Your user ("' + cur + '") was blocked by Admin / Cyber Security. All workspace data is hidden.')) +
           '</p>' +
           '<div style="padding:10px 12px;background:#FEF2F2;border:1px solid #FECACA;border-radius:10px;font-size:11.5px;color:#991B1B;margin-bottom:14px;text-align:left;display:flex;flex-direction:column;gap:4px;">' +
-            '<div><strong>User / Phone:</strong> <code>' + esc(cur) + '</code> (' + esc(dev.deviceLabel) + ')</div>' +
+            '<div><strong>User / Account:</strong> <code>' + esc(cur) + '</code> (' + esc(dev.deviceLabel) + ')</div>' +
             '<div><strong>Device ID:</strong> <code>' + esc(dev.deviceId) + '</code>' + (tgU && tgU.id ? (' &middot; <strong>TG ID:</strong> <code>' + esc(tgU.id) + '</code>') : '') + '</div>' +
-            '<div><strong>Block Status:</strong> ' + (expAt ? ('Timed Block &mdash; <strong>' + esc(formatRemainingBlockTime(expAt)) + '</strong> (Expires ' + esc(formatRealDateTime(new Date(expAt).toISOString())) + ')') : '<strong>Permanent until Unblocked by Admin / Abdulfeta</strong>') + '</div>' +
+            '<div><strong>Block Status:</strong> ' + (expAt ? ('Timed Block &mdash; <strong>' + esc(formatRemainingBlockTime(expAt)) + '</strong> (Expires ' + esc(formatRealDateTime(new Date(expAt).toISOString())) + ')') : '<strong>Blocked until Unblocked by Admin / Abdulfeta</strong>') + '</div>' +
           '</div>' +
-          (!strictDevBlocked ? (
-            (state.revokedSwitchError ? '<div class="lock-error-box" style="margin-bottom:10px;">' + icon('ban', 14) + '<span>' + esc(state.revokedSwitchError) + '</span></div>' : '') +
-            '<form id="revoked-switch-form" style="display:flex;flex-direction:column;gap:8px;text-align:left;">' +
-              '<label class="field-label" style="margin:0;">Sign In / Switch to Authorized Account</label>' +
-              '<div style="display:flex;gap:6px;">' +
-                '<input id="revoked-switch-email" type="email" class="form-input" placeholder="authorized-user@example.com" required />' +
-                '<button type="submit" class="btn btn-dark-blue" style="white-space:nowrap;">Switch</button>' +
-              '</div>' +
-            '</form>' +
-            (canGuestFallback ? '<button type="button" id="revoked-guest-btn" class="btn btn-outline" style="width:100%;margin-top:10px;">Reset to Guest Session</button>' : '')
-          ) : (
-            '<div style="font-size:11.5px;color:#64748B;margin-bottom:10px;">This phone / Telegram ID is blocked on the server. When Admin or Abdulfeta unblocks you, access restores automatically.</div>' +
-            '<button type="button" id="revoked-recheck-btn" class="btn btn-outline" style="width:100%;">' + icon('refresh', 14) + '<span>Check Unblock Status Now</span></button>'
-          )) +
+          '<div style="display:flex;flex-direction:column;gap:8px;">' +
+            '<button type="button" id="revoked-recheck-btn" class="btn btn-outline" style="width:100%;">' + icon('refresh', 14) + '<span>Check Unblock Status Now</span></button>' +
+            (serverModeRev
+              ? '<button type="button" id="revoked-signin-btn" class="btn btn-dark-blue" style="width:100%;">' + icon('login', 14) + '<span>Return to Authorized Sign In</span></button>'
+              : (!strictDevBlocked ? '<button type="button" id="revoked-guest-btn" class="btn btn-outline" style="width:100%;">Reset to Local Lock Screen</button>' : '')
+            ) +
+          '</div>' +
         '</div>' +
       '</div>';
 
       document.getElementById('app').innerHTML = html;
-      var form = document.getElementById('revoked-switch-form');
-      if (form) form.onsubmit = function (e) {
-        e.preventDefault();
-        var nextEm = (document.getElementById('revoked-switch-email').value || '').trim();
-        if (!nextEm) return;
-        if (isActorBlocked(nextEm) || isCurrentDeviceStrictlyBlocked()) {
-          state.revokedSwitchError = 'Account "' + nextEm + '" or this device is blocked.';
-          renderRevokedLoggedOutScreen();
-          return;
-        }
+      var signBtn = document.getElementById('revoked-signin-btn');
+      if (signBtn) signBtn.onclick = async function () {
         state.revokedSwitchError = '';
         state.revokedNotice = '';
         state.serverBlockInfo = { blocked: false, deviceBlocked: false };
-        state.authSession = null;
-        localStorage.setItem(STORAGE_SB_EMAIL, nextEm);
-        state.supabaseConfig = loadSupabaseConfig();
-        recordAudit('AUTH', null, 'Switched away from logged-out session to "' + nextEm + '"', { actor: nextEm });
-        renderApp(true);
+        await logoutServerAccount('');
       };
       var gBtn = document.getElementById('revoked-guest-btn');
       if (gBtn) gBtn.onclick = function () {
@@ -18374,9 +19252,20 @@
       var rcBtn = document.getElementById('revoked-recheck-btn');
       if (rcBtn) rcBtn.onclick = async function () {
         rcBtn.disabled = true;
-        await pullSharedSecurityState('revoked_recheck');
-        await pullServerActivityState('revoked_recheck');
-        if (!isCurrentUserRevoked()) showToast('Your access was unblocked!');
+        if (isServerAuthRequired()) {
+          await checkServerAuthStatusOnBoot();
+          if (_tbMemAuthToken) {
+            await pullSharedSecurityState('revoked_recheck');
+            await pullServerActivityState('revoked_recheck');
+          } else {
+            state.revokedNotice = '';
+            state.serverBlockInfo = { blocked: false, deviceBlocked: false };
+          }
+        } else {
+          await pullSharedSecurityState('revoked_recheck');
+          await pullServerActivityState('revoked_recheck');
+        }
+        if (!isCurrentUserRevoked()) showToast('Status updated.');
         else showToast('Still blocked by Admin / Cyber Control');
         renderApp(true);
       };
@@ -18540,6 +19429,18 @@
 
     function openModal(type, extra) {
       if (!isAccessUnlocked() || isCurrentUserRevoked()) return;
+      if (isServerAuthRequired()) {
+        var adminOnlyModals = ['admin', 'cyber_control', 'backup', 'overdue_telegram', 'access_code', 'telegram_folder', 'telegram'];
+        var managerModals = ['add_folder', 'folder_lock', 'import_excel', 'create_ledger_in_folder', 'folder_add_column', 'folder_settings'];
+        if (adminOnlyModals.indexOf(type) !== -1 && !isRbacAdmin()) {
+          showToast('Admin access required.');
+          return;
+        }
+        if (managerModals.indexOf(type) !== -1 && !canCurrentUserCreateTable()) {
+          showToast('Manager or Admin access required.');
+          return;
+        }
+      }
       flushPendingPersist();
       state.modal = Object.assign({ type: type }, extra || {});
       renderModal();
@@ -24253,9 +25154,27 @@
           } else {
             var res = mode === 'up' ? await client.auth.signUp({ email: em, password: pw }) : await client.auth.signInWithPassword({ email: em, password: pw });
             if (res.error) throw res.error;
-            try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSa5) {}
-            m.statusType = 'success'; m.statusMsg = mode === 'up' ? 'Account created! Check email or sign in.' : 'Logged in as ' + em + ' — Cloud Sync Active!';
-            await initSupabaseCloud();
+            if (hasBackendApiServer() && res.data && res.data.session) {
+              var exRes = await exchangeSupabaseSessionWithServer(res.data.session);
+              if (exRes && exRes.ok) {
+                try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSa5) {}
+                await onServerAuthSuccess({ silent: true });
+                m.statusType = 'success';
+                m.statusMsg = 'Signed in as ' + em + ' (' + String((exRes.user && exRes.user.role) || 'staff').toUpperCase() + ')!';
+              } else if (exRes && (exRes.code === 'USER_BLOCKED' || exRes.code === 'PENDING_APPROVAL')) {
+                try { await client.auth.signOut(); } catch (eSo2) {}
+                try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eRmSa) {}
+                m.statusType = 'error';
+                m.statusMsg = exRes.error || 'Access denied by Admin.';
+              } else {
+                m.statusType = 'error';
+                m.statusMsg = (exRes && exRes.error) || 'Could not establish server RBAC session.';
+              }
+            } else {
+              try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSa5) {}
+              m.statusType = 'success'; m.statusMsg = mode === 'up' ? 'Account created! Check email or sign in.' : 'Logged in as ' + em + ' — Cloud Sync Active!';
+              await initSupabaseCloud();
+            }
           }
         } catch (err) { m.statusType = 'error'; m.statusMsg = err.message || 'Auth error'; }
         renderSupabaseModal(m);
@@ -24270,7 +25189,35 @@
       };
     }
 
-    // Admin Modal: Audit Changes (Add/Edit/Delete), Block Unwanted Users & Transmit Data
+    async function loadRbacUsersForAdminModal(m) {
+      if (!isServerAuthRequired() || !isRbacAdmin() || !_tbMemAuthToken) return;
+      if (!state.rbacAdmin) state.rbacAdmin = { loading: false, loaded: false, users: [], availableFolders: [], availableBots: [], availableCustomers: [], editingUserId: '', search: '', error: '' };
+      if (state.rbacAdmin.loading) return;
+      state.rbacAdmin.loading = true;
+      state.rbacAdmin.error = '';
+      try {
+        var res = await apiFetch('/api/rbac/users?ts=' + Date.now());
+        var data = res ? await res.json() : null;
+        if (res && res.ok && data && data.ok) {
+          state.rbacAdmin.users = Array.isArray(data.users) ? data.users : [];
+          state.rbacAdmin.availableFolders = Array.isArray(data.availableFolders) ? data.availableFolders : [];
+          state.rbacAdmin.availableBots = Array.isArray(data.availableBots) ? data.availableBots : [];
+          state.rbacAdmin.availableCustomers = Array.isArray(data.availableCustomers) ? data.availableCustomers : [];
+          state.rbacAdmin.loaded = true;
+        } else {
+          state.rbacAdmin.error = (data && data.error) || 'Failed to load user permissions';
+        }
+      } catch (e) {
+        state.rbacAdmin.error = 'Network error loading user permissions';
+      } finally {
+        state.rbacAdmin.loading = false;
+      }
+      if (state.modal && state.modal.type === 'admin' && state.modal.tab === 'users') {
+        renderAdminModal(m || state.modal);
+      }
+    }
+
+    // Admin Modal: Audit Changes (Add/Edit/Delete), RBAC Users & Permissions, Block Unwanted Users & Transmit Data
     function renderAdminModal(m) {
       if (!m.tab) m.tab = 'logs';
       if (!m.actionFilter) m.actionFilter = 'ALL';
@@ -24365,6 +25312,152 @@
           '</tbody></table></div>';
       } else if (m.tab === 'users') {
         cleanupExpiredBlocks();
+        var showRbacPanel = isServerAuthRequired() && isRbacAdmin();
+        if (showRbacPanel && state.rbacAdmin && !state.rbacAdmin.loaded && !state.rbacAdmin.loading) {
+          setTimeout(function () { loadRbacUsersForAdminModal(m); }, 0);
+        }
+        var rb = state.rbacAdmin || { users: [], availableFolders: [], availableBots: [], availableCustomers: [] };
+        var rbUsers = Array.isArray(rb.users) ? rb.users : [];
+        var pendingUsers = rbUsers.filter(function (u) { return u && u.status === 'pending'; });
+        var rbAvailFolders = Array.isArray(rb.availableFolders) && rb.availableFolders.length ? rb.availableFolders : getAllFolders();
+        var rbAvailBots = Array.isArray(rb.availableBots) && rb.availableBots.length ? rb.availableBots : (state.bots || []).map(function (b) { return { id: b.id, name: b.name, folder: b.folder || 'General' }; });
+        var rbAvailCusts = Array.isArray(rb.availableCustomers) ? rb.availableCustomers : [];
+        var rbSearchQ = String(rb.search || '').trim().toLowerCase();
+        var rbFiltered = rbUsers.filter(function (u) {
+          if (!u) return false;
+          if (!rbSearchQ) return true;
+          return String(u.displayName || '').toLowerCase().indexOf(rbSearchQ) !== -1 ||
+            String(u.email || '').toLowerCase().indexOf(rbSearchQ) !== -1 ||
+            String(u.username || '').toLowerCase().indexOf(rbSearchQ) !== -1 ||
+            String(u.role || '').toLowerCase().indexOf(rbSearchQ) !== -1 ||
+            (u.assignedCustomers || []).some(function (c) { return String(c).toLowerCase().indexOf(rbSearchQ) !== -1; });
+        });
+        var renderScopeBoxes = function (prefix, selFolders, selBots, selCusts) {
+          var fSet = {}; (selFolders || []).forEach(function (x) { fSet[String(x).toLowerCase()] = true; });
+          var bSet = {}; (selBots || []).forEach(function (x) { bSet[String(x)] = true; });
+          var cSet = {}; (selCusts || []).forEach(function (x) { cSet[String(x).toLowerCase()] = true; });
+          var extraCusts = (selCusts || []).filter(function (x) {
+            return !rbAvailCusts.some(function (ac) { return String(ac).toLowerCase() === String(x).toLowerCase(); });
+          });
+          return '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;">' +
+            '<div style="background:#fff;border:1px solid #E2E8F0;border-radius:9px;padding:8px;">' +
+              '<div style="font-size:11px;font-weight:800;color:#0D47A1;margin-bottom:5px;">Allowed Folders (' + rbAvailFolders.length + ')</div>' +
+              '<div style="max-height:110px;overflow-y:auto;display:flex;flex-direction:column;gap:3px;">' +
+                (rbAvailFolders.length ? rbAvailFolders.map(function (fn) {
+                  return '<label style="display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer;"><input type="checkbox" class="' + prefix + '-fld" value="' + esc(fn) + '"' + (fSet[String(fn).toLowerCase()] ? ' checked' : '') + ' /><span>' + esc(fn) + '</span></label>';
+                }).join('') : '<span style="font-size:11px;color:#94A3B8;">No folders yet</span>') +
+              '</div>' +
+            '</div>' +
+            '<div style="background:#fff;border:1px solid #E2E8F0;border-radius:9px;padding:8px;">' +
+              '<div style="font-size:11px;font-weight:800;color:#0F766E;margin-bottom:5px;">Allowed Tables (' + rbAvailBots.length + ')</div>' +
+              '<div style="max-height:110px;overflow-y:auto;display:flex;flex-direction:column;gap:3px;">' +
+                (rbAvailBots.length ? rbAvailBots.map(function (bt) {
+                  return '<label style="display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer;"><input type="checkbox" class="' + prefix + '-bot" value="' + esc(bt.id) + '"' + (bSet[String(bt.id)] ? ' checked' : '') + ' /><span class="truncate">' + esc(bt.name) + ' <em style="color:#64748B;">(' + esc(bt.folder || 'General') + ')</em></span></label>';
+                }).join('') : '<span style="font-size:11px;color:#94A3B8;">No tables yet</span>') +
+              '</div>' +
+            '</div>' +
+            '<div style="background:#fff;border:1px solid #E2E8F0;border-radius:9px;padding:8px;">' +
+              '<div style="font-size:11px;font-weight:800;color:#B45309;margin-bottom:5px;">Assigned Customers (' + rbAvailCusts.length + ')</div>' +
+              '<div style="max-height:80px;overflow-y:auto;display:flex;flex-direction:column;gap:3px;margin-bottom:5px;">' +
+                (rbAvailCusts.length ? rbAvailCusts.map(function (cn) {
+                  return '<label style="display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer;"><input type="checkbox" class="' + prefix + '-cust" value="' + esc(cn) + '"' + (cSet[String(cn).toLowerCase()] ? ' checked' : '') + ' /><span class="truncate">' + esc(cn) + '</span></label>';
+                }).join('') : '<span style="font-size:11px;color:#94A3B8;">No customers found yet</span>') +
+              '</div>' +
+              '<input id="' + prefix + '-cust-extra" class="form-input" style="padding:4px 7px;font-size:11px;" value="' + esc(extraCusts.join(', ')) + '" placeholder="Extra customer names (comma separated)" />' +
+            '</div>' +
+          '</div>';
+        };
+        var rbacSectionHtml = !showRbacPanel ? '' :
+          '<div style="padding:12px;background:#EFF6FF;border:1px solid #93C5FD;border-radius:12px;display:flex;flex-direction:column;gap:10px;">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<div>' +
+                '<div style="font-size:13.5px;font-weight:800;color:#0D47A1;">Dashboard Access Control · Roles &amp; Assigned Customers</div>' +
+                '<div style="font-size:11px;color:#334155;">Admin sees all data. Managers see assigned folders/tables. Staff see only assigned customer rows.</div>' +
+              '</div>' +
+              '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+                (pendingUsers.length ? '<span class="pill-badge" style="background:#D97706;color:#fff;font-size:10.5px;">Pending: ' + pendingUsers.length + '</span>' : '') +
+                '<button type="button" id="rbac-refresh-btn" class="btn btn-outline" style="padding:5px 10px;font-size:11px;background:#fff;">' + icon('refresh', 12) + '<span>' + (rb.loading ? 'Loading...' : 'Refresh Accounts') + '</span></button>' +
+                '<button type="button" id="rbac-toggle-create" class="btn btn-green" style="padding:5px 11px;font-size:11px;">' + icon('plus', 12) + '<span>' + (m.showRbacCreate ? 'Close Form' : 'Add User') + '</span></button>' +
+              '</div>' +
+            '</div>' +
+            (rb.error ? '<div style="padding:8px 10px;background:#FEF2F2;border:1px solid #FCA5A5;color:#991B1B;border-radius:8px;font-size:11.5px;font-weight:700;">' + esc(rb.error) + '</div>' : '') +
+            (pendingUsers.length ? '<div style="padding:9px 11px;background:#FFFBEB;border:1px solid #FCD34D;border-radius:10px;display:flex;flex-direction:column;gap:6px;">' +
+              '<div style="font-size:11.5px;font-weight:800;color:#92400E;">⏳ Pending Access Requests (' + pendingUsers.length + ')</div>' +
+              pendingUsers.map(function (pu) {
+                return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;background:#fff;padding:7px 9px;border-radius:8px;border:1px solid #FDE68A;">' +
+                  '<div style="font-size:12px;"><strong>' + esc(pu.displayName || pu.email) + '</strong> <span class="mono" style="color:#475569;">(' + esc(pu.email) + ')</span></div>' +
+                  '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+                    '<button type="button" class="btn btn-green rbac-quick-approve" data-uid="' + esc(pu.id) + '" data-role="staff" style="padding:4px 8px;font-size:10.5px;">Approve Staff</button>' +
+                    '<button type="button" class="btn btn-dark-blue rbac-quick-approve" data-uid="' + esc(pu.id) + '" data-role="manager" style="padding:4px 8px;font-size:10.5px;">Approve Manager</button>' +
+                    '<button type="button" class="btn btn-outline rbac-edit-btn" data-uid="' + esc(pu.id) + '" style="padding:4px 8px;font-size:10.5px;">Assign &amp; Approve</button>' +
+                    '<button type="button" class="btn btn-red rbac-quick-block" data-uid="' + esc(pu.id) + '" data-block="1" style="padding:4px 8px;font-size:10.5px;">Block</button>' +
+                  '</div>' +
+                '</div>';
+              }).join('') +
+            '</div>' : '') +
+            (m.showRbacCreate ? '<form id="rbac-create-form" style="padding:11px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;display:flex;flex-direction:column;gap:9px;">' +
+              '<div style="font-size:12.5px;font-weight:800;color:#0F172A;">Create Authorized User &amp; Assign Scope</div>' +
+              '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:7px;">' +
+                '<input id="rbac-new-name" class="form-input" placeholder="Full Name (e.g. Sisay)" required />' +
+                '<input id="rbac-new-email" type="email" class="form-input" placeholder="Email (user@company.com)" required />' +
+                '<input id="rbac-new-username" class="form-input" placeholder="Username (optional)" />' +
+                '<input id="rbac-new-pass" type="password" class="form-input" minlength="6" placeholder="Password (min 6 chars)" required />' +
+                '<select id="rbac-new-role" class="form-select"><option value="staff">Staff (Assigned Customers Only)</option><option value="manager">Manager (Assigned Folders/Tables)</option><option value="admin">Admin (Full Access)</option></select>' +
+                '<input id="rbac-new-tgid" class="form-input mono" placeholder="TG ID (optional)" />' +
+              '</div>' +
+              renderScopeBoxes('rbac-new', [], [], []) +
+              '<div style="display:flex;justify-content:flex-end;gap:8px;"><button type="submit" class="btn btn-dark-blue" style="padding:7px 14px;font-size:12px;">Create User &amp; Save Permissions</button></div>' +
+            '</form>' : '') +
+            '<div style="display:flex;gap:8px;align-items:center;">' +
+              '<input id="rbac-usr-search" class="form-input" style="flex:1;padding:6px 10px;font-size:12px;background:#fff;" placeholder="Search account by name, email, role, or assigned customer..." value="' + esc(rb.search || '') + '" />' +
+              '<span style="font-size:11px;font-weight:700;color:#1E3A8A;">' + rbFiltered.length + ' account(s)</span>' +
+            '</div>' +
+            '<div style="display:flex;flex-direction:column;gap:7px;max-height:310px;overflow-y:auto;">' +
+              (rbFiltered.length === 0
+                ? '<div style="padding:14px;text-align:center;font-size:12px;color:#64748B;background:#fff;border-radius:8px;">' + (rb.loading ? 'Loading accounts...' : 'No accounts found.') + '</div>'
+                : rbFiltered.map(function (ru) {
+                    var isEd = rb.editingUserId === ru.id;
+                    var isMe = state.serverAuth && state.serverAuth.user && state.serverAuth.user.id === ru.id;
+                    var rBadgeBg = ru.role === 'admin' ? '#0D47A1' : (ru.role === 'manager' ? '#0F766E' : '#475569');
+                    var sBadgeBg = ru.status === 'blocked' ? '#DC2626' : (ru.status === 'pending' ? '#D97706' : '#059669');
+                    var scopeTxt = ru.role === 'admin'
+                      ? 'Full Access (All Folders, Tables &amp; Customers)'
+                      : ('Folders: ' + ((ru.assignedFolders && ru.assignedFolders.length) ? ru.assignedFolders.join(', ') : 'None') +
+                         ' · Tables: ' + ((ru.assignedBotIds && ru.assignedBotIds.length) ? ru.assignedBotIds.length : 0) +
+                         ' · Customers: ' + ((ru.assignedCustomers && ru.assignedCustomers.length) ? ru.assignedCustomers.join(', ') : (ru.role === 'manager' ? 'All in scope' : 'None')));
+                    return '<div style="padding:9px 11px;background:#fff;border:1px solid ' + (ru.status === 'blocked' ? '#FCA5A5' : '#CBD5E1') + ';border-radius:10px;display:flex;flex-direction:column;gap:8px;">' +
+                      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                        '<div style="min-width:0;flex:1;">' +
+                          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                            '<strong style="font-size:12.5px;color:#0F172A;">' + esc(ru.displayName || ru.email) + '</strong>' +
+                            '<span class="pill-badge" style="background:' + rBadgeBg + ';color:#fff;font-size:9.5px;">' + esc(String(ru.role || 'staff').toUpperCase()) + '</span>' +
+                            '<span class="pill-badge" style="background:' + sBadgeBg + ';color:#fff;font-size:9.5px;">' + esc(String(ru.status || 'active').toUpperCase()) + '</span>' +
+                            (isMe ? '<span class="pill-badge" style="background:#E0F2FE;color:#0369A1;font-size:9.5px;">YOU</span>' : '') +
+                          '</div>' +
+                          '<div class="mono" style="font-size:10.5px;color:#475569;margin-top:2px;">' + esc(ru.email) + (ru.username ? (' · @' + esc(ru.username)) : '') + (ru.telegramId ? (' · TG:' + esc(ru.telegramId)) : '') + '</div>' +
+                          '<div style="font-size:11px;color:#334155;margin-top:2px;">' + scopeTxt + '</div>' +
+                        '</div>' +
+                        '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+                          '<button type="button" class="btn btn-outline rbac-edit-btn" data-uid="' + esc(ru.id) + '" style="padding:4px 9px;font-size:11px;">' + (isEd ? 'Close' : 'Edit Permissions') + '</button>' +
+                          (!isMe ? '<button type="button" class="btn ' + (ru.status === 'blocked' ? 'btn-green' : 'btn-red') + ' rbac-quick-block" data-uid="' + esc(ru.id) + '" data-block="' + (ru.status === 'blocked' ? '0' : '1') + '" style="padding:4px 9px;font-size:11px;">' + (ru.status === 'blocked' ? 'Unblock' : 'Block') + '</button>' : '') +
+                          (!isMe ? '<button type="button" class="btn btn-outline rbac-del-btn" data-uid="' + esc(ru.id) + '" style="padding:4px 8px;font-size:11px;color:#DC2626;border-color:#FCA5A5;">Delete</button>' : '') +
+                        '</div>' +
+                      '</div>' +
+                      (isEd ? '<div id="rbac-edit-panel" style="padding:9px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:9px;display:flex;flex-direction:column;gap:8px;">' +
+                        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:6px;">' +
+                          '<div><label class="field-label">Display Name</label><input id="rbac-ed-name" class="form-input" value="' + esc(ru.displayName || '') + '" /></div>' +
+                          '<div><label class="field-label">Role</label><select id="rbac-ed-role" class="form-select"' + (isMe ? ' disabled' : '') + '><option value="staff"' + (ru.role === 'staff' ? ' selected' : '') + '>Staff</option><option value="manager"' + (ru.role === 'manager' ? ' selected' : '') + '>Manager</option><option value="admin"' + (ru.role === 'admin' ? ' selected' : '') + '>Admin</option></select></div>' +
+                          '<div><label class="field-label">Status</label><select id="rbac-ed-status" class="form-select"' + (isMe ? ' disabled' : '') + '><option value="active"' + (ru.status === 'active' ? ' selected' : '') + '>Active</option><option value="pending"' + (ru.status === 'pending' ? ' selected' : '') + '>Pending</option><option value="blocked"' + (ru.status === 'blocked' ? ' selected' : '') + '>Blocked</option></select></div>' +
+                          '<div><label class="field-label">New Password (optional)</label><input id="rbac-ed-pass" type="password" class="form-input" placeholder="Leave blank to keep" /></div>' +
+                        '</div>' +
+                        renderScopeBoxes('rbac-ed', ru.assignedFolders || [], ru.assignedBotIds || [], ru.assignedCustomers || []) +
+                        '<div style="display:flex;justify-content:flex-end;gap:6px;"><button type="button" id="rbac-ed-save" data-uid="' + esc(ru.id) + '" class="btn btn-dark-blue" style="padding:6px 14px;font-size:11.5px;">Save Permissions</button></div>' +
+                      '</div>' : '') +
+                    '</div>';
+                  }).join('')) +
+            '</div>' +
+          '</div>';
+
         var uf = state.adminUserFilter || 'all';
         var admFilteredUsers = userList.filter(function (u) {
           if (uf === 'live') return isUserOnlineNow(u.lastSeen) && !u.blocked;
@@ -24373,7 +25466,8 @@
           if (uf === 'blocked') return Boolean(u.blocked);
           return true;
         });
-        tabContent = '<div style="padding:12px;background:#FEF2F2;border:1px solid #FECACA;border-radius:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">' +
+        tabContent = rbacSectionHtml +
+        '<div style="padding:12px;background:#FEF2F2;border:1px solid #FECACA;border-radius:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">' +
           '<input id="adm-block-inp" class="form-input" style="flex:1.5;min-width:190px;" placeholder="Block & logout unwanted email, Phone Device ID, or Telegram @username / ID..." />' +
           '<select id="adm-block-dur" class="form-select" style="flex:1;min-width:140px;">' +
             '<option value="0">Permanent Block</option>' +
@@ -24389,13 +25483,13 @@
         '</div>' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
           '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
-            [{ k: 'all', l: 'All (' + userList.length + ')' }, { k: 'live', l: 'Live Now (' + liveNowUsers.length + ')' }, { k: 'phones', l: 'Phones & Browsers (' + phoneUsers.length + ')' }, { k: 'telegram', l: 'Telegram IDs (' + tgUsers.length + ')' }, { k: 'blocked', l: 'Blocked (' + userList.filter(function (x) { return x.blocked; }).length + ')' }].map(function (p) {
+            [{ k: 'all', l: 'All Devices (' + userList.length + ')' }, { k: 'live', l: 'Live Now (' + liveNowUsers.length + ')' }, { k: 'phones', l: 'Phones & Browsers (' + phoneUsers.length + ')' }, { k: 'telegram', l: 'Telegram IDs (' + tgUsers.length + ')' }, { k: 'blocked', l: 'Blocked (' + userList.filter(function (x) { return x.blocked; }).length + ')' }].map(function (p) {
               return '<button type="button" class="adm-uf-pill btn ' + (uf === p.k ? 'btn-dark-blue' : 'btn-outline') + '" data-admuf="' + p.k + '" style="padding:4px 10px;font-size:11px;">' + p.l + '</button>';
             }).join('') +
           '</div>' +
           '<button type="button" id="adm-users-sync" class="btn btn-outline" style="padding:4px 10px;font-size:11px;">' + icon('refresh', 12) + '<span>Refresh Phones</span></button>' +
         '</div>' +
-        '<div style="display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto;">' +
+        '<div style="display:flex;flex-direction:column;gap:8px;max-height:260px;overflow-y:auto;">' +
           (admFilteredUsers.length === 0
             ? '<div style="padding:22px;text-align:center;color:#94A3B8;font-size:12px;">No phones, browsers or Telegram users match this filter yet.</div>'
             : admFilteredUsers.map(function (u) {
@@ -24609,12 +25703,152 @@
         document.getElementById('adm-clear-logs').onclick = async function () {
           state.auditLogs = []; saveAdminState();
           if (hasBackendApiServer()) {
-            try { await fetch('/api/activity/clear-logs', { method: 'POST' }); } catch (e) {}
+            try { await apiFetch('/api/activity/clear-logs', { method: 'POST' }); } catch (e) {}
           }
           renderApp(); renderAdminModal(m);
           showToast('Audit log history cleared');
         };
       } else if (m.tab === 'users') {
+        var collectScopeFromDom = function (prefix) {
+          var flds = [], botsSel = [], custs = [];
+          document.querySelectorAll('.' + prefix + '-fld:checked').forEach(function (el) { flds.push(el.value); });
+          document.querySelectorAll('.' + prefix + '-bot:checked').forEach(function (el) { botsSel.push(el.value); });
+          document.querySelectorAll('.' + prefix + '-cust:checked').forEach(function (el) { custs.push(el.value); });
+          var extraEl = document.getElementById(prefix + '-cust-extra');
+          if (extraEl && extraEl.value) {
+            extraEl.value.split(',').forEach(function (s) {
+              var t = s.trim();
+              if (t && custs.indexOf(t) === -1) custs.push(t);
+            });
+          }
+          return { assignedFolders: flds, assignedBotIds: botsSel, assignedCustomers: custs };
+        };
+        var rbRefBtn = document.getElementById('rbac-refresh-btn');
+        if (rbRefBtn) rbRefBtn.onclick = function () { loadRbacUsersForAdminModal(m); };
+        var rbTogCreate = document.getElementById('rbac-toggle-create');
+        if (rbTogCreate) rbTogCreate.onclick = function () { m.showRbacCreate = !m.showRbacCreate; renderAdminModal(m); };
+        var rbSrch = document.getElementById('rbac-usr-search');
+        if (rbSrch) rbSrch.oninput = function (e) {
+          var pos = e.target.selectionStart;
+          state.rbacAdmin.search = e.target.value;
+          renderAdminModal(m);
+          var el = document.getElementById('rbac-usr-search');
+          if (el) { el.focus(); el.setSelectionRange(pos, pos); }
+        };
+        var rbCreateForm = document.getElementById('rbac-create-form');
+        if (rbCreateForm) rbCreateForm.onsubmit = async function (e) {
+          e.preventDefault();
+          var scope = collectScopeFromDom('rbac-new');
+          var payload = {
+            displayName: (document.getElementById('rbac-new-name').value || '').trim(),
+            email: (document.getElementById('rbac-new-email').value || '').trim(),
+            username: (document.getElementById('rbac-new-username').value || '').trim(),
+            password: document.getElementById('rbac-new-pass').value || '',
+            role: document.getElementById('rbac-new-role').value || 'staff',
+            telegramId: (document.getElementById('rbac-new-tgid').value || '').trim(),
+            status: 'active',
+            assignedFolders: scope.assignedFolders,
+            assignedBotIds: scope.assignedBotIds,
+            assignedCustomers: scope.assignedCustomers
+          };
+          var res = await apiFetch('/api/rbac/users', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          var data = res ? await res.json() : null;
+          if (!res || !res.ok || !data || !data.ok) {
+            showToast((data && data.error) || 'Could not create user');
+            return;
+          }
+          m.showRbacCreate = false;
+          showToast('Created user "' + (data.user.displayName || data.user.email) + '" (' + data.user.role + ')');
+          await loadRbacUsersForAdminModal(m);
+        };
+        document.querySelectorAll('.rbac-edit-btn').forEach(function (b) {
+          b.onclick = function () {
+            var uid = b.getAttribute('data-uid');
+            state.rbacAdmin.editingUserId = (state.rbacAdmin.editingUserId === uid) ? '' : uid;
+            renderAdminModal(m);
+          };
+        });
+        var rbSaveEd = document.getElementById('rbac-ed-save');
+        if (rbSaveEd) rbSaveEd.onclick = async function () {
+          var uid = rbSaveEd.getAttribute('data-uid');
+          var scope = collectScopeFromDom('rbac-ed');
+          var body = {
+            displayName: (document.getElementById('rbac-ed-name').value || '').trim(),
+            role: document.getElementById('rbac-ed-role').value,
+            status: document.getElementById('rbac-ed-status').value,
+            assignedFolders: scope.assignedFolders,
+            assignedBotIds: scope.assignedBotIds,
+            assignedCustomers: scope.assignedCustomers
+          };
+          var np = (document.getElementById('rbac-ed-pass').value || '');
+          if (np) body.newPassword = np;
+          var res = await apiFetch('/api/rbac/users/' + encodeURIComponent(uid), {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+          });
+          var data = res ? await res.json() : null;
+          if (!res || !res.ok || !data || !data.ok) {
+            showToast((data && data.error) || 'Failed to update permissions');
+            return;
+          }
+          state.rbacAdmin.editingUserId = '';
+          showToast('Permissions saved for ' + (data.user.displayName || data.user.email));
+          await loadRbacUsersForAdminModal(m);
+        };
+        document.querySelectorAll('.rbac-quick-approve').forEach(function (b) {
+          b.onclick = async function () {
+            var uid = b.getAttribute('data-uid');
+            var role = b.getAttribute('data-role') || 'staff';
+            var res = await apiFetch('/api/rbac/users/' + encodeURIComponent(uid), {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ status: 'active', role: role })
+            });
+            var data = res ? await res.json() : null;
+            if (res && res.ok && data && data.ok) {
+              showToast('Approved user as ' + role.toUpperCase());
+              await loadRbacUsersForAdminModal(m);
+            } else {
+              showToast((data && data.error) || 'Approval failed');
+            }
+          };
+        });
+        document.querySelectorAll('.rbac-quick-block').forEach(function (b) {
+          b.onclick = async function () {
+            var uid = b.getAttribute('data-uid');
+            var blk = b.getAttribute('data-block') === '1';
+            var res = await apiFetch('/api/rbac/users/' + encodeURIComponent(uid), {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ status: blk ? 'blocked' : 'active', blockedReason: blk ? 'Blocked by Admin in Users & Access Control' : '' })
+            });
+            var data = res ? await res.json() : null;
+            if (res && res.ok && data && data.ok) {
+              showToast(blk ? 'User blocked & disconnected immediately' : 'User unblocked');
+              await loadRbacUsersForAdminModal(m);
+            } else {
+              showToast((data && data.error) || 'Update failed');
+            }
+          };
+        });
+        document.querySelectorAll('.rbac-del-btn').forEach(function (b) {
+          b.onclick = async function () {
+            var uid = b.getAttribute('data-uid');
+            var res = await apiFetch('/api/rbac/users/' + encodeURIComponent(uid), { method: 'DELETE' });
+            var data = res ? await res.json() : null;
+            if (res && res.ok && data && data.ok) {
+              showToast('Deleted user account');
+              await loadRbacUsersForAdminModal(m);
+            } else {
+              showToast((data && data.error) || 'Delete failed');
+            }
+          };
+        });
         var admDur = document.getElementById('adm-block-dur');
         var admCust = document.getElementById('adm-block-cust');
         if (admDur && admCust) admDur.onchange = function () { admCust.style.display = admDur.value === 'custom' ? 'inline-block' : 'none'; };
@@ -24622,6 +25856,7 @@
         if (admUsersSync) admUsersSync.onclick = async function () {
           await pushActivityHeartbeat(0);
           await pullServerActivityState('admin_users_refresh');
+          if (showRbacPanel) await loadRbacUsersForAdminModal(m);
           renderAdminModal(m);
           showToast('Synced active phones & Telegram IDs');
         };
@@ -25128,7 +26363,7 @@
           return;
         }
         try {
-          var r = await fetch('/api/notifications/test', {
+          var r = await apiFetch('/api/notifications/test', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -25264,7 +26499,7 @@
             return;
           }
           try {
-            var res = await fetch('/api/notifications/resolve-telegram', {
+            var res = await apiFetch('/api/notifications/resolve-telegram', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ telegramBotToken: tkVal, recipientTarget: tgtVal })
@@ -27168,10 +28403,14 @@
         mergeNotificationsList(nextNotifs, { triggerAlerts: true });
         return;
       }
-      if (e.key === STORAGE_BOTS || e.key === STORAGE_AUDIT_LOGS || e.key === STORAGE_USERS || e.key === STORAGE_FOLDER_HISTORY || e.key === STORAGE_DELETED_VAULT || e.key === STORAGE_ADMIN_CFG || e.key === STORAGE_ACCESS_CODE || e.key === STORAGE_CYBER_CODE || e.key === STORAGE_CUSTOM_FOLDERS || e.key === STORAGE_DELETED_TOMBSTONES) {
+      var scopedBotsKey = getUserScopedStorageKey(STORAGE_BOTS);
+      var scopedFoldersKey = getUserScopedStorageKey(STORAGE_CUSTOM_FOLDERS);
+      if (e.key === scopedBotsKey || e.key === STORAGE_AUDIT_LOGS || e.key === STORAGE_USERS || e.key === STORAGE_FOLDER_HISTORY || e.key === STORAGE_DELETED_VAULT || e.key === STORAGE_ADMIN_CFG || e.key === STORAGE_ACCESS_CODE || e.key === STORAGE_CYBER_CODE || e.key === scopedFoldersKey || e.key === STORAGE_DELETED_TOMBSTONES) {
         state.deletedTombstones = loadDeletedTombstonesRaw();
-        state.customFolders = loadJsonStorage(STORAGE_CUSTOM_FOLDERS, state.customFolders);
-        state.bots = loadBots();
+        if (!isServerAuthRequired() || (state.serverAuth && state.serverAuth.authenticated && _tbMemAuthToken)) {
+          state.customFolders = loadJsonStorage(scopedFoldersKey, state.customFolders);
+          state.bots = loadBots();
+        }
         state.auditLogs = loadJsonStorage(STORAGE_AUDIT_LOGS, state.auditLogs);
         state.workspaceUsers = loadJsonStorage(STORAGE_USERS, state.workspaceUsers);
         state.folderHistory = loadJsonStorage(STORAGE_FOLDER_HISTORY, state.folderHistory);
@@ -27194,8 +28433,10 @@
           return;
         }
         state.deletedTombstones = loadDeletedTombstonesRaw();
-        state.customFolders = loadJsonStorage(STORAGE_CUSTOM_FOLDERS, state.customFolders);
-        state.bots = loadBots();
+        if (!isServerAuthRequired() || (state.serverAuth && state.serverAuth.authenticated && _tbMemAuthToken)) {
+          state.customFolders = loadJsonStorage(getUserScopedStorageKey(STORAGE_CUSTOM_FOLDERS), state.customFolders);
+          state.bots = loadBots();
+        }
         state.auditLogs = loadJsonStorage(STORAGE_AUDIT_LOGS, state.auditLogs);
         state.workspaceUsers = loadJsonStorage(STORAGE_USERS, state.workspaceUsers);
         state.folderHistory = loadJsonStorage(STORAGE_FOLDER_HISTORY, state.folderHistory);
@@ -27737,6 +28978,10 @@
 
     function createLedgerBotInFolder(folderName, tableName, calendarMode, skipOpenModal, options) {
       if (!guardWriteAction('Create Customer Account Ledger')) return null;
+      if (isServerAuthRequired() && !canCurrentUserCreateTable()) {
+        showToast('Staff users cannot create new tables');
+        return null;
+      }
       options = options || {};
       var cleanFolder = sanitizeUserText(normalizeFolderName(folderName || ((state.selectedFolder && state.selectedFolder !== 'all') ? state.selectedFolder : (state.adminConfig.telegramDefaultFolder || 'General'))), 80) || 'General';
       if (cleanFolder.toLowerCase() === 'all') cleanFolder = 'General';
@@ -27747,6 +28992,7 @@
         state.customFolders.push(cleanFolder);
         saveCustomFolders();
       }
+      if (hasBackendApiServer() && _tbMemAuthToken) syncServerFolder(cleanFolder);
       if (cleared) pushSharedSecurityState('create_ledger_folder');
 
       var existingNames = {};
@@ -27829,6 +29075,7 @@
       saveBotsLocal();
       recordFolderSnapshot(ledgerBot, 'CREATED', 'Created Customer Account Ledger "' + finalName + '" in folder "' + cleanFolder + '"', true);
       recordAudit('ADD', ledgerBot, 'Created Customer Account Ledger "' + finalName + '" in "' + cleanFolder + '"');
+      if (hasBackendApiServer() && _tbMemAuthToken) pushBotToServerWorkspace(ledgerBot);
       pushBotToSupabase(ledgerBot);
       showToast('Created Customer Ledger "' + finalName + '" in "' + cleanFolder + '"');
       if (!skipOpenModal) {
@@ -30619,7 +31866,7 @@
     async function discoverTelegramUsersFromBot() {
       var localTok = getEffectiveClientTelegramToken();
       if (hasBackendApiServer()) {
-        var res = await fetch('/api/telegram/discover-users', {
+        var res = await apiFetch('/api/telegram/discover-users', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ telegramBotToken: localTok || undefined })
@@ -30689,7 +31936,7 @@
       var localTok = getEffectiveClientTelegramToken();
 
       if (hasBackendApiServer()) {
-        var res = await fetch('/api/telegram/send-overdue-report', {
+        var res = await apiFetch('/api/telegram/send-overdue-report', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -33119,7 +34366,7 @@
           '</div>' +
           '<div class="ledger-header-actions">' +
             '<button type="button" id="clg-cal-toggle" class="btn" style="padding:5px 10px;font-size:11.5px;background:' + (calMode === 'ethiopian' ? '#10B981' : 'rgba(255,255,255,0.18)') + ';color:#fff;border:1px solid rgba(255,255,255,0.35);">' + (calMode === 'ethiopian' ? 'EC (Ethiopia)' : 'GC (Gregorian)') + '</button>' +
-            '<button type="button" id="clg-new-ledger" class="btn" style="padding:5px 10px;font-size:11.5px;background:rgba(255,255,255,0.16);color:#fff;border:1px solid rgba(255,255,255,0.35);">' + icon('plus', 13) + '<span>New Ledger</span></button>' +
+            ((!isServerAuthRequired() || canCurrentUserCreateTable()) ? '<button type="button" id="clg-new-ledger" class="btn" style="padding:5px 10px;font-size:11.5px;background:rgba(255,255,255,0.16);color:#fff;border:1px solid rgba(255,255,255,0.35);">' + icon('plus', 13) + '<span>New Ledger</span></button>' : '') +
             '<button type="button" id="clg-exp-xlsx" class="btn btn-green" style="padding:5px 10px;font-size:11.5px;">' + icon('excel', 13) + '<span>Excel (.xlsx)</span></button>' +
             '<button type="button" id="clg-exp-pdf" class="btn" style="padding:5px 10px;font-size:11.5px;background:#DC2626;color:#fff;">' + icon('pdf', 13) + '<span>Export PDF</span></button>' +
             '<button type="button" id="clg-print-stmt" class="btn" style="padding:5px 10px;font-size:11.5px;background:rgba(255,255,255,0.18);color:#fff;border:1px solid rgba(255,255,255,0.35);">' + icon('print', 13) + '<span>Print</span></button>' +
@@ -33169,16 +34416,20 @@
           '<div style="width:52px;height:52px;border-radius:14px;background:#ECFDF5;color:#059669;display:inline-flex;align-items:center;justify-content:center;margin-bottom:10px;">' + icon('ledger', 26) + '</div>' +
           '<h3 style="font-size:16px;font-weight:800;color:#0F172A;margin-bottom:6px;">No Customer Account Ledger in "' + esc(targetFolderForCreate) + '" yet</h3>' +
           '<p style="font-size:12.5px;color:#64748B;max-width:480px;margin:0 auto 14px;">Create a Customer Account Ledger inside "' + esc(targetFolderForCreate) + '" to record credit sales and payments on separate rows with automatic ETB running balances.</p>' +
-          '<button type="button" id="clg-quick-create" class="btn btn-green" style="padding:10px 18px;">' + icon('plus', 15) + '<span>Create Ledger in "' + esc(targetFolderForCreate) + '"</span></button>' +
+          ((!isServerAuthRequired() || canCurrentUserCreateTable())
+            ? '<button type="button" id="clg-quick-create" class="btn btn-green" style="padding:10px 18px;">' + icon('plus', 15) + '<span>Create Ledger in "' + esc(targetFolderForCreate) + '"</span></button>'
+            : '<div style="font-size:12px;color:#B45309;font-weight:700;">No customer ledger is currently assigned to your account in this scope.</div>') +
         '</div></div></div></div>';
         document.getElementById('modal-root').innerHTML = html;
         document.getElementById('m-bg').onclick = closeModal;
         document.getElementById('m-card').onclick = function (e) { e.stopPropagation(); };
         document.getElementById('clg-close').onclick = closeModal;
         document.getElementById('clg-cal-toggle').onclick = function () { m.calendarMode = calMode === 'ethiopian' ? 'gregorian' : 'ethiopian'; renderCustomerLedgerModal(m); };
-        document.getElementById('clg-new-ledger').onclick = function () { openModal('create_ledger_in_folder', { folder: targetFolderForCreate }); };
+        var nlQuickBtn = document.getElementById('clg-new-ledger');
+        if (nlQuickBtn) nlQuickBtn.onclick = function () { openModal('create_ledger_in_folder', { folder: targetFolderForCreate }); };
         document.getElementById('clg-folder-sel').onchange = function (e) { m.folder = e.target.value || 'all'; m.botId = ''; m.showAllColumns = undefined; renderCustomerLedgerModal(m); };
-        document.getElementById('clg-quick-create').onclick = function () { createLedgerBotInFolder(targetFolderForCreate, targetFolderForCreate + ' Customer Ledger', calMode, false); };
+        var qCreateBtn = document.getElementById('clg-quick-create');
+        if (qCreateBtn) qCreateBtn.onclick = function () { createLedgerBotInFolder(targetFolderForCreate, targetFolderForCreate + ' Customer Ledger', calMode, false); };
         return;
       }
 
@@ -33517,7 +34768,8 @@
         m.statusMsg = '';
         renderCustomerLedgerModal(m);
       };
-      document.getElementById('clg-new-ledger').onclick = function () {
+      var nlBtnMain = document.getElementById('clg-new-ledger');
+      if (nlBtnMain) nlBtnMain.onclick = function () {
         openModal('create_ledger_in_folder', { folder: targetFolderForCreate, calendarMode: calMode });
       };
       document.getElementById('clg-exp-xlsx').onclick = function () {
@@ -34059,7 +35311,9 @@
     installFirstTapAudioUnlocker();
     showBrandSplashScreen();
     renderApp();
-    startSharedSecurityEvents();
+    if (!isServerAuthRequired() || _tbMemAuthToken) {
+      startSharedSecurityEvents();
+    }
     startTelegramAutoPoll();
     startOverdueAutoScheduler();
     startLiveDateWatcher();
@@ -34073,7 +35327,7 @@
       navigator.serviceWorker.addEventListener('message', function (ev) {
         var msg = ev && ev.data ? ev.data : {};
         if (msg.type === 'TB_TRIGGER_SYNC' && isAppOnline()) {
-          syncAllNow('sw_sync');
+          if (!isServerAuthRequired() || _tbMemAuthToken) syncAllNow('sw_sync');
         }
       });
 
@@ -34140,16 +35394,20 @@
     });
 
     registerTableBotServiceWorker();
-    var bootOpenFmt = formatAppOpenTimestamp(state.appOpenedAt);
-    pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: bootOpenFmt.fullText });
-    pullServerActivityState('boot');
-    hydrateOfflineCacheFromIdb().then(function () {
-      return syncAllNow('boot');
-    });
-    if (state.auditLogs.length > 0 && isAppOnline()) {
-      pushActivityLogToServer(state.auditLogs.slice(0, 30).map(function (lg) {
-        return Object.assign({}, lg, { skipNotify: true });
-      }));
+    if (isServerAuthRequired()) {
+      checkServerAuthStatusOnBoot();
+    } else {
+      var bootOpenFmt = formatAppOpenTimestamp(state.appOpenedAt);
+      pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: bootOpenFmt.fullText });
+      pullServerActivityState('boot');
+      hydrateOfflineCacheFromIdb().then(function () {
+        return syncAllNow('boot');
+      });
+      if (state.auditLogs.length > 0 && isAppOnline()) {
+        pushActivityLogToServer(state.auditLogs.slice(0, 30).map(function (lg) {
+          return Object.assign({}, lg, { skipNotify: true });
+        }));
+      }
     }
   })();
   </script>
