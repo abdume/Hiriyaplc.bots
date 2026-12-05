@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
+import { createOneDriveSyncEngine, type OneDrivePublicStatus } from './server/onedrive.ts';
 
 interface TtsCacheEntry {
   audioBase64: string;
@@ -303,6 +304,7 @@ const STATE_FILE = path.resolve(process.cwd(), '.tablebot-security.json');
 const ACTIVITY_FILE = path.resolve(process.cwd(), '.tablebot-activity.json');
 const RBAC_FILE = path.resolve(process.cwd(), '.tablebot-rbac.json');
 const WORKSPACE_FILE = path.resolve(process.cwd(), '.tablebot-workspace.json');
+const ONEDRIVE_FILE = path.resolve(process.cwd(), '.tablebot-onedrive.json');
 
 export type RbacRole = 'admin' | 'manager' | 'staff';
 export type RbacStatus = 'active' | 'pending' | 'blocked';
@@ -918,7 +920,9 @@ function loadPersistedWorkspaceStore(): WorkspaceStore {
   return { bots: [], customFolders: [], updatedAt: new Date().toISOString() };
 }
 
-function saveWorkspaceStoreToDisk(next: WorkspaceStore): void {
+let onedriveSyncHook: ((reason: string) => void) | null = null;
+
+function saveWorkspaceStoreToDisk(next: WorkspaceStore, opts?: { skipOneDriveEnqueue?: boolean; reason?: string }): void {
   try {
     const tmpFile = `${WORKSPACE_FILE}.tmp`;
     fs.writeFileSync(tmpFile, JSON.stringify(next, null, 2), 'utf8');
@@ -929,6 +933,9 @@ function saveWorkspaceStoreToDisk(next: WorkspaceStore): void {
     } catch (innerErr) {
       console.error('Failed to persist workspace store:', innerErr);
     }
+  }
+  if (!opts?.skipOneDriveEnqueue && onedriveSyncHook) {
+    onedriveSyncHook(opts?.reason || 'workspace_updated');
   }
 }
 
@@ -1425,6 +1432,28 @@ function broadcastWorkspaceUpdate(): void {
   for (const [client] of sseClients.entries()) {
     try {
       client.write(data);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function sanitizeOneDriveStatusForRole(status: OneDrivePublicStatus, role: RbacRole): OneDrivePublicStatus {
+  if (role === 'admin') return status;
+  return {
+    ...status,
+    accountEmail: '',
+    accountName: '',
+    redirectUri: '',
+  };
+}
+
+function broadcastOneDriveStatus(status: OneDrivePublicStatus): void {
+  const adminData = `event: onedrive_status\ndata: ${JSON.stringify(status)}\n\n`;
+  const staffData = `event: onedrive_status\ndata: ${JSON.stringify(sanitizeOneDriveStatusForRole(status, 'staff'))}\n\n`;
+  for (const [client, meta] of sseClients.entries()) {
+    try {
+      client.write(meta.role === 'admin' ? adminData : staffData);
     } catch {
       sseClients.delete(client);
     }
@@ -2297,6 +2326,60 @@ function upsertServerTrackedUser(input: {
 async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
+
+  const oneDriveEngine = createOneDriveSyncEngine({
+    stateFilePath: ONEDRIVE_FILE,
+    getWorkspaceSnapshot: () => ({
+      bots: workspaceStore.bots || [],
+      customFolders: workspaceStore.customFolders || [],
+      updatedAt: workspaceStore.updatedAt,
+      deletedFolders: currentSecurityState.deletedFolders || {},
+      deletedBotIds: currentSecurityState.deletedBotIds || {},
+    }),
+    applyMergedWorkspaceSnapshot: (merged, _source) => {
+      workspaceStore = {
+        bots: (merged.bots || []) as WorkspaceBot[],
+        customFolders: sanitizeStringArray(merged.customFolders),
+        updatedAt: merged.updatedAt || new Date().toISOString(),
+      };
+      if (merged.deletedFolders || merged.deletedBotIds) {
+        currentSecurityState = {
+          ...currentSecurityState,
+          deletedFolders: merged.deletedFolders || currentSecurityState.deletedFolders || {},
+          deletedBotIds: merged.deletedBotIds || currentSecurityState.deletedBotIds || {},
+          updatedAt: new Date().toISOString(),
+        };
+        saveSecurityStateToDisk(currentSecurityState);
+        broadcastSecurityUpdate(currentSecurityState);
+      }
+      saveWorkspaceStoreToDisk(workspaceStore, { skipOneDriveEnqueue: true });
+      broadcastWorkspaceUpdate();
+    },
+    authenticateSession,
+    requireAdmin: requireRole('admin'),
+    onStatusChange: (status) => broadcastOneDriveStatus(status),
+    logActivity: (entry) => {
+      activityStore.logs.unshift({
+        id: `log_od_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: new Date().toISOString(),
+        actor: entry.actor,
+        action: entry.action,
+        source: 'OneDrive',
+        platform: 'OneDrive',
+        botName: 'OneDrive Sync',
+        summary: entry.summary,
+      });
+      if (activityStore.logs.length > 500) activityStore.logs = activityStore.logs.slice(0, 500);
+      saveActivityStoreToDisk(activityStore);
+      broadcastActivityUpdate(activityStore);
+    },
+    getActorFromReq: (req) => {
+      const u = (req as AuthenticatedRequest).authUser;
+      return (u && (u.email || u.username || u.id)) || 'admin';
+    },
+  });
+  onedriveSyncHook = (reason: string) => oneDriveEngine.enqueueSync(reason);
+  oneDriveEngine.registerRoutes(app);
 
   // -------- Authentication & Session Endpoints --------
   app.get('/api/auth/status', (req: Request, res: Response) => {
@@ -3263,6 +3346,9 @@ async function startServer(): Promise<void> {
     res.write(`event: security_update\ndata: ${JSON.stringify(sanitizeSecurityStateForClient(currentSecurityState, rbacUser.role))}\n\n`);
     res.write(
       `event: activity_update\ndata: ${JSON.stringify(filterActivityForRole(activityStore, rbacUser.id, rbacUser.role, rbacUser.email || rbacUser.username))}\n\n`,
+    );
+    res.write(
+      `event: onedrive_status\ndata: ${JSON.stringify(sanitizeOneDriveStatusForRole(oneDriveEngine.getPublicStatus(req), rbacUser.role))}\n\n`,
     );
 
     const heartbeat = setInterval(() => {

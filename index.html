@@ -5794,6 +5794,25 @@
       syncStatus: 'local',
       lastSyncAt: null,
       lastTgSyncAt: null,
+      oneDrive: {
+        loaded: false,
+        configured: false,
+        connected: false,
+        accountEmail: '',
+        accountName: '',
+        driveType: '',
+        folderName: 'TableBotBackups',
+        backupFileName: 'tablebot-workspace-latest.json',
+        lastSyncedAt: '',
+        lastAttemptAt: '',
+        lastError: '',
+        syncing: false,
+        pendingCount: 0,
+        nextRetryAt: '',
+        redirectUri: '',
+        tenant: 'consumers',
+        scopes: ''
+      },
       appOpenedAt: new Date().toISOString(),
       lastTelegramOpener: loadJsonStorage(STORAGE_LAST_TG_OPENER, null),
       sbClient: null,
@@ -7546,6 +7565,12 @@
             pullServerWorkspaceData('sse');
           }
         });
+        es.addEventListener('onedrive_status', function (ev) {
+          try {
+            var od = JSON.parse(ev.data);
+            if (typeof applyOneDriveStatus === 'function') applyOneDriveStatus(od);
+          } catch (eOd) {}
+        });
         es.addEventListener('access_revoked', function (ev) {
           var reason = 'Your account was blocked or access was modified by Admin.';
           try {
@@ -8620,8 +8645,262 @@
       return false;
     }
 
+    function isAllowedOAuthOrigin(origin) {
+      if (!origin) return false;
+      try {
+        if (origin === window.location.origin) return true;
+        var u = new URL(origin);
+        return u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname.endsWith('.run.app');
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function applyOneDriveStatus(od) {
+      if (!od || typeof od !== 'object') return;
+      state.oneDrive = Object.assign({}, state.oneDrive || {}, od, { loaded: true });
+      if (state.modal && state.modal.type === 'onedrive' && typeof renderOneDriveModal === 'function') {
+        renderOneDriveModal(state.modal);
+      } else if (state.modal && state.modal.type === 'backup' && typeof renderBackupModal === 'function') {
+        renderBackupModal(state.modal);
+      }
+      var sbOdBadge = document.getElementById('sb-onedrive-badge');
+      if (sbOdBadge) {
+        sbOdBadge.textContent = od.syncing ? '...' : (od.lastError ? '!' : (od.connected ? 'ON' : 'OFF'));
+        sbOdBadge.style.background = od.lastError ? '#EF4444' : (od.connected ? '#10B981' : '#E2E8F0');
+        sbOdBadge.style.color = (od.lastError || od.connected) ? '#FFFFFF' : '#475569';
+      }
+    }
+
+    async function refreshOneDriveStatus() {
+      if (!hasBackendApiServer() || !_tbMemAuthToken) return null;
+      try {
+        var res = await apiFetch('/api/onedrive/status?ts=' + Date.now(), { _allow403: true });
+        if (res && res.ok) {
+          var data = await res.json();
+          if (data && data.ok && data.status) {
+            applyOneDriveStatus(data.status);
+            return data.status;
+          }
+        }
+      } catch (e) {}
+      return null;
+    }
+
+    async function connectOneDriveAccount(modalObj) {
+      if (!hasBackendApiServer() || !_tbMemAuthToken) {
+        showToast('Sign in to your Admin account first.');
+        return;
+      }
+      try {
+        var res = await apiFetch('/api/onedrive/auth-url?ts=' + Date.now(), { _allow403: true });
+        var data = res ? await res.json() : null;
+        if (!res || !res.ok || !data || !data.ok || !data.url) {
+          var msg = (data && data.error) || 'Could not initiate Microsoft OneDrive sign-in.';
+          if (data && data.redirectUri && state.oneDrive) state.oneDrive.redirectUri = data.redirectUri;
+          if (modalObj) {
+            modalObj.statusType = 'error';
+            modalObj.statusMsg = msg;
+            renderOneDriveModal(modalObj);
+          } else {
+            showToast(msg);
+          }
+          return;
+        }
+
+        if (data.redirectUri && state.oneDrive) state.oneDrive.redirectUri = data.redirectUri;
+        var w = 540, h = 680;
+        var left = Math.max(0, Math.round((window.screen.width - w) / 2));
+        var top = Math.max(0, Math.round((window.screen.height - h) / 2));
+        var popup = window.open(
+          data.url,
+          'tablebot_onedrive_oauth',
+          'width=' + w + ',height=' + h + ',left=' + left + ',top=' + top + ',menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
+        );
+        if (!popup) {
+          var blockedMsg = 'Popup was blocked by your browser. Please allow popups for this site and click Connect OneDrive again.';
+          if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = blockedMsg; renderOneDriveModal(modalObj); }
+          else showToast(blockedMsg);
+          return;
+        }
+
+        if (modalObj) {
+          modalObj.connecting = true;
+          modalObj.statusType = 'success';
+          modalObj.statusMsg = 'Complete Microsoft sign-in in the popup window...';
+          renderOneDriveModal(modalObj);
+        }
+
+        var done = false;
+        var bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('tablebot_onedrive_auth') : null;
+        var pollTimer = null;
+
+        function cleanup() {
+          window.removeEventListener('message', onMsg);
+          if (bc) { try { bc.close(); } catch (eBc) {} }
+          if (pollTimer) clearInterval(pollTimer);
+        }
+
+        async function handleAuthPayload(payload) {
+          if (done || !payload || typeof payload !== 'object') return;
+          if (payload.type !== 'ONEDRIVE_AUTH_SUCCESS' && payload.type !== 'ONEDRIVE_AUTH_ERROR') return;
+          done = true;
+          cleanup();
+          if (modalObj) modalObj.connecting = false;
+          await refreshOneDriveStatus();
+          if (payload.type === 'ONEDRIVE_AUTH_SUCCESS') {
+            await pullServerWorkspaceData('onedrive_connected');
+            var okMsg = 'Connected OneDrive (' + (payload.accountEmail || 'Microsoft Account') + ')!';
+            showToast(okMsg);
+            if (modalObj) { modalObj.statusType = 'success'; modalObj.statusMsg = okMsg; renderOneDriveModal(modalObj); }
+          } else {
+            var errMsg = payload.error || 'OneDrive connection failed.';
+            showToast(errMsg);
+            if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = errMsg; renderOneDriveModal(modalObj); }
+          }
+        }
+
+        function onMsg(ev) {
+          if (!isAllowedOAuthOrigin(ev.origin)) return;
+          handleAuthPayload(ev.data);
+        }
+
+        window.addEventListener('message', onMsg);
+        if (bc) {
+          bc.onmessage = function (ev) { handleAuthPayload(ev.data); };
+        }
+        pollTimer = setInterval(async function () {
+          if (done) { cleanup(); return; }
+          if (popup && popup.closed) {
+            done = true;
+            cleanup();
+            if (modalObj) modalObj.connecting = false;
+            var st = await refreshOneDriveStatus();
+            if (st && st.connected) {
+              await pullServerWorkspaceData('onedrive_popup_closed');
+              if (modalObj) {
+                modalObj.statusType = 'success';
+                modalObj.statusMsg = 'OneDrive connected as ' + (st.accountEmail || 'Microsoft Account') + '.';
+                renderOneDriveModal(modalObj);
+              }
+            } else if (modalObj) {
+              modalObj.statusType = 'error';
+              modalObj.statusMsg = (st && st.lastError) || 'Sign-in window closed before OneDrive connected.';
+              renderOneDriveModal(modalObj);
+            }
+          }
+        }, 700);
+      } catch (e) {
+        if (modalObj) {
+          modalObj.connecting = false;
+          modalObj.statusType = 'error';
+          modalObj.statusMsg = 'Error starting OneDrive sign-in.';
+          renderOneDriveModal(modalObj);
+        }
+      }
+    }
+
+    async function triggerOneDriveSyncNow(modalObj) {
+      if (!hasBackendApiServer() || !_tbMemAuthToken) return;
+      if (state.oneDrive) state.oneDrive.syncing = true;
+      if (modalObj) {
+        modalObj.busyAction = 'sync';
+        modalObj.statusMsg = '';
+        renderOneDriveModal(modalObj);
+      }
+      try {
+        await flushOfflineSyncQueue('onedrive_manual');
+        var res = await apiFetch('/api/onedrive/sync-now', { method: 'POST', _allow403: true });
+        var data = res ? await res.json() : null;
+        if (data && data.status) applyOneDriveStatus(data.status);
+        if (res && res.ok && data && data.ok) {
+          if (data.conflictMerged) await pullServerWorkspaceData('onedrive_conflict_merge');
+          var okMsg = data.conflictMerged
+            ? 'Synced & safely merged remote OneDrive changes!'
+            : 'OneDrive backup synchronized successfully!';
+          showToast(okMsg);
+          if (modalObj) { modalObj.statusType = 'success'; modalObj.statusMsg = okMsg; }
+        } else {
+          var errMsg = (data && data.error) || 'OneDrive sync failed. Queued for automatic retry.';
+          showToast(errMsg);
+          if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = errMsg; }
+        }
+      } catch (e) {
+        var netMsg = 'Network error during OneDrive sync. Changes remain queued safely for retry.';
+        if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = netMsg; }
+        showToast(netMsg);
+      } finally {
+        if (modalObj) {
+          modalObj.busyAction = '';
+          renderOneDriveModal(modalObj);
+        }
+      }
+    }
+
+    async function restoreFromOneDriveBackup(modalObj) {
+      if (!hasBackendApiServer() || !_tbMemAuthToken) return;
+      if (modalObj) {
+        modalObj.busyAction = 'restore';
+        modalObj.statusMsg = '';
+        renderOneDriveModal(modalObj);
+      }
+      try {
+        var res = await apiFetch('/api/onedrive/restore', { method: 'POST', _allow403: true });
+        var data = res ? await res.json() : null;
+        if (data && data.status) applyOneDriveStatus(data.status);
+        if (res && res.ok && data && data.ok) {
+          await pullServerWorkspaceData('onedrive_restore');
+          var msg = 'Restored & merged OneDrive backup (+' + (data.addedBots || 0) + ' table(s), +' + (data.addedRows || 0) + ' customer row(s), ' + (data.updatedRows || 0) + ' updated).';
+          showToast(msg);
+          if (modalObj) { modalObj.statusType = 'success'; modalObj.statusMsg = msg; }
+        } else {
+          var err = (data && data.error) || 'OneDrive restore failed.';
+          showToast(err);
+          if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = err; }
+        }
+      } catch (e) {
+        if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = 'Network error while restoring from OneDrive.'; }
+      } finally {
+        if (modalObj) {
+          modalObj.busyAction = '';
+          renderOneDriveModal(modalObj);
+        }
+      }
+    }
+
+    async function disconnectOneDriveAccount(modalObj) {
+      if (!hasBackendApiServer() || !_tbMemAuthToken) return;
+      if (modalObj) {
+        modalObj.busyAction = 'disconnect';
+        renderOneDriveModal(modalObj);
+      }
+      try {
+        var res = await apiFetch('/api/onedrive/disconnect', { method: 'POST', _allow403: true });
+        var data = res ? await res.json() : null;
+        if (data && data.status) applyOneDriveStatus(data.status);
+        showToast('Disconnected Microsoft OneDrive (local data preserved).');
+        if (modalObj) {
+          modalObj.statusType = 'success';
+          modalObj.statusMsg = 'Disconnected OneDrive. Your customer tables and local data were not deleted.';
+        }
+      } catch (e) {
+        if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = 'Failed to disconnect OneDrive.'; }
+      } finally {
+        if (modalObj) {
+          modalObj.busyAction = '';
+          renderOneDriveModal(modalObj);
+        }
+      }
+    }
+
     async function pushBotToServerWorkspace(bot, opts) {
       if (!hasBackendApiServer() || !_tbMemAuthToken || !bot || !bot.id) return false;
+      var qId = 'ws_bot_' + bot.id;
+      removeSyncItemById('ws_del_bot_' + bot.id);
+      if (!isAppOnline()) {
+        enqueueSyncItem({ id: qId, kind: 'api_post', url: '/api/workspace/bot', method: 'POST', body: { bot: bot } });
+        return false;
+      }
       try {
         var res = await apiFetch('/api/workspace/bot', {
           method: 'POST',
@@ -8629,8 +8908,12 @@
           body: JSON.stringify({ bot: bot }),
           _allow403: true
         });
-        if (!res) return false;
+        if (!res) {
+          enqueueSyncItem({ id: qId, kind: 'api_post', url: '/api/workspace/bot', method: 'POST', body: { bot: bot } });
+          return false;
+        }
         if (res.status === 403) {
+          removeSyncItemById(qId);
           var errData = {};
           try { errData = await res.json(); } catch (eJ) {}
           if (errData && (errData.code === 'USER_BLOCKED' || errData.code === 'PENDING_APPROVAL')) {
@@ -8648,6 +8931,7 @@
           return false;
         }
         if (res.ok) {
+          removeSyncItemById(qId);
           var data = await res.json();
           if (data && data.ok && data.bot && data.bot.id) {
             var idx = state.bots.findIndex(function (b) { return b && b.id === data.bot.id; });
@@ -8658,12 +8942,23 @@
           }
           return true;
         }
-      } catch (e) {}
+        if (res.status >= 500 || res.status === 408 || res.status === 429) {
+          enqueueSyncItem({ id: qId, kind: 'api_post', url: '/api/workspace/bot', method: 'POST', body: { bot: bot } });
+        }
+      } catch (e) {
+        enqueueSyncItem({ id: qId, kind: 'api_post', url: '/api/workspace/bot', method: 'POST', body: { bot: bot } });
+      }
       return false;
     }
 
     async function syncServerFolder(folderName) {
       if (!hasBackendApiServer() || !_tbMemAuthToken || !folderName) return false;
+      var qId = 'ws_folder_' + String(folderName).trim().toLowerCase();
+      removeSyncItemById('ws_del_fld_' + String(folderName).trim().toLowerCase());
+      if (!isAppOnline()) {
+        enqueueSyncItem({ id: qId, kind: 'api_post', url: '/api/workspace/folder', method: 'POST', body: { folderName: folderName } });
+        return false;
+      }
       try {
         var res = await apiFetch('/api/workspace/folder', {
           method: 'POST',
@@ -8672,30 +8967,74 @@
           _allow403: true
         });
         if (res && res.status === 403) {
+          removeSyncItemById(qId);
           var d = {};
           try { d = await res.json(); } catch (eJ) {}
           showToast((d && d.error) || 'You cannot create/modify this folder');
           await pullServerWorkspaceData('revert_folder_403');
           return false;
         }
-        return Boolean(res && res.ok);
-      } catch (e) { return false; }
+        if (res && res.ok) {
+          removeSyncItemById(qId);
+          return true;
+        }
+        enqueueSyncItem({ id: qId, kind: 'api_post', url: '/api/workspace/folder', method: 'POST', body: { folderName: folderName } });
+        return false;
+      } catch (e) {
+        enqueueSyncItem({ id: qId, kind: 'api_post', url: '/api/workspace/folder', method: 'POST', body: { folderName: folderName } });
+        return false;
+      }
     }
 
     async function deleteServerBot(botId) {
       if (!hasBackendApiServer() || !_tbMemAuthToken || !botId) return false;
+      var qId = 'ws_del_bot_' + botId;
+      removeSyncItemById('ws_bot_' + botId);
+      var url = '/api/workspace/bot/' + encodeURIComponent(botId);
+      if (!isAppOnline()) {
+        enqueueSyncItem({ id: qId, kind: 'api_post', url: url, method: 'DELETE' });
+        return false;
+      }
       try {
-        var res = await apiFetch('/api/workspace/bot/' + encodeURIComponent(botId), { method: 'DELETE', _allow403: true });
-        return Boolean(res && res.ok);
-      } catch (e) { return false; }
+        var res = await apiFetch(url, { method: 'DELETE', _allow403: true });
+        if (res && res.ok) {
+          removeSyncItemById(qId);
+          return true;
+        }
+        if (!res || res.status >= 500) {
+          enqueueSyncItem({ id: qId, kind: 'api_post', url: url, method: 'DELETE' });
+        }
+        return false;
+      } catch (e) {
+        enqueueSyncItem({ id: qId, kind: 'api_post', url: url, method: 'DELETE' });
+        return false;
+      }
     }
 
     async function deleteServerFolder(folderName) {
       if (!hasBackendApiServer() || !_tbMemAuthToken || !folderName) return false;
+      var fKey = String(folderName).trim().toLowerCase();
+      var qId = 'ws_del_fld_' + fKey;
+      removeSyncItemById('ws_folder_' + fKey);
+      var url = '/api/workspace/folder/' + encodeURIComponent(folderName);
+      if (!isAppOnline()) {
+        enqueueSyncItem({ id: qId, kind: 'api_post', url: url, method: 'DELETE' });
+        return false;
+      }
       try {
-        var res = await apiFetch('/api/workspace/folder/' + encodeURIComponent(folderName), { method: 'DELETE', _allow403: true });
-        return Boolean(res && res.ok);
-      } catch (e) { return false; }
+        var res = await apiFetch(url, { method: 'DELETE', _allow403: true });
+        if (res && res.ok) {
+          removeSyncItemById(qId);
+          return true;
+        }
+        if (!res || res.status >= 500) {
+          enqueueSyncItem({ id: qId, kind: 'api_post', url: url, method: 'DELETE' });
+        }
+        return false;
+      } catch (e) {
+        enqueueSyncItem({ id: qId, kind: 'api_post', url: url, method: 'DELETE' });
+        return false;
+      }
     }
 
     async function exchangeSupabaseSessionWithServer(sbSession) {
@@ -8746,6 +9085,7 @@
       await pullServerWorkspaceData('auth_login');
       await hydrateOfflineCacheFromIdb();
       await pullServerActivityState('auth_login');
+      refreshOneDriveStatus().catch(function () {});
       startSharedSecurityEvents();
       var loginOpenFmt = markAppOpenedNow(null, 'login');
       pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: loginOpenFmt.fullText });
@@ -12866,6 +13206,16 @@
           '<button type="button" class="desk-sb-btn" id="sb-nav-cloud">' +
             '<span class="desk-sb-btn-left">' + icon('refresh', 15) + '<span class="truncate">Cloud Sync</span></span>' +
           '</button>' +
+          (isAdm ? (function () {
+            var od = state.oneDrive || {};
+            var odTxt = od.syncing ? '...' : (od.lastError ? '!' : (od.connected ? 'ON' : 'OFF'));
+            var odBg = od.lastError ? '#EF4444' : (od.connected ? '#10B981' : '#E2E8F0');
+            var odFg = (od.lastError || od.connected) ? '#FFFFFF' : '#475569';
+            return '<button type="button" class="desk-sb-btn" id="sb-nav-onedrive">' +
+              '<span class="desk-sb-btn-left">' + icon('cloud', 15) + '<span class="truncate">OneDrive Sync</span></span>' +
+              '<span id="sb-onedrive-badge" class="desk-sb-count" style="background:' + odBg + ';color:' + odFg + ';">' + odTxt + '</span>' +
+            '</button>';
+          })() : '') +
         '</nav>' +
         '<div class="desk-sb-divider"></div>' +
         '<div class="desk-sb-section-lbl">' +
@@ -14111,6 +14461,8 @@
       if (sbFlk) sbFlk.onclick = function () { openModal('folder_lock'); };
       var sbCld = document.getElementById('sb-nav-cloud');
       if (sbCld) sbCld.onclick = function () { openModal('supabase', { authTab: 'login' }); };
+      var sbOd = document.getElementById('sb-nav-onedrive');
+      if (sbOd) sbOd.onclick = function () { openModal('onedrive'); refreshOneDriveStatus(); };
       var dashNotifyBtn = document.getElementById('btn-dash-notify');
       if (dashNotifyBtn) dashNotifyBtn.onclick = function () { openModal('notifications', { tab: 'inbox' }); };
       var sbNtf = document.getElementById('sb-nav-notify');
@@ -18535,6 +18887,13 @@
             (drCanCreate ? '<button class="drawer-item" data-nav="import_excel"><span class="drawer-item-left"><span style="background:#ECFDF5;color:#047857;padding:5px;border-radius:7px;display:inline-flex;">' + icon('excel', 17) + '</span><span><div><div style="font-weight:800;">Import Excel</div><div style="font-size:11px;color:#64748B;">Import .xlsx, .xls or .csv into tables</div></div></span></span></button>' : '') +
             (drIsAdmin ? '<button class="drawer-item" data-nav="backup"><span class="drawer-item-left"><span style="background:#F0FDFA;color:#0F766E;padding:5px;border-radius:7px;display:inline-flex;">' + icon('history', 17) + '</span><span><div><div style="font-weight:800;">Backup &amp; Restore</div><div style="font-size:11px;color:#64748B;">Export backup, version history &amp; trash</div></div></span></span>' +
               (state.deletedVault.length ? '<span class="pill-badge" style="background:#D97706;color:#fff;font-size:10px;">' + state.deletedVault.length + '</span>' : '') + '</button>' : '') +
+            (drIsAdmin ? (function () {
+              var odDr = state.oneDrive || {};
+              var odDrLabel = odDr.syncing ? 'Syncing' : (odDr.connected ? 'Connected' : 'Setup');
+              var odDrBg = odDr.lastError ? '#EF4444' : (odDr.connected ? '#10B981' : '#0284C7');
+              return '<button class="drawer-item" data-nav="onedrive"><span class="drawer-item-left"><span style="background:#EFF6FF;color:#0284C7;padding:5px;border-radius:7px;display:inline-flex;">' + icon('cloud', 17) + '</span><span><div><div style="font-weight:800;">OneDrive Auto-Sync</div><div style="font-size:11px;color:#64748B;">' + esc(odDr.connected ? (odDr.accountEmail || 'Connected') : 'Connect personal Microsoft / Outlook') + '</div></div></span></span>' +
+                '<span class="pill-badge" style="background:' + odDrBg + ';color:#fff;font-size:10px;">' + odDrLabel + '</span></button>';
+            })() : '') +
             '<button class="drawer-item" data-nav="notifications"><span class="drawer-item-left"><span style="background:#FEF3C7;color:#B45309;padding:5px;border-radius:7px;display:inline-flex;">' + icon('bell', 17) + '</span><span><div><div style="font-weight:800;">Alerts &rarr; ' + esc(getNotifyConfig().recipientTarget || 'abe6599') + '</div><div style="font-size:11px;color:#64748B;">App open, add, edit &amp; Telegram alerts</div></div></span></span>' +
               '<span id="drawer-notify-badge" class="pill-badge" style="background:#EF4444;color:#fff;font-size:10px;display:' + ((state.unreadNotifyCount || 0) > 0 ? 'inline-block' : 'none') + ';">' + ((state.unreadNotifyCount || 0) > 99 ? '99+' : (state.unreadNotifyCount || 0)) + '</span></button>' +
             (drIsAdmin ? '<button class="drawer-item" data-nav="overdue_telegram"><span class="drawer-item-left"><span style="background:#E0F2FE;color:#0369A1;padding:5px;border-radius:7px;display:inline-flex;">' + icon('bot', 17) + '</span><span><div><div style="font-weight:800;">Overdue &gt;10d Telegram</div><div style="font-size:11px;color:#64748B;">Send folder unpaid tables to TG users</div></div></span></span></button>' : '') +
@@ -18651,6 +19010,7 @@
           else if (v === 'telegram_folder') openModal('telegram_folder');
           else if (v === 'import_excel') openModal('import_excel', { mode: getActiveBot() ? 'merge' : 'new', targetBotId: getActiveBot() ? getActiveBot().id : '' });
           else if (v === 'backup') openModal('backup', { tab: 'vault', folderFilter: state.selectedFolder || 'all' });
+          else if (v === 'onedrive') { openModal('onedrive'); refreshOneDriveStatus(); }
           else if (v === 'export_html') exportStandaloneHtml();
           else if (v === 'settings') { var tb = getActiveBot() || state.bots[0]; openModal('settings', { bot: tb || null }); }
           else if (v === 'share') {
@@ -19484,7 +19844,110 @@
       else if (m.type === 'create_ledger_in_folder') renderCreateLedgerModal(m);
       else if (m.type === 'notifications') renderNotificationsModal(m);
       else if (m.type === 'overdue_telegram') renderOverdueTelegramModal(m);
+      else if (m.type === 'onedrive') renderOneDriveModal(m);
       else if (m.type === 'install_guide') renderInstallGuideModal();
+    }
+
+    function renderOneDriveModal(m) {
+      var od = state.oneDrive || {};
+      var connected = Boolean(od.connected);
+      var configured = Boolean(od.configured);
+      var syncing = Boolean(od.syncing || m.busyAction === 'sync');
+      var statusBadgeBg = od.lastError ? '#FEF2F2;color:#B91C1C;border:1px solid #FECACA'
+        : syncing ? '#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE'
+        : connected ? '#ECFDF5;color:#065F46;border:1px solid #A7F3D0'
+        : '#F1F5F9;color:#475569;border:1px solid #CBD5E1';
+      var statusLabel = od.lastError ? 'Sync Error (Auto-Retry Active)'
+        : syncing ? 'Synchronizing to OneDrive...'
+        : connected ? ('Connected · ' + esc(od.accountEmail || od.accountName || 'Microsoft Account'))
+        : (configured ? 'Not Connected' : 'Server Env Setup Required');
+
+      var lastSyncText = od.lastSyncedAt
+        ? (new Date(od.lastSyncedAt).toLocaleString() + ' (' + formatHistoryAge(od.lastSyncedAt) + ')')
+        : 'Not synced yet';
+      var redirectDisplay = od.redirectUri || (window.location.origin + '/api/onedrive/callback');
+      var msgNote = m.statusMsg
+        ? '<div style="padding:10px 12px;border-radius:10px;font-size:12px;background:' + (m.statusType === 'error' ? '#FEF2F2;color:#991B1B;border:1px solid #FECACA;' : '#ECFDF5;color:#065F46;border:1px solid #A7F3D0;') + '">' + esc(m.statusMsg) + '</div>'
+        : '';
+
+      var html = '<div class="modal-backdrop" id="m-bg"><div class="modal-card" id="m-card" style="max-width:560px;">' +
+        '<header class="modal-header">' +
+          '<div style="display:flex;align-items:center;gap:10px;">' +
+            icon('cloud', 20) +
+            '<div>' +
+              '<h2 style="font-size:15.5px;font-weight:700;">Microsoft OneDrive Auto-Sync</h2>' +
+              '<div style="font-size:11px;color:#BFDBFE;">Personal Outlook / Hotmail / Microsoft Accounts &middot; OAuth 2.0 PKCE</div>' +
+            '</div>' +
+          '</div>' +
+          '<button class="icon-btn" id="od-close">' + icon('close', 18) + '</button>' +
+        '</header>' +
+        '<div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">' +
+          msgNote +
+          '<div style="padding:12px;border-radius:12px;background:' + statusBadgeBg + ';display:flex;flex-direction:column;gap:6px;">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+              '<strong style="font-size:13px;">' + statusLabel + '</strong>' +
+              '<span class="pill-badge" style="background:rgba(15,23,42,0.08);font-size:10.5px;">AppFolder Scope</span>' +
+            '</div>' +
+            (connected
+              ? '<div style="font-size:11.5px;opacity:0.9;">Backup Folder: <strong class="mono">Apps/' + esc(od.folderName || 'TableBotBackups') + '/' + esc(od.backupFileName || 'tablebot-workspace-latest.json') + '</strong></div>'
+              : '<div style="font-size:11.5px;opacity:0.9;">Connect your personal Outlook, Hotmail, or Microsoft account to automatically back up every customer table, payment, and edit.</div>') +
+          '</div>' +
+
+          '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">' +
+            '<div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:10px;">' +
+              '<div style="font-size:10px;font-weight:700;color:#64748B;text-transform:uppercase;">Last Successful Sync</div>' +
+              '<div style="font-size:12px;font-weight:700;color:#0F172A;margin-top:3px;">' + esc(lastSyncText) + '</div>' +
+            '</div>' +
+            '<div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:10px;">' +
+              '<div style="font-size:10px;font-weight:700;color:#64748B;text-transform:uppercase;">Pending Sync Queue</div>' +
+              '<div style="font-size:12px;font-weight:700;color:' + ((od.pendingCount || 0) > 0 ? '#B45309' : '#065F46') + ';margin-top:3px;">' +
+                ((od.pendingCount || 0) > 0
+                  ? (od.pendingCount + ' queued' + (od.nextRetryAt ? (' · retry ' + new Date(od.nextRetryAt).toLocaleTimeString()) : ''))
+                  : '0 pending (Up to date)') +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+
+          (od.lastError
+            ? '<div style="padding:10px 12px;border-radius:10px;background:#FEF2F2;border:1px solid #FECACA;color:#991B1B;font-size:11.5px;">' +
+                '<strong>Last Sync Error:</strong> ' + esc(od.lastError) +
+              '</div>'
+            : '') +
+
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+            (!connected
+              ? '<button type="button" id="od-connect-btn" class="btn btn-primary" style="flex:1;min-width:170px;"' + (m.connecting ? ' disabled' : '') + '>' + icon('cloud', 15) + '<span>' + (m.connecting ? 'Waiting for Microsoft Sign-In...' : 'Connect OneDrive') + '</span></button>'
+              : '<button type="button" id="od-sync-now-btn" class="btn btn-green" style="flex:1;"' + (syncing ? ' disabled' : '') + '>' + icon('refresh', 15) + '<span>' + (syncing ? 'Syncing...' : 'Sync Now') + '</span></button>' +
+                '<button type="button" id="od-restore-btn" class="btn btn-dark-blue"' + (m.busyAction === 'restore' ? ' disabled' : '') + '>' + icon('restore', 15) + '<span>' + (m.busyAction === 'restore' ? 'Restoring...' : 'Restore &amp; Merge') + '</span></button>' +
+                '<button type="button" id="od-connect-btn" class="btn btn-outline">Switch Account</button>' +
+                '<button type="button" id="od-disconnect-btn" class="btn btn-red"' + (m.busyAction === 'disconnect' ? ' disabled' : '') + '>Disconnect</button>') +
+          '</div>' +
+
+          '<div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:6px;">' +
+            '<div style="font-size:11px;font-weight:800;color:#334155;">Azure App Registration Callback URI</div>' +
+            '<div style="display:flex;align-items:center;gap:6px;">' +
+              '<input readonly class="form-input mono" style="font-size:11px;background:#fff;" value="' + esc(redirectDisplay) + '" />' +
+              '<button type="button" id="od-copy-redirect" class="btn btn-outline" style="white-space:nowrap;font-size:11px;padding:6px 10px;">Copy</button>' +
+            '</div>' +
+            '<div style="font-size:10.5px;color:#64748B;line-height:1.45;">Requires server env var <span class="mono">MICROSOFT_CLIENT_ID</span> (and optional <span class="mono">MICROSOFT_CLIENT_SECRET</span>). Existing customer data is never deleted or overwritten by older backups.</div>' +
+          '</div>' +
+        '</div>' +
+      '</div></div>';
+
+      document.getElementById('modal-root').innerHTML = html;
+      document.getElementById('m-bg').onclick = closeModal;
+      document.getElementById('m-card').onclick = function (e) { e.stopPropagation(); };
+      document.getElementById('od-close').onclick = closeModal;
+      var cBtn = document.getElementById('od-connect-btn');
+      if (cBtn) cBtn.onclick = function () { connectOneDriveAccount(m); };
+      var sBtn = document.getElementById('od-sync-now-btn');
+      if (sBtn) sBtn.onclick = function () { triggerOneDriveSyncNow(m); };
+      var rBtn = document.getElementById('od-restore-btn');
+      if (rBtn) rBtn.onclick = function () { restoreFromOneDriveBackup(m); };
+      var dBtn = document.getElementById('od-disconnect-btn');
+      if (dBtn) dBtn.onclick = function () { disconnectOneDriveAccount(m); };
+      var cpBtn = document.getElementById('od-copy-redirect');
+      if (cpBtn) cpBtn.onclick = function () { copyTextValue(redirectDisplay, 'OneDrive Redirect URI'); };
     }
 
     function renderInstallGuideModal() {
@@ -27689,6 +28152,7 @@
             '<input id="bk-restore-file" type="file" accept=".json" style="display:none;" />' +
             '<button type="button" id="bk-upload-json" class="btn btn-outline" style="font-size:11.5px;padding:7px 11px;">' + icon('upload', 14) + '<span>Restore from JSON File</span></button>' +
             '<button type="button" id="bk-open-excel" class="btn btn-outline" style="font-size:11.5px;padding:7px 11px;">' + icon('excel', 14) + '<span>Import Excel</span></button>' +
+            '<button type="button" id="bk-open-onedrive" class="btn btn-dark-blue" style="font-size:11.5px;padding:7px 11px;">' + icon('cloud', 14) + '<span>OneDrive: ' + ((state.oneDrive && state.oneDrive.connected) ? 'Connected' : 'Connect') + '</span></button>' +
           '</div>' +
           '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
             '<select id="bk-folder-flt" class="form-select" style="flex:1;min-width:160px;">' +
@@ -27912,6 +28376,8 @@
           exportJsonBackup();
         };
         document.getElementById('bk-open-excel').onclick = function () { openModal('import_excel', { mode: 'new' }); };
+        var bkOdBtn = document.getElementById('bk-open-onedrive');
+        if (bkOdBtn) bkOdBtn.onclick = function () { openModal('onedrive'); refreshOneDriveStatus(); };
         document.getElementById('bk-upload-json').onclick = function () { document.getElementById('bk-restore-file').click(); };
         document.getElementById('bk-restore-file').onchange = function (e) {
           var file = e.target.files && e.target.files[0];
