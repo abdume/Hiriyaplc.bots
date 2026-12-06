@@ -321,12 +321,12 @@
     .desk-shell { display: block; max-width: min(1480px, 100%); margin: 0 auto; padding: 14px 14px 40px; }
     .desk-sidebar { display: none; }
     .dashboard-main { width: 100%; min-width: 0; }
-    @media (min-width: 1120px) {
+    @media (min-width: 1024px) {
       .desk-shell {
         display: grid;
-        grid-template-columns: 256px minmax(0, 1fr);
-        gap: 22px;
-        padding: 18px 22px 48px;
+        grid-template-columns: 232px minmax(0, 1fr);
+        gap: 18px;
+        padding: 16px 18px 44px;
         align-items: start;
       }
       .desk-sidebar {
@@ -343,6 +343,13 @@
         padding: 14px 12px;
         box-shadow: 0 6px 22px rgba(15, 23, 42, 0.05);
         scrollbar-width: thin;
+      }
+    }
+    @media (min-width: 1200px) {
+      .desk-shell {
+        grid-template-columns: 256px minmax(0, 1fr);
+        gap: 22px;
+        padding: 18px 22px 48px;
       }
     }
     .desk-sb-section-lbl {
@@ -2873,17 +2880,216 @@
     var _tbEventSource = null;
     var _tbLegacySeededForAdmin = false;
     var _tbPollTimerStarted = false;
-
     function isServerAuthRequired() {
       return typeof hasBackendApiServer === 'function' ? hasBackendApiServer() : (window.location.protocol === 'http:' || window.location.protocol === 'https:');
     }
+
+    function getStaticPrimaryAdminEmail() {
+      var ae = (typeof state !== 'undefined' && state && state.adminConfig && state.adminConfig.adminEmail)
+        ? String(state.adminConfig.adminEmail).trim().toLowerCase()
+        : 'umery1969@gmail.com';
+      return ae || 'umery1969@gmail.com';
+    }
+    function normalizeStaticRbacUserObj(raw) {
+      if (!raw || typeof raw !== 'object') return null;
+      var email = String(raw.email || '').trim().toLowerCase();
+      if (!email) return null;
+      var rawRole = String(raw.role || 'staff').trim().toLowerCase();
+      var role = (rawRole === 'admin' || rawRole === 'manager' || rawRole === 'staff') ? rawRole : 'staff';
+      var isBlocked = Boolean(raw.blocked || raw.status === 'blocked');
+      var blockExp = raw.block_expires_at || raw.blockExpiresAt || null;
+      if (isBlocked && blockExp) {
+        var expMs = typeof blockExp === 'number' ? blockExp : Date.parse(String(blockExp));
+        if (expMs && !isNaN(expMs) && Date.now() >= expMs) {
+          isBlocked = false;
+          blockExp = null;
+        }
+      }
+      var isApproved = raw.approved !== undefined ? Boolean(raw.approved) : (raw.status ? raw.status === 'active' : true);
+      var status = isBlocked ? 'blocked' : (isApproved ? 'active' : 'pending');
+      var toArr = function (v) {
+        if (!Array.isArray(v)) return [];
+        var seen = {};
+        var out = [];
+        v.forEach(function (x) {
+          var s = String(x === undefined || x === null ? '' : x).trim();
+          if (s && !seen[s.toLowerCase()]) { seen[s.toLowerCase()] = true; out.push(s); }
+        });
+        return out;
+      };
+      var displayName = String(raw.display_name || raw.displayName || email.split('@')[0] || email).trim().slice(0, 100);
+      return {
+        id: String(raw.id || ('sb_usr_' + email)),
+        userId: raw.user_id || raw.userId || null,
+        email: email,
+        username: String(raw.username || email.split('@')[0] || '').trim().toLowerCase(),
+        displayName: displayName,
+        role: role,
+        status: status,
+        approved: isApproved,
+        blocked: isBlocked,
+        blockExpiresAt: blockExp,
+        blockedReason: String(raw.blockedReason || raw.blocked_reason || '').trim(),
+        assignedFolders: toArr(raw.assigned_folders || raw.assignedFolders),
+        assignedBotIds: toArr(raw.assigned_bot_ids || raw.assignedBotIds),
+        assignedCustomers: toArr(raw.assigned_customers || raw.assignedCustomers),
+        telegramId: String(raw.telegramId || raw.telegram_id || '').trim(),
+        updatedAt: raw.updated_at || raw.updatedAt || new Date().toISOString()
+      };
+    }
+    function isMissingSupabaseTableError(err) {
+      if (!err) return false;
+      var code = String(err.code || '').toUpperCase();
+      var msg = String(err.message || err.details || err.hint || '').toLowerCase();
+      return code === '42P01' || code === 'PGRST205' || msg.indexOf('does not exist') !== -1 || msg.indexOf('could not find the table') !== -1 || msg.indexOf('schema cache') !== -1;
+    }
+    function collectLocalWorkspaceRbacCatalog() {
+      var folders = typeof getAllFolders === 'function' ? getAllFolders() : [];
+      var botsList = [];
+      var custSeen = {};
+      var custs = [];
+      (state.bots || []).forEach(function (b) {
+        if (!b || (typeof isBotTombstoned === 'function' && isBotTombstoned(b))) return;
+        var bFolder = typeof normalizeFolderName === 'function' ? normalizeFolderName(b.folder) : (b.folder || 'General');
+        botsList.push({ id: b.id, name: b.name || 'Table', folder: bFolder });
+        var custCol = typeof getTableCustomerCol === 'function' ? getTableCustomerCol(b) : null;
+        if (!custCol && Array.isArray(b.columns)) {
+          custCol = b.columns.find(function (c) {
+            return c && (
+              (typeof isCustomerOrNameColumn === 'function' && isCustomerOrNameColumn(b, c)) ||
+              /customer|client|buyer|account|party|vendor|person|member|ደንበኛ|ስም|name/i.test(String(c.name || ''))
+            );
+          }) || null;
+        }
+        var lastCust = '';
+        (b.rows || []).forEach(function (r) {
+          if (!r) return;
+          var rawName = custCol ? String(r[custCol.id] || '').trim() : '';
+          var clean = rawName
+            ? (typeof normalizeCustomerLabel === 'function' ? normalizeCustomerLabel(rawName) : rawName)
+            : '';
+          if (clean) lastCust = clean;
+          else if (lastCust) clean = lastCust;
+          if (!clean && r._actor) clean = String(r._actor).trim();
+          if (clean && clean.length <= 100 && !custSeen[clean.toLowerCase()]) {
+            custSeen[clean.toLowerCase()] = true;
+            custs.push(clean);
+          }
+        });
+      });
+      custs.sort(function (a, b) { return a.localeCompare(b); });
+      return {
+        availableFolders: folders,
+        availableBots: botsList,
+        availableCustomers: custs
+      };
+    }
+    function getStaticRbacUsersNormalized() {
+      var adminEmail = getStaticPrimaryAdminEmail();
+      var rawList = (typeof state !== 'undefined' && state && state.adminConfig && Array.isArray(state.adminConfig.staticRbacUsers))
+        ? state.adminConfig.staticRbacUsers
+        : [];
+      var byEmail = {};
+      var out = [];
+      rawList.forEach(function (item) {
+        var norm = normalizeStaticRbacUserObj(item);
+        if (norm && !byEmail[norm.email]) {
+          byEmail[norm.email] = norm;
+          out.push(norm);
+        }
+      });
+      var activeEmail = String((typeof state !== 'undefined' && state && state.authSession && state.authSession.email) || '').trim().toLowerCase();
+      if (adminEmail && !byEmail[adminEmail]) {
+        var adminSeed = normalizeStaticRbacUserObj({
+          id: 'sb_admin_' + adminEmail,
+          email: adminEmail,
+          display_name: 'Workspace Admin',
+          role: 'admin',
+          approved: true,
+          blocked: false,
+          updated_at: new Date().toISOString()
+        });
+        if (adminSeed) {
+          byEmail[adminEmail] = adminSeed;
+          out.unshift(adminSeed);
+        }
+      }
+      if (activeEmail && activeEmail === adminEmail && byEmail[activeEmail]) {
+        byEmail[activeEmail].role = 'admin';
+        byEmail[activeEmail].approved = true;
+        byEmail[activeEmail].blocked = false;
+        byEmail[activeEmail].status = 'active';
+      }
+      return out;
+    }
+    function saveStaticRbacUsersList(usersList) {
+      if (typeof state === 'undefined' || !state || !state.adminConfig) return;
+      var byEmail = {};
+      var clean = [];
+      (usersList || []).forEach(function (u) {
+        var norm = normalizeStaticRbacUserObj(u);
+        if (norm && !byEmail[norm.email]) {
+          byEmail[norm.email] = true;
+          clean.push(norm);
+        }
+      });
+      state.adminConfig.staticRbacUsers = clean;
+      if (typeof saveAdminState === 'function') saveAdminState();
+    }
     function getCurrentRbacUser() {
-      return (typeof state !== 'undefined' && state && state.serverAuth && state.serverAuth.authenticated && state.serverAuth.user)
-        ? state.serverAuth.user
-        : null;
+      if (isServerAuthRequired()) {
+        return (typeof state !== 'undefined' && state && state.serverAuth && state.serverAuth.authenticated && state.serverAuth.user)
+          ? state.serverAuth.user
+          : null;
+      }
+      if (typeof state !== 'undefined' && state && state.staticSupabaseRbacUser) {
+        return state.staticSupabaseRbacUser;
+      }
+      if (typeof state !== 'undefined' && state && state.authSession && state.authSession.email) {
+        var activeEmU = String(state.authSession.email).trim().toLowerCase();
+        var primaryAdm = getStaticPrimaryAdminEmail();
+        var localList = getStaticRbacUsersNormalized();
+        var localMatch = localList.find(function (u) { return u && u.email === activeEmU; });
+        if (localMatch) {
+          return Object.assign({}, localMatch, {
+            id: state.authSession.id || localMatch.id || activeEmU,
+            role: activeEmU === primaryAdm ? 'admin' : localMatch.role
+          });
+        }
+        return {
+          id: state.authSession.id || state.authSession.email,
+          email: state.authSession.email,
+          displayName: activeEmU === primaryAdm ? 'Workspace Admin' : state.authSession.email,
+          role: activeEmU === primaryAdm ? 'admin' : 'staff',
+          status: 'active',
+          assignedFolders: [],
+          assignedBotIds: [],
+          assignedCustomers: []
+        };
+      }
+      return null;
     }
     function getCurrentRbacRole() {
-      if (!isServerAuthRequired()) return 'admin';
+      if (!isServerAuthRequired()) {
+        var activeEm = String((typeof state !== 'undefined' && state && state.authSession && state.authSession.email) || '').trim().toLowerCase();
+        var primaryAdmR = getStaticPrimaryAdminEmail();
+        if (activeEm && activeEm === primaryAdmR) return 'admin';
+        if (typeof state !== 'undefined' && state && state.staticSupabaseRbacUser) {
+          var su = state.staticSupabaseRbacUser;
+          if (su.status === 'blocked' || su.status === 'pending') return 'none';
+          return String(su.role || 'staff').toLowerCase();
+        }
+        if (activeEm) {
+          var localListR = getStaticRbacUsersNormalized();
+          var localMatchR = localListR.find(function (u) { return u && u.email === activeEm; });
+          if (localMatchR) {
+            if (localMatchR.status === 'blocked' || localMatchR.status === 'pending') return 'none';
+            return String(localMatchR.role || 'staff').toLowerCase();
+          }
+          return 'staff';
+        }
+        return 'admin';
+      }
       var u = getCurrentRbacUser();
       return u ? String(u.role || 'staff').toLowerCase() : '';
     }
@@ -2923,7 +3129,8 @@
       state.seenNotifyIds = {};
       state.folderHistory = [];
       state.deletedVault = [];
-      state.rbacAdmin = { loading: false, users: [], availableFolders: [], availableBots: [], availableCustomers: [], editingUserId: '', search: '', error: '' };
+      state.staticSupabaseRbacUser = null;
+      state.rbacAdmin = { loading: false, loaded: false, cloudStatus: '', users: [], availableFolders: [], availableBots: [], availableCustomers: [], editingUserId: '', search: '', error: '' };
       if (typeof botUndoBaseMap === 'object') botUndoBaseMap = {};
     }
     async function apiFetch(url, opts) {
@@ -4092,7 +4299,8 @@
         updatedAt: null
       },
       forceLockAt: null,
-      securityUpdatedAt: null
+      securityUpdatedAt: null,
+      staticRbacUsers: []
     };
 
     function hasBackendApiServer() {
@@ -5781,8 +5989,11 @@
         registerSuccess: '',
         expiresAt: null
       },
+      staticSupabaseRbacUser: null,
       rbacAdmin: {
         loading: false,
+        loaded: false,
+        cloudStatus: '',
         users: [],
         availableFolders: [],
         availableBots: [],
@@ -5795,8 +6006,8 @@
       lastSyncAt: null,
       lastTgSyncAt: null,
       oneDrive: {
-        loaded: false,
-        configured: false,
+        loaded: !hasBackendApiServer(),
+        configured: !hasBackendApiServer(),
         connected: false,
         accountEmail: '',
         accountName: '',
@@ -5809,9 +6020,9 @@
         syncing: false,
         pendingCount: 0,
         nextRetryAt: '',
-        redirectUri: '',
+        redirectUri: (!hasBackendApiServer() && typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null') ? window.location.origin : '',
         tenant: 'consumers',
-        scopes: ''
+        scopes: 'Files.ReadWrite.AppFolder offline_access openid profile email'
       },
       appOpenedAt: new Date().toISOString(),
       lastTelegramOpener: loadJsonStorage(STORAGE_LAST_TG_OPENER, null),
@@ -7354,6 +7565,31 @@
         if (!typingAdm) {
           renderAdminModal(state.modal);
         }
+      } else if (state.modal && state.modal.type === 'admin' && state.modal.tab === 'users') {
+        document.querySelectorAll('[data-usetime-match]').forEach(function (el) {
+          var matchKey = el.getAttribute('data-usetime-match') || '';
+          if (!matchKey) return;
+          var devU = (state.workspaceUsers || []).find(function (u) {
+            return u && (
+              matchesActorIdentity(u.id, matchKey) ||
+              matchesActorIdentity(u.actor, matchKey) ||
+              matchesActorIdentity(u.label, matchKey) ||
+              (u.telegramId && String(u.telegramId) === matchKey)
+            );
+          });
+          if (devU) {
+            var nextUseTxt = formatDurationUsed(devU.activeSeconds || 0);
+            if (el.textContent !== nextUseTxt) el.textContent = nextUseTxt;
+            var luAttr = el.getAttribute('data-lastused-target');
+            if (luAttr) {
+              var luEl = document.getElementById(luAttr);
+              if (luEl && devU.lastSeen) {
+                var nextLuTxt = formatRealDateTime(devU.lastSeen) + ' (' + timeAgo(devU.lastSeen) + ')';
+                if (luEl.textContent !== nextLuTxt) luEl.textContent = nextLuTxt;
+              }
+            }
+          }
+        });
       } else if (state.modal && state.modal.type === 'cyber_control' && !state.modal.gateRecoveryOpen) {
         var cyInp = document.getElementById('cy-blk-inp');
         if (document.activeElement !== cyInp && document.getElementById('cy-gate-inp') !== document.activeElement) {
@@ -7388,6 +7624,25 @@
       var idInfo = getClientIdentityDetails();
       if (!hasBackendApiServer()) {
         var optsClient = extraOpts || {};
+        var nowClient = Date.now();
+        var deltaClient = typeof explicitDeltaSec === 'number'
+          ? explicitDeltaSec
+          : (state.lastHeartbeatAt > 0 ? Math.min(30, Math.max(0, Math.round((nowClient - state.lastHeartbeatAt) / 1000))) : 5);
+        state.lastHeartbeatAt = nowClient;
+        if (!document.hidden || (typeof explicitDeltaSec === 'number' && explicitDeltaSec > 0)) {
+          var addSec = document.hidden ? 0 : Math.max(0, Number(deltaClient) || 0);
+          var actClient = (actionOpt && actionOpt !== 'APP_OPEN') ? actionOpt : '';
+          touchWorkspaceUser(idInfo.actor, actClient, idInfo.source || 'Browser', '', idInfo);
+          var uClient = state.workspaceUsers.find(function (x) {
+            return x && (matchesActorIdentity(x.id, idInfo.actor) || matchesActorIdentity(x.actor, idInfo.actor) || (idInfo.deviceId && x.deviceId === idInfo.deviceId));
+          });
+          if (uClient) {
+            if (addSec > 0) uClient.activeSeconds = (Number(uClient.activeSeconds) || 0) + addSec;
+            uClient.lastSeen = new Date().toISOString();
+          }
+          saveAdminState({ defer: true });
+          if (typeof refreshLiveActivityViews === 'function') refreshLiveActivityViews();
+        }
         if (actionOpt === 'APP_OPEN' || optsClient.appOpened) {
           maybeCreateClientNotification({
             action: 'APP_OPEN',
@@ -8541,24 +8796,32 @@
       } catch (e) {}
     }
 
-    function saveBotsLocal() {
+    function saveBotsLocal(reason) {
       if (isServerAuthRequired() && (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken)) return;
       var key = getUserScopedStorageKey(STORAGE_BOTS);
       try { localStorage.setItem(key, JSON.stringify(state.bots)); } catch (e) {}
       idbPutKv(key, state.bots);
+      if (!hasBackendApiServer() && typeof _odSuppressClientEnqueue !== 'undefined' && !_odSuppressClientEnqueue && typeof scheduleClientOneDriveSync === 'function') {
+        scheduleClientOneDriveSync(reason || 'workspace_bots_changed');
+      }
     }
 
     async function logoutServerAccount(reasonMsg) {
+      var wasAdminBeforeLogout = isRbacAdmin();
       if (hasBackendApiServer() && _tbMemAuthToken) {
         try { await apiFetch('/api/auth/logout', { method: 'POST', _allow401: true }); } catch (e) {}
       }
       _tbMemAuthToken = '';
       closeAuthorizedSseStream();
-      try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (e2) {}
+      if (isServerAuthRequired()) {
+        try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (e2) {}
+      }
       try { sessionStorage.removeItem(SESSION_CYBER_UNLOCK_KEY); } catch (e3) {}
       try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (e4) {}
       try { var sbC = getSbClient(); if (sbC && sbC.auth) await sbC.auth.signOut(); } catch (e5) {}
       state.authSession = null;
+      state.staticSupabaseRbacUser = null;
+      if (state.rbacAdmin) state.rbacAdmin.loaded = false;
       state.serverAuth = {
         checked: true,
         authenticated: false,
@@ -8569,7 +8832,12 @@
         registerMsg: '',
         statusCode: ''
       };
-      clearInMemoryWorkspaceData();
+      if (isServerAuthRequired() || !wasAdminBeforeLogout) {
+        clearInMemoryWorkspaceData();
+      }
+      if (!isServerAuthRequired()) {
+        state.syncStatus = state.supabaseConfig && state.supabaseConfig.isConnected ? 'auth_required' : 'local';
+      }
       state.drawerOpen = false;
       state.modal = null;
       renderApp(true);
@@ -8645,6 +8913,17 @@
       return false;
     }
 
+    var ONEDRIVE_PUBLIC_CLIENT_ID = 'fd099c79-48c1-881f-84ab491d755e';
+    var ONEDRIVE_OAUTH_TENANT = 'consumers';
+    var ONEDRIVE_REQUIRED_SCOPES = 'Files.ReadWrite.AppFolder offline_access openid profile email';
+    var STORAGE_ONEDRIVE_CLIENT = 'tb_onedrive_client_v1';
+    var STORAGE_ONEDRIVE_PKCE = 'tb_onedrive_pkce_v1';
+    var ONEDRIVE_RETRY_DELAYS = [5000, 15000, 45000, 120000, 300000];
+    var _odSuppressClientEnqueue = false;
+    var _odClientSyncTimer = null;
+    var _odClientSyncPromise = null;
+    var _odClientRetryTimer = null;
+
     function isAllowedOAuthOrigin(origin) {
       if (!origin) return false;
       try {
@@ -8652,6 +8931,922 @@
         var u = new URL(origin);
         return u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname.endsWith('.run.app');
       } catch (e) {
+        return false;
+      }
+    }
+
+    function getClientOneDriveRedirectUri() {
+      try {
+        if (typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null') {
+          return window.location.origin;
+        }
+      } catch (e) {}
+      return '';
+    }
+
+    function isOneDriveAdminAuthorized() {
+      if (typeof isCurrentUserRevoked === 'function' && isCurrentUserRevoked()) return false;
+      if (hasBackendApiServer()) {
+        return Boolean(
+          typeof state !== 'undefined' &&
+          state &&
+          state.serverAuth &&
+          state.serverAuth.authenticated &&
+          _tbMemAuthToken &&
+          typeof isRbacAdmin === 'function' &&
+          isRbacAdmin()
+        );
+      }
+      var adminEmail = String((state && state.adminConfig && state.adminConfig.adminEmail) || 'umery1969@gmail.com').trim().toLowerCase();
+      var authEmail = String((state && state.authSession && state.authSession.email) || '').trim().toLowerCase();
+      var sbEmail = String((state && state.supabaseConfig && state.supabaseConfig.userEmail) || '').trim().toLowerCase();
+      var storedEmail = '';
+      var sbActive = false;
+      try {
+        storedEmail = String(localStorage.getItem(STORAGE_SB_EMAIL) || '').trim().toLowerCase();
+        sbActive = localStorage.getItem(STORAGE_SB_AUTH_ACTIVE) === '1';
+      } catch (e) {}
+      // If actively signed into Supabase with an email, verify it matches Admin (when adminEmail is set)
+      if (authEmail) {
+        if (!adminEmail || authEmail === adminEmail) return true;
+        return false;
+      }
+      // Also recognize active Supabase Admin email persisted across reloads while session recovers
+      if (sbActive && (sbEmail || storedEmail)) {
+        var activeHint = sbEmail || storedEmail;
+        if (!adminEmail || activeHint === adminEmail) return true;
+      }
+      // In static GitHub Pages mode without server RBAC, unlocked Admin session is authorized
+      var unlocked = typeof isAccessUnlocked === 'function' ? isAccessUnlocked() : true;
+      var rbacAdm = typeof isRbacAdmin === 'function' ? isRbacAdmin() : true;
+      return Boolean(unlocked && rbacAdm);
+    }
+
+    function odBase64UrlEncode(bytes) {
+      var arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      var bin = '';
+      for (var i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+    }
+
+    function generateClientPkceVerifier(byteLen) {
+      var len = byteLen || 48;
+      var buf = new Uint8Array(len);
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        crypto.getRandomValues(buf);
+      } else {
+        for (var i = 0; i < len; i++) buf[i] = Math.floor(Math.random() * 256);
+      }
+      return odBase64UrlEncode(buf);
+    }
+
+    async function computeClientS256Challenge(verifier) {
+      if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+        var data = new TextEncoder().encode(String(verifier || ''));
+        var hash = await crypto.subtle.digest('SHA-256', data);
+        return odBase64UrlEncode(new Uint8Array(hash));
+      }
+      throw new Error('Secure Web Crypto (crypto.subtle.digest) is required for PKCE S256.');
+    }
+
+    function parseJwtClaimsSafe(jwtToken) {
+      try {
+        if (!jwtToken || typeof jwtToken !== 'string') return {};
+        var parts = jwtToken.split('.');
+        if (parts.length < 2) return {};
+        var b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        while (b64.length % 4 !== 0) b64 += '=';
+        var bin = atob(b64);
+        var bytes = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        var jsonStr = typeof TextDecoder !== 'undefined' ? new TextDecoder().decode(bytes) : bin;
+        return JSON.parse(jsonStr) || {};
+      } catch (e) {
+        return {};
+      }
+    }
+
+    function defaultClientOneDriveState() {
+      return {
+        connected: false,
+        accountEmail: '',
+        accountName: '',
+        accountId: '',
+        driveId: '',
+        driveType: '',
+        accessToken: '',
+        refreshToken: '',
+        tokenExpiresAt: 0,
+        scope: ONEDRIVE_REQUIRED_SCOPES,
+        folderName: 'TableBotBackups',
+        folderId: '',
+        backupFileName: 'tablebot-workspace-latest.json',
+        remoteItemId: '',
+        remoteETag: '',
+        currentRevision: 0,
+        lastSyncedRevision: 0,
+        lastSyncedAt: '',
+        lastAttemptAt: '',
+        lastError: '',
+        pendingQueue: []
+      };
+    }
+
+    function loadClientOneDriveState() {
+      var def = defaultClientOneDriveState();
+      try {
+        var raw = localStorage.getItem(STORAGE_ONEDRIVE_CLIENT);
+        if (!raw) return def;
+        var parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return def;
+        var merged = Object.assign({}, def, parsed);
+        if (!Array.isArray(merged.pendingQueue)) merged.pendingQueue = [];
+        return merged;
+      } catch (e) {
+        return def;
+      }
+    }
+
+    function saveClientOneDriveState(st) {
+      try {
+        localStorage.setItem(STORAGE_ONEDRIVE_CLIENT, JSON.stringify(st));
+      } catch (e) {}
+    }
+
+    function getClientOneDriveStatus(stOverride) {
+      var st = stOverride || loadClientOneDriveState();
+      var pending = Array.isArray(st.pendingQueue) ? st.pendingQueue : [];
+      var earliestRetry = 0;
+      for (var i = 0; i < pending.length; i++) {
+        var rt = Number((pending[i] && pending[i].nextRetryAt) || 0);
+        if (rt > 0 && (!earliestRetry || rt < earliestRetry)) earliestRetry = rt;
+      }
+      return {
+        loaded: true,
+        configured: true,
+        connected: Boolean(st.connected && (st.refreshToken || st.accessToken)),
+        accountEmail: st.accountEmail || '',
+        accountName: st.accountName || '',
+        driveType: st.driveType || '',
+        folderName: st.folderName || 'TableBotBackups',
+        backupFileName: st.backupFileName || 'tablebot-workspace-latest.json',
+        lastSyncedAt: st.lastSyncedAt || '',
+        lastAttemptAt: st.lastAttemptAt || '',
+        lastError: st.lastError || '',
+        syncing: Boolean(_odClientSyncPromise),
+        pendingCount: pending.length,
+        nextRetryAt: earliestRetry ? new Date(earliestRetry).toISOString() : '',
+        currentRevision: Number(st.currentRevision || 0),
+        lastSyncedRevision: Number(st.lastSyncedRevision || 0),
+        redirectUri: getClientOneDriveRedirectUri(),
+        tenant: ONEDRIVE_OAUTH_TENANT,
+        scopes: st.scope || ONEDRIVE_REQUIRED_SCOPES
+      };
+    }
+
+    function notifyClientOneDriveStatus(stOverride) {
+      applyOneDriveStatus(getClientOneDriveStatus(stOverride));
+    }
+
+    function odParseIsoMs(raw) {
+      if (!raw || typeof raw !== 'string') return 0;
+      var ms = Date.parse(raw);
+      return isFinite(ms) ? ms : 0;
+    }
+
+    function odGetRowTs(row) {
+      if (!row || typeof row !== 'object') return 0;
+      return Math.max(
+        odParseIsoMs(row._updatedAt),
+        odParseIsoMs(row.updatedAt),
+        odParseIsoMs(row._createdAt),
+        odParseIsoMs(row.createdAt)
+      );
+    }
+
+    function odGetBotTs(bot) {
+      if (!bot || typeof bot !== 'object') return 0;
+      var maxMs = odParseIsoMs(bot.updatedAt);
+      var rows = Array.isArray(bot.rows) ? bot.rows : [];
+      for (var i = 0; i < rows.length; i++) {
+        var rm = odGetRowTs(rows[i]);
+        if (rm > maxMs) maxMs = rm;
+      }
+      return maxMs;
+    }
+
+    function odClone(val) {
+      return JSON.parse(JSON.stringify(val));
+    }
+
+    function mergeClientOneDriveBots(localBot, remoteBot) {
+      var localTs = odGetBotTs(localBot);
+      var remoteTs = odGetBotTs(remoteBot);
+      var localRev = Number(localBot._rev || 0);
+      var remoteRev = Number(remoteBot._rev || 0);
+      var remoteIsNewer = remoteTs > localTs || (remoteTs === localTs && remoteRev > localRev);
+
+      var primary = odClone(remoteIsNewer ? remoteBot : localBot);
+      var secondary = remoteIsNewer ? localBot : remoteBot;
+
+      var colMap = {};
+      var cols = [];
+      var addCols = function (list) {
+        if (!Array.isArray(list)) return;
+        for (var i = 0; i < list.length; i++) {
+          var c = list[i];
+          if (c && c.id && !colMap[String(c.id)]) {
+            colMap[String(c.id)] = true;
+            cols.push(odClone(c));
+          }
+        }
+      };
+      addCols(primary.columns);
+      addCols(secondary.columns);
+
+      var rowMap = {};
+      var rowOrder = [];
+      var secRows = Array.isArray(secondary.rows) ? secondary.rows : [];
+      for (var si = 0; si < secRows.length; si++) {
+        var sr = secRows[si];
+        if (sr && sr.id) {
+          var sid = String(sr.id);
+          if (!rowMap[sid]) rowOrder.push(sid);
+          rowMap[sid] = odClone(sr);
+        }
+      }
+      var priRows = Array.isArray(primary.rows) ? primary.rows : [];
+      for (var pi = 0; pi < priRows.length; pi++) {
+        var pr = priRows[pi];
+        if (!pr || !pr.id) continue;
+        var pid = String(pr.id);
+        var prev = rowMap[pid];
+        if (!prev) {
+          rowOrder.push(pid);
+          rowMap[pid] = odClone(pr);
+        } else {
+          rowMap[pid] = odClone(odGetRowTs(pr) >= odGetRowTs(prev) ? pr : prev);
+        }
+      }
+      var mergedRows = rowOrder.map(function (rid) { return rowMap[rid]; });
+
+      return Object.assign({}, primary, {
+        folder: normalizeFolderName(primary.folder || secondary.folder),
+        columns: cols,
+        rows: mergedRows,
+        _rev: Math.max(localRev, remoteRev),
+        updatedAt: new Date(Math.max(localTs, remoteTs, Date.now())).toISOString()
+      });
+    }
+
+    function mergeClientOneDriveSnapshots(localSnap, remotePayload, mode) {
+      var localDeletedFolders = (localSnap && localSnap.deletedFolders) || {};
+      var localDeletedBots = (localSnap && localSnap.deletedBotIds) || {};
+      var remoteDeletedFolders = (remotePayload && remotePayload.deletedFolders) || {};
+      var remoteDeletedBots = (remotePayload && remotePayload.deletedBotIds) || {};
+
+      var localBotsMap = {};
+      (localSnap && Array.isArray(localSnap.bots) ? localSnap.bots : []).forEach(function (b) {
+        if (b && b.id) localBotsMap[String(b.id)] = odClone(b);
+      });
+      var remoteBotsMap = {};
+      (remotePayload && Array.isArray(remotePayload.bots) ? remotePayload.bots : []).forEach(function (b) {
+        if (b && b.id) remoteBotsMap[String(b.id)] = odClone(b);
+      });
+
+      var resultMap = {};
+      var addedBots = 0;
+      var addedRows = 0;
+      var updatedRows = 0;
+
+      Object.keys(localBotsMap).forEach(function (id) {
+        var lBot = localBotsMap[id];
+        var lTs = odGetBotTs(lBot);
+        var rTombTs = odParseIsoMs(remoteDeletedBots[id] && remoteDeletedBots[id].deletedAt);
+        if (mode === 'conflict' && rTombTs > lTs) return;
+        var rBot = remoteBotsMap[id];
+        if (!rBot) {
+          resultMap[id] = lBot;
+          return;
+        }
+        var beforeIds = {};
+        var beforeTs = {};
+        (lBot.rows || []).forEach(function (r) {
+          if (r && r.id) {
+            var rid = String(r.id);
+            beforeIds[rid] = true;
+            beforeTs[rid] = odGetRowTs(r);
+          }
+        });
+        var mergedBot = mergeClientOneDriveBots(lBot, rBot);
+        (mergedBot.rows || []).forEach(function (r) {
+          if (!r || !r.id) return;
+          var rid = String(r.id);
+          if (!beforeIds[rid]) addedRows++;
+          else if (odGetRowTs(r) > (beforeTs[rid] || 0)) updatedRows++;
+        });
+        resultMap[id] = mergedBot;
+      });
+
+      Object.keys(remoteBotsMap).forEach(function (id) {
+        if (localBotsMap[id]) return;
+        var rBot = remoteBotsMap[id];
+        var rTs = odGetBotTs(rBot);
+        var lTombTs = odParseIsoMs(localDeletedBots[id] && localDeletedBots[id].deletedAt);
+        if (mode === 'conflict' && lTombTs > rTs) return;
+        resultMap[id] = odClone(rBot);
+        addedBots++;
+        addedRows += Array.isArray(rBot.rows) ? rBot.rows.length : 0;
+      });
+
+      var resultBots = Object.keys(resultMap).map(function (id) { return resultMap[id]; });
+      var folderMap = {};
+      var addFolder = function (fn) {
+        var clean = normalizeFolderName(fn);
+        var key = clean.toLowerCase();
+        if (!folderMap[key]) folderMap[key] = clean;
+      };
+      (localSnap && Array.isArray(localSnap.customFolders) ? localSnap.customFolders : []).forEach(function (f) {
+        var fk = normalizeFolderName(f).toLowerCase();
+        var hasBot = resultBots.some(function (b) { return normalizeFolderName(b.folder).toLowerCase() === fk; });
+        var rTomb = odParseIsoMs(remoteDeletedFolders[fk] && remoteDeletedFolders[fk].deletedAt);
+        var lUpd = odParseIsoMs(localSnap && localSnap.updatedAt);
+        if (mode === 'conflict' && !hasBot && rTomb > lUpd) return;
+        addFolder(f);
+      });
+      (remotePayload && Array.isArray(remotePayload.customFolders) ? remotePayload.customFolders : []).forEach(function (f) {
+        var fk = normalizeFolderName(f).toLowerCase();
+        var hasBot = resultBots.some(function (b) { return normalizeFolderName(b.folder).toLowerCase() === fk; });
+        var lTomb = odParseIsoMs(localDeletedFolders[fk] && localDeletedFolders[fk].deletedAt);
+        var rExp = odParseIsoMs(remotePayload && remotePayload.exportedAt);
+        if (mode === 'conflict' && !hasBot && lTomb > rExp) return;
+        addFolder(f);
+      });
+      resultBots.forEach(function (b) { addFolder(b.folder || 'General'); });
+
+      var nextDeletedBots = {};
+      if (mode !== 'restore') {
+        Object.keys(localDeletedBots).forEach(function (k) {
+          if (!resultMap[k]) nextDeletedBots[k] = odClone(localDeletedBots[k]);
+        });
+        Object.keys(remoteDeletedBots).forEach(function (k) {
+          if (!resultMap[k] && (!nextDeletedBots[k] || odParseIsoMs(remoteDeletedBots[k].deletedAt) > odParseIsoMs(nextDeletedBots[k].deletedAt))) {
+            nextDeletedBots[k] = odClone(remoteDeletedBots[k]);
+          }
+        });
+      }
+
+      var nextDeletedFolders = {};
+      if (mode !== 'restore') {
+        Object.keys(localDeletedFolders).forEach(function (k) {
+          if (!folderMap[k]) nextDeletedFolders[k] = odClone(localDeletedFolders[k]);
+        });
+        Object.keys(remoteDeletedFolders).forEach(function (k) {
+          if (!folderMap[k] && (!nextDeletedFolders[k] || odParseIsoMs(remoteDeletedFolders[k].deletedAt) > odParseIsoMs(nextDeletedFolders[k].deletedAt))) {
+            nextDeletedFolders[k] = odClone(remoteDeletedFolders[k]);
+          }
+        });
+      }
+
+      return {
+        merged: {
+          bots: resultBots,
+          customFolders: Object.keys(folderMap).map(function (k) { return folderMap[k]; }),
+          updatedAt: new Date().toISOString(),
+          deletedBotIds: nextDeletedBots,
+          deletedFolders: nextDeletedFolders
+        },
+        addedBots: addedBots,
+        addedRows: addedRows,
+        updatedRows: updatedRows
+      };
+    }
+
+    function getClientWorkspaceSnapshot() {
+      var botsList = (Array.isArray(state.bots) ? state.bots : []).map(function (b) {
+        return typeof sanitizeBotForSave === 'function' ? sanitizeBotForSave(b) : odClone(b);
+      });
+      var tombs = state.deletedTombstones || { folders: {}, botIds: {} };
+      return {
+        bots: botsList,
+        customFolders: Array.isArray(state.customFolders) ? state.customFolders.slice() : [],
+        updatedAt: new Date().toISOString(),
+        deletedFolders: odClone(tombs.folders || {}),
+        deletedBotIds: odClone(tombs.botIds || {})
+      };
+    }
+
+    function applyClientMergedWorkspace(merged) {
+      if (!merged || typeof merged !== 'object') return;
+      _odSuppressClientEnqueue = true;
+      try {
+        state.bots = Array.isArray(merged.bots)
+          ? merged.bots.map(function (b) { return typeof sanitizeBotForSave === 'function' ? sanitizeBotForSave(b) : b; })
+          : [];
+        state.customFolders = Array.isArray(merged.customFolders) ? merged.customFolders.slice() : [];
+        if (!state.deletedTombstones || typeof state.deletedTombstones !== 'object') {
+          state.deletedTombstones = { folders: {}, botIds: {}, restoredFolders: {}, restoredBots: {} };
+        }
+        state.deletedTombstones.botIds = merged.deletedBotIds || {};
+        state.deletedTombstones.folders = merged.deletedFolders || {};
+        if (typeof purgeTombstonedDataFromState === 'function') purgeTombstonedDataFromState();
+        if (typeof bumpAppPerfRev === 'function') bumpAppPerfRev();
+        saveBotsLocal('onedrive_merge_apply');
+        saveCustomFolders('onedrive_merge_apply');
+        if (typeof saveDeletedTombstones === 'function') saveDeletedTombstones();
+      } finally {
+        _odSuppressClientEnqueue = false;
+      }
+      if (typeof renderApp === 'function') renderApp(true);
+    }
+
+    async function exchangeClientOneDriveCode(code, codeVerifier, redirectUri) {
+      var tokenUrl = 'https://login.microsoftonline.com/' + encodeURIComponent(ONEDRIVE_OAUTH_TENANT) + '/oauth2/v2.0/token';
+      var body = new URLSearchParams();
+      body.set('client_id', ONEDRIVE_PUBLIC_CLIENT_ID);
+      body.set('grant_type', 'authorization_code');
+      body.set('code', String(code || ''));
+      body.set('redirect_uri', String(redirectUri || getClientOneDriveRedirectUri()));
+      body.set('code_verifier', String(codeVerifier || ''));
+      body.set('scope', ONEDRIVE_REQUIRED_SCOPES);
+
+      var tokenRes = await fetch(tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString()
+      });
+      var tokenData = await tokenRes.json().catch(function () { return {}; });
+      if (!tokenRes.ok || !tokenData.access_token) {
+        var msg = tokenData.error_description || tokenData.error || ('Microsoft token exchange failed (HTTP ' + tokenRes.status + ').');
+        throw new Error(msg);
+      }
+
+      var claims = parseJwtClaimsSafe(tokenData.id_token || '');
+      var driveRes = await fetch('https://graph.microsoft.com/v1.0/me/drive?$select=id,driveType,owner', {
+        headers: { Authorization: 'Bearer ' + tokenData.access_token }
+      });
+      if (!driveRes.ok) {
+        var dTxt = await driveRes.text().catch(function () { return ''; });
+        throw new Error('Connected Microsoft account, but OneDrive verification failed (HTTP ' + driveRes.status + '): ' + dTxt.slice(0, 180));
+      }
+      var driveInfo = await driveRes.json().catch(function () { return {}; });
+      var ownerUser = (driveInfo && driveInfo.owner && driveInfo.owner.user) || {};
+      var accountEmail = claims.email || claims.preferred_username || ownerUser.email || '';
+      var accountName = claims.name || ownerUser.displayName || accountEmail || 'Microsoft Account';
+      var accountId = claims.oid || claims.sub || ownerUser.id || '';
+
+      var prev = loadClientOneDriveState();
+      var accountChanged = Boolean(prev.accountId && accountId && prev.accountId !== accountId);
+      var expiresInSec = Number(tokenData.expires_in || 3600);
+      var nextState = Object.assign({}, prev, {
+        connected: true,
+        accountEmail: accountEmail,
+        accountName: accountName,
+        accountId: accountId,
+        driveId: driveInfo.id || '',
+        driveType: driveInfo.driveType || 'personal',
+        accessToken: tokenData.access_token,
+        refreshToken: tokenData.refresh_token || (accountChanged ? '' : prev.refreshToken) || '',
+        tokenExpiresAt: Date.now() + Math.max(60, expiresInSec - 60) * 1000,
+        scope: tokenData.scope || ONEDRIVE_REQUIRED_SCOPES,
+        folderName: prev.folderName || 'TableBotBackups',
+        folderId: accountChanged ? '' : (prev.folderId || ''),
+        backupFileName: prev.backupFileName || 'tablebot-workspace-latest.json',
+        remoteItemId: accountChanged ? '' : (prev.remoteItemId || ''),
+        remoteETag: accountChanged ? '' : (prev.remoteETag || ''),
+        lastError: ''
+      });
+      saveClientOneDriveState(nextState);
+      notifyClientOneDriveStatus(nextState);
+      return nextState;
+    }
+
+    async function refreshClientOneDriveToken(st, forceRefresh) {
+      var cur = st || loadClientOneDriveState();
+      if (!cur.connected) throw new Error('OneDrive is not connected.');
+      if (!forceRefresh && cur.accessToken && cur.tokenExpiresAt && Date.now() < cur.tokenExpiresAt - 60000) {
+        return cur.accessToken;
+      }
+      if (!cur.refreshToken) {
+        throw new Error('Microsoft OneDrive session expired. Please reconnect OneDrive.');
+      }
+      var tokenUrl = 'https://login.microsoftonline.com/' + encodeURIComponent(ONEDRIVE_OAUTH_TENANT) + '/oauth2/v2.0/token';
+      var body = new URLSearchParams();
+      body.set('client_id', ONEDRIVE_PUBLIC_CLIENT_ID);
+      body.set('grant_type', 'refresh_token');
+      body.set('refresh_token', cur.refreshToken);
+      body.set('scope', ONEDRIVE_REQUIRED_SCOPES);
+
+      var res = await fetch(tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString()
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok || !data.access_token) {
+        var errText = data.error_description || data.error || ('HTTP ' + res.status);
+        cur.lastError = 'Microsoft token refresh failed: ' + errText;
+        saveClientOneDriveState(cur);
+        notifyClientOneDriveStatus(cur);
+        throw new Error(cur.lastError);
+      }
+      var expiresInSec = Number(data.expires_in || 3600);
+      cur.accessToken = data.access_token;
+      if (data.refresh_token) cur.refreshToken = data.refresh_token;
+      cur.tokenExpiresAt = Date.now() + Math.max(60, expiresInSec - 60) * 1000;
+      if (data.scope) cur.scope = data.scope;
+      cur.lastError = '';
+      saveClientOneDriveState(cur);
+      return cur.accessToken;
+    }
+
+    async function odGraphFetch(st, url, opts) {
+      opts = opts || {};
+      var token = await refreshClientOneDriveToken(st, false);
+      var reqHeaders = Object.assign({}, opts.headers || {}, { Authorization: 'Bearer ' + token });
+      var res = await fetch(url, Object.assign({}, opts, { headers: reqHeaders }));
+      if (res.status === 401 && st.refreshToken) {
+        token = await refreshClientOneDriveToken(st, true);
+        reqHeaders.Authorization = 'Bearer ' + token;
+        res = await fetch(url, Object.assign({}, opts, { headers: reqHeaders }));
+      }
+      return res;
+    }
+
+    async function ensureClientOneDriveFolder(st) {
+      var folderName = st.folderName || 'TableBotBackups';
+      var getUrl = 'https://graph.microsoft.com/v1.0/me/drive/special/approot:/' + encodeURIComponent(folderName);
+      var res = await odGraphFetch(st, getUrl);
+      if (res.ok) {
+        var existing = await res.json();
+        if (existing && existing.id) {
+          st.folderId = existing.id;
+          saveClientOneDriveState(st);
+          return existing.id;
+        }
+      }
+      if (res.status !== 404) {
+        var errTxt = await res.text().catch(function () { return ''; });
+        throw new Error('Failed to check OneDrive AppFolder (HTTP ' + res.status + '): ' + errTxt.slice(0, 180));
+      }
+      var createRes = await odGraphFetch(st, 'https://graph.microsoft.com/v1.0/me/drive/special/approot/children', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: folderName, folder: {}, '@microsoft.conflictBehavior': 'fail' })
+      });
+      if (createRes.ok) {
+        var created = await createRes.json();
+        st.folderId = (created && created.id) || '';
+        saveClientOneDriveState(st);
+        return st.folderId;
+      }
+      if (createRes.status === 409) {
+        var retryRes = await odGraphFetch(st, getUrl);
+        if (retryRes.ok) {
+          var retryItem = await retryRes.json();
+          st.folderId = (retryItem && retryItem.id) || '';
+          saveClientOneDriveState(st);
+          return st.folderId;
+        }
+      }
+      var cTxt = await createRes.text().catch(function () { return ''; });
+      throw new Error('Could not create OneDrive folder "' + folderName + '" (HTTP ' + createRes.status + '): ' + cTxt.slice(0, 180));
+    }
+
+    async function downloadClientOneDriveBackup(st) {
+      var folderName = st.folderName || 'TableBotBackups';
+      var fileName = st.backupFileName || 'tablebot-workspace-latest.json';
+      var metaUrl = 'https://graph.microsoft.com/v1.0/me/drive/special/approot:/' + encodeURIComponent(folderName) + '/' + encodeURIComponent(fileName) + '?$select=id,eTag,lastModifiedDateTime';
+      var metaRes = await odGraphFetch(st, metaUrl);
+      if (metaRes.status === 404) return null;
+      if (!metaRes.ok) {
+        var mTxt = await metaRes.text().catch(function () { return ''; });
+        throw new Error('Failed checking remote OneDrive backup (HTTP ' + metaRes.status + '): ' + mTxt.slice(0, 180));
+      }
+      var meta = await metaRes.json();
+      if (!meta || !meta.id) return null;
+      var contentRes = await odGraphFetch(st, 'https://graph.microsoft.com/v1.0/me/drive/items/' + encodeURIComponent(meta.id) + '/content');
+      if (!contentRes.ok) {
+        var cTxt = await contentRes.text().catch(function () { return ''; });
+        throw new Error('Failed downloading OneDrive backup (HTTP ' + contentRes.status + '): ' + cTxt.slice(0, 180));
+      }
+      var payload = await contentRes.json();
+      return { id: meta.id, eTag: meta.eTag || '', payload: payload };
+    }
+
+    function enqueueClientOneDriveChange(reason) {
+      var st = loadClientOneDriveState();
+      if (!st.connected) return;
+      st.currentRevision = Number(st.currentRevision || 0) + 1;
+      var qId = 'od_sync_' + st.currentRevision;
+      st.pendingQueue = [{
+        id: qId,
+        reason: reason || 'workspace_change',
+        revision: st.currentRevision,
+        queuedAt: new Date().toISOString(),
+        attempts: 0,
+        nextRetryAt: 0,
+        lastError: ''
+      }];
+      saveClientOneDriveState(st);
+      notifyClientOneDriveStatus(st);
+    }
+
+    function scheduleClientOneDriveSync(reason) {
+      if (hasBackendApiServer() || _odSuppressClientEnqueue) return;
+      var st = loadClientOneDriveState();
+      if (!st.connected) return;
+      enqueueClientOneDriveChange(reason || 'workspace_change');
+      if (_odClientSyncTimer) clearTimeout(_odClientSyncTimer);
+      _odClientSyncTimer = setTimeout(function () {
+        _odClientSyncTimer = null;
+        processClientOneDriveQueue(reason || 'auto', true);
+      }, 900);
+    }
+
+    async function processClientOneDriveQueue(reason, forceImmediate) {
+      if (hasBackendApiServer()) return { ok: false, error: 'Not in static client mode' };
+      if (_odClientSyncPromise) return _odClientSyncPromise;
+      var syncPromise = (async function () {
+        var st = loadClientOneDriveState();
+          if (!st.connected || !(st.refreshToken || st.accessToken)) {
+            return { ok: false, error: 'Microsoft OneDrive is not connected.' };
+          }
+          if (forceImmediate && (!st.pendingQueue || st.pendingQueue.length === 0)) {
+            st.currentRevision = Math.max(1, Number(st.currentRevision || 0));
+            st.pendingQueue = [{
+              id: 'od_manual_' + Date.now(),
+              reason: reason || 'manual_sync',
+              revision: st.currentRevision,
+              queuedAt: new Date().toISOString(),
+              attempts: 0,
+              nextRetryAt: 0,
+              lastError: ''
+            }];
+            saveClientOneDriveState(st);
+          }
+          if (!st.pendingQueue || st.pendingQueue.length === 0) {
+            return { ok: true, synced: false, conflictMerged: false };
+          }
+          if (!isAppOnline()) {
+            var offlineItem = st.pendingQueue[0];
+            offlineItem.attempts = Number(offlineItem.attempts || 0) + 1;
+            offlineItem.nextRetryAt = Date.now() + 15000;
+            offlineItem.lastError = 'Internet connection unavailable. Queued for automatic retry.';
+            st.lastAttemptAt = new Date().toISOString();
+            st.lastError = offlineItem.lastError;
+            saveClientOneDriveState(st);
+            return { ok: false, error: offlineItem.lastError };
+          }
+
+          notifyClientOneDriveStatus(st);
+          var conflictMerged = false;
+          try {
+            st.lastAttemptAt = new Date().toISOString();
+            await ensureClientOneDriveFolder(st);
+
+            var folderName = st.folderName || 'TableBotBackups';
+            var fileName = st.backupFileName || 'tablebot-workspace-latest.json';
+            var metaUrl = 'https://graph.microsoft.com/v1.0/me/drive/special/approot:/' + encodeURIComponent(folderName) + '/' + encodeURIComponent(fileName) + '?$select=id,eTag,lastModifiedDateTime';
+            var metaRes = await odGraphFetch(st, metaUrl);
+            var remoteETag = '';
+            if (metaRes.ok) {
+              var meta = await metaRes.json().catch(function () { return {}; });
+              remoteETag = (meta && meta.eTag) || '';
+              if (meta && meta.id) st.remoteItemId = meta.id;
+              if (remoteETag && (!st.remoteETag || remoteETag !== st.remoteETag)) {
+                var remoteDown = await downloadClientOneDriveBackup(st);
+                if (remoteDown && remoteDown.payload) {
+                  var mergedRes = mergeClientOneDriveSnapshots(getClientWorkspaceSnapshot(), remoteDown.payload, 'conflict');
+                  if (mergedRes.addedBots > 0 || mergedRes.addedRows > 0 || mergedRes.updatedRows > 0) {
+                    applyClientMergedWorkspace(mergedRes.merged);
+                    conflictMerged = true;
+                  }
+                  remoteETag = remoteDown.eTag || remoteETag;
+                  st.remoteETag = remoteETag;
+                }
+              }
+            }
+
+            var attemptUpload = async function (expectedETag) {
+              var snap = getClientWorkspaceSnapshot();
+              var payload = {
+                format: 'tablebot-onedrive-backup-v1',
+                revision: Number(st.currentRevision || 1),
+                exportedAt: new Date().toISOString(),
+                customFolders: snap.customFolders || [],
+                bots: snap.bots || [],
+                deletedFolders: snap.deletedFolders || {},
+                deletedBotIds: snap.deletedBotIds || {}
+              };
+              var uploadUrl = 'https://graph.microsoft.com/v1.0/me/drive/special/approot:/' + encodeURIComponent(folderName) + '/' + encodeURIComponent(fileName) + ':/content';
+              var hdrs = { 'Content-Type': 'application/json' };
+              if (expectedETag) hdrs['If-Match'] = expectedETag;
+              return await odGraphFetch(st, uploadUrl, {
+                method: 'PUT',
+                headers: hdrs,
+                body: JSON.stringify(payload, null, 2)
+              });
+            };
+
+            var putRes = await attemptUpload(remoteETag || st.remoteETag || '');
+            if (putRes.status === 412) {
+              var latestRemote = await downloadClientOneDriveBackup(st);
+              if (latestRemote && latestRemote.payload) {
+                var m2 = mergeClientOneDriveSnapshots(getClientWorkspaceSnapshot(), latestRemote.payload, 'conflict');
+                applyClientMergedWorkspace(m2.merged);
+                conflictMerged = true;
+                remoteETag = latestRemote.eTag || '';
+              }
+              putRes = await attemptUpload(remoteETag);
+            }
+
+            if (!putRes.ok) {
+              var errBody = await putRes.text().catch(function () { return ''; });
+              throw new Error('Microsoft Graph upload failed (HTTP ' + putRes.status + '): ' + errBody.slice(0, 180));
+            }
+            var uploadedItem = await putRes.json().catch(function () { return null; });
+            if (!uploadedItem || !uploadedItem.id) {
+              throw new Error('Microsoft Graph did not confirm upload item ID.');
+            }
+
+            st.remoteItemId = uploadedItem.id;
+            st.remoteETag = uploadedItem.eTag || st.remoteETag || '';
+            st.lastSyncedRevision = Number(st.currentRevision || 1);
+            st.lastSyncedAt = new Date().toISOString();
+            st.lastError = '';
+            st.pendingQueue = [];
+            saveClientOneDriveState(st);
+            if (_odClientRetryTimer) { clearTimeout(_odClientRetryTimer); _odClientRetryTimer = null; }
+            return { ok: true, synced: true, conflictMerged: conflictMerged };
+          } catch (err) {
+            var errMsg = (err && err.message) ? err.message : 'OneDrive sync error';
+            var latestSt = loadClientOneDriveState();
+            var q = Array.isArray(latestSt.pendingQueue) && latestSt.pendingQueue.length
+              ? latestSt.pendingQueue[0]
+              : { id: 'od_retry_' + Date.now(), reason: reason || 'retry', revision: Number(latestSt.currentRevision || 1), queuedAt: new Date().toISOString(), attempts: 0, nextRetryAt: 0, lastError: '' };
+            q.attempts = Number(q.attempts || 0) + 1;
+            var delayMs = ONEDRIVE_RETRY_DELAYS[Math.min(q.attempts - 1, ONEDRIVE_RETRY_DELAYS.length - 1)];
+            q.nextRetryAt = Date.now() + delayMs;
+            q.lastError = errMsg;
+            latestSt.pendingQueue = [q];
+            latestSt.lastAttemptAt = new Date().toISOString();
+            latestSt.lastError = errMsg;
+            saveClientOneDriveState(latestSt);
+            if (_odClientRetryTimer) clearTimeout(_odClientRetryTimer);
+            _odClientRetryTimer = setTimeout(function () {
+              _odClientRetryTimer = null;
+              if (isAppOnline()) processClientOneDriveQueue('auto_retry', true);
+            }, delayMs);
+            return { ok: false, error: errMsg };
+          }
+      })();
+      _odClientSyncPromise = syncPromise;
+      var finishSync = function () {
+        if (_odClientSyncPromise === syncPromise) _odClientSyncPromise = null;
+        notifyClientOneDriveStatus();
+      };
+      syncPromise.then(finishSync, finishSync);
+      return syncPromise;
+    }
+
+    async function restoreClientOneDrive() {
+      var st = loadClientOneDriveState();
+      if (!st.connected) return { ok: false, error: 'Microsoft OneDrive is not connected.' };
+      var remoteDown = await downloadClientOneDriveBackup(st);
+      if (!remoteDown || !remoteDown.payload) {
+        return { ok: false, error: 'No backup file found in OneDrive AppFolder yet.' };
+      }
+      var res = mergeClientOneDriveSnapshots(getClientWorkspaceSnapshot(), remoteDown.payload, 'restore');
+      st.remoteItemId = remoteDown.id || st.remoteItemId;
+      st.remoteETag = remoteDown.eTag || st.remoteETag;
+      saveClientOneDriveState(st);
+      applyClientMergedWorkspace(res.merged);
+      enqueueClientOneDriveChange('restore_merge');
+      await processClientOneDriveQueue('restore_merge', true);
+      return { ok: true, addedBots: res.addedBots, addedRows: res.addedRows, updatedRows: res.updatedRows };
+    }
+
+    function disconnectClientOneDrive() {
+      if (_odClientSyncTimer) { clearTimeout(_odClientSyncTimer); _odClientSyncTimer = null; }
+      if (_odClientRetryTimer) { clearTimeout(_odClientRetryTimer); _odClientRetryTimer = null; }
+      try { localStorage.removeItem(STORAGE_ONEDRIVE_CLIENT); } catch (e) {}
+      try { localStorage.removeItem(STORAGE_ONEDRIVE_PKCE); } catch (e2) {}
+      var nextStatus = getClientOneDriveStatus(defaultClientOneDriveState());
+      applyOneDriveStatus(nextStatus);
+      return nextStatus;
+    }
+
+    function checkPendingClientOneDriveOAuthCallback() {
+      if (hasBackendApiServer()) return null;
+      try {
+        var params = new URLSearchParams(window.location.search || '');
+        var code = params.get('code') || '';
+        var err = params.get('error') || '';
+        var errDesc = params.get('error_description') || '';
+        var qState = params.get('state') || '';
+        if (!qState || (!code && !err)) return null;
+        var rawPkce = localStorage.getItem(STORAGE_ONEDRIVE_PKCE);
+        if (!rawPkce) return null;
+        var pkce = JSON.parse(rawPkce);
+        if (!pkce || !pkce.state || pkce.state !== qState) return null;
+        if (Date.now() - Number(pkce.createdAt || 0) > 15 * 60 * 1000) {
+          try { localStorage.removeItem(STORAGE_ONEDRIVE_PKCE); } catch (eRm) {}
+          return null;
+        }
+        var isPopup = Boolean(pkce.isPopup || (window.opener && window.opener !== window) || window.name === 'tablebot_onedrive_oauth');
+        return { matched: true, code: code, error: err, errorDescription: errDesc, state: qState, pkce: pkce, isPopup: isPopup };
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function renderPopupOAuthCard(title, detail, isError, returnUrl) {
+      var html = '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#0F172A;color:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;">' +
+        '<div style="max-width:440px;width:100%;background:#1E293B;border:1px solid #334155;border-radius:16px;padding:24px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,0.4);">' +
+          '<h2 style="margin:0 0 10px;font-size:18px;color:' + (isError ? '#FCA5A5' : '#6EE7B7') + ';">' + esc(title) + '</h2>' +
+          '<p style="margin:0 0 16px;font-size:13px;line-height:1.5;color:#CBD5E1;">' + esc(detail) + '</p>' +
+          '<button type="button" id="od-popup-continue" style="padding:10px 18px;border-radius:10px;background:#2563EB;color:#fff;font-weight:700;font-size:13px;border:none;cursor:pointer;">Return to TableBot</button>' +
+        '</div></div>';
+      document.body.innerHTML = html;
+      var btn = document.getElementById('od-popup-continue');
+      if (btn) {
+        btn.onclick = function () {
+          try { window.close(); } catch (eC) {}
+          if (returnUrl) window.location.replace(returnUrl);
+        };
+      }
+    }
+
+    async function handleClientOneDriveOAuthCallback(checkObj) {
+      if (!checkObj || !checkObj.matched) return false;
+      var isPopup = Boolean(checkObj.isPopup);
+      var cleanReturnUrl = (window.location.origin || '') + (window.location.pathname || '/');
+      if (isPopup) {
+        renderPopupOAuthCard('Connecting Microsoft OneDrive...', 'Completing OAuth 2.0 PKCE sign-in and verifying OneDrive access...', false, cleanReturnUrl);
+      }
+
+      var bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('tablebot_onedrive_auth') : null;
+      var notifyParent = function (payload) {
+        try {
+          if (window.opener && !window.opener.closed) {
+            window.opener.postMessage(payload, window.location.origin);
+          }
+        } catch (ePost) {}
+        try {
+          if (bc) bc.postMessage(payload);
+        } catch (eBc) {}
+      };
+
+      try {
+        localStorage.removeItem(STORAGE_ONEDRIVE_PKCE);
+      } catch (eRm) {}
+
+      if (checkObj.error || !checkObj.code) {
+        var errMsg = checkObj.errorDescription || checkObj.error || 'Microsoft OneDrive sign-in was cancelled or denied.';
+        var stErr = loadClientOneDriveState();
+        stErr.lastError = errMsg;
+        saveClientOneDriveState(stErr);
+        notifyParent({ type: 'ONEDRIVE_AUTH_ERROR', error: errMsg });
+        if (bc) { try { bc.close(); } catch (eBcC) {} }
+        if (isPopup) {
+          renderPopupOAuthCard('OneDrive Connection Failed', errMsg, true, cleanReturnUrl);
+          setTimeout(function () { try { window.close(); } catch (eW) {} }, 1200);
+          return true;
+        }
+        try { window.history.replaceState({}, document.title, window.location.pathname + window.location.hash); } catch (eHist) {}
+        window._tbPendingOneDriveToast = errMsg;
+        return false;
+      }
+
+      try {
+        var nextSt = await exchangeClientOneDriveCode(checkObj.code, checkObj.pkce.codeVerifier, checkObj.pkce.redirectUri || getClientOneDriveRedirectUri());
+        var successPayload = { type: 'ONEDRIVE_AUTH_SUCCESS', accountEmail: nextSt.accountEmail || nextSt.accountName || 'Microsoft Account' };
+        notifyParent(successPayload);
+        if (bc) { try { bc.close(); } catch (eBcC2) {} }
+        if (isPopup) {
+          renderPopupOAuthCard('Microsoft OneDrive Connected', 'Connected as ' + (nextSt.accountEmail || nextSt.accountName || 'Microsoft Account') + '. You can close this window.', false, cleanReturnUrl);
+          setTimeout(function () { try { window.close(); } catch (eW2) {} }, 400);
+          return true;
+        }
+        try { window.history.replaceState({}, document.title, window.location.pathname + window.location.hash); } catch (eHist2) {}
+        enqueueClientOneDriveChange('initial_connect');
+        window._tbPendingOneDriveToast = 'Connected OneDrive (' + (nextSt.accountEmail || nextSt.accountName || 'Microsoft Account') + ')!';
+        window._tbPendingOneDriveInitialSync = true;
+        return false;
+      } catch (exErr) {
+        var failMsg = (exErr && exErr.message) ? exErr.message : 'Failed to complete Microsoft OneDrive PKCE exchange.';
+        var stFail = loadClientOneDriveState();
+        stFail.lastError = failMsg;
+        saveClientOneDriveState(stFail);
+        notifyParent({ type: 'ONEDRIVE_AUTH_ERROR', error: failMsg });
+        if (bc) { try { bc.close(); } catch (eBcC3) {} }
+        if (isPopup) {
+          renderPopupOAuthCard('OneDrive Connection Error', failMsg, true, cleanReturnUrl);
+          return true;
+        }
+        try { window.history.replaceState({}, document.title, window.location.pathname + window.location.hash); } catch (eHist3) {}
+        window._tbPendingOneDriveToast = failMsg;
         return false;
       }
     }
@@ -8673,7 +9868,12 @@
     }
 
     async function refreshOneDriveStatus() {
-      if (!hasBackendApiServer() || !_tbMemAuthToken) return null;
+      if (!hasBackendApiServer()) {
+        var clientStatus = getClientOneDriveStatus();
+        applyOneDriveStatus(clientStatus);
+        return clientStatus;
+      }
+      if (!_tbMemAuthToken) return null;
       try {
         var res = await apiFetch('/api/onedrive/status?ts=' + Date.now(), { _allow403: true });
         if (res && res.ok) {
@@ -8688,10 +9888,163 @@
     }
 
     async function connectOneDriveAccount(modalObj) {
-      if (!hasBackendApiServer() || !_tbMemAuthToken) {
+      if (!isOneDriveAdminAuthorized()) {
         showToast('Sign in to your Admin account first.');
         return;
       }
+      if (!hasBackendApiServer()) {
+        try {
+          var redirectUri = getClientOneDriveRedirectUri();
+          if (!redirectUri) {
+            throw new Error('Cannot determine current page origin for OAuth redirect URI.');
+          }
+          var codeVerifier = generateClientPkceVerifier(48);
+          var codeChallenge = await computeClientS256Challenge(codeVerifier);
+          var oauthState = generateClientPkceVerifier(24);
+          var authParams = new URLSearchParams();
+          authParams.set('client_id', ONEDRIVE_PUBLIC_CLIENT_ID);
+          authParams.set('response_type', 'code');
+          authParams.set('redirect_uri', redirectUri);
+          authParams.set('response_mode', 'query');
+          authParams.set('scope', ONEDRIVE_REQUIRED_SCOPES);
+          authParams.set('state', oauthState);
+          authParams.set('code_challenge', codeChallenge);
+          authParams.set('code_challenge_method', 'S256');
+          authParams.set('prompt', 'select_account');
+          var authUrl = 'https://login.microsoftonline.com/' + encodeURIComponent(ONEDRIVE_OAUTH_TENANT) + '/oauth2/v2.0/authorize?' + authParams.toString();
+
+          if (state.oneDrive) state.oneDrive.redirectUri = redirectUri;
+          try {
+            localStorage.setItem(STORAGE_ONEDRIVE_PKCE, JSON.stringify({
+              codeVerifier: codeVerifier,
+              state: oauthState,
+              redirectUri: redirectUri,
+              createdAt: Date.now(),
+              isPopup: true
+            }));
+          } catch (eSavePkce) {}
+
+          var w = 540, h = 680;
+          var left = Math.max(0, Math.round((window.screen.width - w) / 2));
+          var top = Math.max(0, Math.round((window.screen.height - h) / 2));
+          var popup = window.open(
+            authUrl,
+            'tablebot_onedrive_oauth',
+            'width=' + w + ',height=' + h + ',left=' + left + ',top=' + top + ',menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
+          );
+          if (!popup) {
+            // Same-tab fallback when popups are blocked (e.g. mobile browsers / strict blockers)
+            try {
+              localStorage.setItem(STORAGE_ONEDRIVE_PKCE, JSON.stringify({
+                codeVerifier: codeVerifier,
+                state: oauthState,
+                redirectUri: redirectUri,
+                createdAt: Date.now(),
+                isPopup: false
+              }));
+            } catch (eSavePkce2) {}
+            window.location.assign(authUrl);
+            return;
+          }
+
+          if (modalObj) {
+            modalObj.connecting = true;
+            modalObj.statusType = 'success';
+            modalObj.statusMsg = 'Complete Microsoft sign-in in the popup window...';
+            renderOneDriveModal(modalObj);
+          }
+
+          var doneClient = false;
+          var bcClient = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('tablebot_onedrive_auth') : null;
+          var pollClientTimer = null;
+
+          function cleanupClient() {
+            window.removeEventListener('message', onClientMsg);
+            window.removeEventListener('storage', onClientStorage);
+            if (bcClient) { try { bcClient.close(); } catch (eBc) {} }
+            if (pollClientTimer) clearInterval(pollClientTimer);
+          }
+
+          async function handleClientAuthPayload(payload) {
+            if (doneClient || !payload || typeof payload !== 'object') return;
+            if (payload.type !== 'ONEDRIVE_AUTH_SUCCESS' && payload.type !== 'ONEDRIVE_AUTH_ERROR') return;
+            doneClient = true;
+            cleanupClient();
+            if (modalObj) modalObj.connecting = false;
+            await refreshOneDriveStatus();
+            if (payload.type === 'ONEDRIVE_AUTH_SUCCESS') {
+              enqueueClientOneDriveChange('initial_connect');
+              await processClientOneDriveQueue('initial_connect', true);
+              var okMsg = 'Connected OneDrive (' + (payload.accountEmail || 'Microsoft Account') + ')!';
+              showToast(okMsg);
+              if (modalObj) { modalObj.statusType = 'success'; modalObj.statusMsg = okMsg; renderOneDriveModal(modalObj); }
+            } else {
+              var errMsg = payload.error || 'OneDrive connection failed.';
+              showToast(errMsg);
+              if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = errMsg; renderOneDriveModal(modalObj); }
+            }
+          }
+
+          function onClientMsg(ev) {
+            if (!isAllowedOAuthOrigin(ev.origin)) return;
+            handleClientAuthPayload(ev.data);
+          }
+          function onClientStorage(ev) {
+            if (ev && ev.key === STORAGE_ONEDRIVE_CLIENT) {
+              var latest = loadClientOneDriveState();
+              if (latest.connected) {
+                handleClientAuthPayload({ type: 'ONEDRIVE_AUTH_SUCCESS', accountEmail: latest.accountEmail || latest.accountName || 'Microsoft Account' });
+              }
+            }
+          }
+
+          window.addEventListener('message', onClientMsg);
+          window.addEventListener('storage', onClientStorage);
+          if (bcClient) {
+            bcClient.onmessage = function (ev) { handleClientAuthPayload(ev.data); };
+          }
+          pollClientTimer = setInterval(async function () {
+            if (doneClient) { cleanupClient(); return; }
+            var stCheck = loadClientOneDriveState();
+            if (stCheck.connected && !localStorage.getItem(STORAGE_ONEDRIVE_PKCE)) {
+              handleClientAuthPayload({ type: 'ONEDRIVE_AUTH_SUCCESS', accountEmail: stCheck.accountEmail || stCheck.accountName || 'Microsoft Account' });
+              return;
+            }
+            if (popup && popup.closed) {
+              doneClient = true;
+              cleanupClient();
+              if (modalObj) modalObj.connecting = false;
+              var st = await refreshOneDriveStatus();
+              if (st && st.connected) {
+                enqueueClientOneDriveChange('initial_connect');
+                await processClientOneDriveQueue('initial_connect', true);
+                if (modalObj) {
+                  modalObj.statusType = 'success';
+                  modalObj.statusMsg = 'OneDrive connected as ' + (st.accountEmail || 'Microsoft Account') + '.';
+                  renderOneDriveModal(modalObj);
+                }
+              } else if (modalObj) {
+                modalObj.statusType = 'error';
+                modalObj.statusMsg = (st && st.lastError) || 'Sign-in window closed before OneDrive connected.';
+                renderOneDriveModal(modalObj);
+              }
+            }
+          }, 700);
+          return;
+        } catch (errClient) {
+          var cMsg = (errClient && errClient.message) ? errClient.message : 'Error starting OneDrive sign-in.';
+          if (modalObj) {
+            modalObj.connecting = false;
+            modalObj.statusType = 'error';
+            modalObj.statusMsg = cMsg;
+            renderOneDriveModal(modalObj);
+          } else {
+            showToast(cMsg);
+          }
+          return;
+        }
+      }
+
       try {
         var res = await apiFetch('/api/onedrive/auth-url?ts=' + Date.now(), { _allow403: true });
         var data = res ? await res.json() : null;
@@ -8709,15 +10062,15 @@
         }
 
         if (data.redirectUri && state.oneDrive) state.oneDrive.redirectUri = data.redirectUri;
-        var w = 540, h = 680;
-        var left = Math.max(0, Math.round((window.screen.width - w) / 2));
-        var top = Math.max(0, Math.round((window.screen.height - h) / 2));
-        var popup = window.open(
+        var w2 = 540, h2 = 680;
+        var left2 = Math.max(0, Math.round((window.screen.width - w2) / 2));
+        var top2 = Math.max(0, Math.round((window.screen.height - h2) / 2));
+        var popup2 = window.open(
           data.url,
           'tablebot_onedrive_oauth',
-          'width=' + w + ',height=' + h + ',left=' + left + ',top=' + top + ',menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
+          'width=' + w2 + ',height=' + h2 + ',left=' + left2 + ',top=' + top2 + ',menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
         );
-        if (!popup) {
+        if (!popup2) {
           var blockedMsg = 'Popup was blocked by your browser. Please allow popups for this site and click Connect OneDrive again.';
           if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = blockedMsg; renderOneDriveModal(modalObj); }
           else showToast(blockedMsg);
@@ -8771,7 +10124,7 @@
         }
         pollTimer = setInterval(async function () {
           if (done) { cleanup(); return; }
-          if (popup && popup.closed) {
+          if (popup2 && popup2.closed) {
             done = true;
             cleanup();
             if (modalObj) modalObj.connecting = false;
@@ -8801,12 +10154,42 @@
     }
 
     async function triggerOneDriveSyncNow(modalObj) {
-      if (!hasBackendApiServer() || !_tbMemAuthToken) return;
+      if (!isOneDriveAdminAuthorized()) {
+        showToast('Sign in to your Admin account first.');
+        return;
+      }
       if (state.oneDrive) state.oneDrive.syncing = true;
       if (modalObj) {
         modalObj.busyAction = 'sync';
         modalObj.statusMsg = '';
         renderOneDriveModal(modalObj);
+      }
+      if (!hasBackendApiServer()) {
+        try {
+          var syncRes = await processClientOneDriveQueue('manual_sync', true);
+          if (syncRes && syncRes.ok) {
+            var okClientMsg = syncRes.conflictMerged
+              ? 'Synced & safely merged remote OneDrive changes!'
+              : 'OneDrive backup synchronized successfully!';
+            showToast(okClientMsg);
+            if (modalObj) { modalObj.statusType = 'success'; modalObj.statusMsg = okClientMsg; }
+          } else {
+            var errClientMsg = (syncRes && syncRes.error) || 'OneDrive sync failed. Queued for automatic retry.';
+            showToast(errClientMsg);
+            if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = errClientMsg; }
+          }
+        } catch (eC) {
+          var netClientMsg = 'Network error during OneDrive sync. Changes remain queued safely for retry.';
+          if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = netClientMsg; }
+          showToast(netClientMsg);
+        } finally {
+          if (state.oneDrive) state.oneDrive.syncing = false;
+          if (modalObj) {
+            modalObj.busyAction = '';
+            renderOneDriveModal(modalObj);
+          }
+        }
+        return;
       }
       try {
         await flushOfflineSyncQueue('onedrive_manual');
@@ -8838,11 +10221,37 @@
     }
 
     async function restoreFromOneDriveBackup(modalObj) {
-      if (!hasBackendApiServer() || !_tbMemAuthToken) return;
+      if (!isOneDriveAdminAuthorized()) {
+        showToast('Sign in to your Admin account first.');
+        return;
+      }
       if (modalObj) {
         modalObj.busyAction = 'restore';
         modalObj.statusMsg = '';
         renderOneDriveModal(modalObj);
+      }
+      if (!hasBackendApiServer()) {
+        try {
+          var rClient = await restoreClientOneDrive();
+          if (rClient && rClient.ok) {
+            var rMsg = 'Restored & merged OneDrive backup (+' + (rClient.addedBots || 0) + ' table(s), +' + (rClient.addedRows || 0) + ' customer row(s), ' + (rClient.updatedRows || 0) + ' updated).';
+            showToast(rMsg);
+            if (modalObj) { modalObj.statusType = 'success'; modalObj.statusMsg = rMsg; }
+          } else {
+            var rErr = (rClient && rClient.error) || 'OneDrive restore failed.';
+            showToast(rErr);
+            if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = rErr; }
+          }
+        } catch (eRc) {
+          var rNetErr = (eRc && eRc.message) || 'Network error while restoring from OneDrive.';
+          if (modalObj) { modalObj.statusType = 'error'; modalObj.statusMsg = rNetErr; }
+        } finally {
+          if (modalObj) {
+            modalObj.busyAction = '';
+            renderOneDriveModal(modalObj);
+          }
+        }
+        return;
       }
       try {
         var res = await apiFetch('/api/onedrive/restore', { method: 'POST', _allow403: true });
@@ -8869,10 +10278,29 @@
     }
 
     async function disconnectOneDriveAccount(modalObj) {
-      if (!hasBackendApiServer() || !_tbMemAuthToken) return;
+      if (!isOneDriveAdminAuthorized()) {
+        showToast('Sign in to your Admin account first.');
+        return;
+      }
       if (modalObj) {
         modalObj.busyAction = 'disconnect';
         renderOneDriveModal(modalObj);
+      }
+      if (!hasBackendApiServer()) {
+        try {
+          disconnectClientOneDrive();
+          showToast('Disconnected Microsoft OneDrive (local data preserved).');
+          if (modalObj) {
+            modalObj.statusType = 'success';
+            modalObj.statusMsg = 'Disconnected OneDrive. Your customer tables and local data were not deleted.';
+          }
+        } finally {
+          if (modalObj) {
+            modalObj.busyAction = '';
+            renderOneDriveModal(modalObj);
+          }
+        }
+        return;
       }
       try {
         var res = await apiFetch('/api/onedrive/disconnect', { method: 'POST', _allow403: true });
@@ -10416,11 +11844,14 @@
       return state.bots.find(function (b) { return b.id === state.activeBotId; }) || null;
     }
 
-    function saveCustomFolders() {
+    function saveCustomFolders(reason) {
       if (isServerAuthRequired() && (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken)) return;
       var key = getUserScopedStorageKey(STORAGE_CUSTOM_FOLDERS);
       try { localStorage.setItem(key, JSON.stringify(state.customFolders)); } catch (e) {}
       if (typeof idbPutKv === 'function') idbPutKv(key, state.customFolders);
+      if (!hasBackendApiServer() && typeof _odSuppressClientEnqueue !== 'undefined' && !_odSuppressClientEnqueue && typeof scheduleClientOneDriveSync === 'function') {
+        scheduleClientOneDriveSync(reason || 'workspace_folders_changed');
+      }
     }
 
     function getAllFolders() {
@@ -10830,7 +12261,13 @@
                 flushOfflineSyncQueue('auth_recovered').then(function () { return pullAndMergeSupabase('auth_recovered'); });
               }
             } else if (event === 'SIGNED_OUT') {
+              var wasAdminSignOut = isRbacAdmin();
               try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eS2) {}
+              state.staticSupabaseRbacUser = null;
+              if (state.rbacAdmin) state.rbacAdmin.loaded = false;
+              if (!isServerAuthRequired() && !wasAdminSignOut) {
+                clearInMemoryWorkspaceData();
+              }
               state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
               renderApp();
             }
@@ -10976,6 +12413,173 @@
       }, 300);
     }
 
+    async function syncBotToCustomerRecordsSupabase(client, user, bot) {
+      if (hasBackendApiServer() || !client || !user || !bot || !bot.id || isBotTombstoned(bot)) return false;
+      if (!isRbacAdmin() && !isRbacManager()) return false;
+      try {
+        var bFolder = normalizeFolderName(bot.folder);
+        var custCol = typeof getTableCustomerCol === 'function' ? getTableCustomerCol(bot) : null;
+        var rows = Array.isArray(bot.rows) ? bot.rows : [];
+        var records = [];
+        var lastCust = '';
+        for (var i = 0; i < rows.length; i++) {
+          var r = rows[i];
+          if (!r || !r.id) continue;
+          var rawName = custCol ? String(r[custCol.id] || '').trim() : '';
+          var cleanCust = rawName ? (typeof normalizeCustomerLabel === 'function' ? normalizeCustomerLabel(rawName) : rawName) : '';
+          if (cleanCust) lastCust = cleanCust;
+          else if (lastCust) cleanCust = lastCust;
+          var actors = r._actor ? [String(r._actor).trim()] : [];
+          records.push({
+            id: bot.id + '__' + r.id,
+            bot_id: bot.id,
+            owner_user_id: user.id,
+            folder: bFolder,
+            customer_name: cleanCust,
+            assigned_actors: actors,
+            row_data: { botName: bot.name || 'Table', folder: bFolder, columns: bot.columns || [], row: r },
+            updated_at: bot.updatedAt || new Date().toISOString()
+          });
+        }
+        for (var c = 0; c < records.length; c += 120) {
+          var chunk = records.slice(c, c + 120);
+          var upRes = await client.from('customer_records').upsert(chunk);
+          if (upRes && upRes.error) {
+            if (isMissingSupabaseTableError(upRes.error)) return false;
+            break;
+          }
+        }
+        return true;
+      } catch (eCr) {
+        return false;
+      }
+    }
+
+    async function pushStaffBotToCustomerRecordsSupabase(client, user, bot) {
+      if (!client || !user || !bot || !bot.id) return false;
+      try {
+        var bFolder = normalizeFolderName(bot.folder);
+        var custCol = typeof getTableCustomerCol === 'function' ? getTableCustomerCol(bot) : null;
+        var activeEmail = String((user && user.email) || getCurrentActor() || '').trim();
+        var records = (Array.isArray(bot.rows) ? bot.rows : []).filter(function (r) { return r && r.id; }).map(function (r) {
+          var rawName = custCol ? String(r[custCol.id] || '').trim() : '';
+          var cleanCust = rawName ? (typeof normalizeCustomerLabel === 'function' ? normalizeCustomerLabel(rawName) : rawName) : '';
+          var actors = r._actor ? [String(r._actor).trim()] : (activeEmail ? [activeEmail] : []);
+          return {
+            id: bot.id + '__' + r.id,
+            bot_id: bot.id,
+            owner_user_id: user.id,
+            folder: bFolder,
+            customer_name: cleanCust,
+            assigned_actors: actors,
+            row_data: { botName: bot.name || 'Table', folder: bFolder, columns: bot.columns || [], row: r },
+            updated_at: bot.updatedAt || new Date().toISOString()
+          };
+        });
+        if (!records.length) return true;
+        var res = await client.from('customer_records').upsert(records);
+        return !(res && res.error);
+      } catch (eSt) {
+        return false;
+      }
+    }
+
+    async function refreshStaticSupabaseRbacProfile(client, user) {
+      if (hasBackendApiServer() || !client || !user) return { missingTable: false, denied: false, profile: null };
+      var lowerEmail = String(user.email || '').trim().toLowerCase();
+      var primaryAdm = getStaticPrimaryAdminEmail();
+      try {
+        var q1 = await client.from('workspace_users').select('*').eq('user_id', user.id).maybeSingle();
+        if (q1 && q1.error && isMissingSupabaseTableError(q1.error)) {
+          return { missingTable: true, denied: false, profile: null };
+        }
+        var row = (q1 && !q1.error && q1.data) ? q1.data : null;
+        if (!row && lowerEmail) {
+          var q2 = await client.from('workspace_users').select('*').ilike('email', lowerEmail).maybeSingle();
+          if (q2 && q2.error && isMissingSupabaseTableError(q2.error)) {
+            return { missingTable: true, denied: false, profile: null };
+          }
+          if (q2 && !q2.error && q2.data) row = q2.data;
+        }
+        if (lowerEmail && lowerEmail === primaryAdm) {
+          var adminProf = normalizeStaticRbacUserObj(row || {
+            id: 'sb_admin_' + lowerEmail,
+            user_id: user.id,
+            email: lowerEmail,
+            display_name: 'Workspace Admin',
+            role: 'admin',
+            approved: true,
+            blocked: false,
+            updated_at: new Date().toISOString()
+          });
+          adminProf.userId = user.id;
+          adminProf.role = 'admin';
+          adminProf.approved = true;
+          adminProf.blocked = false;
+          adminProf.status = 'active';
+          state.staticSupabaseRbacUser = adminProf;
+          if (!row || !row.user_id) {
+            client.from('workspace_users').upsert({
+              user_id: user.id,
+              email: lowerEmail,
+              display_name: adminProf.displayName || 'Workspace Admin',
+              role: 'admin',
+              approved: true,
+              blocked: false,
+              updated_at: new Date().toISOString()
+            }, { onConflict: 'email' }).then(function () {}).catch(function () {});
+          }
+          return { missingTable: false, denied: false, profile: adminProf };
+        }
+        if (!row) {
+          var localFallback = getStaticRbacUsersNormalized().find(function (u) { return u && u.email === lowerEmail; }) || null;
+          if (localFallback) {
+            state.staticSupabaseRbacUser = localFallback;
+            if (localFallback.status === 'blocked' || localFallback.status === 'pending') {
+              clearInMemoryWorkspaceData();
+              state.revokedNotice = localFallback.status === 'blocked'
+                ? 'Your account was blocked by Admin. All app data is hidden.'
+                : 'Your account is pending Admin approval in Users & Access Control.';
+              try { if (client && client.auth) await client.auth.signOut(); } catch (eSo0) {}
+              state.authSession = null;
+              return { missingTable: false, denied: true, profile: localFallback };
+            }
+            return { missingTable: false, denied: false, profile: localFallback };
+          }
+          var pendingProf = normalizeStaticRbacUserObj({
+            id: user.id,
+            user_id: user.id,
+            email: lowerEmail,
+            display_name: lowerEmail ? lowerEmail.split('@')[0] : 'Staff',
+            role: 'staff',
+            approved: false,
+            blocked: false
+          });
+          state.staticSupabaseRbacUser = pendingProf;
+          clearInMemoryWorkspaceData();
+          state.revokedNotice = 'Account "' + lowerEmail + '" is pending Admin approval in Users & Access Control.';
+          try { if (client && client.auth) await client.auth.signOut(); } catch (eSo1) {}
+          state.authSession = null;
+          return { missingTable: false, denied: true, profile: pendingProf };
+        }
+        var prof = normalizeStaticRbacUserObj(row);
+        if (prof && !prof.userId) prof.userId = user.id;
+        state.staticSupabaseRbacUser = prof;
+        if (prof && (prof.status === 'blocked' || prof.status === 'pending')) {
+          clearInMemoryWorkspaceData();
+          state.revokedNotice = prof.status === 'blocked'
+            ? 'Your account was blocked by Admin. All app data is hidden.'
+            : 'Your account is pending Admin approval in Users & Access Control.';
+          try { if (client && client.auth) await client.auth.signOut(); } catch (eSo2) {}
+          state.authSession = null;
+          return { missingTable: false, denied: true, profile: prof };
+        }
+        return { missingTable: false, denied: false, profile: prof };
+      } catch (eProf) {
+        return { missingTable: false, denied: false, profile: null };
+      }
+    }
+
     async function pushBotToSupabase(bot, opts) {
       if (!bot) return false;
       sanitizeBotForSave(bot);
@@ -11010,6 +12614,13 @@
         }
         state.authSession = { id: user.id, email: user.email };
         try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSa) {}
+        if (!hasBackendApiServer() && isRbacStaff()) {
+          var okStPush = await pushStaffBotToCustomerRecordsSupabase(client, user, bot);
+          state.syncStatus = okStPush ? 'synced' : (isAppOnline() ? 'error' : 'offline');
+          if (okStPush) state.lastSyncAt = new Date().toISOString();
+          renderHeaderSyncOnly();
+          return okStPush;
+        }
         var payloadBot = Object.assign({}, bot, {
           lastEditedBy: bot.lastEditedBy || user.email || getCurrentActor(),
           updatedAt: bot.updatedAt || new Date().toISOString()
@@ -11026,6 +12637,9 @@
           state.syncStatus = isAppOnline() ? 'error' : 'offline';
           renderHeaderSyncOnly();
           return false;
+        }
+        if (!hasBackendApiServer() && isRbacAdmin()) {
+          syncBotToCustomerRecordsSupabase(client, user, payloadBot).catch(function () {});
         }
         removeSyncItemById('sb_bot_' + bot.id);
         state.syncStatus = 'synced';
@@ -11083,6 +12697,70 @@
           state.syncInFlight = false;
           renderHeaderSyncOnly();
           return;
+        }
+
+        if (!hasBackendApiServer()) {
+          var rbStaticRes = await refreshStaticSupabaseRbacProfile(client, user);
+          if (rbStaticRes && rbStaticRes.denied) {
+            state.syncStatus = 'auth_required';
+            state.syncInFlight = false;
+            renderApp(true);
+            return;
+          }
+          if (isRbacStaff()) {
+            var crRes = await client.from('customer_records').select('*').order('updated_at', { ascending: false });
+            if (crRes.error) {
+              state.syncStatus = isMissingSupabaseTableError(crRes.error) ? 'synced' : 'error';
+              state.syncInFlight = false;
+              if (isMissingSupabaseTableError(crRes.error)) state.bots = [];
+              renderApp();
+              return;
+            }
+            var staffProfStatic = getCurrentRbacUser();
+            var stFldSet = {}; ((staffProfStatic && staffProfStatic.assignedFolders) || []).forEach(function (f) { stFldSet[String(f).trim().toLowerCase()] = true; });
+            var stBotSet = {}; ((staffProfStatic && staffProfStatic.assignedBotIds) || []).forEach(function (bid) { stBotSet[String(bid)] = true; });
+            var stCustSet = {}; ((staffProfStatic && staffProfStatic.assignedCustomers) || []).forEach(function (cn) { stCustSet[String(cn).trim().toLowerCase()] = true; });
+            var stHasBotOrFld = Object.keys(stFldSet).length > 0 || Object.keys(stBotSet).length > 0;
+            var stHasCust = Object.keys(stCustSet).length > 0;
+            var stActorTokens = {};
+            if (user && user.email) stActorTokens[String(user.email).trim().toLowerCase()] = true;
+            if (staffProfStatic && staffProfStatic.email) stActorTokens[String(staffProfStatic.email).trim().toLowerCase()] = true;
+            if (staffProfStatic && staffProfStatic.username) stActorTokens[String(staffProfStatic.username).trim().toLowerCase()] = true;
+            if (staffProfStatic && staffProfStatic.displayName) stActorTokens[String(staffProfStatic.displayName).trim().toLowerCase()] = true;
+
+            var groupedBots = {};
+            (crRes.data || []).forEach(function (cr) {
+              if (!cr || !cr.bot_id || !cr.row_data || !cr.row_data.row) return;
+              var crFolder = normalizeFolderName(cr.folder || cr.row_data.folder);
+              var crCustRaw = String(cr.customer_name || '').trim();
+              var crCustNorm = crCustRaw ? (typeof normalizeCustomerLabel === 'function' ? normalizeCustomerLabel(crCustRaw) : crCustRaw).toLowerCase() : '';
+              var actorsArr = Array.isArray(cr.assigned_actors) ? cr.assigned_actors : [];
+              var actorMatch = actorsArr.some(function (a) { return !!stActorTokens[String(a || '').trim().toLowerCase()]; }) || (user && cr.owner_user_id && String(cr.owner_user_id) === String(user.id));
+              if (!actorMatch) {
+                if (!stHasBotOrFld && !stHasCust) return;
+                if (stHasBotOrFld && !stBotSet[String(cr.bot_id)] && !stFldSet[crFolder.toLowerCase()]) return;
+                if (stHasCust && (!crCustNorm || !stCustSet[crCustNorm])) return;
+              }
+              if (!groupedBots[cr.bot_id]) {
+                groupedBots[cr.bot_id] = sanitizeBotForSave({
+                  id: cr.bot_id,
+                  name: cr.row_data.botName || 'Assigned Table',
+                  folder: crFolder,
+                  columns: Array.isArray(cr.row_data.columns) ? cr.row_data.columns : [],
+                  rows: [],
+                  updatedAt: cr.updated_at || new Date().toISOString()
+                });
+              }
+              groupedBots[cr.bot_id].rows.push(cr.row_data.row);
+            });
+            state.bots = Object.keys(groupedBots).map(function (bid) { return groupedBots[bid]; });
+            bumpAppPerfRev();
+            state.syncStatus = 'synced';
+            state.lastSyncAt = new Date().toISOString();
+            state.syncInFlight = false;
+            renderApp();
+            return;
+          }
         }
 
         var res = await client.from('user_bots').select('id, bot_data, updated_at').order('updated_at', { ascending: false });
@@ -11193,6 +12871,34 @@
         var foldersChanged = prevCustomFoldersSig !== state.customFolders.join('|');
         if (foldersChanged) saveCustomFolders();
         if (botsActuallyChanged) saveBotsLocal();
+
+        var mgrProfileStatic = (!hasBackendApiServer() && isRbacManager()) ? getCurrentRbacUser() : null;
+        if (mgrProfileStatic) {
+          var mgrFldSet = {}; (mgrProfileStatic.assignedFolders || []).forEach(function (f) { mgrFldSet[String(f).trim().toLowerCase()] = true; });
+          var mgrBotSet = {}; (mgrProfileStatic.assignedBotIds || []).forEach(function (bid) { mgrBotSet[String(bid)] = true; });
+          var mgrCustSet = {}; (mgrProfileStatic.assignedCustomers || []).forEach(function (cn) { mgrCustSet[String(cn).trim().toLowerCase()] = true; });
+          var mgrHasCustFilter = Object.keys(mgrCustSet).length > 0;
+          state.bots = (state.bots || []).filter(function (b) {
+            if (!b) return false;
+            var bf = normalizeFolderName(b.folder).toLowerCase();
+            return Boolean(mgrBotSet[String(b.id)] || mgrFldSet[bf]);
+          }).map(function (b) {
+            if (!mgrHasCustFilter) return b;
+            var cCol = typeof getTableCustomerCol === 'function' ? getTableCustomerCol(b) : null;
+            var filteredRows = (b.rows || []).filter(function (r) {
+              var rawN = cCol ? String(r && r[cCol.id] ? r[cCol.id] : '').trim() : '';
+              var cleanN = rawN ? (typeof normalizeCustomerLabel === 'function' ? normalizeCustomerLabel(rawN) : rawN) : '';
+              return Boolean(cleanN && mgrCustSet[cleanN.toLowerCase()]);
+            });
+            return Object.assign({}, b, { rows: filteredRows });
+          });
+        }
+
+        if (!hasBackendApiServer() && isRbacAdmin() && (botsActuallyChanged || reason === 'manual' || reason === 'auth_signin' || toPush.length > 0)) {
+          (state.bots || []).slice(0, 40).forEach(function (sbB) {
+            syncBotToCustomerRecordsSupabase(client, user, sbB).catch(function () {});
+          });
+        }
 
         for (var di = 0; di < toDeleteRemoteIds.length; di++) {
           try { await client.from('user_bots').delete().eq('id', toDeleteRemoteIds[di]); } catch (eDel) {}
@@ -11690,6 +13396,12 @@
           await pullSharedSecurityState(reason || 'sync_all');
           if (state.supabaseConfig.isConnected) {
             await pullAndMergeSupabase(reason || 'auto');
+          }
+          if (!hasBackendApiServer() && typeof loadClientOneDriveState === 'function') {
+            var odSyncSt = loadClientOneDriveState();
+            if (odSyncSt.connected && ((odSyncSt.pendingQueue && odSyncSt.pendingQueue.length > 0) || reason === 'online' || reason === 'manual')) {
+              await processClientOneDriveQueue(reason || 'sync_all', reason === 'manual');
+            }
           }
           var active = getActiveBot();
           if (active && active.telegramToken) {
@@ -13112,7 +14824,7 @@
       var canCreateTbl = canCurrentUserCreateTable();
       var canMgmtFolders = canCurrentUserManageFolders();
       var canDelWs = canCurrentUserDeleteWorkspaceItem();
-      var srvUser = (state.serverAuth && state.serverAuth.authenticated && state.serverAuth.user) ? state.serverAuth.user : null;
+      var srvUser = getCurrentRbacUser();
       var roleBadgeBg = isAdm ? '#FEF3C7;color:#92400E' : rbacRole === 'manager' ? '#DBEAFE;color:#1E40AF' : '#D1FAE5;color:#065F46';
 
       var html = '<header class="app-header"><div class="header-inner">' +
@@ -18851,8 +20563,8 @@
       var showInstallDr = canShowInstallPwaAction();
       var rbacUserDr = getCurrentRbacUser();
       var rbacRoleDr = getCurrentRbacRole();
-      var drIsAdmin = !isServerAuthRequired() || isRbacAdmin();
-      var drCanCreate = !isServerAuthRequired() || canCurrentUserCreateTable();
+      var drIsAdmin = isRbacAdmin();
+      var drCanCreate = canCurrentUserCreateTable();
       var drDisplayEmail = (rbacUserDr && (rbacUserDr.displayName || rbacUserDr.email)) || activeEmail;
       var drRoleLabel = (rbacRoleDr || 'staff').toUpperCase();
       var drRoleBg = rbacRoleDr === 'admin' ? '#F59E0B' : (rbacRoleDr === 'manager' ? '#0284C7' : '#10B981');
@@ -19789,7 +21501,7 @@
 
     function openModal(type, extra) {
       if (!isAccessUnlocked() || isCurrentUserRevoked()) return;
-      if (isServerAuthRequired()) {
+      if (isServerAuthRequired() || Boolean(state.staticSupabaseRbacUser) || (state.authSession && state.authSession.email && String(state.authSession.email).trim().toLowerCase() !== getStaticPrimaryAdminEmail())) {
         var adminOnlyModals = ['admin', 'cyber_control', 'backup', 'overdue_telegram', 'access_code', 'telegram_folder', 'telegram'];
         var managerModals = ['add_folder', 'folder_lock', 'import_excel', 'create_ledger_in_folder', 'folder_add_column', 'folder_settings'];
         if (adminOnlyModals.indexOf(type) !== -1 && !isRbacAdmin()) {
@@ -19849,9 +21561,10 @@
     }
 
     function renderOneDriveModal(m) {
+      var isStaticClientMode = !hasBackendApiServer();
       var od = state.oneDrive || {};
       var connected = Boolean(od.connected);
-      var configured = Boolean(od.configured);
+      var configured = isStaticClientMode ? true : Boolean(od.configured);
       var syncing = Boolean(od.syncing || m.busyAction === 'sync');
       var statusBadgeBg = od.lastError ? '#FEF2F2;color:#B91C1C;border:1px solid #FECACA'
         : syncing ? '#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE'
@@ -19865,7 +21578,7 @@
       var lastSyncText = od.lastSyncedAt
         ? (new Date(od.lastSyncedAt).toLocaleString() + ' (' + formatHistoryAge(od.lastSyncedAt) + ')')
         : 'Not synced yet';
-      var redirectDisplay = od.redirectUri || (window.location.origin + '/api/onedrive/callback');
+      var redirectDisplay = od.redirectUri || (isStaticClientMode ? getClientOneDriveRedirectUri() : (window.location.origin + '/api/onedrive/callback'));
       var msgNote = m.statusMsg
         ? '<div style="padding:10px 12px;border-radius:10px;font-size:12px;background:' + (m.statusType === 'error' ? '#FEF2F2;color:#991B1B;border:1px solid #FECACA;' : '#ECFDF5;color:#065F46;border:1px solid #A7F3D0;') + '">' + esc(m.statusMsg) + '</div>'
         : '';
@@ -19924,12 +21637,16 @@
           '</div>' +
 
           '<div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:6px;">' +
-            '<div style="font-size:11px;font-weight:800;color:#334155;">Azure App Registration Callback URI</div>' +
+            '<div style="font-size:11px;font-weight:800;color:#334155;">' + (isStaticClientMode ? 'Azure SPA Redirect URI (Current Origin)' : 'Azure App Registration Callback URI') + '</div>' +
             '<div style="display:flex;align-items:center;gap:6px;">' +
               '<input readonly class="form-input mono" style="font-size:11px;background:#fff;" value="' + esc(redirectDisplay) + '" />' +
               '<button type="button" id="od-copy-redirect" class="btn btn-outline" style="white-space:nowrap;font-size:11px;padding:6px 10px;">Copy</button>' +
             '</div>' +
-            '<div style="font-size:10.5px;color:#64748B;line-height:1.45;">Requires server env var <span class="mono">MICROSOFT_CLIENT_ID</span> (and optional <span class="mono">MICROSOFT_CLIENT_SECRET</span>). Existing customer data is never deleted or overwritten by older backups.</div>' +
+            '<div style="font-size:10.5px;color:#64748B;line-height:1.45;">' +
+              (isStaticClientMode
+                ? ('Browser OAuth 2.0 PKCE active (Client ID: <span class="mono">' + ONEDRIVE_PUBLIC_CLIENT_ID + '</span>). Add this exact origin under Azure Authentication &rarr; Single-page application (SPA). Existing customer data is never deleted or overwritten by older backups.')
+                : 'Requires server env var <span class="mono">MICROSOFT_CLIENT_ID</span> (and optional <span class="mono">MICROSOFT_CLIENT_SECRET</span>). Existing customer data is never deleted or overwritten by older backups.') +
+            '</div>' +
           '</div>' +
         '</div>' +
       '</div></div>';
@@ -25587,9 +27304,15 @@
       var loBtn = document.getElementById('sb-logout-btn');
       if (loBtn) loBtn.onclick = async function () {
         var prev = getCurrentActor();
+        var wasAdminManual = isRbacAdmin();
         try { var c = getSbClient(); if (c && c.auth) await c.auth.signOut(); } catch (e) {}
         state.authSession = null;
+        state.staticSupabaseRbacUser = null;
+        if (state.rbacAdmin) state.rbacAdmin.loaded = false;
         try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eSa4) {}
+        if (!isServerAuthRequired() && !wasAdminManual) {
+          clearInMemoryWorkspaceData();
+        }
         state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
         recordAudit('AUTH', null, 'Logged out (' + prev + ')', { actor: prev, source: 'Browser' });
         m.statusType = 'success'; m.statusMsg = 'Logged out successfully.';
@@ -25652,23 +27375,130 @@
       };
     }
 
+    function findDeviceUsageForRbacUser(ru) {
+      if (!ru) return null;
+      var keys = [];
+      if (ru.email) keys.push(String(ru.email).trim().toLowerCase());
+      if (ru.username) keys.push(String(ru.username).trim().toLowerCase());
+      if (ru.displayName) keys.push(String(ru.displayName).trim().toLowerCase());
+      if (ru.telegramId) keys.push(String(ru.telegramId).trim().toLowerCase());
+      var matches = (state.workspaceUsers || []).filter(function (wu) {
+        if (!wu) return false;
+        return keys.some(function (k) {
+          return k && (
+            matchesActorIdentity(wu.id, k) ||
+            matchesActorIdentity(wu.actor, k) ||
+            matchesActorIdentity(wu.label, k) ||
+            (wu.telegramId && String(wu.telegramId).trim().toLowerCase() === k)
+          );
+        });
+      });
+      if (!matches.length) return null;
+      var totalSec = 0;
+      var latestIso = '';
+      var latestMs = 0;
+      var primaryKey = matches[0].id || matches[0].actor || ru.email;
+      matches.forEach(function (mu) {
+        totalSec = Math.max(totalSec, Number(mu.activeSeconds) || 0);
+        var ms = mu.lastSeen ? (Date.parse(mu.lastSeen) || 0) : 0;
+        if (ms >= latestMs) {
+          latestMs = ms;
+          latestIso = mu.lastSeen || latestIso;
+          primaryKey = mu.id || mu.actor || primaryKey;
+        }
+      });
+      return {
+        matchKey: primaryKey,
+        activeSeconds: totalSec,
+        lastSeen: latestIso,
+        online: isUserOnlineNow(latestIso),
+        blocked: matches.some(function (mu) { return Boolean(mu.blocked); })
+      };
+    }
+
     async function loadRbacUsersForAdminModal(m) {
-      if (!isServerAuthRequired() || !isRbacAdmin() || !_tbMemAuthToken) return;
-      if (!state.rbacAdmin) state.rbacAdmin = { loading: false, loaded: false, users: [], availableFolders: [], availableBots: [], availableCustomers: [], editingUserId: '', search: '', error: '' };
+      if (!isRbacAdmin()) return;
+      if (!state.rbacAdmin) state.rbacAdmin = { loading: false, loaded: false, cloudStatus: '', users: [], availableFolders: [], availableBots: [], availableCustomers: [], editingUserId: '', search: '', error: '' };
       if (state.rbacAdmin.loading) return;
       state.rbacAdmin.loading = true;
       state.rbacAdmin.error = '';
       try {
-        var res = await apiFetch('/api/rbac/users?ts=' + Date.now());
-        var data = res ? await res.json() : null;
-        if (res && res.ok && data && data.ok) {
-          state.rbacAdmin.users = Array.isArray(data.users) ? data.users : [];
-          state.rbacAdmin.availableFolders = Array.isArray(data.availableFolders) ? data.availableFolders : [];
-          state.rbacAdmin.availableBots = Array.isArray(data.availableBots) ? data.availableBots : [];
-          state.rbacAdmin.availableCustomers = Array.isArray(data.availableCustomers) ? data.availableCustomers : [];
-          state.rbacAdmin.loaded = true;
+        if (hasBackendApiServer()) {
+          if (!_tbMemAuthToken) {
+            state.rbacAdmin.loading = false;
+            return;
+          }
+          var res = await apiFetch('/api/rbac/users?ts=' + Date.now());
+          var data = res ? await res.json() : null;
+          if (res && res.ok && data && data.ok) {
+            state.rbacAdmin.users = Array.isArray(data.users) ? data.users : [];
+            state.rbacAdmin.availableFolders = Array.isArray(data.availableFolders) ? data.availableFolders : [];
+            state.rbacAdmin.availableBots = Array.isArray(data.availableBots) ? data.availableBots : [];
+            state.rbacAdmin.availableCustomers = Array.isArray(data.availableCustomers) ? data.availableCustomers : [];
+            state.rbacAdmin.cloudStatus = 'server';
+            state.rbacAdmin.loaded = true;
+          } else {
+            state.rbacAdmin.error = (data && data.error) || 'Failed to load user permissions';
+          }
         } else {
-          state.rbacAdmin.error = (data && data.error) || 'Failed to load user permissions';
+          var cat = collectLocalWorkspaceRbacCatalog();
+          state.rbacAdmin.availableFolders = cat.availableFolders;
+          state.rbacAdmin.availableBots = cat.availableBots;
+          state.rbacAdmin.availableCustomers = cat.availableCustomers;
+          var localUsers = getStaticRbacUsersNormalized();
+          var mergedByEmail = {};
+          localUsers.forEach(function (lu) { if (lu && lu.email) mergedByEmail[lu.email] = lu; });
+          if (state.supabaseConfig && state.supabaseConfig.isConnected) {
+            var client = getSbClient();
+            var sbUser = client ? await ensureValidSupabaseSession(client) : null;
+            if (!sbUser) {
+              state.rbacAdmin.cloudStatus = 'auth_needed';
+            } else {
+              state.authSession = { id: sbUser.id, email: sbUser.email };
+              var adminEmail = getStaticPrimaryAdminEmail();
+              if (String(sbUser.email || '').trim().toLowerCase() === adminEmail) {
+                try {
+                  await client.from('workspace_users').upsert({
+                    user_id: sbUser.id,
+                    email: adminEmail,
+                    display_name: 'Workspace Admin',
+                    role: 'admin',
+                    approved: true,
+                    blocked: false,
+                    updated_at: new Date().toISOString()
+                  }, { onConflict: 'email' });
+                } catch (eSeed) {}
+              }
+              var sbRes = await client.from('workspace_users').select('*').order('updated_at', { ascending: false });
+              if (sbRes && sbRes.error) {
+                if (isMissingSupabaseTableError(sbRes.error)) {
+                  state.rbacAdmin.cloudStatus = 'sql_missing';
+                } else {
+                  state.rbacAdmin.cloudStatus = 'supabase_err';
+                  state.rbacAdmin.error = sbRes.error.message || 'Could not load Supabase workspace_users.';
+                }
+              } else {
+                state.rbacAdmin.cloudStatus = 'supabase';
+                var cloudRows = Array.isArray(sbRes && sbRes.data) ? sbRes.data : [];
+                cloudRows.forEach(function (cr) {
+                  var normC = normalizeStaticRbacUserObj(cr);
+                  if (normC && normC.email) mergedByEmail[normC.email] = normC;
+                });
+              }
+            }
+          } else {
+            state.rbacAdmin.cloudStatus = 'local';
+          }
+          var mergedList = Object.keys(mergedByEmail).map(function (k) { return mergedByEmail[k]; });
+          var primaryAdm = getStaticPrimaryAdminEmail();
+          mergedList.sort(function (a, b) {
+            if (a.email === primaryAdm) return -1;
+            if (b.email === primaryAdm) return 1;
+            return String(a.displayName || a.email).localeCompare(String(b.displayName || b.email));
+          });
+          saveStaticRbacUsersList(mergedList);
+          state.rbacAdmin.users = mergedList;
+          state.rbacAdmin.loaded = true;
         }
       } catch (e) {
         state.rbacAdmin.error = 'Network error loading user permissions';
@@ -25775,16 +27605,19 @@
           '</tbody></table></div>';
       } else if (m.tab === 'users') {
         cleanupExpiredBlocks();
-        var showRbacPanel = isServerAuthRequired() && isRbacAdmin();
+        var showRbacPanel = isRbacAdmin();
+        var idNowUsers = getClientIdentityDetails();
+        touchWorkspaceUser(idNowUsers.actor, '', idNowUsers.source || 'Browser', '', idNowUsers);
         if (showRbacPanel && state.rbacAdmin && !state.rbacAdmin.loaded && !state.rbacAdmin.loading) {
           setTimeout(function () { loadRbacUsersForAdminModal(m); }, 0);
         }
-        var rb = state.rbacAdmin || { users: [], availableFolders: [], availableBots: [], availableCustomers: [] };
+        var isStaticRbacMode = !hasBackendApiServer();
+        var rb = state.rbacAdmin || { users: [], availableFolders: [], availableBots: [], availableCustomers: [], cloudStatus: '' };
         var rbUsers = Array.isArray(rb.users) ? rb.users : [];
         var pendingUsers = rbUsers.filter(function (u) { return u && u.status === 'pending'; });
         var rbAvailFolders = Array.isArray(rb.availableFolders) && rb.availableFolders.length ? rb.availableFolders : getAllFolders();
         var rbAvailBots = Array.isArray(rb.availableBots) && rb.availableBots.length ? rb.availableBots : (state.bots || []).map(function (b) { return { id: b.id, name: b.name, folder: b.folder || 'General' }; });
-        var rbAvailCusts = Array.isArray(rb.availableCustomers) ? rb.availableCustomers : [];
+        var rbAvailCusts = Array.isArray(rb.availableCustomers) && rb.availableCustomers.length ? rb.availableCustomers : collectLocalWorkspaceRbacCatalog().availableCustomers;
         var rbSearchQ = String(rb.search || '').trim().toLowerCase();
         var rbFiltered = rbUsers.filter(function (u) {
           if (!u) return false;
@@ -25830,6 +27663,24 @@
             '</div>' +
           '</div>';
         };
+        var rbCloudNoteHtml = '';
+        if (isStaticRbacMode) {
+          if (rb.cloudStatus === 'supabase') {
+            rbCloudNoteHtml = '<div style="padding:7px 10px;background:#ECFDF5;border:1px solid #86EFAC;color:#065F46;border-radius:8px;font-size:11px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<span><strong>Supabase Cloud RBAC Active:</strong> Changes sync directly to <code>workspace_users</code> with RLS isolation.</span>' +
+            '</div>';
+          } else if (rb.cloudStatus === 'auth_needed') {
+            rbCloudNoteHtml = '<div style="padding:8px 10px;background:#FFFBEB;border:1px solid #FCD34D;color:#92400E;border-radius:8px;font-size:11px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<span>Sign in to your Admin Supabase account (<strong>' + esc(getStaticPrimaryAdminEmail()) + '</strong>) in Cloud Sync to push roles to other devices.</span>' +
+              '<button type="button" id="rbac-open-cloud-btn" class="btn btn-dark-blue" style="padding:4px 9px;font-size:10.5px;">Open Cloud Sync</button>' +
+            '</div>';
+          } else if (rb.cloudStatus === 'sql_missing') {
+            rbCloudNoteHtml = '<div style="padding:8px 10px;background:#FFFBEB;border:1px solid #FCD34D;color:#92400E;border-radius:8px;font-size:11px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<span>Run the updated <strong>SQL Setup Script</strong> in Supabase SQL Editor to enable cross-device <code>workspace_users</code> &amp; Staff RLS isolation.</span>' +
+              '<div style="display:flex;gap:5px;"><button type="button" id="rbac-copy-sql-btn" class="btn btn-green" style="padding:4px 9px;font-size:10.5px;">Copy SQL Script</button><button type="button" id="rbac-open-cloud-btn" class="btn btn-outline" style="padding:4px 9px;font-size:10.5px;background:#fff;">Open Cloud Sync</button></div>' +
+            '</div>';
+          }
+        }
         var rbacSectionHtml = !showRbacPanel ? '' :
           '<div style="padding:12px;background:#EFF6FF;border:1px solid #93C5FD;border-radius:12px;display:flex;flex-direction:column;gap:10px;">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
@@ -25843,6 +27694,7 @@
                 '<button type="button" id="rbac-toggle-create" class="btn btn-green" style="padding:5px 11px;font-size:11px;">' + icon('plus', 12) + '<span>' + (m.showRbacCreate ? 'Close Form' : 'Add User') + '</span></button>' +
               '</div>' +
             '</div>' +
+            rbCloudNoteHtml +
             (rb.error ? '<div style="padding:8px 10px;background:#FEF2F2;border:1px solid #FCA5A5;color:#991B1B;border-radius:8px;font-size:11.5px;font-weight:700;">' + esc(rb.error) + '</div>' : '') +
             (pendingUsers.length ? '<div style="padding:9px 11px;background:#FFFBEB;border:1px solid #FCD34D;border-radius:10px;display:flex;flex-direction:column;gap:6px;">' +
               '<div style="font-size:11.5px;font-weight:800;color:#92400E;">⏳ Pending Access Requests (' + pendingUsers.length + ')</div>' +
@@ -25859,17 +27711,20 @@
               }).join('') +
             '</div>' : '') +
             (m.showRbacCreate ? '<form id="rbac-create-form" style="padding:11px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;display:flex;flex-direction:column;gap:9px;">' +
-              '<div style="font-size:12.5px;font-weight:800;color:#0F172A;">Create Authorized User &amp; Assign Scope</div>' +
+              '<div style="font-size:12.5px;font-weight:800;color:#0F172A;">' + (isStaticRbacMode ? 'Authorize User Email &amp; Assign Scope' : 'Create Authorized User &amp; Assign Scope') + '</div>' +
               '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:7px;">' +
                 '<input id="rbac-new-name" class="form-input" placeholder="Full Name (e.g. Sisay)" required />' +
                 '<input id="rbac-new-email" type="email" class="form-input" placeholder="Email (user@company.com)" required />' +
                 '<input id="rbac-new-username" class="form-input" placeholder="Username (optional)" />' +
-                '<input id="rbac-new-pass" type="password" class="form-input" minlength="6" placeholder="Password (min 6 chars)" required />' +
+                (isStaticRbacMode
+                  ? '<input id="rbac-new-pass" type="hidden" value="" />'
+                  : '<input id="rbac-new-pass" type="password" class="form-input" minlength="6" placeholder="Password (min 6 chars)" required />') +
                 '<select id="rbac-new-role" class="form-select"><option value="staff">Staff (Assigned Customers Only)</option><option value="manager">Manager (Assigned Folders/Tables)</option><option value="admin">Admin (Full Access)</option></select>' +
                 '<input id="rbac-new-tgid" class="form-input mono" placeholder="TG ID (optional)" />' +
               '</div>' +
+              (isStaticRbacMode ? '<div style="font-size:11px;color:#475569;">User will sign up or sign in on the Account screen with this exact email to receive their assigned access.</div>' : '') +
               renderScopeBoxes('rbac-new', [], [], []) +
-              '<div style="display:flex;justify-content:flex-end;gap:8px;"><button type="submit" class="btn btn-dark-blue" style="padding:7px 14px;font-size:12px;">Create User &amp; Save Permissions</button></div>' +
+              '<div style="display:flex;justify-content:flex-end;gap:8px;"><button type="submit" class="btn btn-dark-blue" style="padding:7px 14px;font-size:12px;">' + (isStaticRbacMode ? 'Save Authorized User' : 'Create User &amp; Save Permissions') + '</button></div>' +
             '</form>' : '') +
             '<div style="display:flex;gap:8px;align-items:center;">' +
               '<input id="rbac-usr-search" class="form-input" style="flex:1;padding:6px 10px;font-size:12px;background:#fff;" placeholder="Search account by name, email, role, or assigned customer..." value="' + esc(rb.search || '') + '" />' +
@@ -25878,9 +27733,12 @@
             '<div style="display:flex;flex-direction:column;gap:7px;max-height:310px;overflow-y:auto;">' +
               (rbFiltered.length === 0
                 ? '<div style="padding:14px;text-align:center;font-size:12px;color:#64748B;background:#fff;border-radius:8px;">' + (rb.loading ? 'Loading accounts...' : 'No accounts found.') + '</div>'
-                : rbFiltered.map(function (ru) {
+                : rbFiltered.map(function (ru, ruIdx) {
                     var isEd = rb.editingUserId === ru.id;
-                    var isMe = state.serverAuth && state.serverAuth.user && state.serverAuth.user.id === ru.id;
+                    var curActiveEmail = String((state.authSession && state.authSession.email) || getStaticPrimaryAdminEmail()).trim().toLowerCase();
+                    var isMe = isStaticRbacMode
+                      ? (String(ru.email || '').trim().toLowerCase() === curActiveEmail)
+                      : Boolean(state.serverAuth && state.serverAuth.user && state.serverAuth.user.id === ru.id);
                     var rBadgeBg = ru.role === 'admin' ? '#0D47A1' : (ru.role === 'manager' ? '#0F766E' : '#475569');
                     var sBadgeBg = ru.status === 'blocked' ? '#DC2626' : (ru.status === 'pending' ? '#D97706' : '#059669');
                     var scopeTxt = ru.role === 'admin'
@@ -25888,6 +27746,25 @@
                       : ('Folders: ' + ((ru.assignedFolders && ru.assignedFolders.length) ? ru.assignedFolders.join(', ') : 'None') +
                          ' · Tables: ' + ((ru.assignedBotIds && ru.assignedBotIds.length) ? ru.assignedBotIds.length : 0) +
                          ' · Customers: ' + ((ru.assignedCustomers && ru.assignedCustomers.length) ? ru.assignedCustomers.join(', ') : (ru.role === 'manager' ? 'All in scope' : 'None')));
+                    var ruUsage = findDeviceUsageForRbacUser(ru);
+                    if (!ruUsage && isMe) {
+                      var myAct = getCurrentActor();
+                      var myDevObj = (state.workspaceUsers || []).find(function (wu) {
+                        return wu && (matchesActorIdentity(wu.id, myAct) || matchesActorIdentity(wu.actor, myAct));
+                      });
+                      if (myDevObj) {
+                        ruUsage = {
+                          matchKey: myDevObj.id || myAct,
+                          activeSeconds: Number(myDevObj.activeSeconds) || 0,
+                          lastSeen: myDevObj.lastSeen || '',
+                          online: isUserOnlineNow(myDevObj.lastSeen),
+                          blocked: Boolean(myDevObj.blocked)
+                        };
+                      }
+                    }
+                    var ruUseTxt = ruUsage ? formatDurationUsed(ruUsage.activeSeconds) : '0s';
+                    var ruLastTxt = (ruUsage && ruUsage.lastSeen) ? (formatRealDateTime(ruUsage.lastSeen) + ' (' + timeAgo(ruUsage.lastSeen) + ')') : 'Not yet';
+                    var ruLastElId = 'rbac-lu-' + ruIdx;
                     return '<div style="padding:9px 11px;background:#fff;border:1px solid ' + (ru.status === 'blocked' ? '#FCA5A5' : '#CBD5E1') + ';border-radius:10px;display:flex;flex-direction:column;gap:8px;">' +
                       '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
                         '<div style="min-width:0;flex:1;">' +
@@ -25895,9 +27772,11 @@
                             '<strong style="font-size:12.5px;color:#0F172A;">' + esc(ru.displayName || ru.email) + '</strong>' +
                             '<span class="pill-badge" style="background:' + rBadgeBg + ';color:#fff;font-size:9.5px;">' + esc(String(ru.role || 'staff').toUpperCase()) + '</span>' +
                             '<span class="pill-badge" style="background:' + sBadgeBg + ';color:#fff;font-size:9.5px;">' + esc(String(ru.status || 'active').toUpperCase()) + '</span>' +
+                            (ruUsage && ruUsage.online && !ruUsage.blocked ? '<span class="act-badge act-add">LIVE</span>' : '') +
                             (isMe ? '<span class="pill-badge" style="background:#E0F2FE;color:#0369A1;font-size:9.5px;">YOU</span>' : '') +
                           '</div>' +
                           '<div class="mono" style="font-size:10.5px;color:#475569;margin-top:2px;">' + esc(ru.email) + (ru.username ? (' · @' + esc(ru.username)) : '') + (ru.telegramId ? (' · TG:' + esc(ru.telegramId)) : '') + '</div>' +
+                          '<div class="mono" style="font-size:10.5px;color:#0F766E;margin-top:2px;">Use Time: <strong' + (ruUsage ? (' data-usetime-match="' + esc(ruUsage.matchKey) + '" data-lastused-target="' + ruLastElId + '"') : '') + '>' + ruUseTxt + '</strong> &middot; Last Used: <strong id="' + ruLastElId + '">' + esc(ruLastTxt) + '</strong></div>' +
                           '<div style="font-size:11px;color:#334155;margin-top:2px;">' + scopeTxt + '</div>' +
                         '</div>' +
                         '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
@@ -25911,7 +27790,9 @@
                           '<div><label class="field-label">Display Name</label><input id="rbac-ed-name" class="form-input" value="' + esc(ru.displayName || '') + '" /></div>' +
                           '<div><label class="field-label">Role</label><select id="rbac-ed-role" class="form-select"' + (isMe ? ' disabled' : '') + '><option value="staff"' + (ru.role === 'staff' ? ' selected' : '') + '>Staff</option><option value="manager"' + (ru.role === 'manager' ? ' selected' : '') + '>Manager</option><option value="admin"' + (ru.role === 'admin' ? ' selected' : '') + '>Admin</option></select></div>' +
                           '<div><label class="field-label">Status</label><select id="rbac-ed-status" class="form-select"' + (isMe ? ' disabled' : '') + '><option value="active"' + (ru.status === 'active' ? ' selected' : '') + '>Active</option><option value="pending"' + (ru.status === 'pending' ? ' selected' : '') + '>Pending</option><option value="blocked"' + (ru.status === 'blocked' ? ' selected' : '') + '>Blocked</option></select></div>' +
-                          '<div><label class="field-label">New Password (optional)</label><input id="rbac-ed-pass" type="password" class="form-input" placeholder="Leave blank to keep" /></div>' +
+                          (isStaticRbacMode
+                            ? '<input id="rbac-ed-pass" type="hidden" value="" />'
+                            : '<div><label class="field-label">New Password (optional)</label><input id="rbac-ed-pass" type="password" class="form-input" placeholder="Leave blank to keep" /></div>') +
                         '</div>' +
                         renderScopeBoxes('rbac-ed', ru.assignedFolders || [], ru.assignedBotIds || [], ru.assignedCustomers || []) +
                         '<div style="display:flex;justify-content:flex-end;gap:6px;"><button type="button" id="rbac-ed-save" data-uid="' + esc(ru.id) + '" class="btn btn-dark-blue" style="padding:6px 14px;font-size:11.5px;">Save Permissions</button></div>' +
@@ -25955,13 +27836,14 @@
         '<div style="display:flex;flex-direction:column;gap:8px;max-height:260px;overflow-y:auto;">' +
           (admFilteredUsers.length === 0
             ? '<div style="padding:22px;text-align:center;color:#94A3B8;font-size:12px;">No phones, browsers or Telegram users match this filter yet.</div>'
-            : admFilteredUsers.map(function (u) {
+            : admFilteredUsers.map(function (u, devIdx) {
               var revE = (state.adminConfig.revokedUsers || {})[String(u.id || '').toLowerCase()];
               var expAt = u.blockExpiresAt || (revE && revE.expiresAt) || null;
               var isOn = isUserOnlineNow(u.lastSeen) && !u.blocked;
               var blkLbl = u.blocked ? (expAt ? ('TIMED · ' + formatRemainingBlockTime(expAt)) : 'BLOCKED / LOGGED OUT') : (isOn ? 'LIVE NOW' : (u.role || 'editor'));
               var isCyberMgrUser = matchesActorIdentity(u.id, 'abdulfeta') || matchesActorIdentity(u.label, 'abdulfeta') || matchesActorIdentity(u.id, state.adminConfig.cyberSecurityManager);
               var devIcon = u.platform === 'Telegram' ? '✈️' : u.platform === 'Phone' ? '📱' : isCyberMgrUser ? '' : '💻';
+              var devLuId = 'adm-dev-lu-' + devIdx;
               return '<div style="padding:10px 12px;border:1px solid ' + (u.blocked ? '#FECACA;background:#FEF2F2' : isOn ? '#86EFAC;background:#F0FDF4' : '#E2E8F0;background:#fff') + ';border-radius:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
                 '<div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">' +
                   (isCyberMgrUser ? assetImgHtml(BRAND_ASSETS.abdulfetaPhoto, 'abdulfeta-avatar abdulfeta-avatar-md', u.label, u.label + ' — Manager of Cyber Security') : '<span style="font-size:20px;">' + devIcon + '</span>') +
@@ -25970,7 +27852,7 @@
                     '<span style="font-size:10.5px;background:#EFF6FF;color:#1D4ED8;padding:1px 6px;border-radius:4px;font-weight:700;">' + esc(u.deviceLabel || u.source || 'Browser') + '</span>' +
                     (u.telegramId ? '<span class="mono" style="font-size:10.5px;background:#E0F2FE;color:#0369A1;padding:1px 6px;border-radius:4px;font-weight:700;">TG ID: ' + esc(u.telegramId) + (u.telegramUsername ? ' (' + esc(u.telegramUsername) + ')' : '') + '</span>' : '') +
                   '</div>' +
-                  '<div class="mono" style="font-size:10.5px;color:#334155;margin-top:4px;">Use Time: <strong>' + formatDurationUsed(u.activeSeconds || 0) + '</strong> &middot; Last Used: <strong>' + formatRealDateTime(u.lastSeen) + '</strong> (' + timeAgo(u.lastSeen) + ') &middot; First: ' + formatRealDateTime(u.firstSeen || u.lastSeen) + '</div>' +
+                  '<div class="mono" style="font-size:10.5px;color:#334155;margin-top:4px;">Use Time: <strong data-usetime-match="' + esc(u.id || u.actor || '') + '" data-lastused-target="' + devLuId + '">' + formatDurationUsed(u.activeSeconds || 0) + '</strong> &middot; Last Used: <strong id="' + devLuId + '">' + formatRealDateTime(u.lastSeen) + ' (' + timeAgo(u.lastSeen) + ')</strong> &middot; First: ' + formatRealDateTime(u.firstSeen || u.lastSeen) + '</div>' +
                   '<div class="mono" style="font-size:10.5px;color:#64748B;margin-top:2px;">Opens: <strong>' + (u.opens || 0) + '</strong> &middot; Adds: <strong>' + (u.adds || 0) + '</strong> &middot; Edits: <strong>' + (u.edits || 0) + '</strong> &middot; Deletes: <strong>' + (u.deletes || 0) + '</strong>' + (u.deviceId ? ' &middot; ID: ' + esc(u.deviceId) : '') + (u.ip ? ' &middot; IP: ' + esc(u.ip) : '') + '</div></div>' +
                 '</div>' +
                 '<div style="display:flex;gap:6px;">' +
@@ -26186,8 +28068,12 @@
           }
           return { assignedFolders: flds, assignedBotIds: botsSel, assignedCustomers: custs };
         };
+        var rbOpenCloudBtn = document.getElementById('rbac-open-cloud-btn');
+        if (rbOpenCloudBtn) rbOpenCloudBtn.onclick = function () { openModal('supabase', { authTab: 'login' }); };
+        var rbCopySqlBtn = document.getElementById('rbac-copy-sql-btn');
+        if (rbCopySqlBtn) rbCopySqlBtn.onclick = function () { copyTextValue(SQL_SETUP_SCRIPT, 'SQL Setup Script'); };
         var rbRefBtn = document.getElementById('rbac-refresh-btn');
-        if (rbRefBtn) rbRefBtn.onclick = function () { loadRbacUsersForAdminModal(m); };
+        if (rbRefBtn) rbRefBtn.onclick = function () { state.rbacAdmin.loaded = false; loadRbacUsersForAdminModal(m); };
         var rbTogCreate = document.getElementById('rbac-toggle-create');
         if (rbTogCreate) rbTogCreate.onclick = function () { m.showRbacCreate = !m.showRbacCreate; renderAdminModal(m); };
         var rbSrch = document.getElementById('rbac-usr-search');
@@ -26198,6 +28084,45 @@
           var el = document.getElementById('rbac-usr-search');
           if (el) { el.focus(); el.setSelectionRange(pos, pos); }
         };
+        var saveStaticRbacRow = async function (nextUserObj) {
+          var curList = getStaticRbacUsersNormalized();
+          var idx = curList.findIndex(function (x) { return x && x.email === nextUserObj.email; });
+          if (idx >= 0) curList[idx] = nextUserObj;
+          else curList.push(nextUserObj);
+          var syncedCloud = false;
+          if (state.supabaseConfig && state.supabaseConfig.isConnected) {
+            var client = getSbClient();
+            var sbUser = client ? await ensureValidSupabaseSession(client) : null;
+            if (sbUser) {
+              var upRes = await client.from('workspace_users').upsert({
+                email: nextUserObj.email,
+                display_name: nextUserObj.displayName || nextUserObj.email,
+                role: nextUserObj.role,
+                approved: Boolean(nextUserObj.approved),
+                blocked: Boolean(nextUserObj.blocked),
+                block_expires_at: nextUserObj.blockExpiresAt || null,
+                assigned_folders: nextUserObj.assignedFolders || [],
+                assigned_bot_ids: nextUserObj.assignedBotIds || [],
+                assigned_customers: nextUserObj.assignedCustomers || [],
+                updated_at: new Date().toISOString()
+              }, { onConflict: 'email' });
+              if (upRes && !upRes.error) {
+                syncedCloud = true;
+              } else if (upRes && upRes.error && !isMissingSupabaseTableError(upRes.error)) {
+                return { ok: false, error: upRes.error.message || 'Could not update workspace_users in Supabase.' };
+              }
+            }
+          }
+          saveStaticRbacUsersList(curList);
+          if (nextUserObj.status === 'blocked') {
+            revokeAndBlockUser(nextUserObj.email, 'User "' + nextUserObj.email + '" was blocked by Admin. App data is hidden.', 0);
+          } else {
+            unblockWorkspaceUser(nextUserObj.email);
+          }
+          state.rbacAdmin.users = curList;
+          state.rbacAdmin.loaded = false;
+          return { ok: true, user: nextUserObj, syncedCloud: syncedCloud };
+        };
         var rbCreateForm = document.getElementById('rbac-create-form');
         if (rbCreateForm) rbCreateForm.onsubmit = async function (e) {
           e.preventDefault();
@@ -26206,7 +28131,7 @@
             displayName: (document.getElementById('rbac-new-name').value || '').trim(),
             email: (document.getElementById('rbac-new-email').value || '').trim(),
             username: (document.getElementById('rbac-new-username').value || '').trim(),
-            password: document.getElementById('rbac-new-pass').value || '',
+            password: (document.getElementById('rbac-new-pass') ? document.getElementById('rbac-new-pass').value : '') || '',
             role: document.getElementById('rbac-new-role').value || 'staff',
             telegramId: (document.getElementById('rbac-new-tgid').value || '').trim(),
             status: 'active',
@@ -26214,6 +28139,17 @@
             assignedBotIds: scope.assignedBotIds,
             assignedCustomers: scope.assignedCustomers
           };
+          if (!hasBackendApiServer()) {
+            var normEmail = String(payload.email || '').trim().toLowerCase();
+            if (!normEmail || normEmail.indexOf('@') === -1) { showToast('Enter a valid email address'); return; }
+            var newStaticObj = normalizeStaticRbacUserObj(Object.assign({}, payload, { email: normEmail, approved: true, blocked: false, status: 'active' }));
+            var stRes = await saveStaticRbacRow(newStaticObj);
+            if (!stRes.ok) { showToast(stRes.error || 'Could not save user'); return; }
+            m.showRbacCreate = false;
+            showToast('Saved "' + (newStaticObj.displayName || newStaticObj.email) + '" (' + newStaticObj.role + ')' + (stRes.syncedCloud ? ' to Supabase' : ' locally'));
+            await loadRbacUsersForAdminModal(m);
+            return;
+          }
           var res = await apiFetch('/api/rbac/users', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -26247,8 +28183,26 @@
             assignedBotIds: scope.assignedBotIds,
             assignedCustomers: scope.assignedCustomers
           };
-          var np = (document.getElementById('rbac-ed-pass').value || '');
+          var np = document.getElementById('rbac-ed-pass') ? (document.getElementById('rbac-ed-pass').value || '') : '';
           if (np) body.newPassword = np;
+          if (!hasBackendApiServer()) {
+            var curRu = (state.rbacAdmin.users || []).find(function (u) { return u && u.id === uid; });
+            if (!curRu) { showToast('User record not found'); return; }
+            var isPrimary = curRu.email === getStaticPrimaryAdminEmail();
+            var updStatic = normalizeStaticRbacUserObj(Object.assign({}, curRu, body, {
+              role: isPrimary ? 'admin' : body.role,
+              status: isPrimary ? 'active' : body.status,
+              approved: isPrimary ? true : body.status === 'active',
+              blocked: isPrimary ? false : body.status === 'blocked',
+              updatedAt: new Date().toISOString()
+            }));
+            var stRes = await saveStaticRbacRow(updStatic);
+            if (!stRes.ok) { showToast(stRes.error || 'Failed to update permissions'); return; }
+            state.rbacAdmin.editingUserId = '';
+            showToast('Permissions saved for ' + (updStatic.displayName || updStatic.email));
+            await loadRbacUsersForAdminModal(m);
+            return;
+          }
           var res = await apiFetch('/api/rbac/users/' + encodeURIComponent(uid), {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
@@ -26267,6 +28221,17 @@
           b.onclick = async function () {
             var uid = b.getAttribute('data-uid');
             var role = b.getAttribute('data-role') || 'staff';
+            if (!hasBackendApiServer()) {
+              var curRuA = (state.rbacAdmin.users || []).find(function (u) { return u && u.id === uid; });
+              if (!curRuA) return;
+              var appObj = normalizeStaticRbacUserObj(Object.assign({}, curRuA, { role: role, status: 'active', approved: true, blocked: false, updatedAt: new Date().toISOString() }));
+              var stResA = await saveStaticRbacRow(appObj);
+              if (stResA.ok) {
+                showToast('Approved user as ' + role.toUpperCase());
+                await loadRbacUsersForAdminModal(m);
+              } else showToast(stResA.error || 'Approval failed');
+              return;
+            }
             var res = await apiFetch('/api/rbac/users/' + encodeURIComponent(uid), {
               method: 'PATCH',
               headers: { 'Content-Type': 'application/json' },
@@ -26285,6 +28250,17 @@
           b.onclick = async function () {
             var uid = b.getAttribute('data-uid');
             var blk = b.getAttribute('data-block') === '1';
+            if (!hasBackendApiServer()) {
+              var curRuB = (state.rbacAdmin.users || []).find(function (u) { return u && u.id === uid; });
+              if (!curRuB || curRuB.email === getStaticPrimaryAdminEmail()) return;
+              var blkObj = normalizeStaticRbacUserObj(Object.assign({}, curRuB, { status: blk ? 'blocked' : 'active', approved: !blk ? true : curRuB.approved, blocked: blk, updatedAt: new Date().toISOString() }));
+              var stResB = await saveStaticRbacRow(blkObj);
+              if (stResB.ok) {
+                showToast(blk ? 'User blocked & disconnected' : 'User unblocked');
+                await loadRbacUsersForAdminModal(m);
+              } else showToast(stResB.error || 'Update failed');
+              return;
+            }
             var res = await apiFetch('/api/rbac/users/' + encodeURIComponent(uid), {
               method: 'PATCH',
               headers: { 'Content-Type': 'application/json' },
@@ -26302,6 +28278,28 @@
         document.querySelectorAll('.rbac-del-btn').forEach(function (b) {
           b.onclick = async function () {
             var uid = b.getAttribute('data-uid');
+            if (!hasBackendApiServer()) {
+              var curRuD = (state.rbacAdmin.users || []).find(function (u) { return u && u.id === uid; });
+              if (!curRuD || curRuD.email === getStaticPrimaryAdminEmail()) return;
+              if (state.supabaseConfig && state.supabaseConfig.isConnected) {
+                var client = getSbClient();
+                var sbUser = client ? await ensureValidSupabaseSession(client) : null;
+                if (sbUser) {
+                  var delRes = await client.from('workspace_users').delete().eq('email', curRuD.email);
+                  if (delRes && delRes.error && !isMissingSupabaseTableError(delRes.error)) {
+                    showToast(delRes.error.message || 'Delete failed in Supabase');
+                    return;
+                  }
+                }
+              }
+              var filteredList = getStaticRbacUsersNormalized().filter(function (u) { return u && u.email !== curRuD.email; });
+              saveStaticRbacUsersList(filteredList);
+              state.rbacAdmin.users = filteredList;
+              state.rbacAdmin.loaded = false;
+              showToast('Deleted user account');
+              await loadRbacUsersForAdminModal(m);
+              return;
+            }
             var res = await apiFetch('/api/rbac/users/' + encodeURIComponent(uid), { method: 'DELETE' });
             var data = res ? await res.json() : null;
             if (res && res.ok && data && data.ok) {
@@ -28864,6 +30862,10 @@
       pushActivityHeartbeat(1);
     });
     window.addEventListener('storage', function (e) {
+      if (e.key === STORAGE_ONEDRIVE_CLIENT && !hasBackendApiServer()) {
+        refreshOneDriveStatus();
+        return;
+      }
       if (e.key === STORAGE_NOTIFICATIONS) {
         var nextNotifs = loadJsonStorage(STORAGE_NOTIFICATIONS, []);
         mergeNotificationsList(nextNotifs, { triggerAlerts: true });
@@ -35772,108 +37774,128 @@
     window.addEventListener('load', checkLateTelegramUserHydration);
     setTimeout(checkLateTelegramUserHydration, 350);
     setTimeout(checkLateTelegramUserHydration, 1100);
-    purgeTombstonedDataFromState();
-    ensureInitialFolderManifest();
-    installFirstTapAudioUnlocker();
-    showBrandSplashScreen();
-    renderApp();
-    if (!isServerAuthRequired() || _tbMemAuthToken) {
-      startSharedSecurityEvents();
-    }
-    startTelegramAutoPoll();
-    startOverdueAutoScheduler();
-    startLiveDateWatcher();
-    startActivityHeartbeatLoop();
-    if (isAccessUnlocked() && window.location.hash && window.location.hash.indexOf('type=recovery') !== -1 && state.supabaseConfig.isConnected) {
-      getSbClient();
-      openModal('supabase', { recoveryMode: true, authTab: 'recovery', statusType: 'success', statusMsg: 'Password recovery link detected. Enter your new password below.' });
-    }
-    function registerTableBotServiceWorker() {
-      if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
-      navigator.serviceWorker.addEventListener('message', function (ev) {
-        var msg = ev && ev.data ? ev.data : {};
-        if (msg.type === 'TB_TRIGGER_SYNC' && isAppOnline()) {
-          if (!isServerAuthRequired() || _tbMemAuthToken) syncAllNow('sw_sync');
-        }
-      });
-
-      var doRegister = async function () {
-        var swUrl = './sw.js';
-        var regOpts = { scope: '/' };
-        try {
-          var probe = await fetch(swUrl, { cache: 'no-store' });
-          if (probe && probe.ok) {
-            var txt = await probe.text();
-            if (/^\s*(import|export)\b/m.test(txt)) {
-              regOpts.type = 'module';
-            }
-          }
-        } catch (eProbe) {}
-        try {
-          var reg = await navigator.serviceWorker.register(swUrl, regOpts);
-          state.offlineReady = true;
-          state.swControlling = Boolean(navigator.serviceWorker.controller);
-          var warmTarget = function (worker) {
-            if (!worker) return;
-            try {
-              var assetUrls = Object.keys(BRAND_ASSETS || {}).map(function (k) { return BRAND_ASSETS[k]; });
-              worker.postMessage({ type: 'TB_WARM_SHELL', urls: assetUrls });
-            } catch (eW) {}
-          };
-          if (reg.active) warmTarget(reg.active);
-          if (reg.waiting) {
-            try { reg.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch (eSk) {}
-          }
-          reg.addEventListener('updatefound', function () {
-            var nw = reg.installing;
-            if (!nw) return;
-            nw.addEventListener('statechange', function () {
-              if (nw.state === 'installed' && navigator.serviceWorker.controller) {
-                try { nw.postMessage({ type: 'SKIP_WAITING' }); } catch (eSk2) {}
-              } else if (nw.state === 'activated') {
-                state.swControlling = true;
-                warmTarget(nw);
-              }
-            });
-          });
-          if (_tbOfflineOutboxMem.length > 0 && reg.sync && typeof reg.sync.register === 'function') {
-            reg.sync.register('tablebot-offline-sync').catch(function () {});
-          }
-        } catch (eReg) {
-          // Graceful fallback if SW is unavailable in restricted contexts
-        }
-      };
-      if (document.readyState === 'complete') doRegister();
-      else window.addEventListener('load', doRegister);
-    }
-
-    window.addEventListener('beforeinstallprompt', function (e) {
-      e.preventDefault();
-      state.pwaInstallPrompt = e;
-      if (isAccessUnlocked() && !isCurrentUserRevoked()) renderApp();
-    });
-    window.addEventListener('appinstalled', function () {
-      state.pwaInstallPrompt = null;
-      state.isStandalonePwa = true;
-      showToast('TableBot installed — ready for offline use!');
-      if (isAccessUnlocked() && !isCurrentUserRevoked()) renderApp();
-    });
-
-    registerTableBotServiceWorker();
-    if (isServerAuthRequired()) {
-      checkServerAuthStatusOnBoot();
-    } else {
-      var bootOpenFmt = formatAppOpenTimestamp(state.appOpenedAt);
-      pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: bootOpenFmt.fullText });
-      pullServerActivityState('boot');
-      hydrateOfflineCacheFromIdb().then(function () {
-        return syncAllNow('boot');
-      });
-      if (state.auditLogs.length > 0 && isAppOnline()) {
-        pushActivityLogToServer(state.auditLogs.slice(0, 30).map(function (lg) {
-          return Object.assign({}, lg, { skipNotify: true });
-        }));
+    function bootTableBotApp() {
+      purgeTombstonedDataFromState();
+      ensureInitialFolderManifest();
+      installFirstTapAudioUnlocker();
+      showBrandSplashScreen();
+      renderApp();
+      if (!isServerAuthRequired() || _tbMemAuthToken) {
+        startSharedSecurityEvents();
       }
+      startTelegramAutoPoll();
+      startOverdueAutoScheduler();
+      startLiveDateWatcher();
+      startActivityHeartbeatLoop();
+      if (isAccessUnlocked() && window.location.hash && window.location.hash.indexOf('type=recovery') !== -1 && state.supabaseConfig.isConnected) {
+        getSbClient();
+        openModal('supabase', { recoveryMode: true, authTab: 'recovery', statusType: 'success', statusMsg: 'Password recovery link detected. Enter your new password below.' });
+      }
+      function registerTableBotServiceWorker() {
+        if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+        navigator.serviceWorker.addEventListener('message', function (ev) {
+          var msg = ev && ev.data ? ev.data : {};
+          if (msg.type === 'TB_TRIGGER_SYNC' && isAppOnline()) {
+            if (!isServerAuthRequired() || _tbMemAuthToken) syncAllNow('sw_sync');
+          }
+        });
+
+        var doRegister = async function () {
+          var swUrl = './sw.js';
+          var regOpts = { scope: '/' };
+          try {
+            var probe = await fetch(swUrl, { cache: 'no-store' });
+            if (probe && probe.ok) {
+              var txt = await probe.text();
+              if (/^\s*(import|export)\b/m.test(txt)) {
+                regOpts.type = 'module';
+              }
+            }
+          } catch (eProbe) {}
+          try {
+            var reg = await navigator.serviceWorker.register(swUrl, regOpts);
+            state.offlineReady = true;
+            state.swControlling = Boolean(navigator.serviceWorker.controller);
+            var warmTarget = function (worker) {
+              if (!worker) return;
+              try {
+                var assetUrls = Object.keys(BRAND_ASSETS || {}).map(function (k) { return BRAND_ASSETS[k]; });
+                worker.postMessage({ type: 'TB_WARM_SHELL', urls: assetUrls });
+              } catch (eW) {}
+            };
+            if (reg.active) warmTarget(reg.active);
+            if (reg.waiting) {
+              try { reg.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch (eSk) {}
+            }
+            reg.addEventListener('updatefound', function () {
+              var nw = reg.installing;
+              if (!nw) return;
+              nw.addEventListener('statechange', function () {
+                if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+                  try { nw.postMessage({ type: 'SKIP_WAITING' }); } catch (eSk2) {}
+                } else if (nw.state === 'activated') {
+                  state.swControlling = true;
+                  warmTarget(nw);
+                }
+              });
+            });
+            if (_tbOfflineOutboxMem.length > 0 && reg.sync && typeof reg.sync.register === 'function') {
+              reg.sync.register('tablebot-offline-sync').catch(function () {});
+            }
+          } catch (eReg) {
+            // Graceful fallback if SW is unavailable in restricted contexts
+          }
+        };
+        if (document.readyState === 'complete') doRegister();
+        else window.addEventListener('load', doRegister);
+      }
+
+      window.addEventListener('beforeinstallprompt', function (e) {
+        e.preventDefault();
+        state.pwaInstallPrompt = e;
+        if (isAccessUnlocked() && !isCurrentUserRevoked()) renderApp();
+      });
+      window.addEventListener('appinstalled', function () {
+        state.pwaInstallPrompt = null;
+        state.isStandalonePwa = true;
+        showToast('TableBot installed — ready for offline use!');
+        if (isAccessUnlocked() && !isCurrentUserRevoked()) renderApp();
+      });
+
+      registerTableBotServiceWorker();
+      if (isServerAuthRequired()) {
+        checkServerAuthStatusOnBoot();
+      } else {
+        refreshOneDriveStatus();
+        if (window._tbPendingOneDriveToast) {
+          showToast(window._tbPendingOneDriveToast);
+          window._tbPendingOneDriveToast = '';
+        }
+        var bootOpenFmt = formatAppOpenTimestamp(state.appOpenedAt);
+        pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: bootOpenFmt.fullText });
+        pullServerActivityState('boot');
+        hydrateOfflineCacheFromIdb().then(function () {
+          if (window._tbPendingOneDriveInitialSync) {
+            window._tbPendingOneDriveInitialSync = false;
+            return processClientOneDriveQueue('initial_connect', true).then(function () { return syncAllNow('boot'); });
+          }
+          return syncAllNow('boot');
+        });
+        if (state.auditLogs.length > 0 && isAppOnline()) {
+          pushActivityLogToServer(state.auditLogs.slice(0, 30).map(function (lg) {
+            return Object.assign({}, lg, { skipNotify: true });
+          }));
+        }
+      }
+    }
+
+    var _odOAuthCheck = checkPendingClientOneDriveOAuthCallback();
+    if (_odOAuthCheck && _odOAuthCheck.matched) {
+      handleClientOneDriveOAuthCallback(_odOAuthCheck).then(function (handledAsPopup) {
+        if (!handledAsPopup) bootTableBotApp();
+      });
+    } else {
+      bootTableBotApp();
     }
   })();
   </script>
