@@ -2890,9 +2890,29 @@
         : 'umery1969@gmail.com';
       return ae || 'umery1969@gmail.com';
     }
+    function normalizeRbacHandleClean(raw) {
+      return String(raw === undefined || raw === null ? '' : raw).trim().replace(/^@+/, '').toLowerCase();
+    }
+    function buildSyntheticRbacEmail(raw) {
+      var tgUn = normalizeRbacHandleClean(raw && (raw.telegramUsername || raw.telegram_username));
+      if (tgUn) return 'tg_' + tgUn + '@telegram.local';
+      var tgId = String((raw && (raw.telegramId || raw.telegram_id)) || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+      if (tgId) return 'tgid_' + tgId + '@telegram.local';
+      var baseName = String((raw && (raw.username || raw.display_name || raw.displayName)) || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+      if (baseName) return 'usr_' + baseName + '@workspace.local';
+      return '';
+    }
+    function isSyntheticRbacEmail(em) {
+      var s = String(em || '').trim().toLowerCase();
+      return !s || s.endsWith('@telegram.local') || s.endsWith('@workspace.local');
+    }
     function normalizeStaticRbacUserObj(raw) {
       if (!raw || typeof raw !== 'object') return null;
-      var email = String(raw.email || '').trim().toLowerCase();
+      var rawEmail = String(raw.email || '').trim().toLowerCase();
+      var tgUnRaw = String(raw.telegramUsername || raw.telegram_username || '').trim().replace(/^@+/, '');
+      var tgUsername = tgUnRaw ? ('@' + tgUnRaw) : '';
+      var tgId = String(raw.telegramId || raw.telegram_id || '').trim();
+      var email = rawEmail || buildSyntheticRbacEmail(raw);
       if (!email) return null;
       var rawRole = String(raw.role || 'staff').trim().toLowerCase();
       var role = (rawRole === 'admin' || rawRole === 'manager' || rawRole === 'staff') ? rawRole : 'staff';
@@ -2917,12 +2937,15 @@
         });
         return out;
       };
-      var displayName = String(raw.display_name || raw.displayName || email.split('@')[0] || email).trim().slice(0, 100);
+      var fallbackName = tgUsername || String(raw.username || '').trim() || (!isSyntheticRbacEmail(email) ? email.split('@')[0] : '') || tgId || 'User';
+      var displayName = String(raw.display_name || raw.displayName || fallbackName).trim().slice(0, 100);
+      var username = String(raw.username || tgUnRaw || (!isSyntheticRbacEmail(email) ? email.split('@')[0] : '') || displayName.toLowerCase().replace(/\s+/g, '_')).trim().toLowerCase();
       return {
         id: String(raw.id || ('sb_usr_' + email)),
         userId: raw.user_id || raw.userId || null,
         email: email,
-        username: String(raw.username || email.split('@')[0] || '').trim().toLowerCase(),
+        hasRealEmail: Boolean(rawEmail && !isSyntheticRbacEmail(rawEmail) && rawEmail.indexOf('@') !== -1),
+        username: username,
         displayName: displayName,
         role: role,
         status: status,
@@ -2933,7 +2956,8 @@
         assignedFolders: toArr(raw.assigned_folders || raw.assignedFolders),
         assignedBotIds: toArr(raw.assigned_bot_ids || raw.assignedBotIds),
         assignedCustomers: toArr(raw.assigned_customers || raw.assignedCustomers),
-        telegramId: String(raw.telegramId || raw.telegram_id || '').trim(),
+        telegramId: tgId,
+        telegramUsername: tgUsername,
         updatedAt: raw.updated_at || raw.updatedAt || new Date().toISOString()
       };
     }
@@ -3022,6 +3046,70 @@
       }
       return out;
     }
+    function matchRbacUserByIdentity(usersList, identity) {
+      if (!Array.isArray(usersList) || !identity) return null;
+      var idEmail = String(identity.email || '').trim().toLowerCase();
+      var idTgId = String(identity.telegramId || '').trim();
+      var idTgUn = normalizeRbacHandleClean(identity.telegramUsername || '');
+      var idNames = {};
+      [identity.username, identity.displayName, identity.actor].forEach(function (v) {
+        var clean = String(v || '').trim().toLowerCase();
+        if (clean) {
+          idNames[clean] = true;
+          var stripped = clean.replace(/\s*\([^)]*\)\s*/g, '').replace(/^@+/, '').trim();
+          if (stripped) idNames[stripped] = true;
+        }
+      });
+      if (idTgId) {
+        var byTgId = usersList.find(function (u) { return u && u.telegramId && String(u.telegramId).trim() === idTgId; });
+        if (byTgId) return byTgId;
+      }
+      if (idTgUn) {
+        var byTgUn = usersList.find(function (u) {
+          return u && (
+            (u.telegramUsername && normalizeRbacHandleClean(u.telegramUsername) === idTgUn) ||
+            (u.username && normalizeRbacHandleClean(u.username) === idTgUn)
+          );
+        });
+        if (byTgUn) return byTgUn;
+      }
+      if (idEmail) {
+        var byEmail = usersList.find(function (u) { return u && u.email && String(u.email).trim().toLowerCase() === idEmail; });
+        if (byEmail) return byEmail;
+      }
+      var nameKeys = Object.keys(idNames);
+      if (nameKeys.length > 0) {
+        var byName = usersList.find(function (u) {
+          if (!u) return false;
+          var uKeys = [u.username, u.displayName, normalizeRbacHandleClean(u.telegramUsername), u.email]
+            .map(function (x) { return String(x || '').trim().toLowerCase(); })
+            .filter(Boolean);
+          return nameKeys.some(function (nk) { return uKeys.indexOf(nk) !== -1; });
+        });
+        if (byName) return byName;
+      }
+      return null;
+    }
+    function getActiveOpenerIdentitySignals() {
+      var authEmail = String((typeof state !== 'undefined' && state && state.authSession && state.authSession.email) || '').trim().toLowerCase();
+      var tgU = typeof getTelegramWebAppUser === 'function' ? getTelegramWebAppUser() : null;
+      var tgId = tgU && tgU.id ? String(tgU.id).trim() : '';
+      var tgUn = tgU && tgU.username ? ('@' + String(tgU.username).trim().replace(/^@+/, '')) : '';
+      var tgFull = tgU ? [tgU.firstName, tgU.lastName].filter(Boolean).join(' ').trim() : '';
+      var storedEmail = '';
+      try { storedEmail = String(localStorage.getItem(STORAGE_SB_EMAIL) || '').trim().toLowerCase(); } catch (eSm) {}
+      var greetU = typeof getActiveGreetingUser === 'function' ? getActiveGreetingUser() : null;
+      var greetName = (greetU && greetU.displayName) ? String(greetU.displayName).trim() : '';
+      return {
+        authEmail: authEmail,
+        tgU: tgU,
+        tgId: tgId,
+        tgUn: tgUn,
+        tgFull: tgFull,
+        storedEmail: storedEmail,
+        greetName: greetName
+      };
+    }
     function saveStaticRbacUsersList(usersList) {
       if (typeof state === 'undefined' || !state || !state.adminConfig) return;
       var byEmail = {};
@@ -3042,51 +3130,102 @@
           ? state.serverAuth.user
           : null;
       }
-      if (typeof state !== 'undefined' && state && state.staticSupabaseRbacUser) {
-        return state.staticSupabaseRbacUser;
-      }
-      if (typeof state !== 'undefined' && state && state.authSession && state.authSession.email) {
-        var activeEmU = String(state.authSession.email).trim().toLowerCase();
-        var primaryAdm = getStaticPrimaryAdminEmail();
-        var localList = getStaticRbacUsersNormalized();
-        var localMatch = localList.find(function (u) { return u && u.email === activeEmU; });
-        if (localMatch) {
-          return Object.assign({}, localMatch, {
-            id: state.authSession.id || localMatch.id || activeEmU,
-            role: activeEmU === primaryAdm ? 'admin' : localMatch.role
-          });
+      var sig = getActiveOpenerIdentitySignals();
+      var primaryAdm = getStaticPrimaryAdminEmail();
+      var localList = getStaticRbacUsersNormalized();
+      if (sig.authEmail) {
+        if (sig.authEmail === primaryAdm) {
+          if (typeof state !== 'undefined' && state && state.staticSupabaseRbacUser) return state.staticSupabaseRbacUser;
+          return {
+            id: (state.authSession && state.authSession.id) || primaryAdm,
+            email: primaryAdm,
+            displayName: 'Workspace Admin',
+            role: 'admin',
+            status: 'active',
+            assignedFolders: [],
+            assignedBotIds: [],
+            assignedCustomers: []
+          };
+        }
+        if (typeof state !== 'undefined' && state && state.staticSupabaseRbacUser) {
+          return state.staticSupabaseRbacUser;
+        }
+        var authMatch = matchRbacUserByIdentity(localList, {
+          email: sig.authEmail,
+          telegramId: sig.tgId,
+          telegramUsername: sig.tgUn,
+          displayName: sig.tgFull || sig.greetName
+        });
+        if (authMatch) {
+          return Object.assign({}, authMatch, { id: (state.authSession && state.authSession.id) || authMatch.id || sig.authEmail });
         }
         return {
-          id: state.authSession.id || state.authSession.email,
-          email: state.authSession.email,
-          displayName: activeEmU === primaryAdm ? 'Workspace Admin' : state.authSession.email,
-          role: activeEmU === primaryAdm ? 'admin' : 'staff',
+          id: (state.authSession && state.authSession.id) || sig.authEmail,
+          email: sig.authEmail,
+          displayName: sig.authEmail,
+          role: 'staff',
           status: 'active',
           assignedFolders: [],
           assignedBotIds: [],
           assignedCustomers: []
         };
       }
+      if (sig.tgU && (sig.tgId || sig.tgUn || sig.tgFull)) {
+        if (typeof state !== 'undefined' && state && state.staticSupabaseRbacUser) {
+          return state.staticSupabaseRbacUser;
+        }
+        var tgMatch = matchRbacUserByIdentity(localList, {
+          telegramId: sig.tgId,
+          telegramUsername: sig.tgUn,
+          displayName: sig.tgFull,
+          username: normalizeRbacHandleClean(sig.tgUn || sig.tgFull)
+        });
+        if (tgMatch) return tgMatch;
+        return {
+          id: sig.tgUn || ('tg_' + (sig.tgId || 'guest')),
+          email: buildSyntheticRbacEmail({ telegramUsername: sig.tgUn, telegramId: sig.tgId, displayName: sig.tgFull }),
+          displayName: sig.tgFull || sig.tgUn || ('TG-' + sig.tgId),
+          username: normalizeRbacHandleClean(sig.tgUn || sig.tgFull),
+          telegramId: sig.tgId,
+          telegramUsername: sig.tgUn,
+          role: 'staff',
+          status: 'active',
+          assignedFolders: [],
+          assignedBotIds: [],
+          assignedCustomers: []
+        };
+      }
+      if (sig.storedEmail !== primaryAdm) {
+        var namedMatch = matchRbacUserByIdentity(localList, {
+          email: sig.storedEmail || '',
+          displayName: sig.greetName
+        });
+        if (namedMatch && namedMatch.email !== primaryAdm) {
+          return namedMatch;
+        }
+      }
       return null;
     }
     function getCurrentRbacRole() {
       if (!isServerAuthRequired()) {
-        var activeEm = String((typeof state !== 'undefined' && state && state.authSession && state.authSession.email) || '').trim().toLowerCase();
+        var sig = getActiveOpenerIdentitySignals();
         var primaryAdmR = getStaticPrimaryAdminEmail();
-        if (activeEm && activeEm === primaryAdmR) return 'admin';
+        if (sig.authEmail && sig.authEmail === primaryAdmR) return 'admin';
         if (typeof state !== 'undefined' && state && state.staticSupabaseRbacUser) {
           var su = state.staticSupabaseRbacUser;
           if (su.status === 'blocked' || su.status === 'pending') return 'none';
           return String(su.role || 'staff').toLowerCase();
         }
-        if (activeEm) {
-          var localListR = getStaticRbacUsersNormalized();
-          var localMatchR = localListR.find(function (u) { return u && u.email === activeEm; });
-          if (localMatchR) {
-            if (localMatchR.status === 'blocked' || localMatchR.status === 'pending') return 'none';
-            return String(localMatchR.role || 'staff').toLowerCase();
-          }
-          return 'staff';
+        if (sig.authEmail || (sig.tgU && (sig.tgId || sig.tgUn || sig.tgFull))) {
+          var curU = getCurrentRbacUser();
+          if (!curU) return 'staff';
+          if (curU.status === 'blocked' || curU.status === 'pending') return 'none';
+          return String(curU.role || 'staff').toLowerCase();
+        }
+        var namedU = getCurrentRbacUser();
+        if (namedU) {
+          if (namedU.status === 'blocked' || namedU.status === 'pending') return 'none';
+          return String(namedU.role || 'staff').toLowerCase();
         }
         return 'admin';
       }
@@ -3104,6 +3243,120 @@
     }
     function canCurrentUserDeleteWorkspaceItem() {
       return isRbacAdmin();
+    }
+    function getAuthorizedRbacScope() {
+      var role = getCurrentRbacRole();
+      if (role === 'admin') {
+        return { unrestricted: true, role: 'admin', user: getCurrentRbacUser(), folderSet: {}, botIdSet: {}, customerSet: {}, actorTokens: {} };
+      }
+      var u = getCurrentRbacUser();
+      if (!u || role === 'none' || u.status === 'blocked' || u.status === 'pending') {
+        return { unrestricted: false, denied: true, role: 'none', user: u, folderSet: {}, botIdSet: {}, customerSet: {}, actorTokens: {}, hasExplicitScope: false, hasCustomerFilter: false };
+      }
+      var folderSet = {};
+      (u.assignedFolders || []).forEach(function (f) {
+        var nf = typeof normalizeFolderName === 'function' ? normalizeFolderName(f).toLowerCase() : String(f || '').trim().toLowerCase();
+        if (nf) folderSet[nf] = true;
+      });
+      var botIdSet = {};
+      (u.assignedBotIds || []).forEach(function (bid) {
+        var cleanId = String(bid || '').trim();
+        if (cleanId) botIdSet[cleanId] = true;
+      });
+      var customerSet = {};
+      (u.assignedCustomers || []).forEach(function (cn) {
+        var cleanC = String(cn || '').trim().toLowerCase();
+        if (cleanC) customerSet[cleanC] = true;
+      });
+      var actorTokens = {};
+      [u.id, u.email, u.username, u.displayName, u.telegramId, u.telegramUsername, normalizeRbacHandleClean(u.telegramUsername || '')].forEach(function (tok) {
+        var tLow = String(tok || '').trim().toLowerCase();
+        if (tLow && !isSyntheticRbacEmail(tLow)) actorTokens[tLow] = true;
+      });
+      return {
+        unrestricted: false,
+        denied: false,
+        role: role,
+        user: u,
+        folderSet: folderSet,
+        botIdSet: botIdSet,
+        customerSet: customerSet,
+        actorTokens: actorTokens,
+        hasExplicitBotOrFolderScope: Object.keys(botIdSet).length > 0 || Object.keys(folderSet).length > 0,
+        hasExplicitTableIds: Object.keys(botIdSet).length > 0,
+        hasCustomerFilter: Object.keys(customerSet).length > 0
+      };
+    }
+    function isRowAuthorizedByScope(bot, row, scope, inheritedCust) {
+      if (!scope || scope.unrestricted) return true;
+      if (scope.denied) return false;
+      if (!row || typeof row !== 'object') return false;
+      var custCol = typeof getTableCustomerCol === 'function' ? getTableCustomerCol(bot) : null;
+      var rawC = custCol ? String(row[custCol.id] || '').trim() : '';
+      var cleanC = rawC ? (typeof normalizeCustomerLabel === 'function' ? normalizeCustomerLabel(rawC) : rawC) : String(inheritedCust || '').trim();
+      if (cleanC && scope.customerSet[cleanC.toLowerCase()]) return true;
+      var rowActors = [row._assignedTo, row._owner, row._actor].concat(Array.isArray(row._assignedUsers) ? row._assignedUsers : []);
+      if (rowActors.some(function (a) { return Boolean(a && scope.actorTokens[String(a).trim().toLowerCase()]); })) return true;
+      if (!scope.hasCustomerFilter) {
+        var bFolderLow = typeof normalizeFolderName === 'function' ? normalizeFolderName(bot && bot.folder).toLowerCase() : String((bot && bot.folder) || 'general').trim().toLowerCase();
+        if (scope.botIdSet[String(bot.id)] || scope.folderSet[bFolderLow]) return true;
+      }
+      return false;
+    }
+    function getFilteredRowsForCurrentUser(bot) {
+      if (!bot) return [];
+      var rows = Array.isArray(bot.rows) ? bot.rows : [];
+      var scope = getAuthorizedRbacScope();
+      if (scope.unrestricted) return rows;
+      if (scope.denied) return [];
+      var bFolderLow = typeof normalizeFolderName === 'function' ? normalizeFolderName(bot.folder).toLowerCase() : String(bot.folder || 'general').trim().toLowerCase();
+      if (scope.role === 'manager') {
+        if (!scope.botIdSet[String(bot.id)] && !scope.folderSet[bFolderLow]) return [];
+        if (!scope.hasCustomerFilter) return rows;
+      } else {
+        if (scope.hasExplicitBotOrFolderScope && !scope.botIdSet[String(bot.id)] && !scope.folderSet[bFolderLow]) return [];
+        if (!scope.hasCustomerFilter && (scope.botIdSet[String(bot.id)] || scope.folderSet[bFolderLow])) return rows;
+      }
+      var custCol = typeof getTableCustomerCol === 'function' ? getTableCustomerCol(bot) : null;
+      var lastCust = '';
+      return rows.filter(function (r) {
+        var rawC = custCol && r ? String(r[custCol.id] || '').trim() : '';
+        var cleanC = rawC ? (typeof normalizeCustomerLabel === 'function' ? normalizeCustomerLabel(rawC) : rawC) : '';
+        if (cleanC) lastCust = cleanC;
+        return isRowAuthorizedByScope(bot, r, scope, cleanC || lastCust);
+      });
+    }
+    function isBotAuthorizedForCurrentUser(bot) {
+      if (!bot || (typeof isBotTombstoned === 'function' && isBotTombstoned(bot))) return false;
+      var scope = getAuthorizedRbacScope();
+      if (scope.unrestricted) return true;
+      if (scope.denied) return false;
+      var bFolderLow = typeof normalizeFolderName === 'function' ? normalizeFolderName(bot.folder).toLowerCase() : String(bot.folder || 'general').trim().toLowerCase();
+      if (scope.role === 'manager') {
+        if (!scope.botIdSet[String(bot.id)] && !scope.folderSet[bFolderLow]) return false;
+        if (!scope.hasCustomerFilter) return true;
+        return getFilteredRowsForCurrentUser(bot).length > 0;
+      }
+      if (scope.hasExplicitBotOrFolderScope && !scope.botIdSet[String(bot.id)] && !scope.folderSet[bFolderLow]) return false;
+      if (!scope.hasCustomerFilter && (scope.botIdSet[String(bot.id)] || scope.folderSet[bFolderLow])) return true;
+      if (!scope.hasCustomerFilter && !scope.hasExplicitBotOrFolderScope) return false;
+      return getFilteredRowsForCurrentUser(bot).length > 0;
+    }
+    function getVisibleBotsForCurrentUser() {
+      var scope = getAuthorizedRbacScope();
+      var list = Array.isArray(state && state.bots) ? state.bots : [];
+      if (scope.unrestricted) {
+        return list.filter(function (b) { return b && !(typeof isBotTombstoned === 'function' && isBotTombstoned(b)); });
+      }
+      if (scope.denied) return [];
+      var out = [];
+      for (var i = 0; i < list.length; i++) {
+        var b = list[i];
+        if (!isBotAuthorizedForCurrentUser(b)) continue;
+        var filteredRows = getFilteredRowsForCurrentUser(b);
+        out.push(Object.assign({}, b, { rows: filteredRows }));
+      }
+      return out;
     }
     function getUserScopedStorageKey(baseKey) {
       var u = getCurrentRbacUser();
@@ -3203,7 +3456,10 @@
       '  id uuid primary key default gen_random_uuid(),\n' +
       '  user_id uuid references auth.users,\n' +
       '  email text unique not null,\n' +
+      "  username text not null default '',\n" +
       "  display_name text not null default '',\n" +
+      "  telegram_id text not null default '',\n" +
+      "  telegram_username text not null default '',\n" +
       "  role text not null default 'staff' check (role in ('admin', 'manager', 'staff')),\n" +
       '  approved boolean not null default false,\n' +
       '  blocked boolean not null default false,\n' +
@@ -3213,6 +3469,9 @@
       "  assigned_customers text[] not null default '{}',\n" +
       '  updated_at timestamptz default now()\n' +
       ');\n\n' +
+      "alter table workspace_users add column if not exists username text not null default '';\n" +
+      "alter table workspace_users add column if not exists telegram_id text not null default '';\n" +
+      "alter table workspace_users add column if not exists telegram_username text not null default '';\n" +
       'alter table workspace_users enable row level security;\n\n' +
       '-- Row-Level Customer Records Table (Strict Staff & Manager Isolation):\n' +
       'create table if not exists customer_records (\n' +
@@ -3273,7 +3532,7 @@
       "          and (cardinality(wu.assigned_customers) = 0 or lower(trim(coalesce(p_customer, ''))) = any(select lower(trim(c)) from unnest(wu.assigned_customers) as c)))\n" +
       "        or (wu.role = 'staff'\n" +
       "          and ((cardinality(wu.assigned_folders) = 0 and cardinality(wu.assigned_bot_ids) = 0) or p_bot_id = any(wu.assigned_bot_ids) or lower(coalesce(p_folder, 'General')) = any(select lower(trim(f)) from unnest(wu.assigned_folders) as f))\n" +
-      "          and (lower(trim(coalesce(p_customer, ''))) = any(select lower(trim(c)) from unnest(wu.assigned_customers) as c) or lower(coalesce(auth.jwt() ->> 'email', '')) = any(select lower(trim(a)) from unnest(coalesce(p_actors, '{}')) as a)))\n" +
+      "          and ((cardinality(wu.assigned_customers) = 0 and p_bot_id = any(wu.assigned_bot_ids)) or lower(trim(coalesce(p_customer, ''))) = any(select lower(trim(c)) from unnest(wu.assigned_customers) as c) or lower(coalesce(auth.jwt() ->> 'email', '')) = any(select lower(trim(a)) from unnest(coalesce(p_actors, '{}')) as a)))\n" +
       '      )\n' +
       '    )\n' +
       '  );\n' +
@@ -4001,6 +4260,11 @@
       if (lockTimeEl) lockTimeEl.textContent = openFmt.fullText;
       if (heroTimeEl) heroTimeEl.textContent = openFmt.fullText;
       if (reason === 'resume' || reason === 'telegram_open') {
+        if (typeof bumpAppPerfRev === 'function') bumpAppPerfRev();
+        if (typeof isCurrentUserRevoked === 'function' && isCurrentUserRevoked()) {
+          if (typeof renderApp === 'function') renderApp(true);
+          return openFmt;
+        }
         if (!isAccessUnlocked() && document.getElementById('lock-form')) {
           var nextVoiceKey = typeof getLockVoiceSessionKey === 'function' ? getLockVoiceSessionKey() : '';
           var voiceCtxChanged = reason === 'telegram_open' || (typeof _dailyVoiceCtrl !== 'undefined' && _dailyVoiceCtrl.sessionKey && _dailyVoiceCtrl.sessionKey !== nextVoiceKey);
@@ -4014,8 +4278,14 @@
             var newPinEl = document.getElementById('lock-code-inp');
             if (newPinEl && typedPin && state.dailyVoiceListened) newPinEl.value = typedPin;
           }
-        } else if (isAccessUnlocked() && !state.activeBotId && !state.modal && !state.drawerOpen) {
-          renderDashboard();
+        } else if (isAccessUnlocked()) {
+          if (state.activeBotId && typeof getActiveBot === 'function' && !getActiveBot()) {
+            state.activeBotId = null;
+            if (typeof renderApp === 'function') renderApp(true);
+          } else if (reason === 'telegram_open' || (!state.activeBotId && !state.modal && !state.drawerOpen)) {
+            if (typeof renderApp === 'function') renderApp(true);
+            else renderDashboard();
+          }
         }
       }
       return openFmt;
@@ -6462,6 +6732,7 @@
         overdueMinDays: typeof state.adminConfig.overdueMinDays === 'number' ? state.adminConfig.overdueMinDays : 10,
         overdueAutoSchedule: state.adminConfig.overdueAutoSchedule || DEFAULT_ADMIN_CFG.overdueAutoSchedule,
         notifyConfig: sanitizeNotifyConfigForSync(state.adminConfig.notifyConfig),
+        staticRbacUsers: (!isServerAuthRequired() && typeof getStaticRbacUsersNormalized === 'function') ? getStaticRbacUsersNormalized() : undefined,
         deletedFolders: tomb.folders || {},
         deletedBotIds: tomb.botIds || {},
         restoredFolders: tomb.restoredFolders || {},
@@ -6544,6 +6815,15 @@
           sanitizeNotifyConfigForSync(remote.notifyConfig)
         );
       }
+      var rbacSyncChanged = false;
+      if (!isServerAuthRequired() && Array.isArray(remote.staticRbacUsers)) {
+        var prevRbacSig = JSON.stringify((state.adminConfig && state.adminConfig.staticRbacUsers) || []);
+        var nextRbacList = remote.staticRbacUsers.map(normalizeStaticRbacUserObj).filter(Boolean);
+        if (JSON.stringify(nextRbacList) !== prevRbacSig) {
+          state.adminConfig.staticRbacUsers = nextRbacList;
+          rbacSyncChanged = true;
+        }
+      }
       if (remote.forceLockAt) state.adminConfig.forceLockAt = remote.forceLockAt;
       state.adminConfig.securityUpdatedAt = remote.updatedAt;
       saveAdminState();
@@ -6565,7 +6845,7 @@
         forceLogoutCurrentUser('Your account was blocked or logged out from another session.');
       }
 
-      if (!(opts && opts.silent) && (codeChanged || lockToggled || cyberChanged || forceLockTriggered || purgedFromTomb || locksChanged)) {
+      if (!(opts && opts.silent) && (codeChanged || lockToggled || cyberChanged || forceLockTriggered || purgedFromTomb || locksChanged || rbacSyncChanged)) {
         if (!isAccessUnlocked()) {
           if (codeChanged || lockToggled || forceLockTriggered || !document.getElementById('lock-form')) {
             renderLockScreen();
@@ -6576,7 +6856,7 @@
           if (codeChanged && fromOtherSession) showToast('Lock Screen code updated (' + remote.source + ')');
         }
       }
-      return codeChanged || lockToggled || cyberChanged || forceLockTriggered || purgedFromTomb || locksChanged;
+      return codeChanged || lockToggled || cyberChanged || forceLockTriggered || purgedFromTomb || locksChanged || rbacSyncChanged;
     }
 
     async function pushSharedSecurityState(reason) {
@@ -8377,13 +8657,17 @@
     }
     function getBotsPerfFingerprint() {
       var bots = state.bots || [];
+      var rbRoleFp = typeof getCurrentRbacRole === 'function' ? getCurrentRbacRole() : 'admin';
+      var rbUsrFp = typeof getCurrentRbacUser === 'function' ? getCurrentRbacUser() : null;
       var parts = [
         _appPerfRev,
         bots.length,
         (state.customFolders || []).join(','),
         state.lang || 'en',
         state.reportCalendarMode || 'ethiopian',
-        getLocalYmd(new Date())
+        getLocalYmd(new Date()),
+        rbRoleFp,
+        rbUsrFp ? [rbUsrFp.id || '', (rbUsrFp.assignedBotIds || []).join(','), (rbUsrFp.assignedFolders || []).join(','), (rbUsrFp.assignedCustomers || []).join(',')].join('|') : ''
       ];
       for (var i = 0; i < bots.length; i++) {
         var b = bots[i];
@@ -10753,6 +11037,8 @@
       var sbEm = (state.authSession && state.authSession.email) ? state.authSession.email : (state.supabaseConfig && state.supabaseConfig.userEmail ? state.supabaseConfig.userEmail : '');
       var devId = getClientDeviceId();
       var tgU = getTelegramWebAppUser();
+      var rbU = !isServerAuthRequired() && typeof getCurrentRbacUser === 'function' ? getCurrentRbacUser() : null;
+      if (rbU && rbU.status === 'blocked') return true;
       return isActorBlocked(cur) ||
         (sbEm && isActorBlocked(sbEm)) ||
         isActorBlocked(devId) ||
@@ -11841,7 +12127,10 @@
     }
 
     function getActiveBot() {
-      return state.bots.find(function (b) { return b.id === state.activeBotId; }) || null;
+      var found = state.bots.find(function (b) { return b && b.id === state.activeBotId; }) || null;
+      if (!found) return null;
+      if (typeof isBotAuthorizedForCurrentUser === 'function' && !isBotAuthorizedForCurrentUser(found)) return null;
+      return found;
     }
 
     function saveCustomFolders(reason) {
@@ -11855,6 +12144,8 @@
     }
 
     function getAllFolders() {
+      var scope = typeof getAuthorizedRbacScope === 'function' ? getAuthorizedRbacScope() : { unrestricted: true, denied: false, folderSet: {} };
+      if (scope.denied) return [];
       var map = {};
       var lowerSeen = {};
       var addFolder = function (rawName) {
@@ -11864,12 +12155,19 @@
         lowerSeen[lower] = clean;
         map[clean] = true;
       };
-      state.bots.forEach(function (b) {
-        if (b && !isBotTombstoned(b)) addFolder(b.folder);
+      var visibleBots = typeof getVisibleBotsForCurrentUser === 'function'
+        ? getVisibleBotsForCurrentUser()
+        : (state.bots || []).filter(function (b) { return b && !isBotTombstoned(b); });
+      visibleBots.forEach(function (b) {
+        addFolder(b.folder);
       });
       (state.customFolders || []).forEach(function (f) {
         var clean = String(f || '').trim();
-        if (clean && !isFolderTombstoned(clean)) addFolder(clean);
+        if (!clean || isFolderTombstoned(clean)) return;
+        var cleanLow = normalizeFolderName(clean).toLowerCase();
+        if (scope.unrestricted || (scope.folderSet && scope.folderSet[cleanLow])) {
+          addFolder(clean);
+        }
       });
       return Object.keys(map);
     }
@@ -12501,6 +12799,20 @@
           }
           if (q2 && !q2.error && q2.data) row = q2.data;
         }
+        var tgSigProf = typeof getTelegramWebAppUser === 'function' ? getTelegramWebAppUser() : null;
+        if (!row && tgSigProf && tgSigProf.id) {
+          try {
+            var qTgId = await client.from('workspace_users').select('*').eq('telegram_id', String(tgSigProf.id)).maybeSingle();
+            if (qTgId && !qTgId.error && qTgId.data) row = qTgId.data;
+          } catch (eTgIdQ) {}
+        }
+        if (!row && tgSigProf && tgSigProf.username) {
+          try {
+            var cleanTgUnQ = '@' + normalizeRbacHandleClean(tgSigProf.username);
+            var qTgUn = await client.from('workspace_users').select('*').ilike('telegram_username', cleanTgUnQ).maybeSingle();
+            if (qTgUn && !qTgUn.error && qTgUn.data) row = qTgUn.data;
+          } catch (eTgUnQ) {}
+        }
         if (lowerEmail && lowerEmail === primaryAdm) {
           var adminProf = normalizeStaticRbacUserObj(row || {
             id: 'sb_admin_' + lowerEmail,
@@ -12532,7 +12844,12 @@
           return { missingTable: false, denied: false, profile: adminProf };
         }
         if (!row) {
-          var localFallback = getStaticRbacUsersNormalized().find(function (u) { return u && u.email === lowerEmail; }) || null;
+          var localFallback = matchRbacUserByIdentity(getStaticRbacUsersNormalized(), {
+            email: lowerEmail,
+            telegramId: tgSigProf && tgSigProf.id ? tgSigProf.id : '',
+            telegramUsername: tgSigProf && tgSigProf.username ? tgSigProf.username : '',
+            displayName: tgSigProf ? [tgSigProf.firstName, tgSigProf.lastName].filter(Boolean).join(' ') : ''
+          });
           if (localFallback) {
             state.staticSupabaseRbacUser = localFallback;
             if (localFallback.status === 'blocked' || localFallback.status === 'pending') {
@@ -12740,6 +13057,7 @@
                 if (!stHasBotOrFld && !stHasCust) return;
                 if (stHasBotOrFld && !stBotSet[String(cr.bot_id)] && !stFldSet[crFolder.toLowerCase()]) return;
                 if (stHasCust && (!crCustNorm || !stCustSet[crCustNorm])) return;
+                if (!stHasCust && !stBotSet[String(cr.bot_id)]) return;
               }
               if (!groupedBots[cr.bot_id]) {
                 groupedBots[cr.bot_id] = sanitizeBotForSave({
@@ -14787,12 +15105,23 @@
     // Dashboard View
     function renderDashboard() {
       var folders = getAllFolders();
+      if (state.selectedFolder && state.selectedFolder !== 'all') {
+        var selChkLow = normalizeFolderName(state.selectedFolder).toLowerCase();
+        var selStillAllowed = folders.some(function (f) { return normalizeFolderName(f).toLowerCase() === selChkLow; });
+        if (!selStillAllowed && !isRbacAdmin()) {
+          state.selectedFolder = 'all';
+          state.dashReportFolder = 'all';
+        }
+      }
       var q = state.searchQuery.toLowerCase();
       var botsByFolderLower = {};
+      var visibleAllBots = typeof getVisibleBotsForCurrentUser === 'function'
+        ? getVisibleBotsForCurrentUser()
+        : (state.bots || []).filter(function (b) { return b && !isBotTombstoned(b); });
       var activeAllBots = [];
       var totalRowsCount = 0;
-      for (var bi = 0; bi < (state.bots || []).length; bi++) {
-        var bItem = state.bots[bi];
+      for (var bi = 0; bi < visibleAllBots.length; bi++) {
+        var bItem = visibleAllBots[bi];
         if (!bItem || isBotTombstoned(bItem)) continue;
         activeAllBots.push(bItem);
         totalRowsCount += (bItem.rows ? bItem.rows.length : 0);
@@ -14876,10 +15205,10 @@
       html += '<aside class="desk-sidebar" aria-label="Desktop Workspace Navigation">' +
         (srvUser ? '<div style="padding:8px 10px;margin-bottom:8px;border-radius:10px;background:#F8FAFC;border:1px solid #E2E8F0;">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">' +
-            '<span class="truncate" style="font-size:11.5px;font-weight:800;color:#0F172A;">' + esc(srvUser.displayName || srvUser.email || srvUser.username) + '</span>' +
+            '<span class="truncate" style="font-size:11.5px;font-weight:800;color:#0F172A;">' + esc(srvUser.displayName || srvUser.telegramUsername || srvUser.username || srvUser.email) + '</span>' +
             '<span class="pill-badge" style="background:' + roleBadgeBg + ';font-size:9.5px;padding:1px 6px;font-weight:800;">' + esc(rbacRole.toUpperCase()) + '</span>' +
           '</div>' +
-          '<div class="truncate" style="font-size:10px;color:#64748B;margin-top:2px;">' + esc(srvUser.email || srvUser.username) + '</div>' +
+          '<div class="truncate" style="font-size:10px;color:#64748B;margin-top:2px;">' + esc(srvUser.telegramUsername || ((srvUser.hasRealEmail !== false && !isSyntheticRbacEmail(srvUser.email)) ? srvUser.email : (srvUser.username || srvUser.displayName || ''))) + '</div>' +
         '</div>' : '') +
         '<div class="desk-sb-section-lbl"><span>Workspace</span></div>' +
         '<nav class="desk-sb-nav">' +
@@ -15259,12 +15588,18 @@
         html += buildDashboardAuditStripHtml();
       } else if (srvUser && !isAdm) {
         var scopeFldCount = (srvUser.assignedFolders || []).length;
+        var scopeBotCount = (srvUser.assignedBotIds || []).length;
         var scopeCustCount = (srvUser.assignedCustomers || []).length;
+        var scopeIdentityLabel = srvUser.telegramUsername || srvUser.displayName || ((srvUser.hasRealEmail !== false && !isSyntheticRbacEmail(srvUser.email)) ? srvUser.email : (srvUser.username || 'User'));
         html += '<section style="margin-bottom:12px;padding:10px 14px;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">' +
           '<div style="font-size:12px;color:#1E3A8A;">' +
-            '<strong>' + esc(rbacRole.toUpperCase()) + ' Access Scope:</strong> ' +
-            (scopeFldCount > 0 ? (scopeFldCount + ' assigned folder(s)') : 'Assigned tables') + ' &middot; ' +
-            (scopeCustCount > 0 ? (scopeCustCount + ' assigned customer(s): ' + esc((srvUser.assignedCustomers || []).slice(0, 5).join(', ')) + (scopeCustCount > 5 ? '…' : '')) : (rbacRole === 'manager' ? 'All customers in assigned folders' : 'No customers assigned yet — contact Admin')) +
+            '<strong>' + esc(rbacRole.toUpperCase()) + ' Access (' + esc(scopeIdentityLabel) + '):</strong> ' +
+            (totalTablesCount === 0
+              ? 'No tables allowed yet &mdash; Admin must assign allowed tables in Users &amp; Access.'
+              : ((scopeBotCount > 0 ? (scopeBotCount + ' allowed table(s)') : (scopeFldCount > 0 ? (scopeFldCount + ' assigned folder(s)') : 'Assigned tables')) + ' &middot; ' +
+                (scopeCustCount > 0
+                  ? (scopeCustCount + ' assigned customer(s): ' + esc((srvUser.assignedCustomers || []).slice(0, 5).join(', ')) + (scopeCustCount > 5 ? '…' : ''))
+                  : (scopeBotCount > 0 || scopeFldCount > 0 ? 'All rows in Admin-allowed tables' : 'Contact Admin')))) +
           '</div>' +
         '</section>';
       }
@@ -15337,9 +15672,9 @@
         if (filtered.length === 0) {
           html += '<div style="background:#fff;border-radius:16px;padding:36px;text-align:center;max-width:440px;margin:24px auto;border:1px solid #E2E8F0;">' +
             '<div style="width:60px;height:60px;border-radius:999px;background:#ECFDF5;color:#065F46;display:flex;align-items:center;justify-content:center;margin:0 auto 14px;">' + icon('bot', 30) + '</div>' +
-            '<h3 style="font-weight:800;font-size:17px;margin-bottom:6px;">No matching tables</h3>' +
-            '<p style="font-size:12px;color:#64748B;margin-bottom:18px;">Use "+ Table" or the Menu (≡) to create a new table, or clear your search filter.</p>' +
-            '<button class="btn btn-primary" id="btn-empty-create">+ Create Table</button></div>';
+            '<h3 style="font-weight:800;font-size:17px;margin-bottom:6px;">' + (canCreateTbl ? 'No matching tables' : 'No Admin-allowed tables') + '</h3>' +
+            '<p style="font-size:12px;color:#64748B;margin-bottom:18px;">' + (canCreateTbl ? 'Use "+ Table" or the Menu (≡) to create a new table, or clear your search filter.' : 'Only tables explicitly allowed by Admin in Users &amp; Access appear here.') + '</p>' +
+            (canCreateTbl ? '<button class="btn btn-primary" id="btn-empty-create">+ Create Table</button>' : '') + '</div>';
         } else {
           html += '<div class="bot-grid">' +
             filtered.map(function (b) { return renderBotCardHtml(b, null, false); }).join('') +
@@ -15482,9 +15817,9 @@
           if (folderFiltered.length === 0) {
             html += '<div style="background:#fff;border-radius:16px;padding:36px;text-align:center;max-width:420px;margin:30px auto;border:1px solid #E2E8F0;">' +
               '<div style="width:60px;height:60px;border-radius:999px;background:#EFF6FF;color:#1976D2;display:flex;align-items:center;justify-content:center;margin:0 auto 14px;">' + icon('bot', 30) + '</div>' +
-              '<h3 style="font-weight:700;font-size:17px;margin-bottom:6px;">No bot tables in "' + esc(selFolder) + '"</h3>' +
-              '<p style="font-size:12px;color:#64748B;margin-bottom:18px;">Create a new table inside this folder or clear your search filter.</p>' +
-              '<button class="btn btn-primary" id="btn-empty-create">+ Create Bot Table</button></div>';
+              '<h3 style="font-weight:700;font-size:17px;margin-bottom:6px;">' + (canCreateTbl ? ('No bot tables in "' + esc(selFolder) + '"') : 'No Admin-allowed tables here') + '</h3>' +
+              '<p style="font-size:12px;color:#64748B;margin-bottom:18px;">' + (canCreateTbl ? 'Create a new table inside this folder or clear your search filter.' : 'Only tables allowed by Admin can be opened here.') + '</p>' +
+              (canCreateTbl ? '<button class="btn btn-primary" id="btn-empty-create">+ Create Bot Table</button>' : '') + '</div>';
           } else {
             html += '<div class="bot-grid">' +
               pagedFolderBots.map(function (b) { return renderBotCardHtml(b, selPal.accent, true); }).join('') +
@@ -15604,7 +15939,8 @@
         var curN = (getActiveGreetingUser() && getActiveGreetingUser().displayName) || '';
         openAppPrompt('Your Name for Daily Voice', curN, 'e.g. shemse', function (newVal) {
           var saved = setSavedUserGreetingName(newVal || '');
-          renderDashboard();
+          if (typeof bumpAppPerfRev === 'function') bumpAppPerfRev();
+          renderApp(true);
           if (saved) {
             unlockAudioAndSpeechSync();
             startDailyVoicePlayback({ auto: false, fromGesture: true, dashboardReplayOnly: true });
@@ -16094,6 +16430,10 @@
           state.activeFolderMenuId = null;
           var bid = card.getAttribute('data-open-bot');
           var candidate = state.bots.find(function (x) { return x.id === bid; });
+          if (!candidate || (typeof isBotAuthorizedForCurrentUser === 'function' && !isBotAuthorizedForCurrentUser(candidate))) {
+            showToast('Access restricted: only Admin-allowed tables can be opened.');
+            return;
+          }
           var bFolder = candidate ? (candidate.folder || 'General') : 'General';
           if (isFolderLocked(bFolder) && !isFolderUnlocked(bFolder)) {
             openModal('folder_unlock_prompt', { kind: 'folder', folder: bFolder, pendingBotId: bid });
@@ -16866,6 +17206,12 @@
 
     // Spreadsheet Table View
     function renderTableView(bot) {
+      if (!bot || (typeof isBotAuthorizedForCurrentUser === 'function' && !isBotAuthorizedForCurrentUser(bot))) {
+        state.activeBotId = null;
+        renderDashboard();
+        showToast('Access restricted: only Admin-allowed tables can be viewed.');
+        return;
+      }
       var botFolder = bot.folder || 'General';
       if (isFolderLocked(botFolder) && !isFolderUnlocked(botFolder)) {
         document.getElementById('app').innerHTML = '<div style="min-height:100vh;background:#F1F5F9;display:flex;flex-direction:column;">' +
@@ -16929,7 +17275,8 @@
       var undoCount = getUndoCount(bot.id);
       var redoCount = getRedoCount(bot.id);
       var q = state.tableSearchQuery.toLowerCase();
-      var visibleRows = bot.rows.filter(function (r) {
+      var baseVisibleRows = typeof getFilteredRowsForCurrentUser === 'function' ? getFilteredRowsForCurrentUser(bot) : (bot.rows || []);
+      var visibleRows = baseVisibleRows.filter(function (r) {
         if (!q) return true;
         return bot.columns.some(function (c) {
           return r[c.id] !== undefined && r[c.id] !== null && String(r[c.id]).toLowerCase().indexOf(q) !== -1;
@@ -16958,7 +17305,8 @@
       var selCount = Object.keys(state.selectedRowIds).filter(function (k) { return state.selectedRowIds[k]; }).length;
       var statusBg = bot.botStatus === 'online' ? 'background:#10B981;color:#fff;' : 'background:#60A5FA;color:#0F172A;';
 
-      var folderBotsList = state.bots.filter(function (b) {
+      var folderBotsSource = typeof getVisibleBotsForCurrentUser === 'function' ? getVisibleBotsForCurrentUser() : state.bots;
+      var folderBotsList = folderBotsSource.filter(function (b) {
         return b && !isBotTombstoned(b) && normalizeFolderName(b.folder).toLowerCase() === String(botFolder).trim().toLowerCase();
       });
       var curBotPageIdx = Math.max(0, folderBotsList.findIndex(function (b) { return b.id === bot.id; }));
@@ -16987,7 +17335,7 @@
                 (bot.isUpdatedExcel ? '<span class="pill-badge" style="background:#ECFDF5;color:#047857;font-size:9.5px;flex-shrink:0;" title="' + esc(bot.excelUpdateNote || ('Updated from Excel' + (bot.excelSourceFileName ? ': ' + bot.excelSourceFileName : ''))) + '">UPDATED EXCEL</span>' : '') +
                 (bot.webhookActive ? '<span class="pill-badge" style="background:#ECFDF5;color:#047857;font-size:9.5px;flex-shrink:0;" title="' + esc(bot.webhookUrl || '') + '">WEBHOOK</span>' : '') +
               '</div>' +
-              '<div id="tbl-hdr-sub" class="truncate" style="font-size:11px;color:#BFDBFE;">' + esc(botFolder) + ' &middot; ' + bot.rows.length + ' rows &middot; ' + esc(formatFolderOpenTimestamp(bot.updatedAt)) + '</div>' +
+              '<div id="tbl-hdr-sub" class="truncate" style="font-size:11px;color:#BFDBFE;">' + esc(botFolder) + ' &middot; ' + baseVisibleRows.length + ' rows &middot; ' + esc(formatFolderOpenTimestamp(bot.updatedAt)) + '</div>' +
             '</div>' +
           '</div>' +
           '<div class="header-right">' +
@@ -17015,7 +17363,7 @@
               '<button type="button" class="header-action-btn" id="btn-table-col-fit" title="Toggle Fit All Columns to PC Screen vs Wide Horizontal Scroll" style="' + (state.tableDesktopFit !== false ? 'background:rgba(16,185,129,0.28);border-color:rgba(167,243,208,0.55);' : '') + '">' + icon('table', 14) + '<span>' + (state.tableDesktopFit !== false ? 'Fit Cols: ON' : 'Wide Scroll') + '</span></button>' +
               '<div class="folder-pager-wrap" style="background:rgba(255,255,255,0.12);border-color:rgba(255,255,255,0.22);" title="' + (hasMultiFilesInFolder ? 'Switch table in folder' : 'Scroll next page') + '">' +
                 '<button type="button" class="folder-icon-btn on-dark" id="btn-table-prev-page" title="' + (hasMultiFilesInFolder ? 'Previous Table in Folder' : 'Scroll Up') + '" style="width:26px;height:26px;"' + (hasMultiFilesInFolder && curBotPageIdx <= 0 ? ' disabled' : '') + '>' + icon('chevronLeft', 14) + '</button>' +
-                '<span id="tbl-pager-lbl" class="folder-pager-label num-tab" data-multi-files="' + (hasMultiFilesInFolder ? '1' : '0') + '">' + (hasMultiFilesInFolder ? ((curBotPageIdx + 1) + '/' + totalFolderFilePages) : (bot.rows.length + 'r')) + '</span>' +
+                '<span id="tbl-pager-lbl" class="folder-pager-label num-tab" data-multi-files="' + (hasMultiFilesInFolder ? '1' : '0') + '">' + (hasMultiFilesInFolder ? ((curBotPageIdx + 1) + '/' + totalFolderFilePages) : (baseVisibleRows.length + 'r')) + '</span>' +
                 '<button type="button" class="folder-mini-btn" id="btn-table-next-page" title="' + (hasMultiFilesInFolder ? 'Next Table in Folder' : 'Scroll Next Page') + '" style="padding:4px 9px;background:rgba(255,255,255,0.2);border-color:rgba(255,255,255,0.35);color:#fff;"><span>Next Page</span>' + icon('chevronRight', 12) + '</button>' +
               '</div>' +
             '</div>' +
@@ -20664,7 +21012,8 @@
           e.preventDefault();
           var nextN = setSavedUserGreetingName(document.getElementById('vn-inp').value);
           closeModal();
-          renderDashboard();
+          if (typeof bumpAppPerfRev === 'function') bumpAppPerfRev();
+          renderApp(true);
           startDailyVoicePlayback({ auto: false, fromGesture: true, dashboardReplayOnly: true });
           showToast(nextN ? ('Voice name updated to "' + nextN + '"') : 'Voice name cleared');
         };
@@ -25234,8 +25583,9 @@
       var prevFCache = _activeFormulaEvalCache;
       _activeFormulaEvalCache = {};
       try {
-      state.bots.forEach(function (bot) {
-        if (isBotTombstoned(bot)) return;
+      var visibleReportBots = typeof getVisibleBotsForCurrentUser === 'function' ? getVisibleBotsForCurrentUser() : state.bots;
+      visibleReportBots.forEach(function (bot) {
+        if (!bot || isBotTombstoned(bot)) return;
         if (botFilterId && botFilterId !== 'all' && bot.id !== botFilterId) return;
         var folderName = bot.folder || 'General';
         if (!isBotUnlocked(bot)) return;
@@ -26005,8 +26355,9 @@
         return colMap[key];
       };
 
-      state.bots.forEach(function (b) {
-        if (isBotTombstoned(b)) return;
+      var repVisibleBots = typeof getVisibleBotsForCurrentUser === 'function' ? getVisibleBotsForCurrentUser() : (state.bots || []);
+      repVisibleBots.forEach(function (b) {
+        if (!b || isBotTombstoned(b)) return;
         var bf = b.folder || 'General';
         if (!isBotUnlocked(b)) return;
         if (botFilterId && botFilterId !== 'all' && b.id !== botFilterId) return;
@@ -26046,8 +26397,8 @@
         return cm;
       });
 
-      var folderBots = state.bots.filter(function (b) {
-        if (isBotTombstoned(b)) return false;
+      var folderBots = repVisibleBots.filter(function (b) {
+        if (!b || isBotTombstoned(b)) return false;
         var bf = b.folder || 'General';
         if (!isBotUnlocked(b)) return false;
         if (botFilterId && botFilterId !== 'all' && b.id !== botFilterId) return false;
@@ -26305,8 +26656,9 @@
       var isAllFoldersScope = (m.folder === 'all');
       var mFolderLow = isAllFoldersScope ? '' : normalizeFolderName(m.folder).toLowerCase();
       var folderScopeLabel = isAllFoldersScope ? 'All Folders' : m.folder;
-      var folderBotsAll = state.bots.filter(function (b) {
-        if (isBotTombstoned(b)) return false;
+      var repModalVisibleBots = typeof getVisibleBotsForCurrentUser === 'function' ? getVisibleBotsForCurrentUser() : (state.bots || []);
+      var folderBotsAll = repModalVisibleBots.filter(function (b) {
+        if (!b || isBotTombstoned(b)) return false;
         var bf = b.folder || 'General';
         if (!isBotUnlocked(b)) return false;
         return isAllFoldersScope || normalizeFolderName(bf).toLowerCase() === mFolderLow;
@@ -27378,17 +27730,26 @@
     function findDeviceUsageForRbacUser(ru) {
       if (!ru) return null;
       var keys = [];
-      if (ru.email) keys.push(String(ru.email).trim().toLowerCase());
+      if (ru.email && !isSyntheticRbacEmail(ru.email)) keys.push(String(ru.email).trim().toLowerCase());
       if (ru.username) keys.push(String(ru.username).trim().toLowerCase());
       if (ru.displayName) keys.push(String(ru.displayName).trim().toLowerCase());
       if (ru.telegramId) keys.push(String(ru.telegramId).trim().toLowerCase());
+      if (ru.telegramUsername) {
+        var tgClean = normalizeRbacHandleClean(ru.telegramUsername);
+        if (tgClean) {
+          keys.push(tgClean);
+          keys.push('@' + tgClean);
+        }
+      }
       var matches = (state.workspaceUsers || []).filter(function (wu) {
         if (!wu) return false;
         return keys.some(function (k) {
+          var wuTgClean = wu.telegramUsername ? normalizeRbacHandleClean(wu.telegramUsername) : '';
           return k && (
             matchesActorIdentity(wu.id, k) ||
             matchesActorIdentity(wu.actor, k) ||
             matchesActorIdentity(wu.label, k) ||
+            (wuTgClean && (wuTgClean === k || ('@' + wuTgClean) === k)) ||
             (wu.telegramId && String(wu.telegramId).trim().toLowerCase() === k)
           );
         });
@@ -27625,6 +27986,8 @@
           return String(u.displayName || '').toLowerCase().indexOf(rbSearchQ) !== -1 ||
             String(u.email || '').toLowerCase().indexOf(rbSearchQ) !== -1 ||
             String(u.username || '').toLowerCase().indexOf(rbSearchQ) !== -1 ||
+            String(u.telegramUsername || '').toLowerCase().indexOf(rbSearchQ) !== -1 ||
+            String(u.telegramId || '').toLowerCase().indexOf(rbSearchQ) !== -1 ||
             String(u.role || '').toLowerCase().indexOf(rbSearchQ) !== -1 ||
             (u.assignedCustomers || []).some(function (c) { return String(c).toLowerCase().indexOf(rbSearchQ) !== -1; });
         });
@@ -27710,22 +28073,27 @@
                 '</div>';
               }).join('') +
             '</div>' : '') +
-            (m.showRbacCreate ? '<form id="rbac-create-form" style="padding:11px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;display:flex;flex-direction:column;gap:9px;">' +
-              '<div style="font-size:12.5px;font-weight:800;color:#0F172A;">' + (isStaticRbacMode ? 'Authorize User Email &amp; Assign Scope' : 'Create Authorized User &amp; Assign Scope') + '</div>' +
-              '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:7px;">' +
-                '<input id="rbac-new-name" class="form-input" placeholder="Full Name (e.g. Sisay)" required />' +
-                '<input id="rbac-new-email" type="email" class="form-input" placeholder="Email (user@company.com)" required />' +
-                '<input id="rbac-new-username" class="form-input" placeholder="Username (optional)" />' +
-                (isStaticRbacMode
-                  ? '<input id="rbac-new-pass" type="hidden" value="" />'
-                  : '<input id="rbac-new-pass" type="password" class="form-input" minlength="6" placeholder="Password (min 6 chars)" required />') +
-                '<select id="rbac-new-role" class="form-select"><option value="staff">Staff (Assigned Customers Only)</option><option value="manager">Manager (Assigned Folders/Tables)</option><option value="admin">Admin (Full Access)</option></select>' +
-                '<input id="rbac-new-tgid" class="form-input mono" placeholder="TG ID (optional)" />' +
-              '</div>' +
-              (isStaticRbacMode ? '<div style="font-size:11px;color:#475569;">User will sign up or sign in on the Account screen with this exact email to receive their assigned access.</div>' : '') +
-              renderScopeBoxes('rbac-new', [], [], []) +
-              '<div style="display:flex;justify-content:flex-end;gap:8px;"><button type="submit" class="btn btn-dark-blue" style="padding:7px 14px;font-size:12px;">' + (isStaticRbacMode ? 'Save Authorized User' : 'Create User &amp; Save Permissions') + '</button></div>' +
-            '</form>' : '') +
+            (m.showRbacCreate ? (function () {
+              var dr = m.rbacDraft || {};
+              var drRole = dr.role || 'staff';
+              return '<form id="rbac-create-form" style="padding:11px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;display:flex;flex-direction:column;gap:9px;">' +
+                '<div style="font-size:12.5px;font-weight:800;color:#0F172A;">' + (isStaticRbacMode ? 'Authorize Telegram / Name / Email User &amp; Allowed Tables' : 'Create User (Telegram @username / Name / Email) &amp; Allowed Tables') + '</div>' +
+                '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:7px;">' +
+                  '<input id="rbac-new-name" class="form-input" value="' + esc(dr.displayName || '') + '" placeholder="Name (e.g. Sisay)" />' +
+                  '<input id="rbac-new-tguser" class="form-input" value="' + esc(dr.telegramUsername || '') + '" placeholder="Telegram @username (e.g. @sisay)" />' +
+                  '<input id="rbac-new-tgid" class="form-input mono" value="' + esc(dr.telegramId || '') + '" placeholder="Telegram ID (optional)" />' +
+                  '<input id="rbac-new-email" type="email" class="form-input" value="' + esc(dr.email || '') + '" placeholder="Email (optional if TG/Name set)" />' +
+                  '<input id="rbac-new-username" class="form-input" value="' + esc(dr.username || '') + '" placeholder="Username (optional)" />' +
+                  (isStaticRbacMode
+                    ? '<input id="rbac-new-pass" type="hidden" value="" />'
+                    : '<input id="rbac-new-pass" type="password" class="form-input" minlength="6" placeholder="Password (optional for TG/Name)" />') +
+                  '<select id="rbac-new-role" class="form-select"><option value="staff"' + (drRole === 'staff' ? ' selected' : '') + '>Staff (Allowed Tables &amp; Customers)</option><option value="manager"' + (drRole === 'manager' ? ' selected' : '') + '>Manager (Allowed Folders/Tables)</option><option value="admin"' + (drRole === 'admin' ? ' selected' : '') + '>Admin (Full Access)</option></select>' +
+                '</div>' +
+                '<div style="font-size:11px;color:#475569;">When this user opens the app via Telegram (@username / TG ID), Voice/Display Name, or Email, only the checked folders, tables, and customers below will show.</div>' +
+                renderScopeBoxes('rbac-new', [], [], []) +
+                '<div style="display:flex;justify-content:flex-end;gap:8px;"><button type="submit" class="btn btn-dark-blue" style="padding:7px 14px;font-size:12px;">' + (isStaticRbacMode ? 'Save Authorized User' : 'Create User &amp; Save Permissions') + '</button></div>' +
+              '</form>';
+            })() : '') +
             '<div style="display:flex;gap:8px;align-items:center;">' +
               '<input id="rbac-usr-search" class="form-input" style="flex:1;padding:6px 10px;font-size:12px;background:#fff;" placeholder="Search account by name, email, role, or assigned customer..." value="' + esc(rb.search || '') + '" />' +
               '<span style="font-size:11px;font-weight:700;color:#1E3A8A;">' + rbFiltered.length + ' account(s)</span>' +
@@ -27775,7 +28143,12 @@
                             (ruUsage && ruUsage.online && !ruUsage.blocked ? '<span class="act-badge act-add">LIVE</span>' : '') +
                             (isMe ? '<span class="pill-badge" style="background:#E0F2FE;color:#0369A1;font-size:9.5px;">YOU</span>' : '') +
                           '</div>' +
-                          '<div class="mono" style="font-size:10.5px;color:#475569;margin-top:2px;">' + esc(ru.email) + (ru.username ? (' · @' + esc(ru.username)) : '') + (ru.telegramId ? (' · TG:' + esc(ru.telegramId)) : '') + '</div>' +
+                          '<div class="mono" style="font-size:10.5px;color:#475569;margin-top:2px;">' +
+                            ((ru.hasRealEmail !== false && !isSyntheticRbacEmail(ru.email)) ? esc(ru.email) : '<span style="color:#64748B;">TG / Name User</span>') +
+                            (ru.telegramUsername ? (' · <strong style="color:#0369A1;">' + esc(ru.telegramUsername) + '</strong>') : '') +
+                            (ru.username && normalizeRbacHandleClean(ru.username) !== normalizeRbacHandleClean(ru.telegramUsername) ? (' · @' + esc(ru.username)) : '') +
+                            (ru.telegramId ? (' · TG:' + esc(ru.telegramId)) : '') +
+                          '</div>' +
                           '<div class="mono" style="font-size:10.5px;color:#0F766E;margin-top:2px;">Use Time: <strong' + (ruUsage ? (' data-usetime-match="' + esc(ruUsage.matchKey) + '" data-lastused-target="' + ruLastElId + '"') : '') + '>' + ruUseTxt + '</strong> &middot; Last Used: <strong id="' + ruLastElId + '">' + esc(ruLastTxt) + '</strong></div>' +
                           '<div style="font-size:11px;color:#334155;margin-top:2px;">' + scopeTxt + '</div>' +
                         '</div>' +
@@ -27788,6 +28161,9 @@
                       (isEd ? '<div id="rbac-edit-panel" style="padding:9px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:9px;display:flex;flex-direction:column;gap:8px;">' +
                         '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:6px;">' +
                           '<div><label class="field-label">Display Name</label><input id="rbac-ed-name" class="form-input" value="' + esc(ru.displayName || '') + '" /></div>' +
+                          '<div><label class="field-label">Telegram @username</label><input id="rbac-ed-tguser" class="form-input" value="' + esc(ru.telegramUsername || '') + '" placeholder="@username" /></div>' +
+                          '<div><label class="field-label">Telegram ID</label><input id="rbac-ed-tgid" class="form-input mono" value="' + esc(ru.telegramId || '') + '" placeholder="e.g. 7482918" /></div>' +
+                          '<div><label class="field-label">Username</label><input id="rbac-ed-username" class="form-input" value="' + esc(ru.username || '') + '" placeholder="username" /></div>' +
                           '<div><label class="field-label">Role</label><select id="rbac-ed-role" class="form-select"' + (isMe ? ' disabled' : '') + '><option value="staff"' + (ru.role === 'staff' ? ' selected' : '') + '>Staff</option><option value="manager"' + (ru.role === 'manager' ? ' selected' : '') + '>Manager</option><option value="admin"' + (ru.role === 'admin' ? ' selected' : '') + '>Admin</option></select></div>' +
                           '<div><label class="field-label">Status</label><select id="rbac-ed-status" class="form-select"' + (isMe ? ' disabled' : '') + '><option value="active"' + (ru.status === 'active' ? ' selected' : '') + '>Active</option><option value="pending"' + (ru.status === 'pending' ? ' selected' : '') + '>Pending</option><option value="blocked"' + (ru.status === 'blocked' ? ' selected' : '') + '>Blocked</option></select></div>' +
                           (isStaticRbacMode
@@ -27855,7 +28231,8 @@
                   '<div class="mono" style="font-size:10.5px;color:#334155;margin-top:4px;">Use Time: <strong data-usetime-match="' + esc(u.id || u.actor || '') + '" data-lastused-target="' + devLuId + '">' + formatDurationUsed(u.activeSeconds || 0) + '</strong> &middot; Last Used: <strong id="' + devLuId + '">' + formatRealDateTime(u.lastSeen) + ' (' + timeAgo(u.lastSeen) + ')</strong> &middot; First: ' + formatRealDateTime(u.firstSeen || u.lastSeen) + '</div>' +
                   '<div class="mono" style="font-size:10.5px;color:#64748B;margin-top:2px;">Opens: <strong>' + (u.opens || 0) + '</strong> &middot; Adds: <strong>' + (u.adds || 0) + '</strong> &middot; Edits: <strong>' + (u.edits || 0) + '</strong> &middot; Deletes: <strong>' + (u.deletes || 0) + '</strong>' + (u.deviceId ? ' &middot; ID: ' + esc(u.deviceId) : '') + (u.ip ? ' &middot; IP: ' + esc(u.ip) : '') + '</div></div>' +
                 '</div>' +
-                '<div style="display:flex;gap:6px;">' +
+                '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+                  (showRbacPanel ? '<button type="button" class="btn btn-dark-blue adm-assign-rbac" data-uid="' + esc(u.id) + '" style="padding:5px 10px;font-size:11px;">Allow Tables</button>' : '') +
                   '<button class="btn ' + (u.blocked ? 'btn-green' : 'btn-red') + ' adm-tog-blk" data-uid="' + esc(u.id) + '" style="padding:5px 11px;font-size:11px;">' + (u.blocked ? 'Unblock User' : 'Block & Logout') + '</button>' +
                   '<button class="btn btn-outline adm-del-usr" data-uid="' + esc(u.id) + '" style="padding:5px 9px;font-size:11px;color:#DC2626;border-color:#FCA5A5;">Delete</button>' +
                 '</div></div>';
@@ -28075,7 +28452,46 @@
         var rbRefBtn = document.getElementById('rbac-refresh-btn');
         if (rbRefBtn) rbRefBtn.onclick = function () { state.rbacAdmin.loaded = false; loadRbacUsersForAdminModal(m); };
         var rbTogCreate = document.getElementById('rbac-toggle-create');
-        if (rbTogCreate) rbTogCreate.onclick = function () { m.showRbacCreate = !m.showRbacCreate; renderAdminModal(m); };
+        if (rbTogCreate) rbTogCreate.onclick = function () { m.showRbacCreate = !m.showRbacCreate; if (!m.showRbacCreate) m.rbacDraft = null; renderAdminModal(m); };
+        document.querySelectorAll('.adm-assign-rbac').forEach(function (b) {
+          b.onclick = function () {
+            var uid = b.getAttribute('data-uid');
+            var u = (state.workspaceUsers || []).find(function (x) { return x && x.id === uid; });
+            if (!u) return;
+            var actorStr = String(u.actor || u.id || '').trim();
+            var looksLikeEmail = actorStr.indexOf('@') > 0 && actorStr.indexOf('.', actorStr.indexOf('@')) !== -1;
+            var rawTgUn = u.telegramUsername || (String(u.id || '').indexOf('@') === 0 ? u.id : (actorStr.indexOf('@') === 0 ? actorStr : ''));
+            var rawTgId = u.telegramId || (/^\d+$/.test(String(u.id || '')) ? String(u.id) : '');
+            var matched = matchRbacUserByIdentity((state.rbacAdmin && state.rbacAdmin.users) || getStaticRbacUsersNormalized(), {
+              email: looksLikeEmail ? actorStr.toLowerCase() : '',
+              telegramId: rawTgId,
+              telegramUsername: rawTgUn,
+              username: !looksLikeEmail ? actorStr : '',
+              displayName: u.label || ''
+            });
+            if (matched) {
+              m.showRbacCreate = false;
+              m.rbacDraft = null;
+              state.rbacAdmin.editingUserId = matched.id;
+            } else {
+              state.rbacAdmin.editingUserId = '';
+              m.rbacDraft = {
+                displayName: u.label || actorStr || '',
+                telegramUsername: rawTgUn ? ('@' + normalizeRbacHandleClean(rawTgUn)) : '',
+                telegramId: rawTgId,
+                email: looksLikeEmail ? actorStr.toLowerCase() : '',
+                username: !looksLikeEmail ? (normalizeRbacHandleClean(rawTgUn) || String(u.label || actorStr).trim().toLowerCase().replace(/\s+/g, '_')) : '',
+                role: 'staff'
+              };
+              m.showRbacCreate = true;
+            }
+            renderAdminModal(m);
+            setTimeout(function () {
+              var target = document.getElementById(matched ? 'rbac-edit-panel' : 'rbac-create-form');
+              if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }, 30);
+          };
+        });
         var rbSrch = document.getElementById('rbac-usr-search');
         if (rbSrch) rbSrch.oninput = function (e) {
           var pos = e.target.selectionStart;
@@ -28094,9 +28510,12 @@
             var client = getSbClient();
             var sbUser = client ? await ensureValidSupabaseSession(client) : null;
             if (sbUser) {
-              var upRes = await client.from('workspace_users').upsert({
+              var sbRowFull = {
                 email: nextUserObj.email,
                 display_name: nextUserObj.displayName || nextUserObj.email,
+                username: nextUserObj.username || '',
+                telegram_id: nextUserObj.telegramId || '',
+                telegram_username: nextUserObj.telegramUsername || '',
                 role: nextUserObj.role,
                 approved: Boolean(nextUserObj.approved),
                 blocked: Boolean(nextUserObj.blocked),
@@ -28105,7 +28524,27 @@
                 assigned_bot_ids: nextUserObj.assignedBotIds || [],
                 assigned_customers: nextUserObj.assignedCustomers || [],
                 updated_at: new Date().toISOString()
-              }, { onConflict: 'email' });
+              };
+              var upRes = await client.from('workspace_users').upsert(sbRowFull, { onConflict: 'email' });
+              if (upRes && upRes.error) {
+                var upCode = String(upRes.error.code || '').toUpperCase();
+                var upMsg = String(upRes.error.message || '').toLowerCase();
+                if (upCode === 'PGRST204' || upCode === '42703' || upMsg.indexOf('column') !== -1 || upMsg.indexOf('schema cache') !== -1) {
+                  var sbRowCore = {
+                    email: nextUserObj.email,
+                    display_name: nextUserObj.displayName || nextUserObj.email,
+                    role: nextUserObj.role,
+                    approved: Boolean(nextUserObj.approved),
+                    blocked: Boolean(nextUserObj.blocked),
+                    block_expires_at: nextUserObj.blockExpiresAt || null,
+                    assigned_folders: nextUserObj.assignedFolders || [],
+                    assigned_bot_ids: nextUserObj.assignedBotIds || [],
+                    assigned_customers: nextUserObj.assignedCustomers || [],
+                    updated_at: new Date().toISOString()
+                  };
+                  upRes = await client.from('workspace_users').upsert(sbRowCore, { onConflict: 'email' });
+                }
+              }
               if (upRes && !upRes.error) {
                 syncedCloud = true;
               } else if (upRes && upRes.error && !isMissingSupabaseTableError(upRes.error)) {
@@ -28114,23 +28553,27 @@
             }
           }
           saveStaticRbacUsersList(curList);
+          if (typeof pushSharedSecurityState === 'function') pushSharedSecurityState('rbac_users');
           if (nextUserObj.status === 'blocked') {
-            revokeAndBlockUser(nextUserObj.email, 'User "' + nextUserObj.email + '" was blocked by Admin. App data is hidden.', 0);
+            revokeAndBlockUser(nextUserObj.email, 'User "' + (nextUserObj.displayName || nextUserObj.email) + '" was blocked by Admin. App data is hidden.', 0);
           } else {
             unblockWorkspaceUser(nextUserObj.email);
           }
           state.rbacAdmin.users = curList;
           state.rbacAdmin.loaded = false;
+          if (typeof bumpAppPerfRev === 'function') bumpAppPerfRev();
           return { ok: true, user: nextUserObj, syncedCloud: syncedCloud };
         };
         var rbCreateForm = document.getElementById('rbac-create-form');
         if (rbCreateForm) rbCreateForm.onsubmit = async function (e) {
           e.preventDefault();
           var scope = collectScopeFromDom('rbac-new');
+          var rawTgUserInp = (document.getElementById('rbac-new-tguser') ? document.getElementById('rbac-new-tguser').value : '').trim();
           var payload = {
             displayName: (document.getElementById('rbac-new-name').value || '').trim(),
             email: (document.getElementById('rbac-new-email').value || '').trim(),
             username: (document.getElementById('rbac-new-username').value || '').trim(),
+            telegramUsername: rawTgUserInp ? ('@' + normalizeRbacHandleClean(rawTgUserInp)) : '',
             password: (document.getElementById('rbac-new-pass') ? document.getElementById('rbac-new-pass').value : '') || '',
             role: document.getElementById('rbac-new-role').value || 'staff',
             telegramId: (document.getElementById('rbac-new-tgid').value || '').trim(),
@@ -28139,15 +28582,25 @@
             assignedBotIds: scope.assignedBotIds,
             assignedCustomers: scope.assignedCustomers
           };
+          var normEmail = String(payload.email || '').trim().toLowerCase();
+          if (normEmail && normEmail.indexOf('@') === -1) {
+            showToast('Enter a valid email address or leave email blank for Telegram/Name login');
+            return;
+          }
+          if (!normEmail && !payload.telegramUsername && !payload.telegramId && !payload.displayName && !payload.username) {
+            showToast('Enter Name, Telegram @username, Telegram ID, or Email');
+            return;
+          }
           if (!hasBackendApiServer()) {
-            var normEmail = String(payload.email || '').trim().toLowerCase();
-            if (!normEmail || normEmail.indexOf('@') === -1) { showToast('Enter a valid email address'); return; }
             var newStaticObj = normalizeStaticRbacUserObj(Object.assign({}, payload, { email: normEmail, approved: true, blocked: false, status: 'active' }));
+            if (!newStaticObj) { showToast('Enter Name, Telegram @username, or Email'); return; }
             var stRes = await saveStaticRbacRow(newStaticObj);
             if (!stRes.ok) { showToast(stRes.error || 'Could not save user'); return; }
             m.showRbacCreate = false;
-            showToast('Saved "' + (newStaticObj.displayName || newStaticObj.email) + '" (' + newStaticObj.role + ')' + (stRes.syncedCloud ? ' to Supabase' : ' locally'));
+            m.rbacDraft = null;
+            showToast('Saved "' + (newStaticObj.displayName || newStaticObj.telegramUsername || newStaticObj.email) + '" (' + newStaticObj.role + ')' + (stRes.syncedCloud ? ' to Supabase' : ''));
             await loadRbacUsersForAdminModal(m);
+            renderDashboard(); renderDrawer();
             return;
           }
           var res = await apiFetch('/api/rbac/users', {
@@ -28161,8 +28614,10 @@
             return;
           }
           m.showRbacCreate = false;
-          showToast('Created user "' + (data.user.displayName || data.user.email) + '" (' + data.user.role + ')');
+          m.rbacDraft = null;
+          showToast('Created user "' + (data.user.displayName || data.user.telegramUsername || data.user.email) + '" (' + data.user.role + ')');
           await loadRbacUsersForAdminModal(m);
+          renderDashboard(); renderDrawer();
         };
         document.querySelectorAll('.rbac-edit-btn').forEach(function (b) {
           b.onclick = function () {
@@ -28175,6 +28630,9 @@
         if (rbSaveEd) rbSaveEd.onclick = async function () {
           var uid = rbSaveEd.getAttribute('data-uid');
           var scope = collectScopeFromDom('rbac-ed');
+          var rawEdTg = document.getElementById('rbac-ed-tguser') ? (document.getElementById('rbac-ed-tguser').value || '').trim() : undefined;
+          var rawEdTgId = document.getElementById('rbac-ed-tgid') ? (document.getElementById('rbac-ed-tgid').value || '').trim() : undefined;
+          var rawEdUn = document.getElementById('rbac-ed-username') ? (document.getElementById('rbac-ed-username').value || '').trim() : undefined;
           var body = {
             displayName: (document.getElementById('rbac-ed-name').value || '').trim(),
             role: document.getElementById('rbac-ed-role').value,
@@ -28183,6 +28641,9 @@
             assignedBotIds: scope.assignedBotIds,
             assignedCustomers: scope.assignedCustomers
           };
+          if (rawEdTg !== undefined) body.telegramUsername = rawEdTg ? ('@' + normalizeRbacHandleClean(rawEdTg)) : '';
+          if (rawEdTgId !== undefined) body.telegramId = rawEdTgId;
+          if (rawEdUn !== undefined) body.username = rawEdUn;
           var np = document.getElementById('rbac-ed-pass') ? (document.getElementById('rbac-ed-pass').value || '') : '';
           if (np) body.newPassword = np;
           if (!hasBackendApiServer()) {
@@ -28199,8 +28660,9 @@
             var stRes = await saveStaticRbacRow(updStatic);
             if (!stRes.ok) { showToast(stRes.error || 'Failed to update permissions'); return; }
             state.rbacAdmin.editingUserId = '';
-            showToast('Permissions saved for ' + (updStatic.displayName || updStatic.email));
+            showToast('Permissions saved for ' + (updStatic.displayName || updStatic.telegramUsername || updStatic.email));
             await loadRbacUsersForAdminModal(m);
+            renderDashboard(); renderDrawer();
             return;
           }
           var res = await apiFetch('/api/rbac/users/' + encodeURIComponent(uid), {
@@ -28214,8 +28676,9 @@
             return;
           }
           state.rbacAdmin.editingUserId = '';
-          showToast('Permissions saved for ' + (data.user.displayName || data.user.email));
+          showToast('Permissions saved for ' + (data.user.displayName || data.user.telegramUsername || data.user.email));
           await loadRbacUsersForAdminModal(m);
+          renderDashboard(); renderDrawer();
         };
         document.querySelectorAll('.rbac-quick-approve').forEach(function (b) {
           b.onclick = async function () {
@@ -31436,7 +31899,8 @@
     }
 
     function getFolderLedgerBots(folder) {
-      var list = (state.bots || []).filter(function (b) {
+      var srcBots = typeof getVisibleBotsForCurrentUser === 'function' ? getVisibleBotsForCurrentUser() : (state.bots || []);
+      var list = srcBots.filter(function (b) {
         if (!isLedgerBot(b)) return false;
         if (!folder || folder === 'all') return true;
         return normalizeFolderName(b.folder).toLowerCase() === String(folder).trim().toLowerCase();
@@ -32555,7 +33019,8 @@
       var fromDayMs = fromMeta ? Date.UTC(fromMeta.gy, fromMeta.gm - 1, fromMeta.gd) : null;
       var toDayMs = toMeta ? Date.UTC(toMeta.gy, toMeta.gm - 1, toMeta.gd) : null;
 
-      var scopeBots = (state.bots || []).filter(function (b) {
+      var ledgerSrcBots = typeof getVisibleBotsForCurrentUser === 'function' ? getVisibleBotsForCurrentUser() : (state.bots || []);
+      var scopeBots = ledgerSrcBots.filter(function (b) {
         if (!b || isBotTombstoned(b)) return false;
         if (!opts.includeLocked && !isBotUnlocked(b)) return false;
         if (botIdFilter && botIdFilter !== 'all') return b.id === botIdFilter;
@@ -35926,7 +36391,8 @@
     function computeSingleFolderRominbalce(folderName, calMode, includeLocked) {
       var cleanF = normalizeFolderName(folderName);
       var mfLower = cleanF.toLowerCase();
-      var allFolderBots = (state.bots || []).filter(function (b) {
+      var romSrcBots = typeof getVisibleBotsForCurrentUser === 'function' ? getVisibleBotsForCurrentUser() : (state.bots || []);
+      var allFolderBots = romSrcBots.filter(function (b) {
         return b && !isBotTombstoned(b) && normalizeFolderName(b.folder).toLowerCase() === mfLower;
       });
       var unlockedBots = allFolderBots.filter(function (b) { return isBotUnlocked(b); });
@@ -35972,7 +36438,8 @@
         }
       };
       getAllFolders().forEach(addCand);
-      (state.bots || []).forEach(function (b) {
+      var romListBots = typeof getVisibleBotsForCurrentUser === 'function' ? getVisibleBotsForCurrentUser() : (state.bots || []);
+      romListBots.forEach(function (b) {
         if (b && !isBotTombstoned(b)) addCand(b.folder);
       });
       return folderCandidates.map(function (fn) {
@@ -36017,7 +36484,8 @@
       }
 
       // Fallback: if no folder name matched, sum sale/credit tables whose table name matches
-      var botMatches = (state.bots || []).filter(function (b) {
+      var romFallbackBots = typeof getVisibleBotsForCurrentUser === 'function' ? getVisibleBotsForCurrentUser() : (state.bots || []);
+      var botMatches = romFallbackBots.filter(function (b) {
         return b && !isBotTombstoned(b) && fuzzyRegex.test(String(b.name || '')) && !isStockOrProductionOnlyBot(b);
       });
       var targetBotMatches = includeLocked ? botMatches : botMatches.filter(function (b) { return isBotUnlocked(b); });
@@ -36062,7 +36530,8 @@
       var nonProdRe = /date|ቀን|bal|remain|romin|remin|reaming|paid|\bpay\b|payment|credit|total|price|rate|note|remark|ref|cust|buyer|client|type/i;
       var targetFldLow = (folderFilter && folderFilter !== 'all') ? normalizeFolderName(folderFilter).toLowerCase() : '';
 
-      var allSellerBots = (state.bots || []).filter(function (b) {
+      var sellerSrcBots = typeof getVisibleBotsForCurrentUser === 'function' ? getVisibleBotsForCurrentUser() : (state.bots || []);
+      var allSellerBots = sellerSrcBots.filter(function (b) {
         if (!b || isBotTombstoned(b)) return false;
         if (isStockOrProductionOnlyBot(b)) return false;
         var nm = String(b.name || '');
@@ -36277,7 +36746,9 @@
       }
       var unlockedFldSig = Object.keys(state.unlockedFolders || {}).sort().join(',');
       var unlockedBotSig = Object.keys(state.unlockedBots || {}).sort().join(',');
-      var dashMemoKey = String(scopeFld).toLowerCase() + '::' + calMode + '::' + nowDashCtx.ymd + '::' + unlockedFldSig + '::' + unlockedBotSig;
+      var rbMemoRole = typeof getCurrentRbacRole === 'function' ? getCurrentRbacRole() : 'admin';
+      var rbMemoUsr = typeof getCurrentRbacUser === 'function' ? getCurrentRbacUser() : null;
+      var dashMemoKey = String(scopeFld).toLowerCase() + '::' + calMode + '::' + nowDashCtx.ymd + '::' + unlockedFldSig + '::' + unlockedBotSig + '::' + rbMemoRole + '::' + ((rbMemoUsr && rbMemoUsr.id) || '');
       var cachedSummary = _dashLedgerSummaryMemo.entries[dashMemoKey];
       var statementTables, anyBalanceTablesCount, primaryLedger, canRecordQuick, custCount, txCount, totalCreditVal, totalPaidVal, outstandingBalVal, shmseInfo, sisayiInfo, allFoldersSummary, shmseWeeklySales, sisayiWeeklySales, folderWeeklySales;
 
@@ -36302,7 +36773,8 @@
         _activeFormulaEvalCache = {};
         try {
           var folderLedgers = getFolderLedgerBots(scopeFld);
-          var folderCustTables = (state.bots || []).filter(function (b) {
+          var dashCustSrcBots = typeof getVisibleBotsForCurrentUser === 'function' ? getVisibleBotsForCurrentUser() : (state.bots || []);
+          var folderCustTables = dashCustSrcBots.filter(function (b) {
             if (!b || isBotTombstoned(b) || !isBotUnlocked(b)) return false;
             if (!isAllScope && normalizeFolderName(b.folder).toLowerCase() !== String(scopeFld).trim().toLowerCase()) return false;
             var d = detectLedgerColumns(b);
@@ -36748,7 +37220,8 @@
 
       var folderLedgers = getFolderLedgerBots(m.folder);
       var allWorkspaceLedgers = getFolderLedgerBots('all');
-      var folderCustTables = (state.bots || []).filter(function (b) {
+      var clgSrcBots = typeof getVisibleBotsForCurrentUser === 'function' ? getVisibleBotsForCurrentUser() : (state.bots || []);
+      var folderCustTables = clgSrcBots.filter(function (b) {
         if (!hasStatementFinancialSupport(b)) return false;
         if (m.folder && m.folder !== 'all') {
           return normalizeFolderName(b.folder).toLowerCase() === String(m.folder).trim().toLowerCase();
@@ -36768,7 +37241,7 @@
 
       // If user clicked a specific table card/botId/cell, honor it
       if (m.botId && m.botId !== 'all') {
-        var explicitBot = (state.bots || []).find(function (b) { return b && b.id === m.botId && !isBotTombstoned(b); });
+        var explicitBot = clgSrcBots.find(function (b) { return b && b.id === m.botId && !isBotTombstoned(b); });
         if (explicitBot && !seenAvail[explicitBot.id]) {
           seenAvail[explicitBot.id] = true;
           availableLedgers.unshift(explicitBot);
@@ -37765,7 +38238,11 @@
       if (lateTg && formatTelegramWelcomeName(lateTg)) {
         var prevName = (state.lastTelegramOpener && state.lastTelegramOpener.displayName) || '';
         var nextName = formatTelegramWelcomeName(lateTg);
-        if (!prevName || prevName !== nextName) {
+        var prevUn = (state.lastTelegramOpener && state.lastTelegramOpener.username) || '';
+        var nextUn = lateTg.username ? ('@' + String(lateTg.username).replace(/^@/, '')) : '';
+        var prevId = (state.lastTelegramOpener && state.lastTelegramOpener.id) || '';
+        var nextId = String(lateTg.id || '');
+        if (!prevName || prevName !== nextName || prevUn !== nextUn || prevId !== nextId) {
           var lateFmt = markAppOpenedNow(lateTg, 'telegram_open');
           pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: lateFmt.fullText });
         }

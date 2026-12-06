@@ -1212,7 +1212,7 @@ function isRowAuthorizedForUser(bot: WorkspaceBot, row: WorkspaceRow, user: Rbac
   if (custKey && assignedCustKeys.has(custKey)) return true;
 
   const userKeys = new Set(
-    [user.id, user.email, user.username, user.displayName, user.telegramId, user.telegramUsername]
+    [user.id, user.email, user.username, user.displayName, user.telegramId, user.telegramUsername, normalizeHandleKey(user.telegramUsername)]
       .map((v) => normKey(v))
       .filter(Boolean),
   );
@@ -1220,9 +1220,10 @@ function isRowAuthorizedForUser(bot: WorkspaceBot, row: WorkspaceRow, user: Rbac
   if (Array.isArray(row._assignedUsers) && row._assignedUsers.some((u) => userKeys.has(normKey(u)))) return true;
   if (row._owner && userKeys.has(normKey(row._owner))) return true;
 
-  if (user.role === 'manager' && assignedCustKeys.size === 0) {
-    // Manager with folder/bot assignment and no further customer restriction sees all rows in assigned bot
-    return isBotInManagerScope(bot, user);
+  if (assignedCustKeys.size === 0) {
+    if (user.role === 'manager' || user.role === 'staff') {
+      return isBotInManagerScope(bot, user);
+    }
   }
   return false;
 }
@@ -1286,15 +1287,17 @@ function filterWorkspaceForUser(store: WorkspaceStore, user: RbacUser): { bots: 
     return { bots: allowedBots, customFolders: Array.from(allowedFoldersSet) };
   }
 
-  // Staff: only bots containing at least 1 row assigned to them (and within assigned folders/bots if specified)
+  // Staff: only bots containing at least 1 row assigned to them (or explicitly allowed tables when no customer filter is set)
   const hasExplicitBotOrFolderScope = (user.assignedFolders || []).length > 0 || (user.assignedBotIds || []).length > 0;
+  const hasAssignedCustFilter = (user.assignedCustomers || []).length > 0;
   const staffBots: WorkspaceBot[] = [];
   const staffFolders = new Set<string>();
   for (const bot of activeBots) {
     if (hasExplicitBotOrFolderScope && !isBotInManagerScope(bot, user)) continue;
+    const explicitScopeAllowed = hasExplicitBotOrFolderScope && isBotInManagerScope(bot, user);
     const effMap = getRowEffectiveCustomers(bot);
     const filteredRows = (bot.rows || []).filter((r) => isRowAuthorizedForUser(bot, r, user, effMap.get(r.id) || ''));
-    if (filteredRows.length === 0) continue;
+    if (filteredRows.length === 0 && !(explicitScopeAllowed && !hasAssignedCustFilter)) continue;
     staffFolders.add(normalizeFolderNameServer(bot.folder));
     staffBots.push(
       stripBotSecretsForRole(
@@ -2740,25 +2743,36 @@ async function startServer(): Promise<void> {
   app.post('/api/rbac/users', authenticateSession, requireRole('admin'), (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const email = normKey(body.email);
-    const username = normKey(body.username || (email ? email.split('@')[0] : ''));
-    const displayName = String(body.displayName || username || email).trim().slice(0, 100);
+    const rawEmail = normKey(body.email);
+    const tgUsernameRaw = String(body.telegramUsername || '').trim().replace(/^@+/, '');
+    const tgUsernameNorm = tgUsernameRaw ? `@${tgUsernameRaw}` : '';
+    const tgIdClean = String(body.telegramId || '').trim();
+    const rawUsername = normKey(body.username || tgUsernameRaw || (rawEmail ? rawEmail.split('@')[0] : ''));
+    const displayName = String(body.displayName || tgUsernameNorm || rawUsername || rawEmail).trim().slice(0, 100);
+    const email = rawEmail || (tgUsernameRaw ? `tg_${tgUsernameRaw.toLowerCase()}@telegram.local` : (tgIdClean ? `tgid_${tgIdClean}@telegram.local` : (displayName ? `name_${displayName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}@workspace.local` : '')));
+    const username = rawUsername || (displayName ? displayName.toLowerCase().replace(/\s+/g, '_') : '');
     const password = String(body.password || '');
     const role = normalizeRbacRole(body.role);
     const status = normalizeRbacStatus(body.status || 'active');
-    if (!email && !username) {
-      res.status(400).json({ ok: false, error: 'Email or username is required.' });
+    if (!email && !username && !tgUsernameNorm && !displayName) {
+      res.status(400).json({ ok: false, error: 'Name, Telegram @username, or email is required.' });
       return;
     }
-    if (findRbacUserByIdentifier(email || username)) {
-      res.status(409).json({ ok: false, error: 'User with this email or username already exists.' });
+    if (
+      (rawEmail && findRbacUserByIdentifier(rawEmail)) ||
+      (tgUsernameRaw && findRbacUserByIdentifier(tgUsernameRaw)) ||
+      (tgIdClean && findRbacUserByIdentifier(tgIdClean)) ||
+      (username && findRbacUserByIdentifier(username))
+    ) {
+      res.status(409).json({ ok: false, error: 'User with this email, username, or Telegram @username already exists.' });
       return;
     }
-    if (password.length < 6) {
+    const isTelegramOrNamedOnly = Boolean((tgUsernameNorm || tgIdClean || displayName) && !password);
+    if (!isTelegramOrNamedOnly && password.length < 6) {
       res.status(400).json({ ok: false, error: 'Initial password must be at least 6 characters.' });
       return;
     }
-    const { hash, salt } = hashSecret(password);
+    const { hash, salt } = password.length >= 6 ? hashSecret(password) : { hash: '', salt: '' };
     const nowIso = new Date().toISOString();
     const created: RbacUser = {
       id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2774,8 +2788,8 @@ async function startServer(): Promise<void> {
       assignedFolders: sanitizeStringArray(body.assignedFolders),
       assignedBotIds: sanitizeStringArray(body.assignedBotIds),
       assignedCustomers: sanitizeStringArray(body.assignedCustomers, 1000),
-      telegramId: String(body.telegramId || '').trim(),
-      telegramUsername: String(body.telegramUsername || '').trim(),
+      telegramId: tgIdClean,
+      telegramUsername: tgUsernameNorm,
       createdAt: nowIso,
       updatedAt: nowIso,
       lastLoginAt: null,
@@ -2837,7 +2851,10 @@ async function startServer(): Promise<void> {
       target.username = normKey(body.username);
     }
     if (typeof body.telegramId === 'string') target.telegramId = body.telegramId.trim();
-    if (typeof body.telegramUsername === 'string') target.telegramUsername = body.telegramUsername.trim();
+    if (typeof body.telegramUsername === 'string') {
+      const cleanTgU = body.telegramUsername.trim().replace(/^@+/, '');
+      target.telegramUsername = cleanTgU ? `@${cleanTgU}` : '';
+    }
     if (Array.isArray(body.assignedFolders)) target.assignedFolders = sanitizeStringArray(body.assignedFolders);
     if (Array.isArray(body.assignedBotIds)) target.assignedBotIds = sanitizeStringArray(body.assignedBotIds);
     if (Array.isArray(body.assignedCustomers)) target.assignedCustomers = sanitizeStringArray(body.assignedCustomers, 1000);
