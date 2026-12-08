@@ -1634,7 +1634,7 @@
 
     /* Modals */
     .modal-backdrop {
-      position: fixed; inset: 0; z-index: 80;
+      position: fixed; inset: 0; z-index: 200;
       background: rgba(15,23,42,0.58); backdrop-filter: blur(2px);
       display: flex; align-items: center; justify-content: center; padding: 12px;
     }
@@ -23173,10 +23173,12 @@
       var hasSheet = Boolean(document.getElementById('tb-sheet-backdrop'));
       var hasCal = Boolean(document.getElementById('tb-cal-backdrop'));
       var hasPad = Boolean(document.getElementById('tb-pad-backdrop'));
+      var allowLockCloudBack = Boolean(state.modal && state.modal.type === 'supabase' && state.modal.fromLockScreen && !isCurrentUserRevoked());
       var hasBackTarget = Boolean(
-        isAccessUnlocked() &&
+        allowLockCloudBack ||
+        (isAccessUnlocked() &&
         !isCurrentUserRevoked() &&
-        (hasSheet || hasCal || hasPad || state.modal || state.drawerOpen || state.activeBotId || (state.selectedFolder && state.selectedFolder !== 'all'))
+        (hasSheet || hasCal || hasPad || state.modal || state.drawerOpen || state.activeBotId || (state.selectedFolder && state.selectedFolder !== 'all')))
       );
       try {
         var tgBb = window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.BackButton;
@@ -23214,7 +23216,8 @@
     }
 
     function handleAppBackNavigation() {
-      if (!isAccessUnlocked() || isCurrentUserRevoked()) return false;
+      var allowLockCloudBack = Boolean(state.modal && state.modal.type === 'supabase' && state.modal.fromLockScreen && !isCurrentUserRevoked());
+      if ((!isAccessUnlocked() && !allowLockCloudBack) || isCurrentUserRevoked()) return false;
       var sheetEl = document.getElementById('tb-sheet-backdrop');
       if (sheetEl) {
         sheetEl.remove();
@@ -23349,13 +23352,21 @@
     }
 
     function closeModal() {
+      var wasLockCloud = Boolean(state.modal && state.modal.type === 'supabase' && state.modal.fromLockScreen);
       state.modal = null;
       renderModal();
+      if (wasLockCloud && !isAccessUnlocked() && !isCurrentUserRevoked()) {
+        if (state.supabaseConfig && state.supabaseConfig.isConnected && typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi && /not connected/i.test(_tbStaticAuthUi.error || '')) {
+          _tbStaticAuthUi.error = '';
+        }
+        renderLockScreen();
+      }
     }
 
     function renderModal() {
       var root = document.getElementById('modal-root');
-      if (!isAccessUnlocked() || isCurrentUserRevoked() || !state.modal) { root.innerHTML = ''; syncAppHistoryAndBackBtn(); return; }
+      var allowLockCloud = Boolean(state.modal && state.modal.type === 'supabase' && state.modal.fromLockScreen && !isCurrentUserRevoked());
+      if ((!isAccessUnlocked() && !allowLockCloud) || isCurrentUserRevoked() || !state.modal) { root.innerHTML = ''; syncAppHistoryAndBackBtn(); return; }
       syncAppHistoryAndBackBtn();
       var m = state.modal;
       if (m.type === 'column') renderColumnModal(m);
@@ -29079,6 +29090,9 @@
           m.draftUrl = lu; m.draftKey = lk; if (le) m.draftEmail = le;
           saveCfg(lu, lk, le || cfg.userEmail);
           await initSupabaseCloud();
+          if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi && /not connected/i.test(_tbStaticAuthUi.error || '')) {
+            _tbStaticAuthUi.error = '';
+          }
           m.statusType = 'success';
           m.statusMsg = state.authSession ? 'Account link applied & data synced!' : 'Account link applied! Please Sign In below to sync RLS data.';
         } catch (e) {
@@ -29111,6 +29125,9 @@
           } else {
             saveCfg(u, k, em);
             await initSupabaseCloud();
+            if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi && /not connected/i.test(_tbStaticAuthUi.error || '')) {
+              _tbStaticAuthUi.error = '';
+            }
             if (state.authSession) {
               m.statusType = 'success'; m.statusMsg = 'Connected & synced with Supabase Cloud!';
             } else {
