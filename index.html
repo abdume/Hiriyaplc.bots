@@ -2863,6 +2863,9 @@
     var STORAGE_NOTIFICATIONS = 'tablebot_notifications_v1';
     var STORAGE_LOCAL_TG_NOTIFY_TOKEN = 'tablebot_local_tg_notify_token_v1';
     var SESSION_UNLOCK_KEY = 'tablebot_access_unlocked';
+    var SESSION_UNLOCK_AT_KEY = 'tb_unlock_at_v1';
+    var SESSION_EXPLICIT_LOCK_KEY = 'tb_explicit_lock_v1';
+    var STORAGE_EXPLICIT_SIGNOUT_KEY = 'tb_signed_out_v1';
     var STORAGE_SB_AUTH_ACTIVE = 'tablebot_sb_auth_active_v1';
     try {
       localStorage.removeItem('tablebot_device_unlock_v1');
@@ -2880,6 +2883,7 @@
     var _tbEventSource = null;
     var _tbLegacySeededForAdmin = false;
     var _tbPollTimerStarted = false;
+    var _tbStaticAuthUi = { tab: 'login', lastIdent: '', error: '', msg: '', statusCode: '', pollTimer: null };
     function isServerAuthRequired() {
       return typeof hasBackendApiServer === 'function' ? hasBackendApiServer() : (window.location.protocol === 'http:' || window.location.protocol === 'https:');
     }
@@ -2958,6 +2962,15 @@
         assignedCustomers: toArr(raw.assigned_customers || raw.assignedCustomers),
         telegramId: tgId,
         telegramUsername: tgUsername,
+        activeSeconds: Math.max(0, Number(raw.active_seconds !== undefined ? raw.active_seconds : raw.activeSeconds) || 0),
+        opens: Math.max(0, Number(raw.opens) || 0),
+        firstSeen: raw.first_seen || raw.firstSeen || '',
+        lastSeen: raw.last_seen || raw.lastSeen || '',
+        lastAppOpenAt: raw.last_app_open_at || raw.lastAppOpenAt || '',
+        deviceId: String(raw.device_id || raw.deviceId || '').trim(),
+        deviceLabel: String(raw.device_label || raw.deviceLabel || '').trim(),
+        platform: String(raw.platform || '').trim(),
+        source: String(raw.source || '').trim(),
         updatedAt: raw.updated_at || raw.updatedAt || new Date().toISOString()
       };
     }
@@ -3130,6 +3143,8 @@
           ? state.serverAuth.user
           : null;
       }
+      var explicitSignedOut = false;
+      try { explicitSignedOut = localStorage.getItem(STORAGE_EXPLICIT_SIGNOUT_KEY) === '1'; } catch (eSoK) {}
       var sig = getActiveOpenerIdentitySignals();
       var primaryAdm = getStaticPrimaryAdminEmail();
       var localList = getStaticRbacUsersNormalized();
@@ -3171,6 +3186,7 @@
           assignedCustomers: []
         };
       }
+      if (explicitSignedOut) return null;
       if (sig.tgU && (sig.tgId || sig.tgUn || sig.tgFull)) {
         if (typeof state !== 'undefined' && state && state.staticSupabaseRbacUser) {
           return state.staticSupabaseRbacUser;
@@ -3221,7 +3237,9 @@
           return namedMatch;
         }
       }
-      if (sig.storedEmail === primaryAdm && !sig.tgU) {
+      var sbAuthActive = false;
+      try { sbAuthActive = localStorage.getItem(STORAGE_SB_AUTH_ACTIVE) === '1'; } catch (eSba) {}
+      if (sig.storedEmail === primaryAdm && !sig.tgU && (!state.supabaseConfig || !state.supabaseConfig.isConnected || sbAuthActive)) {
         return {
           id: primaryAdm,
           email: primaryAdm,
@@ -3252,9 +3270,12 @@
     }
     function getCurrentRbacRole() {
       if (!isServerAuthRequired()) {
+        var explicitSignedOutR = false;
+        try { explicitSignedOutR = localStorage.getItem(STORAGE_EXPLICIT_SIGNOUT_KEY) === '1'; } catch (eSoR) {}
         var sig = getActiveOpenerIdentitySignals();
         var primaryAdmR = getStaticPrimaryAdminEmail();
         if (sig.authEmail && sig.authEmail === primaryAdmR) return 'admin';
+        if (explicitSignedOutR && !sig.authEmail) return 'none';
         if (typeof state !== 'undefined' && state && state.staticSupabaseRbacUser) {
           var su = state.staticSupabaseRbacUser;
           var suRole = String(su.role || 'staff').toLowerCase();
@@ -3508,11 +3529,29 @@
       "  assigned_folders text[] not null default '{}',\n" +
       "  assigned_bot_ids text[] not null default '{}',\n" +
       "  assigned_customers text[] not null default '{}',\n" +
+      '  active_seconds bigint not null default 0,\n' +
+      '  opens integer not null default 0,\n' +
+      '  first_seen timestamptz,\n' +
+      '  last_seen timestamptz,\n' +
+      '  last_app_open_at timestamptz,\n' +
+      "  device_id text not null default '',\n" +
+      "  device_label text not null default '',\n" +
+      "  platform text not null default '',\n" +
+      "  source text not null default '',\n" +
       '  updated_at timestamptz default now()\n' +
       ');\n\n' +
       "alter table workspace_users add column if not exists username text not null default '';\n" +
       "alter table workspace_users add column if not exists telegram_id text not null default '';\n" +
       "alter table workspace_users add column if not exists telegram_username text not null default '';\n" +
+      'alter table workspace_users add column if not exists active_seconds bigint not null default 0;\n' +
+      'alter table workspace_users add column if not exists opens integer not null default 0;\n' +
+      'alter table workspace_users add column if not exists first_seen timestamptz;\n' +
+      'alter table workspace_users add column if not exists last_seen timestamptz;\n' +
+      'alter table workspace_users add column if not exists last_app_open_at timestamptz;\n' +
+      "alter table workspace_users add column if not exists device_id text not null default '';\n" +
+      "alter table workspace_users add column if not exists device_label text not null default '';\n" +
+      "alter table workspace_users add column if not exists platform text not null default '';\n" +
+      "alter table workspace_users add column if not exists source text not null default '';\n" +
       'alter table workspace_users enable row level security;\n\n' +
       '-- Row-Level Customer Records Table (Strict Staff & Manager Isolation):\n' +
       'create table if not exists customer_records (\n' +
@@ -3573,11 +3612,161 @@
       "          and (cardinality(wu.assigned_customers) = 0 or lower(trim(coalesce(p_customer, ''))) = any(select lower(trim(c)) from unnest(wu.assigned_customers) as c)))\n" +
       "        or (wu.role = 'staff'\n" +
       "          and ((cardinality(wu.assigned_folders) = 0 and cardinality(wu.assigned_bot_ids) = 0) or p_bot_id = any(wu.assigned_bot_ids) or lower(coalesce(p_folder, 'General')) = any(select lower(trim(f)) from unnest(wu.assigned_folders) as f))\n" +
-      "          and ((cardinality(wu.assigned_customers) = 0 and p_bot_id = any(wu.assigned_bot_ids)) or lower(trim(coalesce(p_customer, ''))) = any(select lower(trim(c)) from unnest(wu.assigned_customers) as c) or lower(coalesce(auth.jwt() ->> 'email', '')) = any(select lower(trim(a)) from unnest(coalesce(p_actors, '{}')) as a)))\n" +
+      "          and ((cardinality(wu.assigned_customers) = 0 and (p_bot_id = any(wu.assigned_bot_ids) or lower(coalesce(p_folder, 'General')) = any(select lower(trim(f)) from unnest(wu.assigned_folders) as f))) or lower(trim(coalesce(p_customer, ''))) = any(select lower(trim(c)) from unnest(wu.assigned_customers) as c) or lower(coalesce(auth.jwt() ->> 'email', '')) = any(select lower(trim(a)) from unnest(coalesce(p_actors, '{}')) as a)))\n" +
       '      )\n' +
       '    )\n' +
       '  );\n' +
       '$$;\n\n' +
+      'create or replace function public.tb_record_user_heartbeat(\n' +
+      '  p_delta_seconds integer default 0,\n' +
+      '  p_app_opened boolean default false,\n' +
+      "  p_device_id text default '',\n" +
+      "  p_device_label text default '',\n" +
+      "  p_platform text default '',\n" +
+      "  p_source text default '',\n" +
+      "  p_telegram_id text default '',\n" +
+      "  p_telegram_username text default '',\n" +
+      "  p_display_name text default ''\n" +
+      ')\n' +
+      'returns void\n' +
+      'language plpgsql security definer set search_path = public as $$\n' +
+      'declare\n' +
+      '  v_uid uuid := auth.uid();\n' +
+      "  v_email text := lower(trim(coalesce(auth.jwt() ->> 'email', '')));\n" +
+      '  v_add integer := greatest(0, least(coalesce(p_delta_seconds, 0), 60));\n' +
+      'begin\n' +
+      "  if v_uid is null and v_email = '' then return; end if;\n" +
+      '  update public.workspace_users wu set\n' +
+      '    user_id = coalesce(wu.user_id, v_uid),\n' +
+      '    first_seen = coalesce(wu.first_seen, now()),\n' +
+      '    last_seen = now(),\n' +
+      '    last_app_open_at = case when p_app_opened then now() else wu.last_app_open_at end,\n' +
+      '    opens = coalesce(wu.opens, 0) + case when p_app_opened then 1 else 0 end,\n' +
+      '    active_seconds = coalesce(wu.active_seconds, 0) + v_add,\n' +
+      "    device_id = case when nullif(trim(coalesce(p_device_id, '')), '') is not null then left(trim(p_device_id), 120) else wu.device_id end,\n" +
+      "    device_label = case when nullif(trim(coalesce(p_device_label, '')), '') is not null then left(trim(p_device_label), 140) else wu.device_label end,\n" +
+      "    platform = case when nullif(trim(coalesce(p_platform, '')), '') is not null then left(trim(p_platform), 60) else wu.platform end,\n" +
+      "    source = case when nullif(trim(coalesce(p_source, '')), '') is not null then left(trim(p_source), 60) else wu.source end,\n" +
+      "    telegram_id = case when nullif(trim(coalesce(p_telegram_id, '')), '') is not null then left(trim(p_telegram_id), 80) else wu.telegram_id end,\n" +
+      "    telegram_username = case when nullif(trim(coalesce(p_telegram_username, '')), '') is not null then left(trim(p_telegram_username), 80) else wu.telegram_username end,\n" +
+      "    display_name = case when (wu.display_name = '' or wu.display_name is null) and nullif(trim(coalesce(p_display_name, '')), '') is not null then left(trim(p_display_name), 100) else wu.display_name end,\n" +
+      '    updated_at = now()\n' +
+      '  where (v_uid is not null and wu.user_id = v_uid)\n' +
+      "     or (v_email <> '' and lower(wu.email) = v_email);\n" +
+      'end;\n' +
+      '$$;\n' +
+      'grant execute on function public.tb_record_user_heartbeat(integer, boolean, text, text, text, text, text, text, text) to authenticated;\n\n' +
+      'create or replace function public.tb_submit_access_request(\n' +
+      "  p_email text default '',\n" +
+      "  p_display_name text default '',\n" +
+      "  p_telegram_id text default '',\n" +
+      "  p_telegram_username text default '',\n" +
+      "  p_device_id text default '',\n" +
+      "  p_device_label text default '',\n" +
+      "  p_platform text default '',\n" +
+      "  p_source text default '',\n" +
+      '  p_delta_seconds integer default 0,\n' +
+      '  p_app_opened boolean default true\n' +
+      ')\n' +
+      'returns jsonb\n' +
+      'language plpgsql security definer set search_path = public as $$\n' +
+      'declare\n' +
+      '  v_uid uuid := auth.uid();\n' +
+      "  v_jwt_email text := lower(trim(coalesce(auth.jwt() ->> 'email', '')));\n" +
+      "  v_tg_id text := left(trim(coalesce(p_telegram_id, '')), 80);\n" +
+      "  v_tg_raw text := regexp_replace(trim(coalesce(p_telegram_username, '')), '^@+', '');\n" +
+      "  v_tg_un text := case when v_tg_raw <> '' then '@' || left(v_tg_raw, 78) else '' end;\n" +
+      "  v_name text := left(trim(coalesce(p_display_name, '')), 100);\n" +
+      "  v_dev_id text := left(trim(coalesce(p_device_id, '')), 120);\n" +
+      "  v_in_email text := lower(trim(coalesce(p_email, '')));\n" +
+      '  v_target_email text;\n' +
+      '  v_row public.workspace_users%rowtype;\n' +
+      '  v_add integer := greatest(0, least(coalesce(p_delta_seconds, 0), 60));\n' +
+      'begin\n' +
+      "  if v_jwt_email <> '' then\n" +
+      '    v_target_email := v_jwt_email;\n' +
+      "  elsif v_in_email <> '' and position('@' in v_in_email) > 1 then\n" +
+      '    v_target_email := v_in_email;\n' +
+      "  elsif v_tg_raw <> '' then\n" +
+      "    v_target_email := 'tg_' || lower(v_tg_raw) || '@telegram.local';\n" +
+      "  elsif v_tg_id <> '' then\n" +
+      "    v_target_email := 'tgid_' || regexp_replace(v_tg_id, '[^a-zA-Z0-9_-]', '', 'g') || '@telegram.local';\n" +
+      "  elsif v_name <> '' then\n" +
+      "    v_target_email := 'usr_' || regexp_replace(lower(v_name), '[^a-z0-9_-]+', '_', 'g') || '@workspace.local';\n" +
+      "  elsif v_dev_id <> '' then\n" +
+      "    v_target_email := 'dev_' || regexp_replace(lower(v_dev_id), '[^a-z0-9_-]+', '_', 'g') || '@workspace.local';\n" +
+      '  else\n' +
+      "    return jsonb_build_object('status', 'none');\n" +
+      '  end if;\n\n' +
+      '  select * into v_row from public.workspace_users wu\n' +
+      '  where (v_uid is not null and wu.user_id = v_uid)\n' +
+      '     or lower(wu.email) = v_target_email\n' +
+      "     or (v_tg_id <> '' and wu.telegram_id = v_tg_id)\n" +
+      "     or (v_tg_un <> '' and lower(wu.telegram_username) = lower(v_tg_un))\n" +
+      '  order by wu.updated_at desc limit 1;\n\n' +
+      '  if found then\n' +
+      "    if v_row.role = 'admin' and (v_uid is null or lower(v_row.email) <> v_jwt_email) then\n" +
+      "      return jsonb_build_object('status', 'pending', 'role', 'none', 'approved', false, 'blocked', false);\n" +
+      '    end if;\n' +
+      '    update public.workspace_users set\n' +
+      '      user_id = coalesce(user_id, v_uid),\n' +
+      '      first_seen = coalesce(first_seen, now()),\n' +
+      '      last_seen = now(),\n' +
+      '      last_app_open_at = case when p_app_opened then now() else last_app_open_at end,\n' +
+      '      opens = coalesce(opens, 0) + case when p_app_opened then 1 else 0 end,\n' +
+      '      active_seconds = coalesce(active_seconds, 0) + v_add,\n' +
+      "      device_id = case when v_dev_id <> '' then v_dev_id else device_id end,\n" +
+      "      device_label = case when trim(coalesce(p_device_label, '')) <> '' then left(trim(p_device_label), 140) else device_label end,\n" +
+      "      platform = case when trim(coalesce(p_platform, '')) <> '' then left(trim(p_platform), 60) else platform end,\n" +
+      "      source = case when trim(coalesce(p_source, '')) <> '' then left(trim(p_source), 60) else source end,\n" +
+      "      telegram_id = case when v_tg_id <> '' then v_tg_id else telegram_id end,\n" +
+      "      telegram_username = case when v_tg_un <> '' then v_tg_un else telegram_username end,\n" +
+      "      display_name = case when (display_name = '' or display_name is null) and v_name <> '' then v_name else display_name end,\n" +
+      '      updated_at = now()\n' +
+      '    where id = v_row.id\n' +
+      '    returning * into v_row;\n' +
+      '  else\n' +
+      '    insert into public.workspace_users (\n' +
+      '      user_id, email, username, display_name, telegram_id, telegram_username,\n' +
+      '      role, approved, blocked, device_id, device_label, platform, source,\n' +
+      '      active_seconds, opens, first_seen, last_seen, last_app_open_at, updated_at\n' +
+      '    ) values (\n' +
+      "      v_uid, v_target_email, coalesce(nullif(lower(v_tg_raw), ''), left(regexp_replace(lower(coalesce(nullif(v_name, ''), split_part(v_target_email, '@', 1))), '[^a-z0-9_-]+', '_', 'g'), 60)),\n" +
+      "      coalesce(nullif(v_name, ''), nullif(v_tg_un, ''), split_part(v_target_email, '@', 1)),\n" +
+      '      v_tg_id, v_tg_un,\n' +
+      "      'staff', false, false, v_dev_id, left(trim(coalesce(p_device_label, '')), 140),\n" +
+      "      left(trim(coalesce(p_platform, '')), 60), left(trim(coalesce(p_source, '')), 60),\n" +
+      '      v_add, case when p_app_opened then 1 else 0 end, now(), now(), case when p_app_opened then now() else null end, now()\n' +
+      '    )\n' +
+      '    on conflict (email) do update set\n' +
+      '      last_seen = now(),\n' +
+      '      opens = coalesce(public.workspace_users.opens, 0) + case when p_app_opened then 1 else 0 end,\n' +
+      '      active_seconds = coalesce(public.workspace_users.active_seconds, 0) + v_add,\n' +
+      '      updated_at = now()\n' +
+      '    returning * into v_row;\n' +
+      '  end if;\n\n' +
+      '  return jsonb_build_object(\n' +
+      "    'id', v_row.id,\n" +
+      "    'email', v_row.email,\n" +
+      "    'username', v_row.username,\n" +
+      "    'display_name', v_row.display_name,\n" +
+      "    'telegram_id', v_row.telegram_id,\n" +
+      "    'telegram_username', v_row.telegram_username,\n" +
+      "    'role', v_row.role,\n" +
+      "    'approved', v_row.approved,\n" +
+      "    'blocked', v_row.blocked,\n" +
+      "    'block_expires_at', v_row.block_expires_at,\n" +
+      "    'status', case when v_row.blocked then 'blocked' when v_row.approved then 'active' else 'pending' end,\n" +
+      "    'assigned_folders', v_row.assigned_folders,\n" +
+      "    'assigned_bot_ids', v_row.assigned_bot_ids,\n" +
+      "    'assigned_customers', v_row.assigned_customers,\n" +
+      "    'active_seconds', v_row.active_seconds,\n" +
+      "    'last_seen', v_row.last_seen,\n" +
+      "    'opens', v_row.opens\n" +
+      '  );\n' +
+      'end;\n' +
+      '$$;\n' +
+      'grant execute on function public.tb_submit_access_request(text, text, text, text, text, text, text, text, integer, boolean) to anon, authenticated;\n\n' +
       'drop policy if exists "Users manage own bots" on user_bots;\n' +
       'drop policy if exists "RBAC read bots" on user_bots;\n' +
       'drop policy if exists "RBAC write bots" on user_bots;\n' +
@@ -3794,6 +3983,38 @@
       }
     ];
 
+    function getRowTimestampMs(row) {
+      if (!row || typeof row !== 'object') return 0;
+      var vals = [row._updatedAt, row.updatedAt, row._createdAt, row.createdAt];
+      var best = 0;
+      for (var i = 0; i < vals.length; i++) {
+        if (!vals[i]) continue;
+        var ms = Date.parse(vals[i]);
+        if (isFinite(ms) && ms > best) best = ms;
+      }
+      return best;
+    }
+
+    function sanitizeRowTombstonesMap(map, cap) {
+      var limit = cap || 5000;
+      if (!map || typeof map !== 'object') return {};
+      var entries = [];
+      Object.keys(map).forEach(function (rid) {
+        if (!rid) return;
+        var raw = map[rid];
+        var iso = typeof raw === 'string' ? raw : (raw && (raw.deletedAt || raw.at) ? String(raw.deletedAt || raw.at) : '');
+        var ms = iso ? (Date.parse(iso) || 0) : 0;
+        if (ms > 0) entries.push({ id: String(rid), iso: new Date(ms).toISOString(), ms: ms, raw: raw });
+      });
+      if (entries.length > limit) {
+        entries.sort(function (a, b) { return b.ms - a.ms; });
+        entries = entries.slice(0, limit);
+      }
+      var out = {};
+      entries.forEach(function (e) { out[e.id] = e.iso; });
+      return out;
+    }
+
     function loadDeletedTombstonesRaw() {
       try {
         var raw = localStorage.getItem(STORAGE_DELETED_TOMBSTONES);
@@ -3804,17 +4025,56 @@
               folders: (parsed.folders && typeof parsed.folders === 'object') ? parsed.folders : {},
               botIds: (parsed.botIds && typeof parsed.botIds === 'object') ? parsed.botIds : {},
               restoredFolders: (parsed.restoredFolders && typeof parsed.restoredFolders === 'object') ? parsed.restoredFolders : {},
-              restoredBots: (parsed.restoredBots && typeof parsed.restoredBots === 'object') ? parsed.restoredBots : {}
+              restoredBots: (parsed.restoredBots && typeof parsed.restoredBots === 'object') ? parsed.restoredBots : {},
+              rowIdsByBot: (parsed.rowIdsByBot && typeof parsed.rowIdsByBot === 'object') ? parsed.rowIdsByBot : {},
+              restoredRowsByBot: (parsed.restoredRowsByBot && typeof parsed.restoredRowsByBot === 'object') ? parsed.restoredRowsByBot : {}
             };
           }
         }
       } catch (e) {}
-      return { folders: {}, botIds: {}, restoredFolders: {}, restoredBots: {} };
+      return { folders: {}, botIds: {}, restoredFolders: {}, restoredBots: {}, rowIdsByBot: {}, restoredRowsByBot: {} };
     }
 
     function normalizeFolderName(name) {
       var s = String(name === undefined || name === null ? '' : name).trim();
       return s || 'General';
+    }
+
+    function isRowIdTombstonedWith(bot, rowId, rowObj, tombOverride) {
+      if (!bot || !bot.id || !rowId) return false;
+      var rid = String(rowId);
+      var tomb = tombOverride || (typeof state !== 'undefined' && state && state.deletedTombstones) || {};
+      var botRowTombs = (bot._deletedRowIds && typeof bot._deletedRowIds === 'object') ? bot._deletedRowIds : {};
+      var stateRowTombs = (tomb.rowIdsByBot && tomb.rowIdsByBot[bot.id] && typeof tomb.rowIdsByBot[bot.id] === 'object') ? tomb.rowIdsByBot[bot.id] : {};
+      var restoredMap = (tomb.restoredRowsByBot && tomb.restoredRowsByBot[bot.id] && typeof tomb.restoredRowsByBot[bot.id] === 'object') ? tomb.restoredRowsByBot[bot.id] : {};
+
+      var botDelRaw = botRowTombs[rid];
+      var botDelMs = botDelRaw ? (Date.parse(typeof botDelRaw === 'string' ? botDelRaw : (botDelRaw.deletedAt || '')) || 0) : 0;
+      var stateDelRaw = stateRowTombs[rid];
+      var stateDelMs = stateDelRaw ? (Date.parse(typeof stateDelRaw === 'string' ? stateDelRaw : (stateDelRaw.deletedAt || '')) || 0) : 0;
+      var delMs = Math.max(botDelMs, stateDelMs);
+      if (delMs <= 0) return false;
+
+      var restRaw = restoredMap[rid];
+      var restMs = restRaw ? (Date.parse(typeof restRaw === 'string' ? restRaw : (restRaw.at || '')) || 0) : 0;
+      if (restMs >= delMs) return false;
+
+      var rowMs = rowObj ? getRowTimestampMs(rowObj) : 0;
+      if (rowMs > 0 && rowMs > delMs + 1000) return false;
+      return true;
+    }
+
+    function stripTombstonedRowsFromBot(bot, tombOverride) {
+      if (!bot || typeof bot !== 'object') return bot;
+      if (bot._deletedRowIds && typeof bot._deletedRowIds === 'object') {
+        bot._deletedRowIds = sanitizeRowTombstonesMap(bot._deletedRowIds, 5000);
+      }
+      if (Array.isArray(bot.rows)) {
+        bot.rows = bot.rows.filter(function (r) {
+          return r && r.id && !isRowIdTombstonedWith(bot, r.id, r, tombOverride);
+        });
+      }
+      return bot;
     }
 
     function isBotTombstonedWith(bot, tomb) {
@@ -3859,29 +4119,44 @@
             if (Array.isArray(scopedParsed)) {
               return scopedParsed.filter(function (b) {
                 return b && b.id !== SECURITY_BOT_ID && b.id !== NOTIFICATION_BOT_ID && !isBotTombstonedWith(b, tomb);
-              });
+              }).map(function (b) { return stripTombstonedRowsFromBot(b, tomb); });
             }
           }
         } catch (eSc) {}
         return [];
       }
+      var staticRoleNow = typeof getCurrentRbacRole === 'function' ? getCurrentRbacRole() : 'none';
+      if (staticRoleNow === 'none') {
+        return [];
+      }
       try {
-        var raw = localStorage.getItem(STORAGE_BOTS);
-        if (raw !== null) {
-          var parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            return parsed.filter(function (b) {
+        var scopedStaticRaw = localStorage.getItem(getUserScopedStorageKey(STORAGE_BOTS));
+        if (scopedStaticRaw !== null) {
+          var scopedStaticParsed = JSON.parse(scopedStaticRaw);
+          if (Array.isArray(scopedStaticParsed)) {
+            return scopedStaticParsed.filter(function (b) {
               return b && b.id !== SECURITY_BOT_ID && b.id !== NOTIFICATION_BOT_ID && !isBotTombstonedWith(b, tomb);
-            });
+            }).map(function (b) { return stripTombstonedRowsFromBot(b, tomb); });
+          }
+        }
+        if (staticRoleNow === 'admin') {
+          var raw = localStorage.getItem(STORAGE_BOTS);
+          if (raw !== null) {
+            var parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              return parsed.filter(function (b) {
+                return b && b.id !== SECURITY_BOT_ID && b.id !== NOTIFICATION_BOT_ID && !isBotTombstonedWith(b, tomb);
+              }).map(function (b) { return stripTombstonedRowsFromBot(b, tomb); });
+            }
           }
         }
       } catch (e) {}
-      if (typeof getCurrentRbacRole === 'function' && getCurrentRbacRole() !== 'admin') {
+      if (staticRoleNow !== 'admin') {
         return [];
       }
       var seeds = JSON.parse(JSON.stringify(INITIAL_BOTS));
       seeds.forEach(function (sb) { sb.isSampleSeed = true; });
-      return seeds.filter(function (b) { return !isBotTombstonedWith(b, tomb); });
+      return seeds.filter(function (b) { return !isBotTombstonedWith(b, tomb); }).map(function (b) { return stripTombstonedRowsFromBot(b, tomb); });
     }
 
     function getClientDeviceId() {
@@ -6509,11 +6784,20 @@
     function isAccessUnlocked() {
       if (isServerAuthRequired()) {
         if (!state || !state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken) return false;
+        if (!isAccessLockEnabled()) return true;
+        try {
+          return sessionStorage.getItem(SESSION_UNLOCK_KEY) === '1';
+        } catch (e) { return false; }
       }
-      if (!isAccessLockEnabled()) return true;
       try {
-        return sessionStorage.getItem(SESSION_UNLOCK_KEY) === '1';
-      } catch (e) { return false; }
+        if (localStorage.getItem(STORAGE_EXPLICIT_SIGNOUT_KEY) === '1') return false;
+      } catch (eSoU) {}
+      var rbRoleU = typeof getCurrentRbacRole === 'function' ? getCurrentRbacRole() : 'none';
+      if (rbRoleU === 'none') return false;
+      try {
+        if (sessionStorage.getItem(SESSION_EXPLICIT_LOCK_KEY) === '1') return false;
+      } catch (eElU) {}
+      return true;
     }
     function getLockFailedAttempts() {
       try { return Math.max(0, parseInt(sessionStorage.getItem(SESSION_LOCK_ATTEMPTS_KEY) || '0', 10) || 0); } catch (e) { return 0; }
@@ -6551,13 +6835,21 @@
     }
     function unlockAppSession() {
       resetLockAttempts();
-      try { sessionStorage.setItem(SESSION_UNLOCK_KEY, '1'); } catch (e) {}
+      try {
+        sessionStorage.setItem(SESSION_UNLOCK_KEY, '1');
+        sessionStorage.setItem(SESSION_UNLOCK_AT_KEY, new Date().toISOString());
+        sessionStorage.removeItem(SESSION_EXPLICIT_LOCK_KEY);
+      } catch (e) {}
     }
     function lockAppNow() {
       state.adminConfig.accessLockEnabled = true;
       state.adminConfig.forceLockAt = new Date().toISOString();
       resetLockAttempts();
-      try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (e) {}
+      try {
+        sessionStorage.removeItem(SESSION_UNLOCK_KEY);
+        sessionStorage.removeItem(SESSION_UNLOCK_AT_KEY);
+        sessionStorage.setItem(SESSION_EXPLICIT_LOCK_KEY, '1');
+      } catch (e) {}
       pushSharedSecurityState('lock_now');
       state.drawerOpen = false;
       state.modal = null;
@@ -6570,7 +6862,7 @@
       renderDrawer();
       renderModal();
       renderApp(true);
-      showToast('App locked across browsers & Telegram — access code required');
+      showToast('App locked across browsers & Telegram');
     }
 
     function getCyberSecurityCode() {
@@ -6622,13 +6914,167 @@
       return isBotTombstonedWith(bot, state.deletedTombstones);
     }
 
+    function ensureRowTombstoneContainers() {
+      if (!state.deletedTombstones || typeof state.deletedTombstones !== 'object') {
+        state.deletedTombstones = { folders: {}, botIds: {}, restoredFolders: {}, restoredBots: {}, rowIdsByBot: {}, restoredRowsByBot: {} };
+      }
+      if (!state.deletedTombstones.folders) state.deletedTombstones.folders = {};
+      if (!state.deletedTombstones.botIds) state.deletedTombstones.botIds = {};
+      if (!state.deletedTombstones.restoredFolders) state.deletedTombstones.restoredFolders = {};
+      if (!state.deletedTombstones.restoredBots) state.deletedTombstones.restoredBots = {};
+      if (!state.deletedTombstones.rowIdsByBot) state.deletedTombstones.rowIdsByBot = {};
+      if (!state.deletedTombstones.restoredRowsByBot) state.deletedTombstones.restoredRowsByBot = {};
+      return state.deletedTombstones;
+    }
+
+    function isRowIdTombstoned(bot, rowId, rowObj) {
+      return isRowIdTombstonedWith(bot, rowId, rowObj, state.deletedTombstones);
+    }
+
+    function markBotRowsDeleted(bot, rowIds, deletedIso) {
+      if (!bot || !bot.id || !Array.isArray(rowIds) || rowIds.length === 0) return false;
+      var t = ensureRowTombstoneContainers();
+      var nowIso = deletedIso || new Date().toISOString();
+      if (!bot._deletedRowIds || typeof bot._deletedRowIds !== 'object') bot._deletedRowIds = {};
+      if (!t.rowIdsByBot[bot.id] || typeof t.rowIdsByBot[bot.id] !== 'object') t.rowIdsByBot[bot.id] = {};
+      var added = false;
+      rowIds.forEach(function (rawRid) {
+        var rid = rawRid ? String(rawRid) : '';
+        if (!rid) return;
+        bot._deletedRowIds[rid] = nowIso;
+        t.rowIdsByBot[bot.id][rid] = { deletedAt: nowIso };
+        added = true;
+      });
+      if (!added) return false;
+      bot._deletedRowIds = sanitizeRowTombstonesMap(bot._deletedRowIds, 5000);
+      var stKeys = Object.keys(t.rowIdsByBot[bot.id]);
+      if (stKeys.length > 5000) {
+        stKeys.sort(function (a, b) {
+          var ma = Date.parse((t.rowIdsByBot[bot.id][a] && t.rowIdsByBot[bot.id][a].deletedAt) || t.rowIdsByBot[bot.id][a] || 0) || 0;
+          var mb = Date.parse((t.rowIdsByBot[bot.id][b] && t.rowIdsByBot[bot.id][b].deletedAt) || t.rowIdsByBot[bot.id][b] || 0) || 0;
+          return mb - ma;
+        });
+        var trimmed = {};
+        stKeys.slice(0, 5000).forEach(function (k) { trimmed[k] = t.rowIdsByBot[bot.id][k]; });
+        t.rowIdsByBot[bot.id] = trimmed;
+      }
+      saveDeletedTombstones();
+      return true;
+    }
+
+    function clearBotRowsDeleted(bot, rowIds, restoredIso) {
+      if (!bot || !bot.id || !Array.isArray(rowIds) || rowIds.length === 0) return false;
+      var t = ensureRowTombstoneContainers();
+      var nowIso = restoredIso || new Date().toISOString();
+      if (!t.restoredRowsByBot[bot.id] || typeof t.restoredRowsByBot[bot.id] !== 'object') t.restoredRowsByBot[bot.id] = {};
+      var changed = false;
+      rowIds.forEach(function (rawRid) {
+        var rid = rawRid ? String(rawRid) : '';
+        if (!rid) return;
+        if (bot._deletedRowIds && bot._deletedRowIds[rid]) {
+          delete bot._deletedRowIds[rid];
+          changed = true;
+        }
+        if (t.rowIdsByBot[bot.id] && t.rowIdsByBot[bot.id][rid]) {
+          delete t.rowIdsByBot[bot.id][rid];
+          changed = true;
+        }
+        t.restoredRowsByBot[bot.id][rid] = { at: nowIso };
+        changed = true;
+      });
+      if (changed) saveDeletedTombstones();
+      return changed;
+    }
+
+    function mergeBotsRowTombstoneAware(localBot, remoteBot) {
+      if (!localBot && !remoteBot) return null;
+      if (!localBot) return stripTombstonedRowsFromBot(fastCloneBotObj(remoteBot), state.deletedTombstones);
+      if (!remoteBot) return stripTombstonedRowsFromBot(fastCloneBotObj(localBot), state.deletedTombstones);
+      var botId = String(localBot.id || remoteBot.id);
+      var t = ensureRowTombstoneContainers();
+      var stateTombs = (t.rowIdsByBot && t.rowIdsByBot[botId]) || {};
+      var restoredMap = (t.restoredRowsByBot && t.restoredRowsByBot[botId]) || {};
+
+      var mergedDelMap = {};
+      var absorbDelSource = function (srcMap) {
+        if (!srcMap || typeof srcMap !== 'object') return;
+        Object.keys(srcMap).forEach(function (rid) {
+          if (!rid) return;
+          var raw = srcMap[rid];
+          var iso = typeof raw === 'string' ? raw : (raw && raw.deletedAt ? String(raw.deletedAt) : '');
+          var ms = iso ? (Date.parse(iso) || 0) : 0;
+          if (ms <= 0) return;
+          var restRaw = restoredMap[rid];
+          var restMs = restRaw ? (Date.parse(typeof restRaw === 'string' ? restRaw : (restRaw.at || '')) || 0) : 0;
+          if (restMs >= ms) return;
+          var prevMs = mergedDelMap[rid] ? (Date.parse(mergedDelMap[rid]) || 0) : 0;
+          if (ms > prevMs) mergedDelMap[rid] = new Date(ms).toISOString();
+        });
+      };
+      absorbDelSource(localBot._deletedRowIds);
+      absorbDelSource(remoteBot._deletedRowIds);
+      absorbDelSource(stateTombs);
+      mergedDelMap = sanitizeRowTombstonesMap(mergedDelMap, 5000);
+
+      if (!t.rowIdsByBot[botId]) t.rowIdsByBot[botId] = {};
+      var stateChanged = false;
+      Object.keys(mergedDelMap).forEach(function (rid) {
+        var mMs = Date.parse(mergedDelMap[rid]) || 0;
+        var curRaw = t.rowIdsByBot[botId][rid];
+        var curMs = curRaw ? (Date.parse(typeof curRaw === 'string' ? curRaw : (curRaw.deletedAt || '')) || 0) : 0;
+        if (mMs > curMs) {
+          t.rowIdsByBot[botId][rid] = { deletedAt: mergedDelMap[rid] };
+          stateChanged = true;
+        }
+      });
+      if (stateChanged) saveDeletedTombstones();
+
+      var lt = localBot.updatedAt ? (Date.parse(localBot.updatedAt) || 0) : 0;
+      var rt = remoteBot.updatedAt ? (Date.parse(remoteBot.updatedAt) || 0) : 0;
+      var localRev = Number(localBot._rev || 0);
+      var remoteRev = Number(remoteBot._rev || 0);
+      var remoteIsNewer = rt > lt || (rt === lt && remoteRev > localRev);
+      var primary = fastCloneBotObj(remoteIsNewer ? remoteBot : localBot);
+      var secondary = remoteIsNewer ? localBot : remoteBot;
+
+      var rowOrder = [];
+      var rowById = {};
+      (Array.isArray(primary.rows) ? primary.rows : []).forEach(function (r) {
+        if (!r || !r.id) return;
+        var rid = String(r.id);
+        rowOrder.push(rid);
+        rowById[rid] = fastCloneRowObj(r);
+      });
+      (Array.isArray(secondary.rows) ? secondary.rows : []).forEach(function (sr) {
+        if (!sr || !sr.id) return;
+        var rid = String(sr.id);
+        if (!rowById[rid]) {
+          rowOrder.push(rid);
+          rowById[rid] = fastCloneRowObj(sr);
+        } else {
+          var priTs = getRowTimestampMs(rowById[rid]);
+          var secTs = getRowTimestampMs(sr);
+          if (secTs > priTs) rowById[rid] = fastCloneRowObj(sr);
+        }
+      });
+
+      primary._deletedRowIds = mergedDelMap;
+      primary._rev = Math.max(localRev, remoteRev);
+      primary.updatedAt = new Date(Math.max(lt, rt)).toISOString();
+      var tempTomb = Object.assign({}, t, {
+        rowIdsByBot: Object.assign({}, t.rowIdsByBot, (function () { var o = {}; o[botId] = mergedDelMap; return o; })())
+      });
+      primary.rows = rowOrder.map(function (rid) { return rowById[rid]; }).filter(function (r) {
+        return r && r.id && !isRowIdTombstonedWith(primary, r.id, r, tempTomb);
+      });
+      return primary;
+    }
+
     function markFolderDeletedTombstone(folderName, botIdsList) {
       var clean = String(folderName || '').trim();
       var fKey = clean.toLowerCase();
       if (!fKey) return;
-      if (!state.deletedTombstones || typeof state.deletedTombstones !== 'object') {
-        state.deletedTombstones = { folders: {}, botIds: {}, restoredFolders: {}, restoredBots: {} };
-      }
+      ensureRowTombstoneContainers();
       var nowIso = new Date().toISOString();
       state.deletedTombstones.folders[fKey] = { name: clean, deletedAt: nowIso, deletedBy: getCurrentActor() };
       (botIdsList || []).forEach(function (bid) {
@@ -6638,9 +7084,7 @@
     }
 
     function clearFolderTombstone(folderName, botId) {
-      if (!state.deletedTombstones || typeof state.deletedTombstones !== 'object') {
-        state.deletedTombstones = { folders: {}, botIds: {}, restoredFolders: {}, restoredBots: {} };
-      }
+      ensureRowTombstoneContainers();
       var changed = false;
       var nowIso = new Date().toISOString();
       if (folderName) {
@@ -6667,14 +7111,7 @@
 
     function mergeTombstoneStateFromRemote(remote) {
       if (!remote || typeof remote !== 'object') return false;
-      if (!state.deletedTombstones || typeof state.deletedTombstones !== 'object') {
-        state.deletedTombstones = { folders: {}, botIds: {}, restoredFolders: {}, restoredBots: {} };
-      }
-      var lt = state.deletedTombstones;
-      if (!lt.folders) lt.folders = {};
-      if (!lt.botIds) lt.botIds = {};
-      if (!lt.restoredFolders) lt.restoredFolders = {};
-      if (!lt.restoredBots) lt.restoredBots = {};
+      var lt = ensureRowTombstoneContainers();
       var changed = false;
 
       if (remote.deletedFolders && typeof remote.deletedFolders === 'object') {
@@ -6725,6 +7162,42 @@
           }
         });
       }
+      if (remote.deletedRowIdsByBot && typeof remote.deletedRowIdsByBot === 'object') {
+        Object.keys(remote.deletedRowIdsByBot).forEach(function (bid) {
+          var rMap = remote.deletedRowIdsByBot[bid];
+          if (!rMap || typeof rMap !== 'object') return;
+          if (!lt.rowIdsByBot[bid]) lt.rowIdsByBot[bid] = {};
+          Object.keys(rMap).forEach(function (rid) {
+            var rv = rMap[rid];
+            var iso = typeof rv === 'string' ? rv : (rv && rv.deletedAt ? String(rv.deletedAt) : '');
+            var rMs = iso ? (Date.parse(iso) || 0) : 0;
+            var cur = lt.rowIdsByBot[bid][rid];
+            var lMs = cur ? (Date.parse(typeof cur === 'string' ? cur : (cur.deletedAt || '')) || 0) : 0;
+            if (rMs > lMs) {
+              lt.rowIdsByBot[bid][rid] = { deletedAt: new Date(rMs).toISOString() };
+              changed = true;
+            }
+          });
+        });
+      }
+      if (remote.restoredRowsByBot && typeof remote.restoredRowsByBot === 'object') {
+        Object.keys(remote.restoredRowsByBot).forEach(function (bid) {
+          var rMap = remote.restoredRowsByBot[bid];
+          if (!rMap || typeof rMap !== 'object') return;
+          if (!lt.restoredRowsByBot[bid]) lt.restoredRowsByBot[bid] = {};
+          Object.keys(rMap).forEach(function (rid) {
+            var rv = rMap[rid];
+            var iso = typeof rv === 'string' ? rv : (rv && rv.at ? String(rv.at) : '');
+            var rMs = iso ? (Date.parse(iso) || 0) : 0;
+            var cur = lt.restoredRowsByBot[bid][rid];
+            var lMs = cur ? (Date.parse(typeof cur === 'string' ? cur : (cur.at || '')) || 0) : 0;
+            if (rMs > lMs) {
+              lt.restoredRowsByBot[bid][rid] = { at: new Date(rMs).toISOString() };
+              changed = true;
+            }
+          });
+        });
+      }
       if (changed) saveDeletedTombstones();
       return changed;
     }
@@ -6732,7 +7205,14 @@
     function purgeTombstonedDataFromState() {
       var botsBefore = state.bots.length;
       state.bots = state.bots.filter(function (b) { return !isBotTombstoned(b); });
-      var botsChanged = state.bots.length !== botsBefore;
+      var rowsStripped = false;
+      state.bots.forEach(function (b) {
+        if (!b || !Array.isArray(b.rows)) return;
+        var beforeRows = b.rows.length;
+        stripTombstonedRowsFromBot(b, state.deletedTombstones);
+        if (b.rows.length !== beforeRows) rowsStripped = true;
+      });
+      var botsChanged = (state.bots.length !== botsBefore) || rowsStripped;
       if (botsChanged) {
         if (state.activeBotId && !state.bots.some(function (b) { return b.id === state.activeBotId; })) {
           state.activeBotId = null;
@@ -6759,7 +7239,7 @@
     }
 
     function buildSecuritySyncPayload(reason) {
-      var tomb = state.deletedTombstones || { folders: {}, botIds: {}, restoredFolders: {}, restoredBots: {} };
+      var tomb = ensureRowTombstoneContainers();
       return {
         id: SECURITY_BOT_ID,
         accessCode: getConfiguredAccessCode(),
@@ -6786,6 +7266,8 @@
         deletedBotIds: tomb.botIds || {},
         restoredFolders: tomb.restoredFolders || {},
         restoredBots: tomb.restoredBots || {},
+        deletedRowIdsByBot: tomb.rowIdsByBot || {},
+        restoredRowsByBot: tomb.restoredRowsByBot || {},
         forceLockAt: state.adminConfig.forceLockAt || null,
         updatedAt: state.adminConfig.securityUpdatedAt || new Date().toISOString(),
         updatedBy: getCurrentActor(),
@@ -6884,8 +7366,19 @@
       var forceLockTriggered = Boolean(remote.forceLockAt && remote.forceLockAt !== prevForceLock);
       var fromOtherSession = !remote.updatedBySession || remote.updatedBySession !== CLIENT_SESSION_ID;
 
-      if (fromOtherSession && (codeChanged || forceLockTriggered) && isAccessLockEnabled()) {
-        try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (e) {}
+      var unlockAtIso = '';
+      try { unlockAtIso = sessionStorage.getItem(SESSION_UNLOCK_AT_KEY) || ''; } catch (eUa) {}
+      var forceLockMs = remote.forceLockAt ? (Date.parse(remote.forceLockAt) || 0) : 0;
+      var unlockAtMs = unlockAtIso ? (Date.parse(unlockAtIso) || 0) : 0;
+      var remoteLockIsNewer = forceLockTriggered && (!unlockAtMs || forceLockMs > unlockAtMs);
+
+      if (fromOtherSession && (codeChanged || remoteLockIsNewer) && isAccessLockEnabled()) {
+        try {
+          sessionStorage.removeItem(SESSION_UNLOCK_KEY);
+          if (!isServerAuthRequired() && remoteLockIsNewer) {
+            sessionStorage.setItem(SESSION_EXPLICIT_LOCK_KEY, '1');
+          }
+        } catch (e) {}
         state.drawerOpen = false;
         state.modal = null;
         state.lockError = '';
@@ -6896,7 +7389,7 @@
 
       if (!(opts && opts.silent) && (codeChanged || lockToggled || cyberChanged || forceLockTriggered || purgedFromTomb || locksChanged || rbacSyncChanged)) {
         if (!isAccessUnlocked()) {
-          if (codeChanged || lockToggled || forceLockTriggered || !document.getElementById('lock-form')) {
+          if (codeChanged || lockToggled || forceLockTriggered || (!document.getElementById('lock-form') && !document.getElementById('static-login-form'))) {
             renderLockScreen();
           }
           if (codeChanged && fromOtherSession) showToast('Lock Screen code synced from another browser / Telegram');
@@ -7929,8 +8422,174 @@
       }
     }
 
+    var _tbLastStaticRpcAt = 0;
+    var _tbLastStaticActPullAt = 0;
+    async function submitStaticAccessRequestToSupabase(extra) {
+      extra = extra || {};
+      if (hasBackendApiServer() || !state.supabaseConfig || !state.supabaseConfig.isConnected || !isAppOnline()) return null;
+      var explicitSo = false;
+      try { explicitSo = localStorage.getItem(STORAGE_EXPLICIT_SIGNOUT_KEY) === '1'; } catch (eSo) {}
+      if (explicitSo && !extra.email && !extra.force && !extra.appOpened) return null;
+      var nowMs = Date.now();
+      if (!extra.appOpened && !extra.force && nowMs - _tbLastStaticRpcAt < 12000) return null;
+      _tbLastStaticRpcAt = nowMs;
+      var client = getSbClient();
+      if (!client || typeof client.rpc !== 'function') return null;
+      try {
+        var dev = detectClientDeviceInfo();
+        var idInfo = getClientIdentityDetails();
+        var sig = typeof getActiveOpenerIdentitySignals === 'function' ? getActiveOpenerIdentitySignals() : {};
+        var primaryAdm = typeof getStaticPrimaryAdminEmail === 'function' ? getStaticPrimaryAdminEmail() : 'umery1969@gmail.com';
+        var sessEmail = (state.authSession && state.authSession.email) ? String(state.authSession.email).trim().toLowerCase() : '';
+        var rawEmail = String(extra.email || sessEmail || '').trim().toLowerCase();
+        if (!sessEmail && rawEmail === primaryAdm) rawEmail = '';
+        var dispName = sanitizeUserText(extra.displayName || sig.tgFull || sig.greetName || idInfo.actor || '', 100);
+        var res = await client.rpc('tb_submit_access_request', {
+          p_email: rawEmail,
+          p_display_name: dispName,
+          p_telegram_id: String(extra.telegramId || idInfo.telegramId || sig.tgId || ''),
+          p_telegram_username: String(extra.telegramUsername || idInfo.telegramUsername || sig.tgUn || ''),
+          p_device_id: String(idInfo.deviceId || dev.deviceId || ''),
+          p_device_label: String(idInfo.deviceLabel || dev.deviceLabel || ''),
+          p_platform: String(idInfo.platform || dev.platform || ''),
+          p_source: String(idInfo.source || dev.source || 'Browser'),
+          p_delta_seconds: Math.max(0, Math.min(60, Math.round(Number(extra.deltaSeconds) || 0))),
+          p_app_opened: Boolean(extra.appOpened)
+        });
+        if (!res || res.error || !res.data || typeof res.data !== 'object') return null;
+        var d = res.data;
+        if (d.status && d.status !== 'none') {
+          var norm = typeof normalizeStaticRbacUserObj === 'function' ? normalizeStaticRbacUserObj(d) : null;
+          if (norm) {
+            if (!state.staticSupabaseRbacUser || (sessEmail && norm.email === sessEmail) || !sessEmail) {
+              if (!(sessEmail && sessEmail === primaryAdm && norm.email !== primaryAdm)) {
+                state.staticSupabaseRbacUser = norm;
+              }
+            }
+            if (norm.status === 'blocked' && (!sessEmail || norm.email === sessEmail)) {
+              clearInMemoryWorkspaceData();
+              state.revokedNotice = 'Your account was blocked by Admin. All app data is hidden.';
+              if (typeof renderApp === 'function') renderApp(true);
+            }
+          }
+        }
+        return d;
+      } catch (eRpc) {
+        return null;
+      }
+    }
+
+    async function pullStaticActivityFromSupabase(reason) {
+      if (hasBackendApiServer() || !state.supabaseConfig || !state.supabaseConfig.isConnected || !isAppOnline()) return false;
+      if (typeof isRbacAdmin !== 'function' || !isRbacAdmin()) return false;
+      var nowMs = Date.now();
+      if (reason !== 'admin_manual' && reason !== 'admin_users_refresh' && reason !== 'manual' && nowMs - _tbLastStaticActPullAt < 6000) {
+        return false;
+      }
+      _tbLastStaticActPullAt = nowMs;
+      var client = getSbClient();
+      if (!client) return false;
+      try {
+        var user = await ensureValidSupabaseSession(client);
+        if (!user) return false;
+        state.authSession = { id: user.id, email: user.email };
+        var sbRes = await client.from('workspace_users').select('*').order('updated_at', { ascending: false });
+        if (!sbRes || sbRes.error || !Array.isArray(sbRes.data)) return false;
+        var mergedRbac = [];
+        var byEmailR = {};
+        var primaryAdm = typeof getStaticPrimaryAdminEmail === 'function' ? getStaticPrimaryAdminEmail() : 'umery1969@gmail.com';
+        sbRes.data.forEach(function (cr) {
+          var normC = typeof normalizeStaticRbacUserObj === 'function' ? normalizeStaticRbacUserObj(cr) : null;
+          if (!normC || !normC.email) return;
+          byEmailR[normC.email] = normC;
+          mergedRbac.push(normC);
+          var idKey = !isSyntheticRbacEmail(normC.email)
+            ? normC.email
+            : (normC.telegramUsername || normC.telegramId || normC.displayName || normC.deviceId || normC.email);
+          var existingWu = (state.workspaceUsers || []).find(function (wu) {
+            if (!wu) return false;
+            if (normC.telegramId && wu.telegramId && String(wu.telegramId) === String(normC.telegramId)) return true;
+            if (normC.deviceId && wu.deviceId && String(wu.deviceId) === String(normC.deviceId)) return true;
+            if (!isSyntheticRbacEmail(normC.email) && (matchesActorIdentity(wu.id, normC.email) || matchesActorIdentity(wu.actor, normC.email))) return true;
+            if (normC.telegramUsername && (matchesActorIdentity(wu.telegramUsername, normC.telegramUsername) || matchesActorIdentity(wu.id, normC.telegramUsername))) return true;
+            if (normC.displayName && (matchesActorIdentity(wu.id, normC.displayName) || matchesActorIdentity(wu.label, normC.displayName))) return true;
+            return false;
+          });
+          if (existingWu) {
+            if ((normC.activeSeconds || 0) > (existingWu.activeSeconds || 0)) existingWu.activeSeconds = normC.activeSeconds;
+            if ((normC.opens || 0) > (existingWu.opens || 0)) existingWu.opens = normC.opens;
+            var remLastMs = normC.lastSeen ? (Date.parse(normC.lastSeen) || 0) : 0;
+            var locLastMs = existingWu.lastSeen ? (Date.parse(existingWu.lastSeen) || 0) : 0;
+            if (remLastMs > locLastMs) existingWu.lastSeen = normC.lastSeen;
+            var remOpenMs = normC.lastAppOpenAt ? (Date.parse(normC.lastAppOpenAt) || 0) : 0;
+            var locOpenMs = existingWu.lastAppOpenAt ? (Date.parse(existingWu.lastAppOpenAt) || 0) : 0;
+            if (remOpenMs > locOpenMs) existingWu.lastAppOpenAt = normC.lastAppOpenAt;
+            if (normC.firstSeen && (!existingWu.firstSeen || (Date.parse(normC.firstSeen) || 0) < (Date.parse(existingWu.firstSeen) || Infinity))) {
+              existingWu.firstSeen = normC.firstSeen;
+            }
+            if (normC.deviceId) {
+              existingWu.deviceId = normC.deviceId;
+              if (!Array.isArray(existingWu.deviceIds)) existingWu.deviceIds = [];
+              if (existingWu.deviceIds.indexOf(normC.deviceId) === -1) existingWu.deviceIds.push(normC.deviceId);
+            }
+            if (normC.deviceLabel) existingWu.deviceLabel = normC.deviceLabel;
+            if (normC.platform) existingWu.platform = normC.platform;
+            if (normC.source) existingWu.source = normC.source;
+            if (normC.telegramId) existingWu.telegramId = normC.telegramId;
+            if (normC.telegramUsername) existingWu.telegramUsername = normC.telegramUsername;
+            existingWu.blocked = Boolean(normC.blocked);
+            existingWu.blockExpiresAt = normC.blockExpiresAt || null;
+            existingWu.role = normC.role || existingWu.role;
+            existingWu.status = normC.status || existingWu.status;
+          } else {
+            state.workspaceUsers.push({
+              id: idKey,
+              label: normC.displayName || idKey,
+              actor: idKey,
+              role: normC.role || 'staff',
+              status: normC.status || 'pending',
+              source: normC.source || (normC.telegramId ? 'Telegram' : 'Browser'),
+              platform: normC.platform || (normC.telegramId ? 'Telegram' : 'Browser'),
+              deviceId: normC.deviceId || '',
+              deviceIds: normC.deviceId ? [normC.deviceId] : [],
+              deviceLabel: normC.deviceLabel || normC.source || 'Remote Device',
+              telegramId: normC.telegramId || '',
+              telegramUsername: normC.telegramUsername || '',
+              blocked: Boolean(normC.blocked),
+              blockExpiresAt: normC.blockExpiresAt || null,
+              opens: normC.opens || 0,
+              adds: 0,
+              edits: 0,
+              deletes: 0,
+              activeSeconds: normC.activeSeconds || 0,
+              firstSeen: normC.firstSeen || normC.lastSeen || normC.updatedAt || new Date().toISOString(),
+              lastSeen: normC.lastSeen || normC.updatedAt || new Date().toISOString(),
+              lastAppOpenAt: normC.lastAppOpenAt || ''
+            });
+          }
+        });
+        if (typeof saveStaticRbacUsersList === 'function' && mergedRbac.length > 0) {
+          mergedRbac.sort(function (a, b) {
+            if (a.email === primaryAdm) return -1;
+            if (b.email === primaryAdm) return 1;
+            return String(a.displayName || a.email).localeCompare(String(b.displayName || b.email));
+          });
+          saveStaticRbacUsersList(mergedRbac);
+          if (state.rbacAdmin) state.rbacAdmin.users = mergedRbac;
+        }
+        saveAdminState({ defer: true });
+        if (typeof refreshLiveActivityViews === 'function') refreshLiveActivityViews();
+        return true;
+      } catch (eAct) {
+        return false;
+      }
+    }
+
     async function pullServerActivityState(reason) {
-      if (!hasBackendApiServer() || !_tbMemAuthToken) return false;
+      if (!hasBackendApiServer()) {
+        return await pullStaticActivityFromSupabase(reason);
+      }
+      if (!_tbMemAuthToken) return false;
       try {
         var dev = detectClientDeviceInfo();
         var tgU = dev.telegramUser;
@@ -7949,6 +8608,7 @@
       return false;
     }
 
+    var _tbLastStaticHbSentAt = 0;
     async function pushActivityHeartbeat(explicitDeltaSec, actionOpt, extraOpts) {
       var idInfo = getClientIdentityDetails();
       if (!hasBackendApiServer()) {
@@ -7958,8 +8618,9 @@
           ? explicitDeltaSec
           : (state.lastHeartbeatAt > 0 ? Math.min(30, Math.max(0, Math.round((nowClient - state.lastHeartbeatAt) / 1000))) : 5);
         state.lastHeartbeatAt = nowClient;
-        if (!document.hidden || (typeof explicitDeltaSec === 'number' && explicitDeltaSec > 0)) {
-          var addSec = document.hidden ? 0 : Math.max(0, Number(deltaClient) || 0);
+        var isOpenEvt = Boolean(actionOpt === 'APP_OPEN' || optsClient.appOpened);
+        var addSec = document.hidden ? 0 : Math.max(0, Number(deltaClient) || 0);
+        if (!document.hidden || (typeof explicitDeltaSec === 'number' && explicitDeltaSec > 0) || isOpenEvt) {
           var actClient = (actionOpt && actionOpt !== 'APP_OPEN') ? actionOpt : '';
           touchWorkspaceUser(idInfo.actor, actClient, idInfo.source || 'Browser', '', idInfo);
           var uClient = state.workspaceUsers.find(function (x) {
@@ -7968,11 +8629,18 @@
           if (uClient) {
             if (addSec > 0) uClient.activeSeconds = (Number(uClient.activeSeconds) || 0) + addSec;
             uClient.lastSeen = new Date().toISOString();
+            if (isOpenEvt) {
+              var openIso = optsClient.appOpenTime || new Date().toISOString();
+              if (uClient.lastAppOpenAt !== openIso) {
+                uClient.opens = (Number(uClient.opens) || 0) + 1;
+                uClient.lastAppOpenAt = openIso;
+              }
+            }
           }
           saveAdminState({ defer: true });
           if (typeof refreshLiveActivityViews === 'function') refreshLiveActivityViews();
         }
-        if (actionOpt === 'APP_OPEN' || optsClient.appOpened) {
+        if (isOpenEvt) {
           maybeCreateClientNotification({
             action: 'APP_OPEN',
             actor: idInfo.actor,
@@ -7989,6 +8657,35 @@
             summary: 'App opened at ' + (optsClient.appOpenDisplay || formatAppOpenTimestamp(optsClient.appOpenTime || new Date().toISOString()).fullText),
             appOpenTime: optsClient.appOpenDisplay || optsClient.appOpenTime || ''
           });
+        }
+        if (state.supabaseConfig && state.supabaseConfig.isConnected && isAppOnline() && (!document.hidden || isOpenEvt || optsClient.force)) {
+          if (isOpenEvt || optsClient.force || nowClient - _tbLastStaticHbSentAt >= 12000) {
+            _tbLastStaticHbSentAt = nowClient;
+            if (state.authSession && state.authSession.id) {
+              var sbClientHb = getSbClient();
+              if (sbClientHb && typeof sbClientHb.rpc === 'function') {
+                try {
+                  await sbClientHb.rpc('tb_record_user_heartbeat', {
+                    p_delta_seconds: addSec,
+                    p_app_opened: isOpenEvt,
+                    p_device_id: idInfo.deviceId || '',
+                    p_device_label: idInfo.deviceLabel || '',
+                    p_platform: idInfo.platform || '',
+                    p_source: idInfo.source || 'Browser',
+                    p_telegram_id: idInfo.telegramId || '',
+                    p_telegram_username: idInfo.telegramUsername || '',
+                    p_display_name: idInfo.actor || ''
+                  });
+                } catch (eHbRpc) {}
+              }
+            } else {
+              await submitStaticAccessRequestToSupabase({
+                deltaSeconds: addSec,
+                appOpened: isOpenEvt,
+                force: isOpenEvt || Boolean(optsClient.force)
+              });
+            }
+          }
         }
         return false;
       }
@@ -8640,6 +9337,12 @@
       for (var ri = 0; ri < rows.length; ri++) {
         sanitizeRowForSave(rows[ri], cols);
       }
+      if (typeof stripTombstonedRowsFromBot === 'function') {
+        var curTomb = (typeof state !== 'undefined' && state && state.deletedTombstones)
+          ? state.deletedTombstones
+          : (typeof loadDeletedTombstonesRaw === 'function' ? loadDeletedTombstonesRaw() : null);
+        stripTombstonedRowsFromBot(bot, curTomb);
+      }
       return bot;
     }
 
@@ -8681,6 +9384,9 @@
     function fastCloneBotObj(bot) {
       if (!bot || typeof bot !== 'object') return bot;
       var copy = Object.assign({}, bot);
+      if (bot._deletedRowIds && typeof bot._deletedRowIds === 'object') {
+        copy._deletedRowIds = Object.assign({}, bot._deletedRowIds);
+      }
       copy.columns = fastCloneCols(bot.columns);
       copy.rows = fastCloneRows(bot.rows);
       return copy;
@@ -9104,8 +9810,21 @@
     async function hydrateOfflineCacheFromIdb() {
       try {
         await listOfflineSyncItems();
-        if (isServerAuthRequired() && (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken)) {
+        if (isServerAuthRequired()) {
+          if (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken) return;
+        } else if (typeof getCurrentRbacRole === 'function' && getCurrentRbacRole() === 'none') {
           return;
+        }
+        var cachedTombs = await idbGetKv(STORAGE_DELETED_TOMBSTONES);
+        if (cachedTombs && typeof cachedTombs === 'object' && typeof mergeTombstoneStateFromRemote === 'function') {
+          mergeTombstoneStateFromRemote({
+            deletedFolders: cachedTombs.folders,
+            deletedBotIds: cachedTombs.botIds,
+            restoredFolders: cachedTombs.restoredFolders,
+            restoredBots: cachedTombs.restoredBots,
+            deletedRowIdsByBot: cachedTombs.rowIdsByBot,
+            restoredRowsByBot: cachedTombs.restoredRowsByBot
+          });
         }
         var botsKey = getUserScopedStorageKey(STORAGE_BOTS);
         var foldersKey = getUserScopedStorageKey(STORAGE_CUSTOM_FOLDERS);
@@ -9123,6 +9842,7 @@
         }
         idbPutKv(botsKey, state.bots || []);
         idbPutKv(foldersKey, state.customFolders || []);
+        idbPutKv(STORAGE_DELETED_TOMBSTONES, state.deletedTombstones || {});
         idbPutKv(STORAGE_ADMIN_CFG, state.adminConfig || {});
         idbPutKv(STORAGE_NOTIFICATIONS, (state.notifications || []).slice(0, 200));
         if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
@@ -9130,7 +9850,11 @@
     }
 
     function saveBotsLocal(reason) {
-      if (isServerAuthRequired() && (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken)) return;
+      if (isServerAuthRequired()) {
+        if (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken) return;
+      } else if (typeof getCurrentRbacRole === 'function' && getCurrentRbacRole() === 'none') {
+        return;
+      }
       var key = getUserScopedStorageKey(STORAGE_BOTS);
       try { localStorage.setItem(key, JSON.stringify(state.bots)); } catch (e) {}
       idbPutKv(key, state.bots);
@@ -9140,21 +9864,37 @@
     }
 
     async function logoutServerAccount(reasonMsg) {
-      var wasAdminBeforeLogout = isRbacAdmin();
+      if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi && _tbStaticAuthUi.pollTimer) {
+        clearInterval(_tbStaticAuthUi.pollTimer);
+        _tbStaticAuthUi.pollTimer = null;
+      }
       if (hasBackendApiServer() && _tbMemAuthToken) {
         try { await apiFetch('/api/auth/logout', { method: 'POST', _allow401: true }); } catch (e) {}
       }
       _tbMemAuthToken = '';
       closeAuthorizedSseStream();
-      if (isServerAuthRequired()) {
-        try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (e2) {}
-      }
+      try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (e2) {}
+      try { sessionStorage.removeItem(SESSION_UNLOCK_AT_KEY); } catch (e2a) {}
+      try { sessionStorage.removeItem(SESSION_EXPLICIT_LOCK_KEY); } catch (e2b) {}
       try { sessionStorage.removeItem(SESSION_CYBER_UNLOCK_KEY); } catch (e3) {}
       try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (e4) {}
+      try { localStorage.removeItem(STORAGE_SB_EMAIL); } catch (e4a) {}
+      if (!isServerAuthRequired()) {
+        try { localStorage.setItem(STORAGE_EXPLICIT_SIGNOUT_KEY, '1'); } catch (e4b) {}
+      }
       try { var sbC = getSbClient(); if (sbC && sbC.auth) await sbC.auth.signOut(); } catch (e5) {}
       state.authSession = null;
       state.staticSupabaseRbacUser = null;
+      if (state.supabaseConfig) {
+        state.supabaseConfig.userEmail = getDefaultActorForDevice();
+      }
       if (state.rbacAdmin) state.rbacAdmin.loaded = false;
+      if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi) {
+        _tbStaticAuthUi.tab = 'login';
+        _tbStaticAuthUi.error = reasonMsg || '';
+        _tbStaticAuthUi.msg = '';
+        _tbStaticAuthUi.statusCode = '';
+      }
       state.serverAuth = {
         checked: true,
         authenticated: false,
@@ -9165,9 +9905,7 @@
         registerMsg: '',
         statusCode: ''
       };
-      if (isServerAuthRequired() || !wasAdminBeforeLogout) {
-        clearInMemoryWorkspaceData();
-      }
+      clearInMemoryWorkspaceData();
       if (!isServerAuthRequired()) {
         state.syncStatus = state.supabaseConfig && state.supabaseConfig.isConnected ? 'auth_required' : 'local';
       }
@@ -9472,7 +10210,7 @@
       return JSON.parse(JSON.stringify(val));
     }
 
-    function mergeClientOneDriveBots(localBot, remoteBot) {
+    function mergeClientOneDriveBots(localBot, remoteBot, tombCtx) {
       var localTs = odGetBotTs(localBot);
       var remoteTs = odGetBotTs(remoteBot);
       var localRev = Number(localBot._rev || 0);
@@ -9481,6 +10219,7 @@
 
       var primary = odClone(remoteIsNewer ? remoteBot : localBot);
       var secondary = remoteIsNewer ? localBot : remoteBot;
+      var botId = String(primary.id || secondary.id || '');
 
       var colMap = {};
       var cols = [];
@@ -9521,15 +10260,47 @@
           rowMap[pid] = odClone(odGetRowTs(pr) >= odGetRowTs(prev) ? pr : prev);
         }
       }
-      var mergedRows = rowOrder.map(function (rid) { return rowMap[rid]; });
 
-      return Object.assign({}, primary, {
+      var restoredForBot = (tombCtx && tombCtx.restoredRowsByBot && tombCtx.restoredRowsByBot[botId]) ||
+        (typeof state !== 'undefined' && state && state.deletedTombstones && state.deletedTombstones.restoredRowsByBot && state.deletedTombstones.restoredRowsByBot[botId]) || {};
+      var mergedDelMap = {};
+      var absorbOdDel = function (src) {
+        if (!src || typeof src !== 'object') return;
+        Object.keys(src).forEach(function (rid) {
+          if (!rid) return;
+          var raw = src[rid];
+          var iso = typeof raw === 'string' ? raw : (raw && raw.deletedAt ? String(raw.deletedAt) : '');
+          var ms = iso ? (Date.parse(iso) || 0) : 0;
+          if (ms <= 0) return;
+          var rRaw = restoredForBot[rid];
+          var rMs = rRaw ? (Date.parse(typeof rRaw === 'string' ? rRaw : (rRaw.at || '')) || 0) : 0;
+          if (rMs >= ms) return;
+          var prevMs = mergedDelMap[rid] ? (Date.parse(mergedDelMap[rid]) || 0) : 0;
+          if (ms > prevMs) mergedDelMap[rid] = new Date(ms).toISOString();
+        });
+      };
+      absorbOdDel(localBot._deletedRowIds);
+      absorbOdDel(remoteBot._deletedRowIds);
+      absorbOdDel(tombCtx && tombCtx.rowIdsByBot && tombCtx.rowIdsByBot[botId]);
+      if (typeof sanitizeRowTombstonesMap === 'function') mergedDelMap = sanitizeRowTombstonesMap(mergedDelMap, 5000);
+
+      var mergedBot = Object.assign({}, primary, {
         folder: normalizeFolderName(primary.folder || secondary.folder),
         columns: cols,
-        rows: mergedRows,
+        rows: rowOrder.map(function (rid) { return rowMap[rid]; }).filter(function (r) {
+          if (!r || !r.id) return false;
+          var rid = String(r.id);
+          var delIso = mergedDelMap[rid];
+          if (!delIso) return true;
+          var delMs = Date.parse(delIso) || 0;
+          var rowMs = odGetRowTs(r);
+          return rowMs > 0 && rowMs > delMs + 1000;
+        }),
+        _deletedRowIds: mergedDelMap,
         _rev: Math.max(localRev, remoteRev),
         updatedAt: new Date(Math.max(localTs, remoteTs, Date.now())).toISOString()
       });
+      return mergedBot;
     }
 
     function mergeClientOneDriveSnapshots(localSnap, remotePayload, mode) {
@@ -9537,6 +10308,64 @@
       var localDeletedBots = (localSnap && localSnap.deletedBotIds) || {};
       var remoteDeletedFolders = (remotePayload && remotePayload.deletedFolders) || {};
       var remoteDeletedBots = (remotePayload && remotePayload.deletedBotIds) || {};
+      var localDeletedRowIdsByBot = (localSnap && localSnap.deletedRowIdsByBot) || {};
+      var remoteDeletedRowIdsByBot = (remotePayload && remotePayload.deletedRowIdsByBot) || {};
+      var localRestoredRowsByBot = (localSnap && localSnap.restoredRowsByBot) || {};
+      var remoteRestoredRowsByBot = (remotePayload && remotePayload.restoredRowsByBot) || {};
+
+      var mergedRestoredRowsByBot = {};
+      var absorbRestoredRows = function (src) {
+        if (!src || typeof src !== 'object') return;
+        Object.keys(src).forEach(function (bid) {
+          if (!src[bid] || typeof src[bid] !== 'object') return;
+          if (!mergedRestoredRowsByBot[bid]) mergedRestoredRowsByBot[bid] = {};
+          Object.keys(src[bid]).forEach(function (rid) {
+            var rv = src[bid][rid];
+            var iso = typeof rv === 'string' ? rv : (rv && rv.at ? String(rv.at) : '');
+            var ms = iso ? (Date.parse(iso) || 0) : 0;
+            var cur = mergedRestoredRowsByBot[bid][rid];
+            var curMs = cur ? (Date.parse(typeof cur === 'string' ? cur : (cur.at || '')) || 0) : 0;
+            if (ms > curMs) mergedRestoredRowsByBot[bid][rid] = { at: new Date(ms).toISOString() };
+          });
+        });
+      };
+      absorbRestoredRows(localRestoredRowsByBot);
+      absorbRestoredRows(remoteRestoredRowsByBot);
+
+      var mergedDeletedRowIdsByBot = {};
+      if (mode !== 'restore') {
+        var absorbRowTombs = function (src) {
+          if (!src || typeof src !== 'object') return;
+          Object.keys(src).forEach(function (bid) {
+            if (!src[bid] || typeof src[bid] !== 'object') return;
+            if (!mergedDeletedRowIdsByBot[bid]) mergedDeletedRowIdsByBot[bid] = {};
+            Object.keys(src[bid]).forEach(function (rid) {
+              var rv = src[bid][rid];
+              var iso = typeof rv === 'string' ? rv : (rv && rv.deletedAt ? String(rv.deletedAt) : '');
+              var ms = iso ? (Date.parse(iso) || 0) : 0;
+              var restEntry = mergedRestoredRowsByBot[bid] && mergedRestoredRowsByBot[bid][rid];
+              var restMs = restEntry ? (Date.parse(restEntry.at || '') || 0) : 0;
+              if (restMs >= ms) return;
+              var cur = mergedDeletedRowIdsByBot[bid][rid];
+              var curMs = cur ? (Date.parse(cur.deletedAt || '') || 0) : 0;
+              if (ms > curMs) mergedDeletedRowIdsByBot[bid][rid] = { deletedAt: new Date(ms).toISOString() };
+            });
+          });
+        };
+        absorbRowTombs(localDeletedRowIdsByBot);
+        absorbRowTombs(remoteDeletedRowIdsByBot);
+      } else {
+        var restoreNowIso = new Date().toISOString();
+        (remotePayload && Array.isArray(remotePayload.bots) ? remotePayload.bots : []).forEach(function (rb) {
+          if (!rb || !rb.id) return;
+          if (!mergedRestoredRowsByBot[rb.id]) mergedRestoredRowsByBot[rb.id] = {};
+          (rb.rows || []).forEach(function (rr) {
+            if (rr && rr.id) mergedRestoredRowsByBot[rb.id][String(rr.id)] = { at: restoreNowIso };
+          });
+        });
+      }
+
+      var tombCtx = { rowIdsByBot: mergedDeletedRowIdsByBot, restoredRowsByBot: mergedRestoredRowsByBot };
 
       var localBotsMap = {};
       (localSnap && Array.isArray(localSnap.bots) ? localSnap.bots : []).forEach(function (b) {
@@ -9559,7 +10388,11 @@
         if (mode === 'conflict' && rTombTs > lTs) return;
         var rBot = remoteBotsMap[id];
         if (!rBot) {
-          resultMap[id] = lBot;
+          var singleLocal = odClone(lBot);
+          if (mode !== 'restore' && typeof stripTombstonedRowsFromBot === 'function') {
+            stripTombstonedRowsFromBot(singleLocal, tombCtx);
+          }
+          resultMap[id] = singleLocal;
           return;
         }
         var beforeIds = {};
@@ -9571,7 +10404,13 @@
             beforeTs[rid] = odGetRowTs(r);
           }
         });
-        var mergedBot = mergeClientOneDriveBots(lBot, rBot);
+        var mergedBot = mergeClientOneDriveBots(lBot, rBot, mode === 'restore' ? null : tombCtx);
+        if (mergedBot._deletedRowIds && mode !== 'restore') {
+          if (!mergedDeletedRowIdsByBot[id]) mergedDeletedRowIdsByBot[id] = {};
+          Object.keys(mergedBot._deletedRowIds).forEach(function (rid) {
+            mergedDeletedRowIdsByBot[id][rid] = { deletedAt: mergedBot._deletedRowIds[rid] };
+          });
+        }
         (mergedBot.rows || []).forEach(function (r) {
           if (!r || !r.id) return;
           var rid = String(r.id);
@@ -9587,9 +10426,13 @@
         var rTs = odGetBotTs(rBot);
         var lTombTs = odParseIsoMs(localDeletedBots[id] && localDeletedBots[id].deletedAt);
         if (mode === 'conflict' && lTombTs > rTs) return;
-        resultMap[id] = odClone(rBot);
+        var clonedRemote = odClone(rBot);
+        if (mode !== 'restore' && typeof stripTombstonedRowsFromBot === 'function') {
+          stripTombstonedRowsFromBot(clonedRemote, tombCtx);
+        }
+        resultMap[id] = clonedRemote;
         addedBots++;
-        addedRows += Array.isArray(rBot.rows) ? rBot.rows.length : 0;
+        addedRows += Array.isArray(clonedRemote.rows) ? clonedRemote.rows.length : 0;
       });
 
       var resultBots = Object.keys(resultMap).map(function (id) { return resultMap[id]; });
@@ -9647,7 +10490,9 @@
           customFolders: Object.keys(folderMap).map(function (k) { return folderMap[k]; }),
           updatedAt: new Date().toISOString(),
           deletedBotIds: nextDeletedBots,
-          deletedFolders: nextDeletedFolders
+          deletedFolders: nextDeletedFolders,
+          deletedRowIdsByBot: mergedDeletedRowIdsByBot,
+          restoredRowsByBot: mergedRestoredRowsByBot
         },
         addedBots: addedBots,
         addedRows: addedRows,
@@ -9659,13 +10504,17 @@
       var botsList = (Array.isArray(state.bots) ? state.bots : []).map(function (b) {
         return typeof sanitizeBotForSave === 'function' ? sanitizeBotForSave(b) : odClone(b);
       });
-      var tombs = state.deletedTombstones || { folders: {}, botIds: {} };
+      var tombs = (typeof ensureRowTombstoneContainers === 'function')
+        ? ensureRowTombstoneContainers()
+        : (state.deletedTombstones || { folders: {}, botIds: {}, rowIdsByBot: {}, restoredRowsByBot: {} });
       return {
         bots: botsList,
         customFolders: Array.isArray(state.customFolders) ? state.customFolders.slice() : [],
         updatedAt: new Date().toISOString(),
         deletedFolders: odClone(tombs.folders || {}),
-        deletedBotIds: odClone(tombs.botIds || {})
+        deletedBotIds: odClone(tombs.botIds || {}),
+        deletedRowIdsByBot: odClone(tombs.rowIdsByBot || {}),
+        restoredRowsByBot: odClone(tombs.restoredRowsByBot || {})
       };
     }
 
@@ -9673,15 +10522,17 @@
       if (!merged || typeof merged !== 'object') return;
       _odSuppressClientEnqueue = true;
       try {
+        if (!state.deletedTombstones || typeof state.deletedTombstones !== 'object') {
+          state.deletedTombstones = { folders: {}, botIds: {}, restoredFolders: {}, restoredBots: {}, rowIdsByBot: {}, restoredRowsByBot: {} };
+        }
+        state.deletedTombstones.botIds = merged.deletedBotIds || {};
+        state.deletedTombstones.folders = merged.deletedFolders || {};
+        state.deletedTombstones.rowIdsByBot = merged.deletedRowIdsByBot || {};
+        state.deletedTombstones.restoredRowsByBot = merged.restoredRowsByBot || {};
         state.bots = Array.isArray(merged.bots)
           ? merged.bots.map(function (b) { return typeof sanitizeBotForSave === 'function' ? sanitizeBotForSave(b) : b; })
           : [];
         state.customFolders = Array.isArray(merged.customFolders) ? merged.customFolders.slice() : [];
-        if (!state.deletedTombstones || typeof state.deletedTombstones !== 'object') {
-          state.deletedTombstones = { folders: {}, botIds: {}, restoredFolders: {}, restoredBots: {} };
-        }
-        state.deletedTombstones.botIds = merged.deletedBotIds || {};
-        state.deletedTombstones.folders = merged.deletedFolders || {};
         if (typeof purgeTombstonedDataFromState === 'function') purgeTombstonedDataFromState();
         if (typeof bumpAppPerfRev === 'function') bumpAppPerfRev();
         saveBotsLocal('onedrive_merge_apply');
@@ -12592,6 +13443,9 @@
               _sbLastSessionStatus = 'ok';
               _sbRetryAttempts = 0;
               if (_sbRetryTimer) { clearTimeout(_sbRetryTimer); _sbRetryTimer = null; }
+              if (event === 'SIGNED_IN') {
+                try { localStorage.removeItem(STORAGE_EXPLICIT_SIGNOUT_KEY); } catch (eRmSo) {}
+              }
               localStorage.setItem(STORAGE_SB_EMAIL, state.authSession.email);
               try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eS) {}
               state.supabaseConfig.userEmail = state.authSession.email;
@@ -12608,11 +13462,11 @@
                 flushOfflineSyncQueue('auth_recovered').then(function () { return pullAndMergeSupabase('auth_recovered'); });
               }
             } else if (event === 'SIGNED_OUT') {
-              var wasAdminSignOut = isRbacAdmin();
               try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eS2) {}
               state.staticSupabaseRbacUser = null;
               if (state.rbacAdmin) state.rbacAdmin.loaded = false;
-              if (!isServerAuthRequired() && !wasAdminSignOut) {
+              if (!isServerAuthRequired()) {
+                try { localStorage.setItem(STORAGE_EXPLICIT_SIGNOUT_KEY, '1'); } catch (eS3) {}
                 clearInMemoryWorkspaceData();
               }
               state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
@@ -12768,17 +13622,21 @@
         var custCol = typeof getTableCustomerCol === 'function' ? getTableCustomerCol(bot) : null;
         var rows = Array.isArray(bot.rows) ? bot.rows : [];
         var records = [];
+        var activeIdSet = {};
         var lastCust = '';
         for (var i = 0; i < rows.length; i++) {
           var r = rows[i];
           if (!r || !r.id) continue;
+          if (typeof isRowIdTombstoned === 'function' && isRowIdTombstoned(bot, r.id, r)) continue;
           var rawName = custCol ? String(r[custCol.id] || '').trim() : '';
           var cleanCust = rawName ? (typeof normalizeCustomerLabel === 'function' ? normalizeCustomerLabel(rawName) : rawName) : '';
           if (cleanCust) lastCust = cleanCust;
           else if (lastCust) cleanCust = lastCust;
           var actors = r._actor ? [String(r._actor).trim()] : [];
+          var crId = bot.id + '__' + r.id;
+          activeIdSet[crId] = true;
           records.push({
-            id: bot.id + '__' + r.id,
+            id: crId,
             bot_id: bot.id,
             owner_user_id: user.id,
             folder: bFolder,
@@ -12788,6 +13646,15 @@
             updated_at: bot.updatedAt || new Date().toISOString()
           });
         }
+        try {
+          var exCr = await client.from('customer_records').select('id').eq('bot_id', bot.id);
+          if (exCr && !exCr.error && Array.isArray(exCr.data)) {
+            var staleIds = exCr.data.map(function (x) { return x && x.id; }).filter(function (xid) { return xid && !activeIdSet[xid]; });
+            for (var si = 0; si < staleIds.length; si += 120) {
+              await client.from('customer_records').delete().in('id', staleIds.slice(si, si + 120));
+            }
+          }
+        } catch (eCrDel) {}
         for (var c = 0; c < records.length; c += 120) {
           var chunk = records.slice(c, c + 120);
           var upRes = await client.from('customer_records').upsert(chunk);
@@ -12808,7 +13675,9 @@
         var bFolder = normalizeFolderName(bot.folder);
         var custCol = typeof getTableCustomerCol === 'function' ? getTableCustomerCol(bot) : null;
         var activeEmail = String((user && user.email) || getCurrentActor() || '').trim();
-        var records = (Array.isArray(bot.rows) ? bot.rows : []).filter(function (r) { return r && r.id; }).map(function (r) {
+        var records = (Array.isArray(bot.rows) ? bot.rows : []).filter(function (r) {
+          return r && r.id && !(typeof isRowIdTombstoned === 'function' && isRowIdTombstoned(bot, r.id, r));
+        }).map(function (r) {
           var rawName = custCol ? String(r[custCol.id] || '').trim() : '';
           var cleanCust = rawName ? (typeof normalizeCustomerLabel === 'function' ? normalizeCustomerLabel(rawName) : rawName) : '';
           var actors = r._actor ? [String(r._actor).trim()] : (activeEmail ? [activeEmail] : []);
@@ -12823,6 +13692,22 @@
             updated_at: bot.updatedAt || new Date().toISOString()
           };
         });
+        var delCrIdSet = {};
+        if (bot._deletedRowIds && typeof bot._deletedRowIds === 'object') {
+          Object.keys(bot._deletedRowIds).forEach(function (rid) {
+            if (rid) delCrIdSet[bot.id + '__' + rid] = true;
+          });
+        }
+        var stRowTombs = (typeof state !== 'undefined' && state.deletedTombstones && state.deletedTombstones.rowIdsByBot && state.deletedTombstones.rowIdsByBot[bot.id]) || null;
+        if (stRowTombs && typeof stRowTombs === 'object') {
+          Object.keys(stRowTombs).forEach(function (rid) {
+            if (rid) delCrIdSet[bot.id + '__' + rid] = true;
+          });
+        }
+        var delCrIds = Object.keys(delCrIdSet);
+        for (var di = 0; di < delCrIds.length; di += 120) {
+          try { await client.from('customer_records').delete().in('id', delCrIds.slice(di, di + 120)); } catch (eStDel) {}
+        }
         if (!records.length) return true;
         var res = await client.from('customer_records').upsert(records);
         return !(res && res.error);
@@ -12893,6 +13778,13 @@
           return { missingTable: false, denied: false, profile: adminProf };
         }
         if (!row) {
+          var metaName = (user.user_metadata && (user.user_metadata.full_name || user.user_metadata.display_name)) || (tgSigProf ? [tgSigProf.firstName, tgSigProf.lastName].filter(Boolean).join(' ') : '');
+          if (typeof submitStaticAccessRequestToSupabase === 'function') {
+            var reqIns = await submitStaticAccessRequestToSupabase({ email: lowerEmail, displayName: metaName, appOpened: false, force: true });
+            if (reqIns && reqIns.status && reqIns.status !== 'none') row = reqIns;
+          }
+        }
+        if (!row) {
           var localFallback = matchRbacUserByIdentity(getStaticRbacUsersNormalized(), {
             email: lowerEmail,
             telegramId: tgSigProf && tgSigProf.id ? tgSigProf.id : '',
@@ -12900,16 +13792,22 @@
             displayName: tgSigProf ? [tgSigProf.firstName, tgSigProf.lastName].filter(Boolean).join(' ') : ''
           });
           if (localFallback) {
-            state.staticSupabaseRbacUser = localFallback;
-            if (localFallback.status === 'blocked' || localFallback.status === 'pending') {
+            if (localFallback.status === 'blocked') {
               clearInMemoryWorkspaceData();
-              state.revokedNotice = localFallback.status === 'blocked'
-                ? 'Your account was blocked by Admin. All app data is hidden.'
-                : 'Your account is pending Admin approval in Users & Access Control.';
+              state.revokedNotice = 'Your account was blocked by Admin. All app data is hidden.';
+              try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eRm0) {}
               try { if (client && client.auth) await client.auth.signOut(); } catch (eSo0) {}
               state.authSession = null;
               return { missingTable: false, denied: true, profile: localFallback };
             }
+            if (localFallback.status === 'pending') {
+              clearInMemoryWorkspaceData();
+              state.staticSupabaseRbacUser = localFallback;
+              state.revokedNotice = '';
+              if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi) _tbStaticAuthUi.statusCode = 'PENDING_APPROVAL';
+              return { missingTable: false, denied: true, profile: localFallback };
+            }
+            state.staticSupabaseRbacUser = localFallback;
             return { missingTable: false, denied: false, profile: localFallback };
           }
           var pendingProf = normalizeStaticRbacUserObj({
@@ -12921,25 +13819,31 @@
             approved: false,
             blocked: false
           });
-          state.staticSupabaseRbacUser = pendingProf;
           clearInMemoryWorkspaceData();
-          state.revokedNotice = 'Account "' + lowerEmail + '" is pending Admin approval in Users & Access Control.';
-          try { if (client && client.auth) await client.auth.signOut(); } catch (eSo1) {}
-          state.authSession = null;
+          state.staticSupabaseRbacUser = pendingProf;
+          state.revokedNotice = '';
+          if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi) _tbStaticAuthUi.statusCode = 'PENDING_APPROVAL';
           return { missingTable: false, denied: true, profile: pendingProf };
         }
         var prof = normalizeStaticRbacUserObj(row);
         if (prof && !prof.userId) prof.userId = user.id;
-        state.staticSupabaseRbacUser = prof;
-        if (prof && (prof.status === 'blocked' || prof.status === 'pending')) {
+        if (prof && prof.status === 'blocked') {
           clearInMemoryWorkspaceData();
-          state.revokedNotice = prof.status === 'blocked'
-            ? 'Your account was blocked by Admin. All app data is hidden.'
-            : 'Your account is pending Admin approval in Users & Access Control.';
+          state.revokedNotice = 'Your account was blocked by Admin. All app data is hidden.';
+          try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eRm2) {}
           try { if (client && client.auth) await client.auth.signOut(); } catch (eSo2) {}
           state.authSession = null;
           return { missingTable: false, denied: true, profile: prof };
         }
+        if (prof && (prof.status === 'pending' || prof.approved === false)) {
+          clearInMemoryWorkspaceData();
+          state.staticSupabaseRbacUser = prof;
+          state.revokedNotice = '';
+          if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi) _tbStaticAuthUi.statusCode = 'PENDING_APPROVAL';
+          return { missingTable: false, denied: true, profile: prof };
+        }
+        state.staticSupabaseRbacUser = prof;
+        if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi) _tbStaticAuthUi.statusCode = '';
         return { missingTable: false, denied: false, profile: prof };
       } catch (eProf) {
         return { missingTable: false, denied: false, profile: null };
@@ -13106,8 +14010,9 @@
                 if (!stHasBotOrFld && !stHasCust) return;
                 if (stHasBotOrFld && !stBotSet[String(cr.bot_id)] && !stFldSet[crFolder.toLowerCase()]) return;
                 if (stHasCust && (!crCustNorm || !stCustSet[crCustNorm])) return;
-                if (!stHasCust && !stBotSet[String(cr.bot_id)]) return;
+                if (!stHasCust && !stBotSet[String(cr.bot_id)] && !stFldSet[crFolder.toLowerCase()]) return;
               }
+              if (typeof isRowIdTombstonedWith === 'function' && isRowIdTombstonedWith({ id: cr.bot_id }, cr.row_data.row.id, cr.row_data.row, state.deletedTombstones)) return;
               if (!groupedBots[cr.bot_id]) {
                 groupedBots[cr.bot_id] = sanitizeBotForSave({
                   id: cr.bot_id,
@@ -13183,11 +14088,15 @@
           } else {
             var lt = new Date(lb.updatedAt || 0).getTime();
             var rt = new Date(rb.updatedAt || 0).getTime();
-            if (lt > rt) {
-              merged.push(lb);
-              toPush.push(lb);
-            } else {
-              merged.push(rb);
+            var combinedBot = typeof mergeBotsRowTombstoneAware === 'function' ? mergeBotsRowTombstoneAware(lb, rb) : (lt > rt ? lb : rb);
+            merged.push(combinedBot);
+            var lDelCount = lb._deletedRowIds ? Object.keys(lb._deletedRowIds).length : 0;
+            var rDelCount = rb._deletedRowIds ? Object.keys(rb._deletedRowIds).length : 0;
+            var cDelCount = combinedBot._deletedRowIds ? Object.keys(combinedBot._deletedRowIds).length : 0;
+            var rRowCount = Array.isArray(rb.rows) ? rb.rows.length : 0;
+            var cRowCount = Array.isArray(combinedBot.rows) ? combinedBot.rows.length : 0;
+            if (lt > rt || cDelCount > rDelCount || (lDelCount > 0 && cRowCount !== rRowCount)) {
+              toPush.push(combinedBot);
             }
           }
         });
@@ -13324,12 +14233,15 @@
                 }
                 if (isBotTombstoned(up)) return;
                 var idx = state.bots.findIndex(function (b) { return b.id === up.id; });
-                if (idx >= 0) state.bots[idx] = up; else state.bots.unshift(up);
+                var mergedRt = (idx >= 0 && state.bots[idx] && typeof mergeBotsRowTombstoneAware === 'function')
+                  ? mergeBotsRowTombstoneAware(state.bots[idx], up)
+                  : (typeof stripTombstonedRowsFromBot === 'function' ? stripTombstonedRowsFromBot(fastCloneBotObj(up), state.deletedTombstones) : up);
+                if (idx >= 0) state.bots[idx] = mergedRt; else state.bots.unshift(mergedRt);
                 bumpAppPerfRev();
-                resetBotUndoBase(up);
+                resetBotUndoBase(mergedRt);
                 saveBotsLocal();
                 state.lastSyncAt = new Date().toISOString();
-                showToast('Live Supabase sync: ' + up.name);
+                showToast('Live Supabase sync: ' + (mergedRt.name || up.name));
                 renderApp();
               } else if (payload.eventType === 'DELETE' && payload.old && payload.old.id) {
                 if (payload.old.id === SECURITY_BOT_ID || payload.old.id === NOTIFICATION_BOT_ID) return;
@@ -13677,6 +14589,9 @@
             if (delIdx === -1 && bot.rows.length > 0) delIdx = 0;
             if (delIdx !== -1) {
               var removedRow = bot.rows.splice(delIdx, 1)[0];
+              if (removedRow && removedRow.id && typeof markBotRowsDeleted === 'function') {
+                markBotRowsDeleted(bot, [removedRow.id]);
+              }
               deletedCount++;
               recordAudit('DELETE', bot, 'Telegram user deleted row ' + (removedRow ? removedRow.id : '') + ' via "' + txt.slice(0, 40) + '"', tgMeta);
             } else {
@@ -13732,6 +14647,7 @@
             bot.updatedAt = new Date().toISOString();
             bot.lastEditedBy = 'Telegram Bot';
             saveBotsLocal();
+            if (hasBackendApiServer() && _tbMemAuthToken) pushBotToServerWorkspace(bot);
             await pushBotToSupabase(bot);
           }
           showToast('Telegram sync (' + bot.name + '): +' + addedCount + ' add, ' + editedCount + ' edit, ' + deletedCount + ' del, ' + openedCount + ' open');
@@ -13840,7 +14756,8 @@
         name: String(bot.name || ''),
         rev: Number(bot._rev || 0),
         columns: fastCloneCols(bot.columns || []),
-        rows: fastCloneRows(bot.rows || [])
+        rows: fastCloneRows(bot.rows || []),
+        deletedRowIds: bot._deletedRowIds && typeof bot._deletedRowIds === 'object' ? Object.assign({}, bot._deletedRowIds) : {}
       };
     }
 
@@ -13872,6 +14789,44 @@
       return st ? st.length : 0;
     }
 
+    function applyUndoRedoTombstoneDiff(bot, prevRows, nextRows, nowIso) {
+      if (!bot || !bot.id) return false;
+      var prevSet = {};
+      (Array.isArray(prevRows) ? prevRows : []).forEach(function (r) { if (r && r.id) prevSet[String(r.id)] = true; });
+      var nextSet = {};
+      (Array.isArray(nextRows) ? nextRows : []).forEach(function (r) { if (r && r.id) nextSet[String(r.id)] = true; });
+      var restoredIds = Object.keys(nextSet).filter(function (id) { return !prevSet[id]; });
+      var removedIds = Object.keys(prevSet).filter(function (id) { return !nextSet[id]; });
+      var nowMs = Date.parse(nowIso || '') || Date.now();
+      if (restoredIds.length) {
+        var restoredLookup = {};
+        var maxRestMs = nowMs;
+        var stRowTombs = (typeof state !== 'undefined' && state.deletedTombstones && state.deletedTombstones.rowIdsByBot && state.deletedTombstones.rowIdsByBot[bot.id]) || {};
+        restoredIds.forEach(function (id) {
+          restoredLookup[id] = true;
+          var bRaw = bot._deletedRowIds && bot._deletedRowIds[id];
+          var bMs = bRaw ? (Date.parse(typeof bRaw === 'string' ? bRaw : (bRaw.deletedAt || '')) || 0) : 0;
+          var sRaw = stRowTombs[id];
+          var sMs = sRaw ? (Date.parse(typeof sRaw === 'string' ? sRaw : (sRaw.deletedAt || '')) || 0) : 0;
+          var delMs = Math.max(bMs, sMs);
+          if (delMs + 1500 > maxRestMs) maxRestMs = delMs + 1500;
+        });
+        var restoredAtIso = new Date(maxRestMs).toISOString();
+        (Array.isArray(nextRows) ? nextRows : []).forEach(function (r) {
+          if (r && r.id && restoredLookup[String(r.id)]) {
+            r._updatedAt = restoredAtIso;
+          }
+        });
+        if (typeof clearBotRowsDeleted === 'function') {
+          clearBotRowsDeleted(bot, restoredIds, restoredAtIso);
+        }
+      }
+      if (removedIds.length && typeof markBotRowsDeleted === 'function') {
+        markBotRowsDeleted(bot, removedIds, nowIso);
+      }
+      return removedIds.length > 0;
+    }
+
     function undoTableAction(bot) {
       if (!bot) return false;
       if (!guardWriteAction('Undo')) return false;
@@ -13888,14 +14843,19 @@
       state.redoStacks[bot.id].push(curSnap);
       if (state.redoStacks[bot.id].length > 50) state.redoStacks[bot.id].shift();
 
+      var nowIso = new Date().toISOString();
+      var curRows = bot.rows || [];
+      var nextRows = fastCloneRows(snap.rows || []);
+      applyUndoRedoTombstoneDiff(bot, curRows, nextRows, nowIso);
+
       bot.name = snap.name;
       bot.columns = fastCloneCols(snap.columns || []);
-      bot.rows = fastCloneRows(snap.rows || []);
-      bot.updatedAt = new Date().toISOString();
+      bot.rows = nextRows;
+      bot.updatedAt = nowIso;
 
       window._tbIsUndoRedo = true;
       try {
-        updateBot(bot, 'EDIT', 'Undo: ' + (snap.label || 'last change'));
+        updateBot(bot, 'EDIT', 'Undo: ' + (snap.label || 'last change'), { immediatePush: true });
       } finally {
         window._tbIsUndoRedo = false;
       }
@@ -13930,14 +14890,19 @@
       state.undoStacks[bot.id].push(curSnap);
       if (state.undoStacks[bot.id].length > 50) state.undoStacks[bot.id].shift();
 
+      var nowIso = new Date().toISOString();
+      var curRows = bot.rows || [];
+      var nextRows = fastCloneRows(snap.rows || []);
+      applyUndoRedoTombstoneDiff(bot, curRows, nextRows, nowIso);
+
       bot.name = snap.name;
       bot.columns = fastCloneCols(snap.columns || []);
-      bot.rows = fastCloneRows(snap.rows || []);
-      bot.updatedAt = new Date().toISOString();
+      bot.rows = nextRows;
+      bot.updatedAt = nowIso;
 
       window._tbIsUndoRedo = true;
       try {
-        updateBot(bot, 'EDIT', 'Redo: ' + (snap.label || 'change'));
+        updateBot(bot, 'EDIT', 'Redo: ' + (snap.label || 'change'), { immediatePush: true });
       } finally {
         window._tbIsUndoRedo = false;
       }
@@ -14286,7 +15251,11 @@
       }
       Object.keys(latestBots).forEach(function (bid) {
         if (hasBackendApiServer() && _tbMemAuthToken) pushBotToServerWorkspace(latestBots[bid]);
-        scheduleSupabasePush(latestBots[bid], true);
+        if (_sbPushTimers && _sbPushTimers[bid]) {
+          clearTimeout(_sbPushTimers[bid]);
+          delete _sbPushTimers[bid];
+        }
+        pushBotToSupabase(latestBots[bid]);
       });
     }
 
@@ -14373,7 +15342,15 @@
           recordAudit(auditAction, updated, auditSummary || ('Updated ' + updated.name), computedChangeReport ? { changeReport: computedChangeReport } : undefined);
         }
         if (hasBackendApiServer() && _tbMemAuthToken) pushBotToServerWorkspace(updated);
-        scheduleSupabasePush(updated, true);
+        if (String(auditAction || '').toUpperCase() === 'DELETE' || opts.immediatePush) {
+          if (_sbPushTimers && _sbPushTimers[updated.id]) {
+            clearTimeout(_sbPushTimers[updated.id]);
+            delete _sbPushTimers[updated.id];
+          }
+          pushBotToSupabase(updated);
+        } else {
+          scheduleSupabasePush(updated, true);
+        }
       }
       return true;
     }
@@ -18493,9 +19470,18 @@
         if (!guardWriteAction('Delete Selected Rows')) return;
         var delIds = Object.keys(state.selectedRowIds).filter(function (k) { return state.selectedRowIds[k]; });
         requireCyberAuth('Delete ' + delIds.length + ' Row(s) from "' + bot.name + '"', function () {
-          bot.rows = bot.rows.filter(function (r) { return !state.selectedRowIds[r.id]; });
+          var delNowIso = new Date().toISOString();
+          var removedIds = [];
+          bot.rows = bot.rows.filter(function (r) {
+            var keep = !state.selectedRowIds[r.id];
+            if (!keep && r && r.id) removedIds.push(r.id);
+            return keep;
+          });
+          if (removedIds.length && typeof markBotRowsDeleted === 'function') {
+            markBotRowsDeleted(bot, removedIds, delNowIso);
+          }
           state.selectedRowIds = {};
-          bot.updatedAt = new Date().toISOString();
+          bot.updatedAt = delNowIso;
           updateBot(bot, 'DELETE', 'Deleted ' + delIds.length + ' selected row(s)');
           renderTableView(bot);
         });
@@ -19269,10 +20255,14 @@
             } else if (act === 'delete_row') {
               if (!guardWriteAction('Delete Row')) return;
               requireCyberAuth('Delete Row #' + (rIdx + 1) + ' from "' + bot.name + '"', function () {
+                var delNowIso = new Date().toISOString();
+                if (targetRow && targetRow.id && typeof markBotRowsDeleted === 'function') {
+                  markBotRowsDeleted(bot, [targetRow.id], delNowIso);
+                }
                 bot.rows = bot.rows.filter(function (r) { return r.id !== targetRow.id; });
                 delete state.selectedRowIds[targetRow.id];
                 if (state.editingCell && state.editingCell.rowId === targetRow.id) state.editingCell = null;
-                bot.updatedAt = new Date().toISOString();
+                bot.updatedAt = delNowIso;
                 updateBot(bot, 'DELETE', 'Deleted row #' + (rIdx + 1));
                 renderTableView(bot);
                 showToast('Deleted Row #' + (rIdx + 1));
@@ -19643,12 +20633,21 @@
           selectedCellsMeta.forEach(function (m) { rIdSet[m.row.id] = true; });
           var delCount = Object.keys(rIdSet).length;
           requireCyberAuth('Delete ' + delCount + ' Row(s) from "' + bot.name + '"', function () {
-            bot.rows = bot.rows.filter(function (r) { return !rIdSet[r.id]; });
+            var delNowIso = new Date().toISOString();
+            var removedIds = [];
+            bot.rows = bot.rows.filter(function (r) {
+              var keep = !rIdSet[r.id];
+              if (!keep && r && r.id) removedIds.push(r.id);
+              return keep;
+            });
+            if (removedIds.length && typeof markBotRowsDeleted === 'function') {
+              markBotRowsDeleted(bot, removedIds, delNowIso);
+            }
             Object.keys(rIdSet).forEach(function (id) { delete state.selectedRowIds[id]; });
             state.selectedRange = null;
             state.extraCells = {};
             state.toolbarSubMode = null;
-            bot.updatedAt = new Date().toISOString();
+            bot.updatedAt = delNowIso;
             updateBot(bot, 'DELETE', 'Deleted ' + delCount + ' row(s) from selection');
             renderTableView(bot);
             showToast('Deleted ' + delCount + ' row(s)');
@@ -20991,8 +21990,13 @@
           if (!guardWriteAction('Clear All Rows')) return;
           requireCyberAuth('Clear All Rows from "' + bot.name + '"', function () {
             recordFolderSnapshot(bot, 'BACKUP', 'Pre-clear snapshot (' + bot.rows.length + ' rows)', true);
+            var delNowIso = new Date().toISOString();
             var prevCnt = bot.rows.length;
-            bot.rows = []; bot.updatedAt = new Date().toISOString();
+            var clearedIds = (bot.rows || []).map(function (r) { return r && r.id; }).filter(Boolean);
+            if (clearedIds.length && typeof markBotRowsDeleted === 'function') {
+              markBotRowsDeleted(bot, clearedIds, delNowIso);
+            }
+            bot.rows = []; bot.updatedAt = delNowIso;
             updateBot(bot, 'DELETE', 'Cleared all ' + prevCnt + ' rows');
             renderTableView(bot);
           });
@@ -21177,25 +22181,10 @@
           await logoutServerAccount('Signed out.');
           return;
         }
-        if (!loggedIn) {
-          state.drawerOpen = false; renderDrawer();
-          openModal('supabase', { authTab: 'login' });
-          return;
-        }
-        var prevActor = getCurrentActor();
-        try {
-          var client = getSbClient();
-          if (client && client.auth) await client.auth.signOut();
-        } catch (e) {}
-        if (state.sbUnsub) { try { state.sbUnsub(); } catch (e2) {} state.sbUnsub = null; }
-        state.authSession = null;
-        try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eSa3) {}
-        localStorage.setItem(STORAGE_SB_EMAIL, 'guest@tablebot.local');
-        state.supabaseConfig = loadSupabaseConfig();
-        state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
-        recordAudit('AUTH', null, 'User logged out (' + prevActor + ')', { actor: prevActor, source: 'Browser' });
-        state.drawerOpen = false; renderDrawer(); renderApp();
-        showToast('Logged out successfully.');
+        state.drawerOpen = false;
+        renderDrawer();
+        await logoutServerAccount('Signed out.');
+        showToast('Signed out successfully.');
       };
       var authBtnTop = document.getElementById('drawer-auth-btn');
       if (authBtnTop) authBtnTop.onclick = handleDrawerAuthAction;
@@ -21293,12 +22282,102 @@
           '</div>' +
         '</div>';
 
-      if (needsServerSignIn) {
+      if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi && _tbStaticAuthUi.pollTimer) {
+        clearInterval(_tbStaticAuthUi.pollTimer);
+        _tbStaticAuthUi.pollTimer = null;
+      }
+      var rbacRoleNow = typeof getCurrentRbacRole === 'function' ? getCurrentRbacRole() : 'none';
+      var needsStaticAuth = !serverAuthReq && rbacRoleNow === 'none';
+
+      if (needsServerSignIn || needsStaticAuth) {
         var sa = state.serverAuth || {};
-        var isBoot = Boolean(sa.needsAdminBootstrap);
-        var authTab = sa.authTab === 'register' ? 'register' : 'login';
+        var isBoot = Boolean(needsServerSignIn && sa.needsAdminBootstrap);
+        var authTab = needsServerSignIn
+          ? (sa.authTab === 'register' ? 'register' : 'login')
+          : (_tbStaticAuthUi.tab === 'register' ? 'register' : 'login');
         var rightAuthHtml = '';
-        if (!sa.checked) {
+        if (needsStaticAuth) {
+          var sbReady = Boolean(state.supabaseConfig && state.supabaseConfig.isConnected);
+          var signedInEmail = (state.authSession && state.authSession.email) ? String(state.authSession.email).trim() : '';
+          var tgInfo = typeof getTelegramWebAppUser === 'function' ? getTelegramWebAppUser() : null;
+          var tgDisplay = tgInfo ? ([tgInfo.firstName, tgInfo.lastName].filter(Boolean).join(' ').trim() || tgInfo.username || ('TG-' + tgInfo.id)) : '';
+          var staticProf = state.staticSupabaseRbacUser || null;
+          var isPendingWaiting = Boolean(signedInEmail || _tbStaticAuthUi.statusCode === 'PENDING_APPROVAL');
+          var errMsgS = _tbStaticAuthUi.error || '';
+          var okMsgS = _tbStaticAuthUi.msg || '';
+          if (isPendingWaiting) {
+            var pendIdent = signedInEmail || (staticProf && staticProf.displayName) || _tbStaticAuthUi.lastIdent || tgDisplay || 'Workspace User';
+            rightAuthHtml =
+              '<div id="static-pending-card" style="display:flex;flex-direction:column;gap:11px;">' +
+                '<div style="display:flex;align-items:center;justify-content:center;gap:8px;">' +
+                  '<span style="width:30px;height:30px;border-radius:999px;background:#FEF3C7;color:#B45309;display:inline-flex;align-items:center;justify-content:center;">' + icon('shield', 16) + '</span>' +
+                  '<h1 style="font-size:18px;font-weight:800;color:#0F172A;">Pending Admin Approval</h1>' +
+                '</div>' +
+                '<div style="padding:11px 12px;background:#FFFBEB;border:1px solid #FCD34D;color:#92400E;border-radius:10px;font-size:12px;font-weight:700;text-align:left;line-height:1.5;">' +
+                  '⏳ Waiting for Admin to approve access for <strong>' + esc(pendIdent) + '</strong>.<br/>' +
+                  '<span style="font-weight:500;">All folders, tables, and customer balances stay hidden until Admin allows your account in Users &amp; Access.</span>' +
+                '</div>' +
+                (errMsgS ? '<div class="lock-error-box">' + icon('ban', 15) + '<span>' + esc(errMsgS) + '</span></div>' : '') +
+                (okMsgS ? '<div style="padding:9px 12px;background:#ECFDF5;border:1px solid #6EE7B7;color:#065F46;border-radius:10px;font-size:12px;font-weight:700;text-align:left;">✓ ' + esc(okMsgS) + '</div>' : '') +
+                '<button type="button" id="static-refresh-access-btn" class="btn btn-dark-blue" style="width:100%;padding:11px 16px;font-size:13.5px;">' + icon('refresh', 15) + '<span>Check Approval Status</span></button>' +
+                '<button type="button" id="static-signout-btn" class="btn btn-outline" style="width:100%;padding:9px 14px;font-size:12.5px;">Sign Out / Use Another Account</button>' +
+                (!sbReady ? '<button type="button" id="static-cloud-setup-btn" class="btn btn-outline" style="width:100%;padding:8px 14px;font-size:12px;">Connect Supabase Cloud</button>' : '') +
+                '<div style="padding:8px 12px;border-radius:10px;background:#EFF6FF;border:1px solid #BFDBFE;display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;font-size:12px;font-weight:700;color:#1E3A8A;">' +
+                  '<span>📞 Admin Support:</span><a href="tel:0927267750" class="mono" style="color:#0D47A1;font-weight:800;text-decoration:none;">0927 267 750</a>' +
+                '</div>' +
+              '</div>';
+          } else {
+            var regDefaultName = (greetUser && greetUser.displayName) || tgDisplay || '';
+            rightAuthHtml =
+              '<div style="display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:4px;">' +
+                '<span style="width:28px;height:28px;border-radius:999px;background:#EFF6FF;color:#0D47A1;display:inline-flex;align-items:center;justify-content:center;">' + icon('shield', 15) + '</span>' +
+                '<h1 style="font-size:18.5px;font-weight:800;color:#0F172A;">' + (isAm ? 'የተጠቃሚ መግቢያ' : 'Authorized Sign In') + '</h1>' +
+              '</div>' +
+              '<p style="font-size:12px;color:#64748B;margin-bottom:10px;line-height:1.45;">Sign in to view only the folders, tables, and customers assigned to your account.</p>' +
+              '<div style="display:flex;gap:6px;background:#F1F5F9;padding:4px;border-radius:10px;margin-bottom:11px;">' +
+                '<button type="button" id="static-tab-login" class="btn" style="flex:1;padding:7px 10px;font-size:12px;background:' + (authTab === 'login' ? '#0D47A1;color:#fff;' : 'transparent;color:#475569;') + '">Sign In</button>' +
+                '<button type="button" id="static-tab-register" class="btn" style="flex:1;padding:7px 10px;font-size:12px;background:' + (authTab === 'register' ? '#0D47A1;color:#fff;' : 'transparent;color:#475569;') + '">Request Access</button>' +
+              '</div>' +
+              (tgInfo
+                ? '<div style="padding:8px 10px;background:#FFFBEB;border:1px solid #FCD34D;color:#92400E;border-radius:10px;font-size:11.5px;font-weight:700;margin-bottom:9px;display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;">' +
+                    '<span>⏳ Telegram: ' + esc(tgDisplay) + ' (Pending Allow)</span>' +
+                    '<button type="button" id="static-check-tg-btn" style="font-size:11px;font-weight:800;color:#0D47A1;text-decoration:underline;white-space:nowrap;">Check Allow</button>' +
+                  '</div>'
+                : '') +
+              (!sbReady
+                ? '<div style="padding:9px 10px;background:#EFF6FF;border:1px solid #BFDBFE;color:#1E3A8A;border-radius:10px;font-size:11.5px;font-weight:700;margin-bottom:9px;display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;">' +
+                    '<span>☁️ Connect Supabase Cloud first to sign in on this device.</span>' +
+                    '<button type="button" id="static-cloud-setup-btn" class="btn btn-primary" style="padding:5px 9px;font-size:11px;white-space:nowrap;">Cloud Setup</button>' +
+                  '</div>'
+                : '') +
+              (errMsgS ? '<div class="lock-error-box" style="margin-bottom:10px;">' + icon('ban', 15) + '<span>' + esc(errMsgS) + '</span></div>' : '') +
+              (okMsgS ? '<div style="padding:10px 12px;background:#ECFDF5;border:1px solid #6EE7B7;color:#065F46;border-radius:10px;font-size:12px;font-weight:700;margin-bottom:10px;text-align:left;">✓ ' + esc(okMsgS) + '</div>' : '') +
+              (authTab === 'login'
+                ? '<form id="static-login-form" style="display:flex;flex-direction:column;gap:10px;text-align:left;" autocomplete="off">' +
+                    '<div><label class="field-label" for="static-ident-inp">Email or Username</label><input id="static-ident-inp" type="text" class="form-input" placeholder="e.g. umery1969@gmail.com or username" value="' + esc(_tbStaticAuthUi.lastIdent || '') + '" required autofocus /></div>' +
+                    '<div><label class="field-label" for="static-pass-inp">Password</label>' +
+                      '<div style="display:flex;gap:8px;align-items:center;">' +
+                        '<input id="static-pass-inp" type="' + (state.lockShowCode ? 'text' : 'password') + '" class="form-input" placeholder="Enter password..." required />' +
+                        '<button type="button" id="static-eye-btn" class="btn btn-outline" style="padding:9px 11px;font-size:11.5px;white-space:nowrap;">' + (state.lockShowCode ? 'Hide' : 'Show') + '</button>' +
+                      '</div>' +
+                    '</div>' +
+                    '<button type="submit" id="static-login-submit" class="btn btn-dark-blue" style="width:100%;padding:11px 16px;font-size:13.5px;margin-top:2px;">' + icon('login', 16) + '<span>Sign In to Workspace</span></button>' +
+                  '</form>'
+                : '<form id="static-register-form" style="display:flex;flex-direction:column;gap:9px;text-align:left;" autocomplete="off">' +
+                    '<div><label class="field-label" for="static-reg-name">Full Name</label><input id="static-reg-name" type="text" class="form-input" value="' + esc(regDefaultName) + '" placeholder="e.g. Abdi / Sisay" required autofocus /></div>' +
+                    '<div><label class="field-label" for="static-reg-email">Email</label><input id="static-reg-email" type="email" class="form-input" placeholder="user@example.com" required /></div>' +
+                    '<div><label class="field-label" for="static-reg-pass">Password (min 6 chars)</label><input id="static-reg-pass" type="password" class="form-input" minlength="6" placeholder="Choose password..." required /></div>' +
+                    '<button type="submit" id="static-reg-submit" class="btn btn-green" style="width:100%;padding:11px 16px;font-size:13.5px;margin-top:2px;">' + icon('user', 16) + '<span>Submit Access Request</span></button>' +
+                  '</form>') +
+              '<div style="margin-top:12px;padding:8px 12px;border-radius:10px;background:#EFF6FF;border:1px solid #BFDBFE;display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;font-size:12px;font-weight:700;color:#1E3A8A;">' +
+                '<span>📞 Admin Support:</span><a href="tel:0927267750" class="mono" style="color:#0D47A1;font-weight:800;text-decoration:none;">0927 267 750</a>' +
+              '</div>' +
+              '<div style="margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:#64748B;">' +
+                '<button type="button" id="static-cloud-setup-btn-foot" style="font-weight:700;color:#0D47A1;text-decoration:underline;">Cloud Settings</button>' +
+                '<button type="button" id="static-forgot-btn" style="font-weight:700;color:#D97706;text-decoration:underline;">Forgot Password?</button>' +
+              '</div>';
+          }
+        } else if (!sa.checked) {
           rightAuthHtml =
             '<div style="padding:28px 14px;text-align:center;">' +
               '<div style="font-size:15px;font-weight:800;color:#0F172A;margin-bottom:6px;">Verifying Workspace Access...</div>' +
@@ -21391,6 +22470,253 @@
         if (playVoiceBtnA) playVoiceBtnA.onclick = function () {
           unlockAudioAndSpeechSync();
           startDailyVoicePlayback({ auto: false, fromGesture: true });
+        };
+
+        var checkStaticApprovalNow = async function (showPendingToast) {
+          var sbC = getSbClient();
+          if (sbC && state.authSession) {
+            var usr = await ensureValidSupabaseSession(sbC);
+            if (usr) {
+              var pr = await refreshStaticSupabaseRbacProfile(sbC, usr);
+              if (pr && !pr.denied && getCurrentRbacRole() !== 'none') {
+                if (_tbStaticAuthUi.pollTimer) { clearInterval(_tbStaticAuthUi.pollTimer); _tbStaticAuthUi.pollTimer = null; }
+                _tbStaticAuthUi.statusCode = '';
+                _tbStaticAuthUi.error = '';
+                _tbStaticAuthUi.msg = '';
+                stopDailyVoicePlayback(false);
+                var openFmt = markAppOpenedNow(null, 'approval_unlock');
+                unlockAppSession();
+                pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: openFmt.fullText });
+                await pullAndMergeSupabase('approval_unlock');
+                renderApp(true);
+                showToast('Access approved! Loading your assigned workspace...');
+                return true;
+              }
+            }
+          }
+          if (typeof submitStaticAccessRequestToSupabase === 'function') {
+            var reqRes = await submitStaticAccessRequestToSupabase({ appOpened: false });
+            if (reqRes && reqRes.approved && !reqRes.blocked && getCurrentRbacRole() !== 'none') {
+              if (_tbStaticAuthUi.pollTimer) { clearInterval(_tbStaticAuthUi.pollTimer); _tbStaticAuthUi.pollTimer = null; }
+              _tbStaticAuthUi.statusCode = '';
+              stopDailyVoicePlayback(false);
+              markAppOpenedNow(null, 'tg_approval_unlock');
+              unlockAppSession();
+              await pullAndMergeSupabase('tg_approval_unlock');
+              renderApp(true);
+              showToast('Access approved!');
+              return true;
+            }
+          }
+          if (showPendingToast) showToast('Still waiting for Admin approval in Users & Access.');
+          return false;
+        };
+
+        var stTabLogin = document.getElementById('static-tab-login');
+        if (stTabLogin) stTabLogin.onclick = function () { _tbStaticAuthUi.tab = 'login'; _tbStaticAuthUi.error = ''; _tbStaticAuthUi.statusCode = ''; renderLockScreen(); };
+        var stTabReg = document.getElementById('static-tab-register');
+        if (stTabReg) stTabReg.onclick = function () { _tbStaticAuthUi.tab = 'register'; _tbStaticAuthUi.error = ''; _tbStaticAuthUi.msg = ''; _tbStaticAuthUi.statusCode = ''; renderLockScreen(); };
+        var stEye = document.getElementById('static-eye-btn');
+        if (stEye) stEye.onclick = function () {
+          var idV = (document.getElementById('static-ident-inp') || {}).value || '';
+          var pwV = (document.getElementById('static-pass-inp') || {}).value || '';
+          _tbStaticAuthUi.lastIdent = idV;
+          state.lockShowCode = !state.lockShowCode;
+          renderLockScreen();
+          var np = document.getElementById('static-pass-inp');
+          if (np) { np.value = pwV; np.focus(); }
+        };
+        var stCloudBtn1 = document.getElementById('static-cloud-setup-btn');
+        if (stCloudBtn1) stCloudBtn1.onclick = function () { openModal('supabase', { fromLockScreen: true, authTab: 'login' }); };
+        var stCloudBtnFoot = document.getElementById('static-cloud-setup-btn-foot');
+        if (stCloudBtnFoot) stCloudBtnFoot.onclick = function () { openModal('supabase', { fromLockScreen: true, authTab: 'login' }); };
+        var stForgotBtn = document.getElementById('static-forgot-btn');
+        if (stForgotBtn) stForgotBtn.onclick = function () { openModal('supabase', { fromLockScreen: true, authTab: 'forgot' }); };
+        var stSignOutBtn = document.getElementById('static-signout-btn');
+        if (stSignOutBtn) stSignOutBtn.onclick = function () { logoutServerAccount(''); };
+        var stRefreshBtn = document.getElementById('static-refresh-access-btn');
+        if (stRefreshBtn) stRefreshBtn.onclick = async function () {
+          stRefreshBtn.disabled = true;
+          await checkStaticApprovalNow(true);
+          if (getCurrentRbacRole() === 'none') stRefreshBtn.disabled = false;
+        };
+        var stCheckTgBtn = document.getElementById('static-check-tg-btn');
+        if (stCheckTgBtn) stCheckTgBtn.onclick = async function () {
+          stCheckTgBtn.disabled = true;
+          await checkStaticApprovalNow(true);
+          stCheckTgBtn.disabled = false;
+        };
+        if (document.getElementById('static-pending-card')) {
+          _tbStaticAuthUi.pollTimer = setInterval(function () {
+            if (isAccessUnlocked() || !document.getElementById('static-pending-card')) {
+              clearInterval(_tbStaticAuthUi.pollTimer);
+              _tbStaticAuthUi.pollTimer = null;
+              return;
+            }
+            checkStaticApprovalNow(false);
+          }, 6500);
+        }
+
+        var stLoginForm = document.getElementById('static-login-form');
+        if (stLoginForm) stLoginForm.onsubmit = async function (e) {
+          e.preventDefault();
+          var identRaw = (document.getElementById('static-ident-inp').value || '').trim();
+          var pw = document.getElementById('static-pass-inp').value || '';
+          _tbStaticAuthUi.lastIdent = identRaw;
+          _tbStaticAuthUi.error = '';
+          _tbStaticAuthUi.msg = '';
+          if (!identRaw || !pw) {
+            _tbStaticAuthUi.error = 'Enter your email/username and password.';
+            state.lockShake = true;
+            renderLockScreen();
+            return;
+          }
+          var resolvedEmail = identRaw;
+          if (resolvedEmail.indexOf('@') === -1) {
+            var matchedU = matchRbacUserByIdentity(getStaticRbacUsersNormalized(), { username: identRaw, displayName: identRaw, actor: identRaw });
+            if (matchedU && matchedU.email && !isSyntheticRbacEmail(matchedU.email)) {
+              resolvedEmail = matchedU.email;
+            } else if (identRaw.toLowerCase() === 'admin' || identRaw.toLowerCase() === 'umery1969') {
+              resolvedEmail = getStaticPrimaryAdminEmail();
+            } else {
+              _tbStaticAuthUi.error = 'Please sign in using your account Email address (e.g. user@example.com).';
+              state.lockShake = true;
+              renderLockScreen();
+              return;
+            }
+          }
+          if (isActorBlocked(resolvedEmail)) {
+            _tbStaticAuthUi.error = 'Account "' + resolvedEmail + '" is blocked by Admin.';
+            state.lockShake = true;
+            renderLockScreen();
+            return;
+          }
+          var sbClient = getSbClient();
+          if (!sbClient) {
+            _tbStaticAuthUi.error = 'Supabase Cloud is not connected on this browser yet. Tap Cloud Settings below first.';
+            state.lockShake = true;
+            renderLockScreen();
+            return;
+          }
+          var lBtnS = document.getElementById('static-login-submit');
+          if (lBtnS) lBtnS.disabled = true;
+          try {
+            try { localStorage.removeItem(STORAGE_EXPLICIT_SIGNOUT_KEY); } catch (eClrSo) {}
+            var authRes = await sbClient.auth.signInWithPassword({ email: resolvedEmail, password: pw });
+            if (authRes.error || !authRes.data || !authRes.data.user) {
+              _tbStaticAuthUi.error = (authRes.error && authRes.error.message) || 'Invalid email or password.';
+              state.lockShake = true;
+              renderLockScreen();
+              return;
+            }
+            var usr = authRes.data.user;
+            state.authSession = { id: usr.id, email: usr.email };
+            try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSba1) {}
+            try { localStorage.setItem(STORAGE_SB_EMAIL, usr.email || resolvedEmail); } catch (eSbe1) {}
+            if (state.supabaseConfig) state.supabaseConfig.userEmail = usr.email || resolvedEmail;
+            var rbRes = await refreshStaticSupabaseRbacProfile(sbClient, usr);
+            if (isCurrentUserRevoked()) {
+              renderApp(true);
+              return;
+            }
+            var openFmtS = markAppOpenedNow(null, 'static_login');
+            await pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: openFmtS.fullText });
+            if ((rbRes && rbRes.denied) || getCurrentRbacRole() === 'none') {
+              _tbStaticAuthUi.statusCode = 'PENDING_APPROVAL';
+              _tbStaticAuthUi.error = '';
+              renderLockScreen();
+              return;
+            }
+            _tbStaticAuthUi.statusCode = '';
+            stopDailyVoicePlayback(false);
+            unlockAppSession();
+            await pullAndMergeSupabase('static_login');
+            renderApp(true);
+            showToast('Signed in as ' + (usr.email || resolvedEmail));
+          } catch (errS) {
+            _tbStaticAuthUi.error = (errS && errS.message) || 'Network error signing in.';
+            state.lockShake = true;
+            renderLockScreen();
+          }
+        };
+
+        var stRegForm = document.getElementById('static-register-form');
+        if (stRegForm) stRegForm.onsubmit = async function (e) {
+          e.preventDefault();
+          var nm = (document.getElementById('static-reg-name').value || '').trim();
+          var em = (document.getElementById('static-reg-email').value || '').trim().toLowerCase();
+          var pw = document.getElementById('static-reg-pass').value || '';
+          _tbStaticAuthUi.lastIdent = em;
+          _tbStaticAuthUi.error = '';
+          _tbStaticAuthUi.msg = '';
+          if (!nm || !em || pw.length < 6) {
+            _tbStaticAuthUi.error = 'Enter your full name, valid email, and a password (min 6 chars).';
+            state.lockShake = true;
+            renderLockScreen();
+            return;
+          }
+          setSavedUserGreetingName(nm);
+          var sbClient = getSbClient();
+          if (!sbClient) {
+            _tbStaticAuthUi.error = 'Supabase Cloud is not connected on this browser yet. Tap Cloud Settings below first.';
+            state.lockShake = true;
+            renderLockScreen();
+            return;
+          }
+          var rBtnS = document.getElementById('static-reg-submit');
+          if (rBtnS) rBtnS.disabled = true;
+          try {
+            try { localStorage.removeItem(STORAGE_EXPLICIT_SIGNOUT_KEY); } catch (eClrSo2) {}
+            var upRes = await sbClient.auth.signUp({
+              email: em,
+              password: pw,
+              options: { data: { full_name: nm, display_name: nm } }
+            });
+            if (upRes.error && String(upRes.error.message || '').toLowerCase().indexOf('already registered') !== -1) {
+              var siRes = await sbClient.auth.signInWithPassword({ email: em, password: pw });
+              if (!siRes.error && siRes.data && siRes.data.user) {
+                upRes = siRes;
+              } else {
+                _tbStaticAuthUi.error = 'Account already registered. Please use Sign In tab with your password.';
+                _tbStaticAuthUi.tab = 'login';
+                renderLockScreen();
+                return;
+              }
+            } else if (upRes.error) {
+              _tbStaticAuthUi.error = upRes.error.message || 'Could not submit access request.';
+              state.lockShake = true;
+              renderLockScreen();
+              return;
+            }
+            if (upRes.data && upRes.data.session && upRes.data.user) {
+              state.authSession = { id: upRes.data.user.id, email: upRes.data.user.email };
+              try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSba2) {}
+              try { localStorage.setItem(STORAGE_SB_EMAIL, upRes.data.user.email || em); } catch (eSbe2) {}
+            }
+            if (typeof submitStaticAccessRequestToSupabase === 'function') {
+              await submitStaticAccessRequestToSupabase({ email: em, displayName: nm, appOpened: true });
+            }
+            if (state.authSession) {
+              var rbUp = await refreshStaticSupabaseRbacProfile(sbClient, upRes.data.user);
+              if (rbUp && !rbUp.denied && getCurrentRbacRole() !== 'none') {
+                _tbStaticAuthUi.statusCode = '';
+                stopDailyVoicePlayback(false);
+                markAppOpenedNow(null, 'static_signup');
+                unlockAppSession();
+                await pullAndMergeSupabase('static_signup');
+                renderApp(true);
+                showToast('Welcome, ' + nm + '!');
+                return;
+              }
+            }
+            _tbStaticAuthUi.statusCode = 'PENDING_APPROVAL';
+            _tbStaticAuthUi.msg = 'Access request submitted! Waiting for Admin approval in Users & Access.';
+            renderLockScreen();
+          } catch (errR) {
+            _tbStaticAuthUi.error = (errR && errR.message) || 'Network error submitting request.';
+            state.lockShake = true;
+            renderLockScreen();
+          }
         };
 
         var tabLoginBtn = document.getElementById('auth-tab-login');
@@ -21577,7 +22903,7 @@
               '<div style="margin-top:12px;font-size:11px;color:#64748B;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;border-top:1px dashed #E2E8F0;padding-top:10px;">' +
                 '<span style="display:inline-flex;align-items:center;gap:4px;">' + icon('shield', 12) + '<span>Session-protected access · 5 failed attempts = 60s lock</span></span>' +
                 '<div style="display:flex;gap:10px;align-items:center;">' +
-                  (serverAuthReq ? '<button type="button" id="lock-signout-btn" style="font-size:11px;font-weight:800;color:#DC2626;text-decoration:underline;">Sign Out</button>' : '') +
+                  ((serverAuthReq || (state.authSession && state.authSession.email) || getCurrentRbacRole() !== 'none') ? '<button type="button" id="lock-signout-btn" style="font-size:11px;font-weight:800;color:#DC2626;text-decoration:underline;">Sign Out</button>' : '') +
                   '<button type="button" id="lock-sync-btn" style="font-size:11px;font-weight:800;color:#0D47A1;text-decoration:underline;">' + (isAm ? 'ኮድ አዘምን (Sync)' : 'Sync Latest Code') + '</button>' +
                 '</div>' +
               '</div>' +
@@ -21971,11 +23297,14 @@
         return;
       }
       if (!isAccessUnlocked()) {
+        var keepLockCloudModal = Boolean(state.modal && state.modal.type === 'supabase' && state.modal.fromLockScreen && document.getElementById('modal-root') && document.getElementById('modal-root').innerHTML);
         state.drawerOpen = false;
-        state.modal = null;
         var dr = document.getElementById('drawer-root'); if (dr) dr.innerHTML = '';
-        var mr = document.getElementById('modal-root'); if (mr) mr.innerHTML = '';
-        if (!forceLockRender && document.getElementById('lock-form')) { syncAppHistoryAndBackBtn(); return; }
+        if (!keepLockCloudModal) {
+          state.modal = null;
+          var mr = document.getElementById('modal-root'); if (mr) mr.innerHTML = '';
+        }
+        if (!forceLockRender && (document.getElementById('lock-form') || document.getElementById('static-login-form') || document.getElementById('static-register-form') || document.getElementById('static-pending-card'))) { syncAppHistoryAndBackBtn(); return; }
         renderLockScreen();
         syncAppHistoryAndBackBtn();
         return;
@@ -22000,7 +23329,8 @@
     }
 
     function openModal(type, extra) {
-      if (!isAccessUnlocked() || isCurrentUserRevoked()) return;
+      var allowLockCloud = (type === 'supabase' && extra && extra.fromLockScreen && !isCurrentUserRevoked());
+      if ((!isAccessUnlocked() && !allowLockCloud) || isCurrentUserRevoked()) return;
       if (isServerAuthRequired() || Boolean(state.staticSupabaseRbacUser) || (state.authSession && state.authSession.email && String(state.authSession.email).trim().toLowerCase() !== getStaticPrimaryAdminEmail())) {
         var adminOnlyModals = ['admin', 'cyber_control', 'backup', 'overdue_telegram', 'access_code', 'telegram_folder', 'telegram'];
         var managerModals = ['add_folder', 'folder_lock', 'import_excel', 'create_ledger_in_folder', 'folder_add_column', 'folder_settings'];
@@ -23314,10 +24644,21 @@
           if (!src) return;
           var mins = resolveDurationMins(trDur, document.getElementById('cy-tr-cust-mins'));
           var removedRows = 0;
+          var delNowIso = new Date().toISOString();
           state.bots.forEach(function (b) {
-            var before = b.rows.length;
-            b.rows = b.rows.filter(function (r) { return r._actor !== src; });
-            if (b.rows.length !== before) { removedRows += (before - b.rows.length); b.updatedAt = new Date().toISOString(); pushBotToSupabase(b); }
+            var removedIds = [];
+            b.rows = b.rows.filter(function (r) {
+              var keep = r._actor !== src;
+              if (!keep && r && r.id) removedIds.push(r.id);
+              return keep;
+            });
+            if (removedIds.length > 0) {
+              removedRows += removedIds.length;
+              if (typeof markBotRowsDeleted === 'function') markBotRowsDeleted(b, removedIds, delNowIso);
+              b.updatedAt = delNowIso;
+              if (hasBackendApiServer() && _tbMemAuthToken) pushBotToServerWorkspace(b);
+              pushBotToSupabase(b);
+            }
           });
           saveBotsLocal();
           revokeAndBlockUser(src, mgr + ' deleted rows & terminated user "' + src + '".', mins);
@@ -25034,17 +26375,29 @@
         if (!val) { closeModal(); return; }
         var q = val.toLowerCase();
         var beforeCnt = bot.rows.length;
+        var delNowIso = new Date().toISOString();
+        var removedIds = [];
         bot.rows = bot.rows.filter(function (r) {
-          var cell = r[cid]; if (cell === undefined || cell === null) return false;
-          var s = String(cell).toLowerCase();
-          if (cond === 'contains') return s.indexOf(q) !== -1;
-          if (cond === 'equals') return s === q;
-          var n1 = parseFloat(s.replace(/[^0-9.-]/g, '')), n2 = parseFloat(q);
-          if (cond === 'greater') return !isNaN(n1) && !isNaN(n2) && n1 > n2;
-          if (cond === 'less') return !isNaN(n1) && !isNaN(n2) && n1 < n2;
-          return true;
+          var keep = true;
+          var cell = r[cid];
+          if (cell === undefined || cell === null) keep = false;
+          else {
+            var s = String(cell).toLowerCase();
+            if (cond === 'contains') keep = s.indexOf(q) !== -1;
+            else if (cond === 'equals') keep = s === q;
+            else {
+              var n1 = parseFloat(s.replace(/[^0-9.-]/g, '')), n2 = parseFloat(q);
+              if (cond === 'greater') keep = !isNaN(n1) && !isNaN(n2) && n1 > n2;
+              else if (cond === 'less') keep = !isNaN(n1) && !isNaN(n2) && n1 < n2;
+            }
+          }
+          if (!keep && r && r.id) removedIds.push(r.id);
+          return keep;
         });
-        bot.updatedAt = new Date().toISOString();
+        if (removedIds.length && typeof markBotRowsDeleted === 'function') {
+          markBotRowsDeleted(bot, removedIds, delNowIso);
+        }
+        bot.updatedAt = delNowIso;
         updateBot(bot, 'DELETE', 'Filtered rows (' + beforeCnt + ' -> ' + bot.rows.length + ')');
         closeModal(); renderApp();
       };
@@ -27475,9 +28828,14 @@
             if (delIdx === -1 && bot.rows.length > 0) delIdx = 0;
             if (delIdx !== -1) {
               var rem = bot.rows.splice(delIdx, 1)[0];
-              bot.updatedAt = new Date().toISOString();
+              var delNowIso = new Date().toISOString();
+              if (rem && rem.id && typeof markBotRowsDeleted === 'function') {
+                markBotRowsDeleted(bot, [rem.id], delNowIso);
+              }
+              bot.updatedAt = delNowIso;
               bot.lastEditedBy = uid;
               saveBotsLocal();
+              if (hasBackendApiServer() && _tbMemAuthToken) pushBotToServerWorkspace(bot);
               pushBotToSupabase(bot);
               recordAudit('DELETE', bot, 'Telegram user deleted row ' + (rem ? rem.id : '') + ' via "' + cmd + '"', { actor: uid, source: 'Telegram' });
               m.chat.push({ s: 'user', t: esc(cmd), tm: nowT }, { s: 'bot', t: 'Deleted row by <b>' + esc(uid) + '</b> (DELETE logged).', tm: nowT });
@@ -27807,19 +29165,8 @@
       var loBtn = document.getElementById('sb-logout-btn');
       if (loBtn) loBtn.onclick = async function () {
         var prev = getCurrentActor();
-        var wasAdminManual = isRbacAdmin();
-        try { var c = getSbClient(); if (c && c.auth) await c.auth.signOut(); } catch (e) {}
-        state.authSession = null;
-        state.staticSupabaseRbacUser = null;
-        if (state.rbacAdmin) state.rbacAdmin.loaded = false;
-        try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eSa4) {}
-        if (!isServerAuthRequired() && !wasAdminManual) {
-          clearInMemoryWorkspaceData();
-        }
-        state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
         recordAudit('AUTH', null, 'Logged out (' + prev + ')', { actor: prev, source: 'Browser' });
-        m.statusType = 'success'; m.statusMsg = 'Logged out successfully.';
-        renderApp(); renderSupabaseModal(m);
+        await logoutServerAccount('Logged out successfully.');
       };
 
       var doAuth = async function (mode) {
@@ -27841,6 +29188,7 @@
             if (mres.error) throw mres.error;
             m.statusType = 'success'; m.statusMsg = 'Magic login link sent to ' + em + '! Check your inbox.';
           } else {
+            try { localStorage.removeItem(STORAGE_EXPLICIT_SIGNOUT_KEY); } catch (eRmSoDo) {}
             var res = mode === 'up' ? await client.auth.signUp({ email: em, password: pw }) : await client.auth.signInWithPassword({ email: em, password: pw });
             if (res.error) throw res.error;
             if (hasBackendApiServer() && res.data && res.data.session) {
@@ -27861,8 +29209,26 @@
               }
             } else {
               try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSa5) {}
-              m.statusType = 'success'; m.statusMsg = mode === 'up' ? 'Account created! Check email or sign in.' : 'Logged in as ' + em + ' — Cloud Sync Active!';
-              await initSupabaseCloud();
+              if (res.data && res.data.user) {
+                state.authSession = { id: res.data.user.id, email: res.data.user.email };
+                await refreshStaticSupabaseRbacProfile(client, res.data.user);
+              } else if (mode === 'up' && typeof submitStaticAccessRequestToSupabase === 'function') {
+                await submitStaticAccessRequestToSupabase({ email: em, appOpened: true, force: true });
+              }
+              if (getCurrentRbacRole() !== 'none') {
+                if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi) _tbStaticAuthUi.statusCode = '';
+                unlockAppSession();
+                m.statusType = 'success'; m.statusMsg = mode === 'up' ? 'Account created & unlocked!' : 'Logged in as ' + em + ' — Cloud Sync Active!';
+                await initSupabaseCloud();
+                if (m.fromLockScreen) { closeModal(); renderApp(true); return; }
+              } else {
+                if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi) {
+                  _tbStaticAuthUi.statusCode = 'PENDING_APPROVAL';
+                  _tbStaticAuthUi.msg = 'Waiting for Admin approval in Users & Access.';
+                }
+                m.statusType = 'success'; m.statusMsg = 'Account authenticated! Waiting for Admin approval in Users & Access.';
+                if (m.fromLockScreen) { closeModal(); renderApp(true); return; }
+              }
             }
           }
         } catch (err) { m.statusType = 'error'; m.statusMsg = err.message || 'Auth error'; }
@@ -27901,30 +29267,42 @@
             matchesActorIdentity(wu.actor, k) ||
             matchesActorIdentity(wu.label, k) ||
             (wuTgClean && (wuTgClean === k || ('@' + wuTgClean) === k)) ||
-            (wu.telegramId && String(wu.telegramId).trim().toLowerCase() === k)
+            (wu.telegramId && String(wu.telegramId).trim().toLowerCase() === k) ||
+            (ru.deviceId && wu.deviceId && String(wu.deviceId) === String(ru.deviceId))
           );
         });
       });
-      if (!matches.length) return null;
-      var totalSec = 0;
-      var latestIso = '';
-      var latestMs = 0;
-      var primaryKey = matches[0].id || matches[0].actor || ru.email;
+      var totalSec = Math.max(0, Number(ru.activeSeconds) || 0);
+      var totalOpens = Math.max(0, Number(ru.opens) || 0);
+      var latestIso = ru.lastSeen || ru.lastAppOpenAt || '';
+      var latestMs = latestIso ? (Date.parse(latestIso) || 0) : 0;
+      var lastOpenIso = ru.lastAppOpenAt || '';
+      var lastOpenMs = lastOpenIso ? (Date.parse(lastOpenIso) || 0) : 0;
+      var primaryKey = (matches[0] && (matches[0].id || matches[0].actor)) || ru.email || ru.telegramId || ru.displayName;
       matches.forEach(function (mu) {
         totalSec = Math.max(totalSec, Number(mu.activeSeconds) || 0);
+        totalOpens = Math.max(totalOpens, Number(mu.opens) || 0);
         var ms = mu.lastSeen ? (Date.parse(mu.lastSeen) || 0) : 0;
         if (ms >= latestMs) {
           latestMs = ms;
           latestIso = mu.lastSeen || latestIso;
           primaryKey = mu.id || mu.actor || primaryKey;
         }
+        var oms = mu.lastAppOpenAt ? (Date.parse(mu.lastAppOpenAt) || 0) : 0;
+        if (oms > lastOpenMs) {
+          lastOpenMs = oms;
+          lastOpenIso = mu.lastAppOpenAt || lastOpenIso;
+        }
       });
+      if (!matches.length && !latestMs && totalSec === 0 && totalOpens === 0) return null;
       return {
         matchKey: primaryKey,
         activeSeconds: totalSec,
+        opens: totalOpens,
         lastSeen: latestIso,
+        lastAppOpenAt: lastOpenIso,
         online: isUserOnlineNow(latestIso),
-        blocked: matches.some(function (mu) { return Boolean(mu.blocked); })
+        blocked: Boolean(ru.blocked) || matches.some(function (mu) { return Boolean(mu.blocked); })
       };
     }
 
@@ -28275,14 +29653,18 @@
                         ruUsage = {
                           matchKey: myDevObj.id || myAct,
                           activeSeconds: Number(myDevObj.activeSeconds) || 0,
+                          opens: Number(myDevObj.opens) || 0,
                           lastSeen: myDevObj.lastSeen || '',
+                          lastAppOpenAt: myDevObj.lastAppOpenAt || '',
                           online: isUserOnlineNow(myDevObj.lastSeen),
                           blocked: Boolean(myDevObj.blocked)
                         };
                       }
                     }
                     var ruUseTxt = ruUsage ? formatDurationUsed(ruUsage.activeSeconds) : '0s';
+                    var ruOpensCount = ruUsage ? (Number(ruUsage.opens) || 0) : (Number(ru.opens) || 0);
                     var ruLastTxt = (ruUsage && ruUsage.lastSeen) ? (formatRealDateTime(ruUsage.lastSeen) + ' (' + timeAgo(ruUsage.lastSeen) + ')') : 'Not yet';
+                    var ruOpenTimeTxt = (ruUsage && ruUsage.lastAppOpenAt) ? formatRealDateTime(ruUsage.lastAppOpenAt) : '';
                     var ruLastElId = 'rbac-lu-' + ruIdx;
                     return '<div style="padding:9px 11px;background:#fff;border:1px solid ' + (ru.status === 'blocked' ? '#FCA5A5' : '#CBD5E1') + ';border-radius:10px;display:flex;flex-direction:column;gap:8px;">' +
                       '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
@@ -28300,7 +29682,7 @@
                             (ru.username && normalizeRbacHandleClean(ru.username) !== normalizeRbacHandleClean(ru.telegramUsername) ? (' · @' + esc(ru.username)) : '') +
                             (ru.telegramId ? (' · TG:' + esc(ru.telegramId)) : '') +
                           '</div>' +
-                          '<div class="mono" style="font-size:10.5px;color:#0F766E;margin-top:2px;">Use Time: <strong' + (ruUsage ? (' data-usetime-match="' + esc(ruUsage.matchKey) + '" data-lastused-target="' + ruLastElId + '"') : '') + '>' + ruUseTxt + '</strong> &middot; Last Used: <strong id="' + ruLastElId + '">' + esc(ruLastTxt) + '</strong></div>' +
+                          '<div class="mono" style="font-size:10.5px;color:#0F766E;margin-top:2px;">Use Time: <strong' + (ruUsage ? (' data-usetime-match="' + esc(ruUsage.matchKey) + '" data-lastused-target="' + ruLastElId + '"') : '') + '>' + ruUseTxt + '</strong> &middot; Opens: <strong>' + ruOpensCount + '</strong> &middot; Last Used: <strong id="' + ruLastElId + '">' + esc(ruLastTxt) + '</strong>' + (ruOpenTimeTxt ? (' &middot; App Open: <strong>' + esc(ruOpenTimeTxt) + '</strong>') : '') + '</div>' +
                           '<div style="font-size:11px;color:#334155;margin-top:2px;">' + scopeTxt + '</div>' +
                         '</div>' +
                         '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
@@ -28698,6 +30080,17 @@
               }
               if (upRes && !upRes.error) {
                 syncedCloud = true;
+                if (nextUserObj.status === 'active' && !nextUserObj.blocked) {
+                  var afSet = {}; (nextUserObj.assignedFolders || []).forEach(function (f) { afSet[String(f).trim().toLowerCase()] = true; });
+                  var abSet = {}; (nextUserObj.assignedBotIds || []).forEach(function (bid) { abSet[String(bid)] = true; });
+                  (state.bots || []).forEach(function (sbB) {
+                    if (!sbB || isBotTombstoned(sbB)) return;
+                    var fLower = normalizeFolderName(sbB.folder).toLowerCase();
+                    if (nextUserObj.role === 'admin' || abSet[String(sbB.id)] || afSet[fLower]) {
+                      syncBotToCustomerRecordsSupabase(client, sbUser, sbB).catch(function () {});
+                    }
+                  });
+                }
               } else if (upRes && upRes.error && !isMissingSupabaseTableError(upRes.error)) {
                 return { ok: false, error: upRes.error.message || 'Could not update workspace_users in Supabase.' };
               }
@@ -29056,12 +30449,19 @@
           var logoutOnTransmit = !!document.getElementById('tr-logout-src').checked;
           requireCyberAuth('Delete User Rows & Logout "' + src + '"', function () {
             var removedRows = 0;
+            var delNowIso = new Date().toISOString();
             state.bots.forEach(function (b) {
-              var before = b.rows.length;
-              b.rows = b.rows.filter(function (r) { return r._actor !== src; });
-              if (b.rows.length !== before) {
-                removedRows += (before - b.rows.length);
-                b.updatedAt = new Date().toISOString();
+              var removedIds = [];
+              b.rows = b.rows.filter(function (r) {
+                var keep = r._actor !== src;
+                if (!keep && r && r.id) removedIds.push(r.id);
+                return keep;
+              });
+              if (removedIds.length > 0) {
+                removedRows += removedIds.length;
+                if (typeof markBotRowsDeleted === 'function') markBotRowsDeleted(b, removedIds, delNowIso);
+                b.updatedAt = delNowIso;
+                if (hasBackendApiServer() && _tbMemAuthToken) pushBotToServerWorkspace(b);
                 pushBotToSupabase(b);
               }
             });
@@ -38541,7 +39941,7 @@
 
         var doRegister = async function () {
           var swUrl = './sw.js';
-          var regOpts = { scope: '/' };
+          var regOpts = { scope: './' };
           try {
             var probe = await fetch(swUrl, { cache: 'no-store' });
             if (probe && probe.ok) {
@@ -38612,14 +40012,25 @@
         }
         var bootOpenFmt = formatAppOpenTimestamp(state.appOpenedAt);
         pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: bootOpenFmt.fullText });
-        pullServerActivityState('boot');
         hydrateOfflineCacheFromIdb().then(function () {
           if (window._tbPendingOneDriveInitialSync) {
             window._tbPendingOneDriveInitialSync = false;
             return processClientOneDriveQueue('initial_connect', true).then(function () { return syncAllNow('boot'); });
           }
           return syncAllNow('boot');
+        }).then(function () {
+          pullServerActivityState('boot');
         });
+        setInterval(function () {
+          if (document.hidden || !isAppOnline() || !state.supabaseConfig || !state.supabaseConfig.isConnected) return;
+          if (state.authSession) {
+            pullSecurityConfigFromSupabase();
+            pullAndMergeSupabase('poll');
+            if (typeof isRbacAdmin === 'function' && isRbacAdmin()) {
+              pullStaticActivityFromSupabase('poll');
+            }
+          }
+        }, 15000);
         if (state.auditLogs.length > 0 && isAppOnline()) {
           pushActivityLogToServer(state.auditLogs.slice(0, 30).map(function (lg) {
             return Object.assign({}, lg, { skipNotify: true });

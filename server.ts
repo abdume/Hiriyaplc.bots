@@ -371,6 +371,7 @@ interface WorkspaceBot {
   lastEditedBy?: string;
   updatedAt?: string;
   _rev?: number;
+  _deletedRowIds?: Record<string, string>;
   [k: string]: unknown;
 }
 
@@ -1247,8 +1248,81 @@ function stripBotSecretsForRole(bot: WorkspaceBot, role: RbacRole): WorkspaceBot
   };
 }
 
+function sanitizeDeletedRowIdsServer(map: unknown, maxEntries = 5000): Record<string, string> {
+  if (!map || typeof map !== 'object') return {};
+  const entries: Array<[string, number, string]> = [];
+  for (const [k, raw] of Object.entries(map as Record<string, unknown>)) {
+    const rid = String(k || '').trim();
+    if (!rid) continue;
+    const iso = typeof raw === 'string'
+      ? raw
+      : (raw && typeof raw === 'object' && 'deletedAt' in raw ? String((raw as Record<string, unknown>).deletedAt || '') : '');
+    const ms = iso ? Date.parse(iso) : 0;
+    if (!Number.isFinite(ms) || ms <= 0) continue;
+    entries.push([rid, ms, new Date(ms).toISOString()]);
+  }
+  entries.sort((a, b) => b[1] - a[1]);
+  const out: Record<string, string> = {};
+  for (const [rid, , iso] of entries.slice(0, maxEntries)) {
+    out[rid] = iso;
+  }
+  return out;
+}
+
+function getRowTimestampMsServer(r: WorkspaceRow | null | undefined): number {
+  if (!r || typeof r !== 'object') return 0;
+  const raw = r._updatedAt || r._createdAt || '';
+  const ms = raw ? Date.parse(String(raw)) : 0;
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+function mergeDeletedRowIdsServer(existingMap: unknown, incomingMap: unknown, incomingRows?: WorkspaceRow[]): Record<string, string> {
+  const merged = new Map<string, { ms: number; iso: string }>();
+  const rowTsById = new Map<string, number>();
+  for (const r of incomingRows || []) {
+    if (r && r.id) rowTsById.set(String(r.id), getRowTimestampMsServer(r));
+  }
+  const cleanExisting = sanitizeDeletedRowIdsServer(existingMap);
+  const cleanIncoming = sanitizeDeletedRowIdsServer(incomingMap);
+  for (const [rid, iso] of Object.entries(cleanExisting)) {
+    const ms = Date.parse(iso) || 0;
+    const rMs = rowTsById.get(rid) || 0;
+    // If an incoming row explicitly restored the record with a newer timestamp and removed it from incomingMap, honor restoration
+    if (!cleanIncoming[rid] && rMs > ms + 1000) continue;
+    merged.set(rid, { ms, iso });
+  }
+  for (const [rid, iso] of Object.entries(cleanIncoming)) {
+    const ms = Date.parse(iso) || 0;
+    const prev = merged.get(rid);
+    if (!prev || ms > prev.ms) merged.set(rid, { ms, iso });
+  }
+  const outObj: Record<string, string> = {};
+  for (const [rid, val] of merged.entries()) outObj[rid] = val.iso;
+  return sanitizeDeletedRowIdsServer(outObj, 5000);
+}
+
+function stripDeletedRowsServer(rows: WorkspaceRow[], deletedMap: Record<string, string>): WorkspaceRow[] {
+  if (!Array.isArray(rows)) return [];
+  const delKeys = deletedMap ? Object.keys(deletedMap) : [];
+  if (delKeys.length === 0) return rows;
+  return rows.filter((r) => {
+    if (!r || !r.id) return false;
+    const delIso = deletedMap[String(r.id)];
+    if (!delIso) return true;
+    const delMs = Date.parse(delIso) || 0;
+    const rowMs = getRowTimestampMsServer(r);
+    return rowMs > 0 && rowMs > delMs + 1000;
+  });
+}
+
 function filterWorkspaceForUser(store: WorkspaceStore, user: RbacUser): { bots: WorkspaceBot[]; customFolders: string[] } {
-  const activeBots = (store.bots || []).filter((b) => b && !isBotTombstonedServer(b));
+  const activeBots = (store.bots || [])
+    .filter((b) => b && !isBotTombstonedServer(b))
+    .map((b) => {
+      const cleanDel = sanitizeDeletedRowIdsServer(b._deletedRowIds);
+      if (Object.keys(cleanDel).length === 0) return b;
+      return { ...b, _deletedRowIds: cleanDel, rows: stripDeletedRowsServer(b.rows || [], cleanDel) };
+    });
   if (user.role === 'admin') {
     const visibleFolders = (store.customFolders || []).filter((f) => {
       const fl = normalizeFolderNameServer(f).toLowerCase();
@@ -2982,17 +3056,22 @@ async function startServer(): Promise<void> {
       if (isBotTombstonedServer(ib)) continue;
       const existingIdx = workspaceStore.bots.findIndex((b) => b.id === ib.id);
       if (existingIdx < 0) {
+        const cleanDel = sanitizeDeletedRowIdsServer(ib._deletedRowIds);
         workspaceStore.bots.push({
           ...ib,
           folder: normalizeFolderNameServer(ib.folder),
           columns: Array.isArray(ib.columns) ? ib.columns : [],
-          rows: Array.isArray(ib.rows) ? ib.rows : [],
+          _deletedRowIds: cleanDel,
+          rows: stripDeletedRowsServer(Array.isArray(ib.rows) ? ib.rows : [], cleanDel),
         });
         addedBots++;
       } else {
         const cur = workspaceStore.bots[existingIdx];
+        const mergedDel = mergeDeletedRowIdsServer(cur._deletedRowIds, ib._deletedRowIds, cur.rows || []);
+        cur._deletedRowIds = mergedDel;
+        cur.rows = stripDeletedRowsServer(cur.rows || [], mergedDel);
         const existingRowIds = new Set((cur.rows || []).map((r) => r.id));
-        const extraRows = (ib.rows || []).filter((r) => r && r.id && !existingRowIds.has(r.id));
+        const extraRows = stripDeletedRowsServer(ib.rows || [], mergedDel).filter((r) => r && r.id && !existingRowIds.has(r.id));
         if (extraRows.length > 0) {
           cur.rows = [...(cur.rows || []), ...extraRows];
           addedRows += extraRows.length;
@@ -3032,11 +3111,14 @@ async function startServer(): Promise<void> {
     const nowIso = new Date().toISOString();
 
     if (user.role === 'admin') {
+      const rawIncomingRows = Array.isArray(incoming.rows) ? incoming.rows : [];
+      const mergedDelMap = mergeDeletedRowIdsServer(existingBot?._deletedRowIds, incoming._deletedRowIds, rawIncomingRows);
       const savedBot: WorkspaceBot = {
         ...incoming,
         folder: incomingFolder,
         columns: Array.isArray(incoming.columns) ? incoming.columns : [],
-        rows: Array.isArray(incoming.rows) ? incoming.rows : [],
+        _deletedRowIds: mergedDelMap,
+        rows: stripDeletedRowsServer(rawIncomingRows, mergedDelMap),
         lastEditedBy: user.email || user.username,
         updatedAt: nowIso,
       };
@@ -3069,6 +3151,7 @@ async function startServer(): Promise<void> {
           return;
         }
       }
+      const mergedDelMap = mergeDeletedRowIdsServer(existingBot?._deletedRowIds, incoming._deletedRowIds, incomingRows);
       let mergedRows = incomingRows;
       if (existingBot && hasCustomerRestriction) {
         const effExisting = getRowEffectiveCustomers(existingBot);
@@ -3078,12 +3161,14 @@ async function startServer(): Promise<void> {
         const incomingIdSet = new Set(incomingRows.map((r) => r.id));
         mergedRows = [...incomingRows, ...preservedUnassignedRows.filter((r) => !incomingIdSet.has(r.id))];
       }
+      mergedRows = stripDeletedRowsServer(mergedRows, mergedDelMap);
       const savedBot: WorkspaceBot = {
         ...incoming,
         folder: incomingFolder,
         telegramToken: existingBot?.telegramToken || '',
         webhookSecret: existingBot?.webhookSecret || '',
         columns: Array.isArray(incoming.columns) ? incoming.columns : existingBot?.columns || [],
+        _deletedRowIds: mergedDelMap,
         rows: mergedRows,
         lastEditedBy: user.email || user.username,
         updatedAt: nowIso,
@@ -3122,15 +3207,20 @@ async function startServer(): Promise<void> {
       }
     }
 
+    const mergedDelMap = mergeDeletedRowIdsServer(existingBot._deletedRowIds, incoming._deletedRowIds, incomingRows);
     const effExisting = getRowEffectiveCustomers(existingBot);
     const untouchedRows = (existingBot.rows || []).filter(
       (r) => !isRowAuthorizedForUser(existingBot, r, user, effExisting.get(r.id) || ''),
     );
     const incomingIdSet = new Set(incomingRows.map((r) => r.id));
-    const mergedRows = [...incomingRows, ...untouchedRows.filter((r) => !incomingIdSet.has(r.id))];
+    const mergedRows = stripDeletedRowsServer(
+      [...incomingRows, ...untouchedRows.filter((r) => !incomingIdSet.has(r.id))],
+      mergedDelMap,
+    );
 
     const savedBot: WorkspaceBot = {
       ...existingBot,
+      _deletedRowIds: mergedDelMap,
       rows: mergedRows,
       lastEditedBy: user.email || user.username,
       updatedAt: nowIso,
@@ -3142,7 +3232,7 @@ async function startServer(): Promise<void> {
 
     res.json({
       ok: true,
-      bot: stripBotSecretsForRole({ ...savedBot, rows: incomingRows }, 'staff'),
+      bot: stripBotSecretsForRole({ ...savedBot, rows: stripDeletedRowsServer(incomingRows, mergedDelMap) }, 'staff'),
       updatedAt: nowIso,
     });
   });
