@@ -2880,10 +2880,24 @@
     var NOTIFICATION_BOT_ID = '__tablebot_notifications_feed__';
     var CLIENT_SESSION_ID = 'sess_' + Math.random().toString(36).slice(2) + '_' + Date.now();
     var _tbMemAuthToken = '';
+    var _tbMemAppPassword = '';
     var _tbEventSource = null;
     var _tbLegacySeededForAdmin = false;
     var _tbPollTimerStarted = false;
-    var _tbStaticAuthUi = { tab: 'login', lastIdent: '', error: '', msg: '', statusCode: '', pollTimer: null };
+    var _tbStaticAuthUi = { tab: 'login', lastIdent: '', lastAdminEmail: '', lastRegName: '', lastRegTg: '', error: '', msg: '', statusCode: '', pollTimer: null };
+    function isTelegramWebAppContext() {
+      try {
+        if (typeof window === 'undefined') return false;
+        if (window.Telegram && window.Telegram.WebApp && (window.Telegram.WebApp.initData || (window.Telegram.WebApp.initDataUnsafe && window.Telegram.WebApp.initDataUnsafe.user))) {
+          return true;
+        }
+        var qs = String(window.location && window.location.search || '');
+        var hsh = String(window.location && window.location.hash || '');
+        if (/tgWebAppData=/i.test(qs) || /tgWebAppData=/i.test(hsh)) return true;
+        var ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '';
+        return /telegram/i.test(ua);
+      } catch (e) { return false; }
+    }
     function isServerAuthRequired() {
       return typeof hasBackendApiServer === 'function' ? hasBackendApiServer() : (window.location.protocol === 'http:' || window.location.protocol === 'https:');
     }
@@ -2971,6 +2985,7 @@
         deviceLabel: String(raw.device_label || raw.deviceLabel || '').trim(),
         platform: String(raw.platform || '').trim(),
         source: String(raw.source || '').trim(),
+        hasAppPasscode: Boolean(raw.has_app_passcode || raw.hasAppPasscode || raw.app_passcode || raw.appPasscode),
         updatedAt: raw.updated_at || raw.updatedAt || new Date().toISOString()
       };
     }
@@ -3148,6 +3163,8 @@
       var sig = getActiveOpenerIdentitySignals();
       var primaryAdm = getStaticPrimaryAdminEmail();
       var localList = getStaticRbacUsersNormalized();
+      var sbConnected = Boolean(typeof state !== 'undefined' && state && state.supabaseConfig && state.supabaseConfig.isConnected);
+      var inTgCtx = Boolean((typeof isTelegramWebAppContext === 'function' && isTelegramWebAppContext()) || sig.tgU);
       if (sig.authEmail) {
         if (sig.authEmail === primaryAdm) {
           if (typeof state !== 'undefined' && state && state.staticSupabaseRbacUser) return state.staticSupabaseRbacUser;
@@ -3187,22 +3204,30 @@
         };
       }
       if (explicitSignedOut) return null;
+      if (typeof state !== 'undefined' && state && state.staticSupabaseRbacUser) {
+        return state.staticSupabaseRbacUser;
+      }
+      if (sbConnected) {
+        // When Supabase Cloud is connected, non-Admin users must verify their App Password via RPC (no unauthenticated localStorage bypass)
+        if (sig.tgU && (sig.tgId || sig.tgUn || sig.tgFull)) {
+          return {
+            id: sig.tgUn || ('tg_' + (sig.tgId || 'guest')),
+            email: buildSyntheticRbacEmail({ telegramUsername: sig.tgUn, telegramId: sig.tgId, displayName: sig.tgFull }),
+            displayName: sig.tgFull || sig.tgUn || ('TG-' + sig.tgId),
+            username: normalizeRbacHandleClean(sig.tgUn || sig.tgFull),
+            telegramId: sig.tgId,
+            telegramUsername: sig.tgUn,
+            role: 'none',
+            status: 'pending',
+            approved: false,
+            assignedFolders: [],
+            assignedBotIds: [],
+            assignedCustomers: []
+          };
+        }
+        return null;
+      }
       if (sig.tgU && (sig.tgId || sig.tgUn || sig.tgFull)) {
-        if (typeof state !== 'undefined' && state && state.staticSupabaseRbacUser) {
-          return state.staticSupabaseRbacUser;
-        }
-        var tgMatch = matchRbacUserByIdentity(localList, {
-          telegramId: sig.tgId,
-          telegramUsername: sig.tgUn,
-          displayName: sig.tgFull,
-          username: normalizeRbacHandleClean(sig.tgUn || sig.tgFull)
-        });
-        if (tgMatch) {
-          var tgMatchMail = String(tgMatch.email || '').trim().toLowerCase();
-          if (tgMatchMail !== primaryAdm || (tgMatch.telegramId && sig.tgId && String(tgMatch.telegramId) === String(sig.tgId))) {
-            return tgMatch;
-          }
-        }
         return {
           id: sig.tgUn || ('tg_' + (sig.tgId || 'guest')),
           email: buildSyntheticRbacEmail({ telegramUsername: sig.tgUn, telegramId: sig.tgId, displayName: sig.tgFull }),
@@ -3218,7 +3243,7 @@
           assignedCustomers: []
         };
       }
-      if (sig.greetName) {
+      if (sig.greetName && !inTgCtx) {
         var namedByName = matchRbacUserByIdentity(localList, {
           displayName: sig.greetName,
           username: normalizeRbacHandleClean(sig.greetName),
@@ -3228,7 +3253,7 @@
           return namedByName;
         }
       }
-      if (sig.storedEmail && sig.storedEmail !== primaryAdm) {
+      if (sig.storedEmail && sig.storedEmail !== primaryAdm && !inTgCtx) {
         var namedMatch = matchRbacUserByIdentity(localList, {
           email: sig.storedEmail || '',
           displayName: sig.greetName
@@ -3237,9 +3262,7 @@
           return namedMatch;
         }
       }
-      var sbAuthActive = false;
-      try { sbAuthActive = localStorage.getItem(STORAGE_SB_AUTH_ACTIVE) === '1'; } catch (eSba) {}
-      if (sig.storedEmail === primaryAdm && !sig.tgU && (!state.supabaseConfig || !state.supabaseConfig.isConnected || sbAuthActive)) {
+      if (sig.storedEmail === primaryAdm && !inTgCtx && !sig.tgU && !sbConnected) {
         return {
           id: primaryAdm,
           email: primaryAdm,
@@ -3432,6 +3455,7 @@
       }
     }
     function clearInMemoryWorkspaceData() {
+      _tbMemAppPassword = '';
       if (typeof state === 'undefined' || !state) return;
       state.bots = [];
       state.customFolders = [];
@@ -3767,6 +3791,487 @@
       'end;\n' +
       '$$;\n' +
       'grant execute on function public.tb_submit_access_request(text, text, text, text, text, text, text, text, integer, boolean) to anon, authenticated;\n\n' +
+      '-- Per-User App Passcode Secret Hash Storage (RLS enabled with NO public policies — RPC only):\n' +
+      'create table if not exists public.workspace_user_secrets (\n' +
+      '  email text primary key,\n' +
+      "  salt text not null default '',\n" +
+      "  passcode_hash text not null default '',\n" +
+      '  updated_at timestamptz default now()\n' +
+      ');\n' +
+      'alter table public.workspace_user_secrets enable row level security;\n\n' +
+      'create or replace function public.tb_cleanup_user_secret()\n' +
+      'returns trigger language plpgsql security definer set search_path = public as $$\n' +
+      'begin\n' +
+      '  delete from public.workspace_user_secrets where lower(email) = lower(old.email);\n' +
+      '  return old;\n' +
+      'end;\n' +
+      '$$;\n' +
+      'drop trigger if exists trg_tb_cleanup_user_secret on public.workspace_users;\n' +
+      'create trigger trg_tb_cleanup_user_secret\n' +
+      '  after delete on public.workspace_users\n' +
+      '  for each row execute function public.tb_cleanup_user_secret();\n\n' +
+      'create or replace function public.tb_resolve_workspace_user(\n' +
+      "  p_identifier text default '',\n" +
+      "  p_telegram_id text default '',\n" +
+      "  p_telegram_username text default ''\n" +
+      ')\n' +
+      'returns public.workspace_users\n' +
+      'language plpgsql stable security definer set search_path = public as $$\n' +
+      'declare\n' +
+      "  v_ident text := lower(trim(coalesce(p_identifier, '')));\n" +
+      "  v_ident_noat text := regexp_replace(v_ident, '^@+', '');\n" +
+      "  v_tg_id text := left(trim(coalesce(p_telegram_id, '')), 80);\n" +
+      "  v_tg_noat text := lower(regexp_replace(trim(coalesce(p_telegram_username, '')), '^@+', ''));\n" +
+      '  v_row public.workspace_users%rowtype;\n' +
+      'begin\n' +
+      "  if v_ident = '' and v_tg_id = '' and v_tg_noat = '' then\n" +
+      '    return null;\n' +
+      '  end if;\n' +
+      '  select * into v_row from public.workspace_users wu\n' +
+      '  where (v_ident <> \'\' and lower(wu.email) = v_ident)\n' +
+      "     or (v_ident_noat <> '' and (\n" +
+      "          lower(regexp_replace(coalesce(wu.telegram_username, ''), '^@+', '')) = v_ident_noat\n" +
+      "       or lower(regexp_replace(coalesce(wu.username, ''), '^@+', '')) = v_ident_noat\n" +
+      '       or lower(trim(coalesce(wu.display_name, \'\'))) = v_ident\n' +
+      '     ))\n' +
+      "     or (v_tg_id <> '' and wu.telegram_id = v_tg_id)\n" +
+      "     or (v_tg_noat <> '' and lower(regexp_replace(coalesce(wu.telegram_username, ''), '^@+', '')) = v_tg_noat)\n" +
+      '  order by\n' +
+      '    case\n' +
+      "      when v_ident <> '' and lower(wu.email) = v_ident then 0\n" +
+      "      when v_ident_noat <> '' and (lower(regexp_replace(coalesce(wu.telegram_username, ''), '^@+', '')) = v_ident_noat or lower(regexp_replace(coalesce(wu.username, ''), '^@+', '')) = v_ident_noat or lower(trim(coalesce(wu.display_name, ''))) = v_ident) then 1\n" +
+      "      when v_tg_id <> '' and wu.telegram_id = v_tg_id then 2\n" +
+      "      when v_tg_noat <> '' and lower(regexp_replace(coalesce(wu.telegram_username, ''), '^@+', '')) = v_tg_noat then 3\n" +
+      '      else 9\n' +
+      '    end,\n' +
+      '    wu.updated_at desc\n' +
+      '  limit 1;\n' +
+      '  if not found then return null; end if;\n' +
+      '  return v_row;\n' +
+      'end;\n' +
+      '$$;\n\n' +
+      'create or replace function public.tb_check_workspace_app_password(\n' +
+      "  p_user_email text default '',\n" +
+      "  p_pass text default ''\n" +
+      ')\n' +
+      'returns boolean\n' +
+      'language plpgsql stable security definer set search_path = public as $$\n' +
+      'declare\n' +
+      "  v_clean text := trim(coalesce(p_pass, ''));\n" +
+      "  v_email text := lower(trim(coalesce(p_user_email, '')));\n" +
+      '  v_salt text;\n' +
+      '  v_hash text;\n' +
+      '  v_ws_code text;\n' +
+      'begin\n' +
+      "  if v_clean = '' then return false; end if;\n" +
+      "  if v_email <> '' then\n" +
+      '    select s.salt, s.passcode_hash into v_salt, v_hash\n' +
+      '    from public.workspace_user_secrets s\n' +
+      '    where lower(s.email) = v_email limit 1;\n' +
+      "    if found and coalesce(v_hash, '') <> '' then\n" +
+      "      return v_hash = encode(sha256(convert_to(coalesce(v_salt, '') || ':' || v_clean, 'UTF8')), 'hex');\n" +
+      '    end if;\n' +
+      '  end if;\n' +
+      "  select coalesce(nullif(trim(ub.bot_data ->> 'accessCode'), ''), '1234') into v_ws_code\n" +
+      '  from public.user_bots ub\n' +
+      "  where ub.id = '__tablebot_security_config__' limit 1;\n" +
+      "  if not found or v_ws_code is null or v_ws_code = '' then\n" +
+      "    v_ws_code := '1234';\n" +
+      '  end if;\n' +
+      '  return v_clean = v_ws_code;\n' +
+      'end;\n' +
+      '$$;\n\n' +
+      'create or replace function public.tb_sanitize_workspace_user_json(p_row public.workspace_users)\n' +
+      'returns jsonb\n' +
+      'language sql stable security definer set search_path = public as $$\n' +
+      '  select jsonb_build_object(\n' +
+      "    'id', p_row.id,\n" +
+      "    'user_id', p_row.user_id,\n" +
+      "    'email', p_row.email,\n" +
+      "    'username', p_row.username,\n" +
+      "    'display_name', p_row.display_name,\n" +
+      "    'telegram_id', p_row.telegram_id,\n" +
+      "    'telegram_username', p_row.telegram_username,\n" +
+      "    'role', p_row.role,\n" +
+      "    'approved', p_row.approved,\n" +
+      "    'blocked', p_row.blocked,\n" +
+      "    'block_expires_at', p_row.block_expires_at,\n" +
+      "    'status', case when p_row.blocked and (p_row.block_expires_at is null or p_row.block_expires_at > now()) then 'blocked' when p_row.approved then 'active' else 'pending' end,\n" +
+      "    'assigned_folders', coalesce(p_row.assigned_folders, '{}'),\n" +
+      "    'assigned_bot_ids', coalesce(p_row.assigned_bot_ids, '{}'),\n" +
+      "    'assigned_customers', coalesce(p_row.assigned_customers, '{}'),\n" +
+      "    'active_seconds', coalesce(p_row.active_seconds, 0),\n" +
+      "    'last_seen', p_row.last_seen,\n" +
+      "    'last_app_open_at', p_row.last_app_open_at,\n" +
+      "    'opens', coalesce(p_row.opens, 0),\n" +
+      "    'has_app_passcode', exists(select 1 from public.workspace_user_secrets s where lower(s.email) = lower(p_row.email) and s.passcode_hash <> '')\n" +
+      '  );\n' +
+      '$$;\n\n' +
+      'create or replace function public.tb_admin_set_user_passcode(p_email text, p_passcode text default \'\')\n' +
+      'returns void\n' +
+      'language plpgsql security definer set search_path = public as $$\n' +
+      'declare\n' +
+      "  v_email text := lower(trim(coalesce(p_email, '')));\n" +
+      "  v_pass text := trim(coalesce(p_passcode, ''));\n" +
+      '  v_salt text;\n' +
+      '  v_hash text;\n' +
+      'begin\n' +
+      "  if public.tb_is_blocked() or public.tb_current_role() <> 'admin' then\n" +
+      "    raise exception 'Admin authorization required';\n" +
+      '  end if;\n' +
+      "  if v_email = '' then return; end if;\n" +
+      "  if v_pass = '' then\n" +
+      '    delete from public.workspace_user_secrets where lower(email) = v_email;\n' +
+      '    return;\n' +
+      '  end if;\n' +
+      '  v_salt := md5(gen_random_uuid()::text || clock_timestamp()::text);\n' +
+      "  v_hash := encode(sha256(convert_to(v_salt || ':' || v_pass, 'UTF8')), 'hex');\n" +
+      '  insert into public.workspace_user_secrets (email, salt, passcode_hash, updated_at)\n' +
+      '  values (v_email, v_salt, v_hash, now())\n' +
+      '  on conflict (email) do update set\n' +
+      '    salt = excluded.salt,\n' +
+      '    passcode_hash = excluded.passcode_hash,\n' +
+      '    updated_at = now();\n' +
+      'end;\n' +
+      '$$;\n' +
+      "grant execute on function public.tb_admin_set_user_passcode(text, text) to authenticated;\n\n" +
+      'create or replace function public.tb_admin_list_passcode_flags()\n' +
+      'returns text[]\n' +
+      'language plpgsql stable security definer set search_path = public as $$\n' +
+      'begin\n' +
+      "  if public.tb_is_blocked() or public.tb_current_role() <> 'admin' then\n" +
+      "    raise exception 'Admin authorization required';\n" +
+      '  end if;\n' +
+      "  return coalesce((select array_agg(lower(email)) from public.workspace_user_secrets where passcode_hash <> ''), '{}');\n" +
+      'end;\n' +
+      '$$;\n' +
+      'grant execute on function public.tb_admin_list_passcode_flags() to authenticated;\n\n' +
+      'create or replace function public.tb_verify_app_login(\n' +
+      "  p_identifier text default '',\n" +
+      "  p_app_password text default '',\n" +
+      "  p_display_name text default '',\n" +
+      "  p_telegram_id text default '',\n" +
+      "  p_telegram_username text default '',\n" +
+      "  p_device_id text default '',\n" +
+      "  p_device_label text default '',\n" +
+      "  p_platform text default '',\n" +
+      "  p_source text default '',\n" +
+      '  p_delta_seconds integer default 0,\n' +
+      '  p_app_opened boolean default true,\n' +
+      '  p_register_if_missing boolean default true\n' +
+      ')\n' +
+      'returns jsonb\n' +
+      'language plpgsql security definer set search_path = public as $$\n' +
+      'declare\n' +
+      "  v_ident text := trim(coalesce(p_identifier, ''));\n" +
+      "  v_tg_id text := left(trim(coalesce(p_telegram_id, '')), 80);\n" +
+      "  v_tg_raw text := regexp_replace(trim(coalesce(p_telegram_username, '')), '^@+', '');\n" +
+      "  v_tg_un text := case when v_tg_raw <> '' then '@' || left(v_tg_raw, 78) else '' end;\n" +
+      "  v_name text := left(trim(coalesce(p_display_name, '')), 100);\n" +
+      "  v_dev_id text := left(trim(coalesce(p_device_id, '')), 120);\n" +
+      '  v_add integer := greatest(0, least(coalesce(p_delta_seconds, 0), 60));\n' +
+      '  v_row public.workspace_users%rowtype;\n' +
+      '  v_target_email text;\n' +
+      '  v_un_clean text;\n' +
+      '  v_is_admin boolean := false;\n' +
+      'begin\n' +
+      '  v_row := public.tb_resolve_workspace_user(v_ident, v_tg_id, v_tg_un);\n' +
+      '  if v_row.id is not null then\n' +
+      "    if v_row.role = 'admin' then\n" +
+      "      return jsonb_build_object('ok', false, 'code', 'ADMIN_SUPABASE_REQUIRED');\n" +
+      '    end if;\n' +
+      '    if not public.tb_check_workspace_app_password(v_row.email, p_app_password) then\n' +
+      "      return jsonb_build_object('ok', false, 'code', 'INVALID_PASSWORD');\n" +
+      '    end if;\n' +
+      '    if v_row.blocked and v_row.block_expires_at is not null and v_row.block_expires_at <= now() then\n' +
+      '      update public.workspace_users set blocked = false, block_expires_at = null, updated_at = now() where id = v_row.id returning * into v_row;\n' +
+      '    end if;\n' +
+      '    if v_row.blocked and (v_row.block_expires_at is null or v_row.block_expires_at > now()) then\n' +
+      "      return jsonb_build_object('ok', false, 'code', 'USER_BLOCKED', 'block_expires_at', v_row.block_expires_at, 'profile', public.tb_sanitize_workspace_user_json(v_row));\n" +
+      '    end if;\n' +
+      '    update public.workspace_users set\n' +
+      '      first_seen = coalesce(first_seen, now()),\n' +
+      '      last_seen = now(),\n' +
+      '      last_app_open_at = case when p_app_opened then now() else last_app_open_at end,\n' +
+      '      opens = coalesce(opens, 0) + case when p_app_opened then 1 else 0 end,\n' +
+      '      active_seconds = coalesce(active_seconds, 0) + v_add,\n' +
+      "      device_id = case when v_dev_id <> '' then v_dev_id else device_id end,\n" +
+      "      device_label = case when trim(coalesce(p_device_label, '')) <> '' then left(trim(p_device_label), 140) else device_label end,\n" +
+      "      platform = case when trim(coalesce(p_platform, '')) <> '' then left(trim(p_platform), 60) else platform end,\n" +
+      "      source = case when trim(coalesce(p_source, '')) <> '' then left(trim(p_source), 60) else source end,\n" +
+      "      telegram_id = case when (telegram_id = '' or telegram_id is null) and v_tg_id <> '' then v_tg_id else telegram_id end,\n" +
+      "      telegram_username = case when (telegram_username = '' or telegram_username is null) and v_tg_un <> '' then v_tg_un else telegram_username end,\n" +
+      "      display_name = case when (display_name = '' or display_name is null) and v_name <> '' then v_name else display_name end,\n" +
+      '      updated_at = now()\n' +
+      '    where id = v_row.id\n' +
+      '    returning * into v_row;\n' +
+      '    if not v_row.approved then\n' +
+      "      return jsonb_build_object('ok', false, 'code', 'PENDING_APPROVAL', 'profile', public.tb_sanitize_workspace_user_json(v_row));\n" +
+      '    end if;\n' +
+      "    return jsonb_build_object('ok', true, 'code', 'OK', 'profile', public.tb_sanitize_workspace_user_json(v_row));\n" +
+      '  end if;\n\n' +
+      '  if not public.tb_check_workspace_app_password(\'\', p_app_password) then\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'INVALID_PASSWORD');\n" +
+      '  end if;\n' +
+      '  if not coalesce(p_register_if_missing, true) then\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'NOT_REGISTERED');\n" +
+      '  end if;\n\n' +
+      "  if position('@' in v_ident) > 1 and v_ident !~ '^@' then\n" +
+      '    v_target_email := lower(v_ident);\n' +
+      "  elsif v_tg_raw <> '' then\n" +
+      "    v_target_email := 'tg_' || regexp_replace(lower(v_tg_raw), '[^a-z0-9_-]+', '_', 'g') || '@telegram.local';\n" +
+      "  elsif v_tg_id <> '' then\n" +
+      "    v_target_email := 'tgid_' || regexp_replace(v_tg_id, '[^a-zA-Z0-9_-]', '', 'g') || '@telegram.local';\n" +
+      "  elsif coalesce(nullif(v_name, ''), nullif(v_ident, '')) is not null then\n" +
+      "    v_target_email := 'usr_' || regexp_replace(lower(coalesce(nullif(v_name, ''), v_ident)), '[^a-z0-9_-]+', '_', 'g') || '@workspace.local';\n" +
+      "  elsif v_dev_id <> '' then\n" +
+      "    v_target_email := 'dev_' || regexp_replace(lower(v_dev_id), '[^a-z0-9_-]+', '_', 'g') || '@workspace.local';\n" +
+      '  else\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'INVALID_IDENTIFIER');\n" +
+      '  end if;\n\n' +
+      "  select exists(select 1 from public.workspace_users where lower(email) = lower(v_target_email) and role = 'admin') into v_is_admin;\n" +
+      "  if v_is_admin or lower(v_target_email) = 'umery1969@gmail.com' then\n" +
+      "    return jsonb_build_object('ok', false, 'code', 'ADMIN_SUPABASE_REQUIRED');\n" +
+      '  end if;\n\n' +
+      "  v_un_clean := coalesce(nullif(lower(v_tg_raw), ''), left(regexp_replace(lower(coalesce(nullif(v_name, ''), nullif(regexp_replace(v_ident, '^@+', ''), ''), split_part(v_target_email, '@', 1))), '[^a-z0-9_-]+', '_', 'g'), 60));\n" +
+      '  insert into public.workspace_users (\n' +
+      '    email, username, display_name, telegram_id, telegram_username,\n' +
+      '    role, approved, blocked, device_id, device_label, platform, source,\n' +
+      '    active_seconds, opens, first_seen, last_seen, last_app_open_at, updated_at\n' +
+      '  ) values (\n' +
+      '    v_target_email, v_un_clean,\n' +
+      "    coalesce(nullif(v_name, ''), nullif(v_ident, ''), nullif(v_tg_un, ''), split_part(v_target_email, '@', 1)),\n" +
+      '    v_tg_id, v_tg_un,\n' +
+      "    'staff', false, false, v_dev_id, left(trim(coalesce(p_device_label, '')), 140),\n" +
+      "    left(trim(coalesce(p_platform, '')), 60), left(trim(coalesce(p_source, '')), 60),\n" +
+      '    v_add, case when p_app_opened then 1 else 0 end, now(), now(), case when p_app_opened then now() else null end, now()\n' +
+      '  )\n' +
+      '  on conflict (email) do update set\n' +
+      '    last_seen = now(),\n' +
+      '    opens = coalesce(public.workspace_users.opens, 0) + case when p_app_opened then 1 else 0 end,\n' +
+      '    active_seconds = coalesce(public.workspace_users.active_seconds, 0) + v_add,\n' +
+      '    updated_at = now()\n' +
+      '  returning * into v_row;\n\n' +
+      "  if v_row.blocked and (v_row.block_expires_at is null or v_row.block_expires_at > now()) then\n" +
+      "    return jsonb_build_object('ok', false, 'code', 'USER_BLOCKED', 'block_expires_at', v_row.block_expires_at, 'profile', public.tb_sanitize_workspace_user_json(v_row));\n" +
+      '  end if;\n' +
+      '  if not v_row.approved then\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'PENDING_APPROVAL', 'profile', public.tb_sanitize_workspace_user_json(v_row));\n" +
+      '  end if;\n' +
+      "  return jsonb_build_object('ok', true, 'code', 'OK', 'profile', public.tb_sanitize_workspace_user_json(v_row));\n" +
+      'end;\n' +
+      '$$;\n' +
+      'grant execute on function public.tb_verify_app_login(text, text, text, text, text, text, text, text, text, integer, boolean, boolean) to anon, authenticated;\n\n' +
+      'create or replace function public.tb_fetch_authorized_workspace(\n' +
+      "  p_identifier text default '',\n" +
+      "  p_app_password text default '',\n" +
+      "  p_telegram_id text default '',\n" +
+      "  p_telegram_username text default ''\n" +
+      ')\n' +
+      'returns jsonb\n' +
+      'language plpgsql security definer set search_path = public as $$\n' +
+      'declare\n' +
+      '  v_row public.workspace_users%rowtype;\n' +
+      '  v_sec jsonb;\n' +
+      '  v_safe_sec jsonb;\n' +
+      '  v_records jsonb;\n' +
+      '  v_skeletons jsonb;\n' +
+      'begin\n' +
+      '  v_row := public.tb_resolve_workspace_user(p_identifier, p_telegram_id, p_telegram_username);\n' +
+      '  if v_row.id is null then\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'NOT_FOUND');\n" +
+      '  end if;\n' +
+      "  if v_row.role = 'admin' then\n" +
+      "    return jsonb_build_object('ok', false, 'code', 'ADMIN_SUPABASE_REQUIRED');\n" +
+      '  end if;\n' +
+      '  if not public.tb_check_workspace_app_password(v_row.email, p_app_password) then\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'INVALID_PASSWORD');\n" +
+      '  end if;\n' +
+      '  if v_row.blocked and (v_row.block_expires_at is null or v_row.block_expires_at > now()) then\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'USER_BLOCKED', 'block_expires_at', v_row.block_expires_at);\n" +
+      '  end if;\n' +
+      '  if not v_row.approved then\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'PENDING_APPROVAL', 'profile', public.tb_sanitize_workspace_user_json(v_row));\n" +
+      '  end if;\n\n' +
+      '  update public.workspace_users set last_seen = now(), updated_at = now() where id = v_row.id returning * into v_row;\n\n' +
+      "  select ub.bot_data into v_sec from public.user_bots ub where ub.id = '__tablebot_security_config__' limit 1;\n" +
+      '  if v_sec is not null then\n' +
+      '    v_safe_sec := jsonb_build_object(\n' +
+      "      'id', '__tablebot_security_config__',\n" +
+      "      'accessLockEnabled', coalesce((v_sec ->> 'accessLockEnabled')::boolean, true),\n" +
+      "      'forceLockAt', v_sec -> 'forceLockAt',\n" +
+      "      'folderLocks', coalesce(v_sec -> 'folderLocks', '{}'::jsonb),\n" +
+      "      'botLocks', coalesce(v_sec -> 'botLocks', '{}'::jsonb),\n" +
+      "      'revokedUsers', coalesce(v_sec -> 'revokedUsers', '{}'::jsonb),\n" +
+      "      'deletedFolders', coalesce(v_sec -> 'deletedFolders', '{}'::jsonb),\n" +
+      "      'deletedBotIds', coalesce(v_sec -> 'deletedBotIds', '{}'::jsonb),\n" +
+      "      'restoredFolders', coalesce(v_sec -> 'restoredFolders', '{}'::jsonb),\n" +
+      "      'restoredBots', coalesce(v_sec -> 'restoredBots', '{}'::jsonb),\n" +
+      "      'deletedRowIdsByBot', coalesce(v_sec -> 'deletedRowIdsByBot', '{}'::jsonb),\n" +
+      "      'restoredRowsByBot', coalesce(v_sec -> 'restoredRowsByBot', '{}'::jsonb),\n" +
+      "      'overdueAmharicHeader', v_sec -> 'overdueAmharicHeader',\n" +
+      "      'overdueRedCardHeader', v_sec -> 'overdueRedCardHeader',\n" +
+      "      'overdueMinDays', v_sec -> 'overdueMinDays',\n" +
+      "      'updatedAt', v_sec -> 'updatedAt'\n" +
+      '    );\n' +
+      '  else\n' +
+      '    v_safe_sec := null;\n' +
+      '  end if;\n\n' +
+      '  select coalesce(jsonb_agg(jsonb_build_object(\n' +
+      "    'id', cr.id,\n" +
+      "    'bot_id', cr.bot_id,\n" +
+      "    'folder', cr.folder,\n" +
+      "    'customer_name', cr.customer_name,\n" +
+      "    'assigned_actors', cr.assigned_actors,\n" +
+      "    'row_data', cr.row_data,\n" +
+      "    'updated_at', cr.updated_at\n" +
+      '  ) order by cr.updated_at desc), \'[]\'::jsonb)\n' +
+      '  into v_records\n' +
+      '  from public.customer_records cr\n' +
+      '  where (\n' +
+      "    (v_row.role = 'manager'\n" +
+      "      and (cr.bot_id = any(v_row.assigned_bot_ids) or lower(coalesce(cr.folder, 'General')) = any(select lower(trim(f)) from unnest(v_row.assigned_folders) as f))\n" +
+      "      and (cardinality(v_row.assigned_customers) = 0 or lower(trim(coalesce(cr.customer_name, ''))) = any(select lower(trim(c)) from unnest(v_row.assigned_customers) as c)))\n" +
+      "    or (v_row.role = 'staff'\n" +
+      "      and ((cardinality(v_row.assigned_folders) = 0 and cardinality(v_row.assigned_bot_ids) = 0) or cr.bot_id = any(v_row.assigned_bot_ids) or lower(coalesce(cr.folder, 'General')) = any(select lower(trim(f)) from unnest(v_row.assigned_folders) as f))\n" +
+      '      and (\n' +
+      "        (cardinality(v_row.assigned_customers) = 0 and (cr.bot_id = any(v_row.assigned_bot_ids) or lower(coalesce(cr.folder, 'General')) = any(select lower(trim(f)) from unnest(v_row.assigned_folders) as f)))\n" +
+      "        or (cardinality(v_row.assigned_customers) > 0 and lower(trim(coalesce(cr.customer_name, ''))) = any(select lower(trim(c)) from unnest(v_row.assigned_customers) as c))\n" +
+      '        or exists (\n' +
+      '          select 1 from unnest(coalesce(cr.assigned_actors, \'{}\')) as act\n' +
+      "          where lower(trim(act)) in (lower(trim(v_row.email)), lower(trim(v_row.username)), lower(trim(v_row.display_name)), lower(trim(v_row.telegram_username)), lower(trim(v_row.telegram_id)))\n" +
+      "            and lower(trim(act)) <> ''\n" +
+      '        )\n' +
+      '      )\n' +
+      '    )\n' +
+      '  );\n\n' +
+      '  select coalesce(jsonb_agg(jsonb_build_object(\n' +
+      "    'id', ub.id,\n" +
+      "    'name', coalesce(ub.bot_data ->> 'name', 'Assigned Table'),\n" +
+      "    'folder', coalesce(ub.folder, ub.bot_data ->> 'folder', 'General'),\n" +
+      "    'columns', coalesce(ub.bot_data -> 'columns', '[]'::jsonb),\n" +
+      "    'updatedAt', coalesce(ub.bot_data ->> 'updatedAt', ub.updated_at::text)\n" +
+      '  )), \'[]\'::jsonb)\n' +
+      '  into v_skeletons\n' +
+      '  from public.user_bots ub\n' +
+      "  where ub.id not in ('__tablebot_security_config__', '__tablebot_notifications__')\n" +
+      '    and (\n' +
+      '      ub.id = any(v_row.assigned_bot_ids)\n' +
+      "      or (cardinality(v_row.assigned_customers) = 0 and lower(coalesce(ub.folder, ub.bot_data ->> 'folder', 'General')) = any(select lower(trim(f)) from unnest(v_row.assigned_folders) as f))\n" +
+      '    );\n\n' +
+      '  return jsonb_build_object(\n' +
+      "    'ok', true,\n" +
+      "    'code', 'OK',\n" +
+      "    'profile', public.tb_sanitize_workspace_user_json(v_row),\n" +
+      "    'securityConfig', v_safe_sec,\n" +
+      "    'customerRecords', v_records,\n" +
+      "    'botSkeletons', v_skeletons\n" +
+      '  );\n' +
+      'end;\n' +
+      '$$;\n' +
+      'grant execute on function public.tb_fetch_authorized_workspace(text, text, text, text) to anon, authenticated;\n\n' +
+      'create or replace function public.tb_staff_save_bot_records(\n' +
+      "  p_identifier text default '',\n" +
+      "  p_app_password text default '',\n" +
+      "  p_telegram_id text default '',\n" +
+      "  p_telegram_username text default '',\n" +
+      "  p_bot_id text default '',\n" +
+      "  p_folder text default 'General',\n" +
+      "  p_records jsonb default '[]'::jsonb,\n" +
+      "  p_delete_ids text[] default '{}'\n" +
+      ')\n' +
+      'returns jsonb\n' +
+      'language plpgsql security definer set search_path = public as $$\n' +
+      'declare\n' +
+      '  v_row public.workspace_users%rowtype;\n' +
+      '  v_owner_uid uuid;\n' +
+      "  v_folder text := coalesce(nullif(trim(coalesce(p_folder, '')), ''), 'General');\n" +
+      '  v_bot_allowed boolean := false;\n' +
+      '  v_rec jsonb;\n' +
+      '  v_rec_id text;\n' +
+      '  v_cust text;\n' +
+      '  v_cust_allowed boolean;\n' +
+      '  v_actors text[];\n' +
+      '  v_saved integer := 0;\n' +
+      'begin\n' +
+      "  if trim(coalesce(p_bot_id, '')) = '' then\n" +
+      "    return jsonb_build_object('ok', false, 'code', 'INVALID_BOT');\n" +
+      '  end if;\n' +
+      '  v_row := public.tb_resolve_workspace_user(p_identifier, p_telegram_id, p_telegram_username);\n' +
+      '  if v_row.id is null then\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'NOT_FOUND');\n" +
+      '  end if;\n' +
+      "  if v_row.role = 'admin' then\n" +
+      "    return jsonb_build_object('ok', false, 'code', 'ADMIN_SUPABASE_REQUIRED');\n" +
+      '  end if;\n' +
+      '  if not public.tb_check_workspace_app_password(v_row.email, p_app_password) then\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'INVALID_PASSWORD');\n" +
+      '  end if;\n' +
+      '  if v_row.blocked and (v_row.block_expires_at is null or v_row.block_expires_at > now()) then\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'USER_BLOCKED');\n" +
+      '  end if;\n' +
+      '  if not v_row.approved then\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'PENDING_APPROVAL');\n" +
+      '  end if;\n\n' +
+      '  v_owner_uid := v_row.user_id;\n' +
+      '  if v_owner_uid is null then\n' +
+      '    select ub.user_id into v_owner_uid from public.user_bots ub where ub.id = p_bot_id and ub.user_id is not null limit 1;\n' +
+      '  end if;\n' +
+      '  if v_owner_uid is null then\n' +
+      "    select wu.user_id into v_owner_uid from public.workspace_users wu where wu.role = 'admin' and wu.user_id is not null order by wu.updated_at desc limit 1;\n" +
+      '  end if;\n' +
+      '  if v_owner_uid is null then\n' +
+      '    select ub.user_id into v_owner_uid from public.user_bots ub where ub.user_id is not null limit 1;\n' +
+      '  end if;\n' +
+      '  if v_owner_uid is null then\n' +
+      "    return jsonb_build_object('ok', false, 'code', 'NO_OWNER_UID');\n" +
+      '  end if;\n\n' +
+      "  if v_row.role = 'manager' then\n" +
+      "    v_bot_allowed := (p_bot_id = any(v_row.assigned_bot_ids) or lower(v_folder) = any(select lower(trim(f)) from unnest(v_row.assigned_folders) as f));\n" +
+      '  else\n' +
+      "    v_bot_allowed := ((cardinality(v_row.assigned_folders) = 0 and cardinality(v_row.assigned_bot_ids) = 0) or p_bot_id = any(v_row.assigned_bot_ids) or lower(v_folder) = any(select lower(trim(f)) from unnest(v_row.assigned_folders) as f));\n" +
+      '  end if;\n\n' +
+      "  for v_rec in select value from jsonb_array_elements(coalesce(p_records, '[]'::jsonb)) loop\n" +
+      "    v_rec_id := trim(coalesce(v_rec ->> 'id', ''));\n" +
+      "    if v_rec_id = '' or position((p_bot_id || '__') in v_rec_id) <> 1 then\n" +
+      '      continue;\n' +
+      '    end if;\n' +
+      "    v_cust := trim(coalesce(v_rec ->> 'customer_name', ''));\n" +
+      '    v_cust_allowed := (\n' +
+      "      (cardinality(v_row.assigned_customers) = 0 and (p_bot_id = any(v_row.assigned_bot_ids) or lower(v_folder) = any(select lower(trim(f)) from unnest(v_row.assigned_folders) as f)))\n" +
+      "      or (cardinality(v_row.assigned_customers) > 0 and lower(v_cust) = any(select lower(trim(c)) from unnest(v_row.assigned_customers) as c))\n" +
+      '    );\n' +
+      '    if not (v_bot_allowed and v_cust_allowed) then\n' +
+      '      continue;\n' +
+      '    end if;\n' +
+      "    select coalesce(array_agg(x), '{}') into v_actors from jsonb_array_elements_text(coalesce(v_rec -> 'assigned_actors', '[]'::jsonb)) as x;\n" +
+      '    if coalesce(array_length(v_actors, 1), 0) = 0 then\n' +
+      "      v_actors := array[coalesce(nullif(v_row.telegram_username, ''), nullif(v_row.display_name, ''), v_row.email)];\n" +
+      '    end if;\n' +
+      '    insert into public.customer_records (id, bot_id, owner_user_id, folder, customer_name, assigned_actors, row_data, updated_at)\n' +
+      "    values (v_rec_id, p_bot_id, v_owner_uid, v_folder, v_cust, v_actors, coalesce(v_rec -> 'row_data', '{}'::jsonb), now())\n" +
+      '    on conflict (id) do update set\n' +
+      '      folder = excluded.folder,\n' +
+      '      customer_name = excluded.customer_name,\n' +
+      '      assigned_actors = excluded.assigned_actors,\n' +
+      '      row_data = excluded.row_data,\n' +
+      '      updated_at = now();\n' +
+      '    v_saved := v_saved + 1;\n' +
+      '  end loop;\n\n' +
+      "  if coalesce(array_length(p_delete_ids, 1), 0) > 0 and v_bot_allowed then\n" +
+      '    delete from public.customer_records cr\n' +
+      '    where cr.id = any(p_delete_ids)\n' +
+      '      and cr.bot_id = p_bot_id\n' +
+      '      and (\n' +
+      "        v_row.role = 'manager'\n" +
+      '        or cardinality(v_row.assigned_customers) = 0\n' +
+      "        or lower(trim(coalesce(cr.customer_name, ''))) = any(select lower(trim(c)) from unnest(v_row.assigned_customers) as c)\n" +
+      '      );\n' +
+      '  end if;\n\n' +
+      "  return jsonb_build_object('ok', true, 'code', 'OK', 'saved', v_saved);\n" +
+      'end;\n' +
+      '$$;\n' +
+      'grant execute on function public.tb_staff_save_bot_records(text, text, text, text, text, text, jsonb, text[]) to anon, authenticated;\n\n' +
       'drop policy if exists "Users manage own bots" on user_bots;\n' +
       'drop policy if exists "RBAC read bots" on user_bots;\n' +
       'drop policy if exists "RBAC write bots" on user_bots;\n' +
@@ -4109,6 +4614,9 @@
 
     function loadBots() {
       var tomb = loadDeletedTombstonesRaw();
+      if (typeof isAccessUnlocked === 'function' && !isAccessUnlocked()) {
+        return [];
+      }
       if (isServerAuthRequired()) {
         var rbacU = getCurrentRbacUser();
         if (!rbacU || !rbacU.id) return [];
@@ -4589,7 +5097,7 @@
           if (typeof renderApp === 'function') renderApp(true);
           return openFmt;
         }
-        if (!isAccessUnlocked() && document.getElementById('lock-form')) {
+        if (!isAccessUnlocked() && (document.getElementById('lock-form') || document.getElementById('static-login-form') || document.getElementById('static-register-form') || document.getElementById('static-admin-form') || document.getElementById('static-pending-card'))) {
           var nextVoiceKey = typeof getLockVoiceSessionKey === 'function' ? getLockVoiceSessionKey() : '';
           var voiceCtxChanged = reason === 'telegram_open' || (typeof _dailyVoiceCtrl !== 'undefined' && _dailyVoiceCtrl.sessionKey && _dailyVoiceCtrl.sessionKey !== nextVoiceKey);
           if (voiceCtxChanged) {
@@ -4665,7 +5173,7 @@
     }
 
     function loadSupabaseConfig() {
-      // Security: Never accept sb_url, sb_key, or sb_email overrides from URL query/hash parameters.
+      // Security: Only read stored localStorage config here; share links are sanitized strictly by applySafeSupabaseShareLinkFromUrl().
       var url = localStorage.getItem(STORAGE_SB_URL) || '';
       var key = localStorage.getItem(STORAGE_SB_KEY) || '';
       var storedEmail = '';
@@ -4673,6 +5181,63 @@
       var rbacU = typeof getCurrentRbacUser === 'function' ? getCurrentRbacUser() : null;
       var email = (rbacU && rbacU.email) || storedEmail || getDefaultActorForDevice();
       return { url: url, anonKey: key, userEmail: email, isConnected: Boolean(url && key) };
+    }
+    function isValidSupabaseProjectUrl(rawUrl) {
+      return /^https:\/\/[a-z0-9-]{4,64}\.supabase\.co\/?$/i.test(String(rawUrl || '').trim());
+    }
+    function isValidSupabasePublicAnonKey(rawKey) {
+      var k = String(rawKey || '').trim();
+      if (k.length < 20 || k.length > 1024 || /[\s"'<>]/.test(k)) return false;
+      if (/^sb_secret_/i.test(k)) return false;
+      if (k.indexOf('.') !== -1) {
+        try {
+          var parts = k.split('.');
+          if (parts.length === 3 && typeof atob === 'function') {
+            var b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+            while (b64.length % 4) b64 += '=';
+            var payload = JSON.parse(atob(b64));
+            if (payload && String(payload.role || '').toLowerCase() === 'service_role') return false;
+          }
+        } catch (eJwt) {}
+      }
+      return true;
+    }
+    function applySafeSupabaseShareLinkFromUrl() {
+      try {
+        if (typeof window === 'undefined' || !window.location || !window.location.search) return false;
+        var qs = new URLSearchParams(window.location.search || '');
+        var hasSbParams = qs.has('sb_url') || qs.has('sb_key') || qs.has('sb_email');
+        if (!hasSbParams) return false;
+        var rawUrl = String(qs.get('sb_url') || '').trim().replace(/\/+$/, '');
+        var rawKey = String(qs.get('sb_key') || '').trim();
+        // Strip share parameters from URL bar cleanly (never trust sb_email from URL)
+        try {
+          qs.delete('sb_url');
+          qs.delete('sb_key');
+          qs.delete('sb_email');
+          var nextSearch = qs.toString();
+          var cleanHref = window.location.pathname + (nextSearch ? ('?' + nextSearch) : '') + (window.location.hash || '');
+          if (window.history && typeof window.history.replaceState === 'function') {
+            window.history.replaceState(null, '', cleanHref);
+          }
+        } catch (eHist) {}
+        if (!isValidSupabaseProjectUrl(rawUrl) || !isValidSupabasePublicAnonKey(rawKey)) return false;
+        var sbAuthActiveNow = false;
+        try { sbAuthActiveNow = localStorage.getItem(STORAGE_SB_AUTH_ACTIVE) === '1'; } catch (eSa) {}
+        var existingUrl = localStorage.getItem(STORAGE_SB_URL) || '';
+        var existingKey = localStorage.getItem(STORAGE_SB_KEY) || '';
+        if (!sbAuthActiveNow || !existingUrl || !existingKey) {
+          localStorage.setItem(STORAGE_SB_URL, rawUrl);
+          localStorage.setItem(STORAGE_SB_KEY, rawKey);
+          if (typeof state !== 'undefined' && state) {
+            state.supabaseConfig = loadSupabaseConfig();
+            if (typeof resetSbClientInstance === 'function') resetSbClientInstance();
+            state.syncStatus = state.supabaseConfig.isConnected ? 'auth_required' : 'local';
+          }
+          return true;
+        }
+      } catch (e) {}
+      return false;
     }
 
     function loadJsonStorage(key, fallback) {
@@ -6566,7 +7131,7 @@
     var savedAdminCfg = loadJsonStorage(STORAGE_ADMIN_CFG, {});
     var state = {
       lang: localStorage.getItem(STORAGE_LANG) || 'en',
-      bots: isServerAuthRequired() ? [] : loadBots(),
+      bots: [],
       activeBotId: null,
       supabaseConfig: loadSupabaseConfig(),
       authSession: null,
@@ -6639,7 +7204,7 @@
       folderHistory: isServerAuthRequired() ? [] : loadJsonStorage(STORAGE_FOLDER_HISTORY, []),
       deletedVault: isServerAuthRequired() ? [] : loadJsonStorage(STORAGE_DELETED_VAULT, []),
       folderManifest: loadJsonStorage(STORAGE_FOLDER_MANIFEST, {}),
-      customFolders: isServerAuthRequired() ? [] : loadJsonStorage(STORAGE_CUSTOM_FOLDERS, []),
+      customFolders: [],
       deletedTombstones: loadDeletedTombstonesRaw(),
       // Dashboard filters
       searchOpen: false,
@@ -6792,12 +7357,36 @@
       try {
         if (localStorage.getItem(STORAGE_EXPLICIT_SIGNOUT_KEY) === '1') return false;
       } catch (eSoU) {}
-      var rbRoleU = typeof getCurrentRbacRole === 'function' ? getCurrentRbacRole() : 'none';
-      if (rbRoleU === 'none') return false;
       try {
         if (sessionStorage.getItem(SESSION_EXPLICIT_LOCK_KEY) === '1') return false;
       } catch (eElU) {}
+      var rbRoleU = typeof getCurrentRbacRole === 'function' ? getCurrentRbacRole() : 'none';
+      if (rbRoleU === 'none') return false;
+      var hasSbAuthSess = Boolean(typeof state !== 'undefined' && state && state.authSession && state.authSession.email);
+      var isSbConn = Boolean(typeof state !== 'undefined' && state && state.supabaseConfig && state.supabaseConfig.isConnected);
+      if (!hasSbAuthSess && isSbConn && !_tbMemAppPassword) return false;
+      if (isAccessLockEnabled() || (typeof isTelegramWebAppContext === 'function' && isTelegramWebAppContext())) {
+        try {
+          return sessionStorage.getItem(SESSION_UNLOCK_KEY) === '1';
+        } catch (eUnl) { return false; }
+      }
       return true;
+    }
+    function reloadAuthorizedWorkspaceFromLocalIfUnlocked() {
+      if (isServerAuthRequired() || !isAccessUnlocked()) return;
+      var isAdm = typeof isRbacAdmin === 'function' && isRbacAdmin();
+      var isSbConn = Boolean(state && state.supabaseConfig && state.supabaseConfig.isConnected);
+      if (isAdm || !isSbConn) {
+        if ((!state.bots || state.bots.length === 0) && typeof loadBots === 'function') {
+          state.bots = loadBots();
+        }
+        if ((!state.customFolders || state.customFolders.length === 0)) {
+          var loadedF = loadJsonStorage(getUserScopedStorageKey(STORAGE_CUSTOM_FOLDERS), []);
+          if (!loadedF.length && isAdm) loadedF = loadJsonStorage(STORAGE_CUSTOM_FOLDERS, []);
+          state.customFolders = Array.isArray(loadedF) ? loadedF : [];
+        }
+        if (typeof purgeTombstonedDataFromState === 'function') purgeTombstonedDataFromState();
+      }
     }
     function getLockFailedAttempts() {
       try { return Math.max(0, parseInt(sessionStorage.getItem(SESSION_LOCK_ATTEMPTS_KEY) || '0', 10) || 0); } catch (e) { return 0; }
@@ -6840,6 +7429,7 @@
         sessionStorage.setItem(SESSION_UNLOCK_AT_KEY, new Date().toISOString());
         sessionStorage.removeItem(SESSION_EXPLICIT_LOCK_KEY);
       } catch (e) {}
+      reloadAuthorizedWorkspaceFromLocalIfUnlocked();
     }
     function lockAppNow() {
       state.adminConfig.accessLockEnabled = true;
@@ -6851,6 +7441,10 @@
         sessionStorage.setItem(SESSION_EXPLICIT_LOCK_KEY, '1');
       } catch (e) {}
       pushSharedSecurityState('lock_now');
+      _tbMemAppPassword = '';
+      state.bots = [];
+      state.customFolders = [];
+      state.activeBotId = null;
       state.drawerOpen = false;
       state.modal = null;
       state.lockError = '';
@@ -7389,7 +7983,7 @@
 
       if (!(opts && opts.silent) && (codeChanged || lockToggled || cyberChanged || forceLockTriggered || purgedFromTomb || locksChanged || rbacSyncChanged)) {
         if (!isAccessUnlocked()) {
-          if (codeChanged || lockToggled || forceLockTriggered || (!document.getElementById('lock-form') && !document.getElementById('static-login-form'))) {
+          if (codeChanged || lockToggled || forceLockTriggered || (!document.getElementById('lock-form') && !document.getElementById('static-login-form') && !document.getElementById('static-register-form') && !document.getElementById('static-admin-form') && !document.getElementById('static-pending-card'))) {
             renderLockScreen();
           }
           if (codeChanged && fromOtherSession) showToast('Lock Screen code synced from another browser / Telegram');
@@ -8678,11 +9272,14 @@
                   });
                 } catch (eHbRpc) {}
               }
-            } else {
-              await submitStaticAccessRequestToSupabase({
+            } else if (_tbMemAppPassword && state.staticSupabaseRbacUser && typeof verifyStaticAppPasswordLoginToSupabase === 'function') {
+              await verifyStaticAppPasswordLoginToSupabase({
+                identifier: (state.staticSupabaseRbacUser && (state.staticSupabaseRbacUser.email || state.staticSupabaseRbacUser.telegramUsername || state.staticSupabaseRbacUser.displayName)) || '',
+                appPassword: _tbMemAppPassword,
                 deltaSeconds: addSec,
                 appOpened: isOpenEvt,
-                force: isOpenEvt || Boolean(optsClient.force)
+                registerIfMissing: false,
+                silent: true
               });
             }
           }
@@ -9810,6 +10407,7 @@
     async function hydrateOfflineCacheFromIdb() {
       try {
         await listOfflineSyncItems();
+        if (typeof isAccessUnlocked === 'function' && !isAccessUnlocked()) return;
         if (isServerAuthRequired()) {
           if (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken) return;
         } else if (typeof getCurrentRbacRole === 'function' && getCurrentRbacRole() === 'none') {
@@ -9850,6 +10448,7 @@
     }
 
     function saveBotsLocal(reason) {
+      if (typeof isAccessUnlocked === 'function' && !isAccessUnlocked()) return;
       if (isServerAuthRequired()) {
         if (!state.serverAuth || !state.serverAuth.authenticated || !_tbMemAuthToken) return;
       } else if (typeof getCurrentRbacRole === 'function' && getCurrentRbacRole() === 'none') {
@@ -9872,6 +10471,7 @@
         try { await apiFetch('/api/auth/logout', { method: 'POST', _allow401: true }); } catch (e) {}
       }
       _tbMemAuthToken = '';
+      _tbMemAppPassword = '';
       closeAuthorizedSseStream();
       try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (e2) {}
       try { sessionStorage.removeItem(SESSION_UNLOCK_AT_KEY); } catch (e2a) {}
@@ -11957,12 +12557,14 @@
 
     function forceLogoutCurrentUser(reason) {
       var cur = getCurrentActor();
+      _tbMemAppPassword = '';
       try {
         var client = getSbClient();
         if (client && client.auth) client.auth.signOut().catch(function () {});
       } catch (e) {}
       if (state.sbUnsub) { try { state.sbUnsub(); } catch (e2) {} state.sbUnsub = null; }
       state.authSession = null;
+      clearInMemoryWorkspaceData();
       state.drawerOpen = false;
       state.modal = null;
       state.cyberPrompt = null;
@@ -13850,6 +14452,246 @@
       }
     }
 
+    function isSupabaseMissingRpcError(err) {
+      if (!err) return false;
+      var code = String(err.code || '').toUpperCase();
+      var msg = String(err.message || '').toLowerCase();
+      return code === 'PGRST202' || code === '42883' || msg.indexOf('could not find the function') !== -1 || (msg.indexOf('function') !== -1 && msg.indexOf('does not exist') !== -1);
+    }
+
+    async function verifyStaticAppPasswordLoginToSupabase(opts) {
+      opts = opts || {};
+      if (hasBackendApiServer() || !state.supabaseConfig || !state.supabaseConfig.isConnected) {
+        return { ok: false, code: 'CLOUD_NOT_CONNECTED', error: 'Supabase Cloud is not connected on this device yet.' };
+      }
+      var client = getSbClient();
+      if (!client || typeof client.rpc !== 'function') {
+        return { ok: false, code: 'CLIENT_UNAVAILABLE', error: 'Cloud client unavailable offline.' };
+      }
+      var dev = detectClientDeviceInfo();
+      var idInfo = getClientIdentityDetails();
+      var sig = typeof getActiveOpenerIdentitySignals === 'function' ? getActiveOpenerIdentitySignals() : {};
+      var identVal = String(opts.identifier || '').trim();
+      var passVal = String(opts.appPassword !== undefined ? opts.appPassword : (_tbMemAppPassword || '')).trim();
+      var dispVal = sanitizeUserText(opts.displayName || identVal || sig.tgFull || sig.greetName || '', 100);
+      var tgIdVal = String(opts.telegramId !== undefined ? opts.telegramId : (idInfo.telegramId || sig.tgId || '')).trim();
+      var tgUnVal = String(opts.telegramUsername !== undefined ? opts.telegramUsername : (idInfo.telegramUsername || sig.tgUn || '')).trim();
+      var res = await client.rpc('tb_verify_app_login', {
+        p_identifier: identVal,
+        p_app_password: passVal,
+        p_display_name: dispVal,
+        p_telegram_id: tgIdVal,
+        p_telegram_username: tgUnVal,
+        p_device_id: String(idInfo.deviceId || dev.deviceId || ''),
+        p_device_label: String(idInfo.deviceLabel || dev.deviceLabel || ''),
+        p_platform: String(idInfo.platform || dev.platform || ''),
+        p_source: String(idInfo.source || dev.source || 'Browser'),
+        p_delta_seconds: Math.max(0, Math.min(60, Math.round(Number(opts.deltaSeconds) || 0))),
+        p_app_opened: opts.appOpened !== false,
+        p_register_if_missing: opts.registerIfMissing !== false
+      });
+      if (res && res.error) {
+        if (isSupabaseMissingRpcError(res.error)) {
+          return { ok: false, code: 'SQL_RPC_MISSING', error: 'Please run the updated SQL Setup Script in Admin Cloud Settings first.' };
+        }
+        return { ok: false, code: 'RPC_ERROR', error: res.error.message || 'Could not verify App Password.' };
+      }
+      var d = (res && res.data && typeof res.data === 'object') ? res.data : {};
+      var code = String(d.code || (d.ok ? 'OK' : 'UNKNOWN'));
+      var prof = d.profile ? normalizeStaticRbacUserObj(d.profile) : null;
+      if (code === 'USER_BLOCKED') {
+        _tbMemAppPassword = '';
+        clearInMemoryWorkspaceData();
+        state.revokedNotice = 'Your account was blocked by Admin. All app data is hidden.';
+        if (!opts.silent && typeof renderApp === 'function') renderApp(true);
+        return { ok: false, code: code, error: 'Account is blocked by Admin.', profile: prof };
+      }
+      if (code === 'PENDING_APPROVAL') {
+        _tbMemAppPassword = passVal;
+        clearInMemoryWorkspaceData();
+        _tbMemAppPassword = passVal;
+        if (prof) state.staticSupabaseRbacUser = prof;
+        return { ok: false, code: code, profile: prof };
+      }
+      if (code === 'OK' && prof) {
+        _tbMemAppPassword = passVal;
+        state.staticSupabaseRbacUser = prof;
+        state.revokedNotice = '';
+        return { ok: true, code: 'OK', profile: prof };
+      }
+      return { ok: false, code: code, error: d.error || '', profile: prof };
+    }
+
+    async function pullAuthorizedWorkspaceViaAppPasscodeRpc(client, reason) {
+      if (!client || typeof client.rpc !== 'function' || !_tbMemAppPassword || !state.staticSupabaseRbacUser) return false;
+      try {
+        var profCur = state.staticSupabaseRbacUser;
+        var sig = typeof getActiveOpenerIdentitySignals === 'function' ? getActiveOpenerIdentitySignals() : {};
+        var identStr = String((profCur && (profCur.email || profCur.telegramUsername || profCur.username || profCur.displayName)) || '').trim();
+        var res = await client.rpc('tb_fetch_authorized_workspace', {
+          p_identifier: identStr,
+          p_app_password: _tbMemAppPassword,
+          p_telegram_id: String((profCur && profCur.telegramId) || sig.tgId || ''),
+          p_telegram_username: String((profCur && profCur.telegramUsername) || sig.tgUn || '')
+        });
+        if (!res || res.error || !res.data || typeof res.data !== 'object') {
+          state.syncStatus = (res && res.error && isSupabaseMissingRpcError(res.error)) ? 'auth_required' : (isAppOnline() ? 'error' : 'offline');
+          state.syncInFlight = false;
+          renderHeaderSyncOnly();
+          return false;
+        }
+        var d = res.data;
+        if (!d.ok) {
+          var errC = String(d.code || '');
+          if (errC === 'USER_BLOCKED' || errC === 'PENDING_APPROVAL' || errC === 'INVALID_PASSWORD' || errC === 'NOT_FOUND') {
+            var keepPending = (errC === 'PENDING_APPROVAL');
+            var savedPassTmp = keepPending ? _tbMemAppPassword : '';
+            clearInMemoryWorkspaceData();
+            try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (eSu) {}
+            if (keepPending) {
+              _tbMemAppPassword = savedPassTmp;
+              if (d.profile) state.staticSupabaseRbacUser = normalizeStaticRbacUserObj(d.profile);
+              if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi) _tbStaticAuthUi.statusCode = 'PENDING_APPROVAL';
+            } else {
+              state.staticSupabaseRbacUser = null;
+              if (errC === 'USER_BLOCKED') state.revokedNotice = 'Your account was blocked by Admin. All app data is hidden.';
+              if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi) _tbStaticAuthUi.error = 'App Password changed or access revoked. Sign in again.';
+            }
+            state.syncStatus = 'auth_required';
+            state.syncInFlight = false;
+            renderApp(true);
+            return false;
+          }
+          state.syncStatus = 'error';
+          state.syncInFlight = false;
+          renderHeaderSyncOnly();
+          return false;
+        }
+        var nextProf = d.profile ? normalizeStaticRbacUserObj(d.profile) : profCur;
+        if (nextProf) state.staticSupabaseRbacUser = nextProf;
+        if (d.securityConfig && typeof d.securityConfig === 'object') {
+          applySharedSecurityState(d.securityConfig, { from: 'supabase_app_rpc', silent: true });
+        }
+        var prevBotsSigRpc = (state.bots || []).map(function (b) {
+          return b ? (b.id + ':' + (b.updatedAt || '') + ':' + (b.rows ? b.rows.length : 0) + ':' + (b.folder || '') + ':' + (b.name || '')) : '';
+        }).join('|');
+        var prevFoldersSigRpc = (state.customFolders || []).join('|');
+
+        var crList = Array.isArray(d.customerRecords) ? d.customerRecords : [];
+        var skelList = Array.isArray(d.botSkeletons) ? d.botSkeletons : [];
+        var groupedBotsRpc = {};
+        crList.forEach(function (cr) {
+          if (!cr || !cr.bot_id || !cr.row_data || !cr.row_data.row) return;
+          var crFolder = normalizeFolderName(cr.folder || cr.row_data.folder);
+          if (typeof isBotTombstoned === 'function' && isBotTombstoned({ id: cr.bot_id, folder: crFolder })) return;
+          if (typeof isRowIdTombstonedWith === 'function' && isRowIdTombstonedWith({ id: cr.bot_id }, cr.row_data.row.id, cr.row_data.row, state.deletedTombstones)) return;
+          if (!groupedBotsRpc[cr.bot_id]) {
+            groupedBotsRpc[cr.bot_id] = sanitizeBotForSave({
+              id: cr.bot_id,
+              name: cr.row_data.botName || 'Assigned Table',
+              folder: crFolder,
+              columns: Array.isArray(cr.row_data.columns) ? cr.row_data.columns : [],
+              rows: [],
+              updatedAt: cr.updated_at || new Date().toISOString()
+            });
+          }
+          groupedBotsRpc[cr.bot_id].rows.push(cr.row_data.row);
+        });
+        skelList.forEach(function (sk) {
+          if (!sk || !sk.id || groupedBotsRpc[sk.id]) return;
+          var skFolder = normalizeFolderName(sk.folder);
+          if (typeof isBotTombstoned === 'function' && isBotTombstoned({ id: sk.id, folder: skFolder })) return;
+          groupedBotsRpc[sk.id] = sanitizeBotForSave({
+            id: sk.id,
+            name: sk.name || 'Assigned Table',
+            folder: skFolder,
+            columns: Array.isArray(sk.columns) ? sk.columns : [],
+            rows: [],
+            updatedAt: sk.updatedAt || new Date().toISOString()
+          });
+        });
+
+        var nextBotsRpc = Object.keys(groupedBotsRpc).map(function (bid) { return groupedBotsRpc[bid]; });
+        var fldSeenRpc = {};
+        nextBotsRpc.forEach(function (b) {
+          var bf = normalizeFolderName(b && b.folder);
+          if (bf && !isFolderTombstoned(bf)) fldSeenRpc[bf.toLowerCase()] = bf;
+        });
+        var nextFoldersRpc = Object.keys(fldSeenRpc).map(function (k) { return fldSeenRpc[k]; });
+        var nextBotsSigRpc = nextBotsRpc.map(function (b) {
+          return b ? (b.id + ':' + (b.updatedAt || '') + ':' + (b.rows ? b.rows.length : 0) + ':' + (b.folder || '') + ':' + (b.name || '')) : '';
+        }).join('|');
+        state.bots = nextBotsRpc;
+        state.customFolders = nextFoldersRpc;
+        purgeTombstonedDataFromState();
+        if (prevBotsSigRpc !== nextBotsSigRpc) {
+          bumpAppPerfRev();
+          saveBotsLocal();
+        }
+        if (prevFoldersSigRpc !== state.customFolders.join('|')) saveCustomFolders();
+        state.syncStatus = 'synced';
+        state.lastSyncAt = new Date().toISOString();
+        state.syncInFlight = false;
+        if (prevBotsSigRpc !== nextBotsSigRpc || prevFoldersSigRpc !== state.customFolders.join('|') || reason === 'app_pass_login' || reason === 'approval_unlock') {
+          renderApp(true);
+        } else {
+          renderHeaderSyncOnly();
+        }
+        return true;
+      } catch (eRpcPull) {
+        state.syncStatus = isAppOnline() ? 'error' : 'offline';
+        state.syncInFlight = false;
+        renderHeaderSyncOnly();
+        return false;
+      }
+    }
+
+    async function pushStaffBotViaAppPasscodeRpc(client, bot) {
+      if (!client || typeof client.rpc !== 'function' || !_tbMemAppPassword || !state.staticSupabaseRbacUser || !bot || !bot.id) return false;
+      try {
+        var profCur = state.staticSupabaseRbacUser;
+        var sig = typeof getActiveOpenerIdentitySignals === 'function' ? getActiveOpenerIdentitySignals() : {};
+        var identStr = String((profCur && (profCur.email || profCur.telegramUsername || profCur.username || profCur.displayName)) || '').trim();
+        var bFolder = normalizeFolderName(bot.folder);
+        var custCol = typeof getTableCustomerCol === 'function' ? getTableCustomerCol(bot) : null;
+        var activeActor = String((profCur && (profCur.telegramUsername || profCur.displayName || profCur.email)) || getCurrentActor() || '').trim();
+        var records = (Array.isArray(bot.rows) ? bot.rows : []).filter(function (r) {
+          return r && r.id && !(typeof isRowIdTombstoned === 'function' && isRowIdTombstoned(bot, r.id, r));
+        }).map(function (r) {
+          var rawName = custCol ? String(r[custCol.id] || '').trim() : '';
+          var cleanCust = rawName ? (typeof normalizeCustomerLabel === 'function' ? normalizeCustomerLabel(rawName) : rawName) : '';
+          var actors = r._actor ? [String(r._actor).trim()] : (activeActor ? [activeActor] : []);
+          return {
+            id: bot.id + '__' + r.id,
+            customer_name: cleanCust,
+            assigned_actors: actors,
+            row_data: { botName: bot.name || 'Table', folder: bFolder, columns: bot.columns || [], row: r }
+          };
+        });
+        var delIdMap = {};
+        if (bot._deletedRowIds && typeof bot._deletedRowIds === 'object') {
+          Object.keys(bot._deletedRowIds).forEach(function (rid) { if (rid) delIdMap[bot.id + '__' + rid] = true; });
+        }
+        var stRowTombs = (typeof state !== 'undefined' && state.deletedTombstones && state.deletedTombstones.rowIdsByBot && state.deletedTombstones.rowIdsByBot[bot.id]) || null;
+        if (stRowTombs && typeof stRowTombs === 'object') {
+          Object.keys(stRowTombs).forEach(function (rid) { if (rid) delIdMap[bot.id + '__' + rid] = true; });
+        }
+        var res = await client.rpc('tb_staff_save_bot_records', {
+          p_identifier: identStr,
+          p_app_password: _tbMemAppPassword,
+          p_telegram_id: String((profCur && profCur.telegramId) || sig.tgId || ''),
+          p_telegram_username: String((profCur && profCur.telegramUsername) || sig.tgUn || ''),
+          p_bot_id: bot.id,
+          p_folder: bFolder,
+          p_records: records,
+          p_delete_ids: Object.keys(delIdMap)
+        });
+        return Boolean(res && !res.error && res.data && res.data.ok);
+      } catch (ePushRpc) {
+        return false;
+      }
+    }
+
     async function pushBotToSupabase(bot, opts) {
       if (!bot) return false;
       sanitizeBotForSave(bot);
@@ -13872,6 +14714,14 @@
       try {
         var user = await ensureValidSupabaseSession(client);
         if (!user) {
+          if (!hasBackendApiServer() && _tbMemAppPassword && state.staticSupabaseRbacUser && (isRbacStaff() || isRbacManager()) && (typeof isAccessUnlocked !== 'function' || isAccessUnlocked())) {
+            var okAppPush = await pushStaffBotViaAppPasscodeRpc(client, bot);
+            if (okAppPush) removeSyncItemById('sb_bot_' + bot.id);
+            state.syncStatus = okAppPush ? 'synced' : (isAppOnline() ? 'error' : 'offline');
+            if (okAppPush) state.lastSyncAt = new Date().toISOString();
+            renderHeaderSyncOnly();
+            return okAppPush;
+          }
           state.authSession = null;
           if (_sbLastSessionStatus === 'network') {
             state.syncStatus = isAppOnline() ? 'syncing' : 'offline';
@@ -13938,6 +14788,12 @@
         renderHeaderSyncOnly();
         return;
       }
+      var bypassUnlockReasons = { static_login: 1, approval_unlock: 1, app_pass_login: 1, unlock: 1, auth_signin: 1 };
+      if (!hasBackendApiServer() && typeof isAccessUnlocked === 'function' && !isAccessUnlocked() && !bypassUnlockReasons[reason]) {
+        state.syncStatus = 'auth_required';
+        renderHeaderSyncOnly();
+        return;
+      }
       if (state.syncInFlight) return;
       var client = getSbClient();
       if (!client) { state.syncStatus = 'local'; renderHeaderSyncOnly(); return; }
@@ -13947,6 +14803,10 @@
       try {
         var user = await ensureValidSupabaseSession(client);
         if (!user) {
+          if (!hasBackendApiServer() && _tbMemAppPassword && state.staticSupabaseRbacUser && (typeof isAccessUnlocked !== 'function' || isAccessUnlocked() || reason === 'app_pass_login' || reason === 'approval_unlock')) {
+            await pullAuthorizedWorkspaceViaAppPasscodeRpc(client, reason);
+            return;
+          }
           state.authSession = null;
           state.syncStatus = (_sbLastSessionStatus === 'network')
             ? (isAppOnline() ? 'syncing' : 'offline')
@@ -13982,7 +14842,10 @@
             if (crRes.error) {
               state.syncStatus = isMissingSupabaseTableError(crRes.error) ? 'synced' : 'error';
               state.syncInFlight = false;
-              if (isMissingSupabaseTableError(crRes.error)) state.bots = [];
+              if (isMissingSupabaseTableError(crRes.error)) {
+                state.bots = [];
+                state.customFolders = [];
+              }
               renderApp();
               return;
             }
@@ -14012,6 +14875,7 @@
                 if (stHasCust && (!crCustNorm || !stCustSet[crCustNorm])) return;
                 if (!stHasCust && !stBotSet[String(cr.bot_id)] && !stFldSet[crFolder.toLowerCase()]) return;
               }
+              if (typeof isBotTombstoned === 'function' && isBotTombstoned({ id: cr.bot_id, folder: crFolder })) return;
               if (typeof isRowIdTombstonedWith === 'function' && isRowIdTombstonedWith({ id: cr.bot_id }, cr.row_data.row.id, cr.row_data.row, state.deletedTombstones)) return;
               if (!groupedBots[cr.bot_id]) {
                 groupedBots[cr.bot_id] = sanitizeBotForSave({
@@ -14026,6 +14890,13 @@
               groupedBots[cr.bot_id].rows.push(cr.row_data.row);
             });
             state.bots = Object.keys(groupedBots).map(function (bid) { return groupedBots[bid]; });
+            var stFldOut = {};
+            state.bots.forEach(function (sb) {
+              var sbf = normalizeFolderName(sb && sb.folder);
+              if (sbf && !isFolderTombstoned(sbf)) stFldOut[sbf.toLowerCase()] = sbf;
+            });
+            state.customFolders = Object.keys(stFldOut).map(function (k) { return stFldOut[k]; });
+            saveCustomFolders();
             bumpAppPerfRev();
             state.syncStatus = 'synced';
             state.lastSyncAt = new Date().toISOString();
@@ -14112,12 +14983,57 @@
           }
         });
 
+        var nextBots = merged.map(sanitizeBotForSave);
+        if (!hasBackendApiServer() && isRbacAdmin()) {
+          try {
+            var admCrRes = await client.from('customer_records').select('id, bot_id, folder, customer_name, row_data, updated_at').order('updated_at', { ascending: false });
+            if (admCrRes && !admCrRes.error && Array.isArray(admCrRes.data)) {
+              var botsByIdAdm = {};
+              nextBots.forEach(function (nb) { if (nb && nb.id) botsByIdAdm[nb.id] = nb; });
+              var dirtyPushAdm = {};
+              toPush.forEach(function (tp) { if (tp && tp.id) dirtyPushAdm[tp.id] = true; });
+              admCrRes.data.forEach(function (cr) {
+                if (!cr || !cr.bot_id || !cr.row_data || !cr.row_data.row) return;
+                var targetB = botsByIdAdm[cr.bot_id];
+                if (!targetB || isBotTombstoned(targetB)) return;
+                var incomingRow = cr.row_data.row;
+                if (!incomingRow || !incomingRow.id) return;
+                if (typeof isRowIdTombstonedWith === 'function' && isRowIdTombstonedWith(targetB, incomingRow.id, incomingRow, state.deletedTombstones)) return;
+                var crMs = Math.max(cr.updated_at ? (Date.parse(cr.updated_at) || 0) : 0, incomingRow._updatedAt ? (Date.parse(incomingRow._updatedAt) || 0) : 0);
+                var exIdx = Array.isArray(targetB.rows) ? targetB.rows.findIndex(function (r) { return r && r.id === incomingRow.id; }) : -1;
+                if (exIdx >= 0) {
+                  var exRow = targetB.rows[exIdx];
+                  var exMs = (exRow && exRow._updatedAt) ? (Date.parse(exRow._updatedAt) || 0) : (targetB.updatedAt ? (Date.parse(targetB.updatedAt) || 0) : 0);
+                  if (crMs > exMs + 500) {
+                    targetB.rows[exIdx] = incomingRow;
+                    targetB.updatedAt = new Date(crMs).toISOString();
+                    if (!dirtyPushAdm[targetB.id]) {
+                      dirtyPushAdm[targetB.id] = true;
+                      toPush.push(targetB);
+                    }
+                  }
+                } else {
+                  var botUpdMs = targetB.updatedAt ? (Date.parse(targetB.updatedAt) || 0) : 0;
+                  if (crMs > botUpdMs) {
+                    if (!Array.isArray(targetB.rows)) targetB.rows = [];
+                    targetB.rows.unshift(incomingRow);
+                    targetB.updatedAt = new Date(crMs).toISOString();
+                    if (!dirtyPushAdm[targetB.id]) {
+                      dirtyPushAdm[targetB.id] = true;
+                      toPush.push(targetB);
+                    }
+                  }
+                }
+              });
+            }
+          } catch (eAdmCr) {}
+        }
+
         var prevBotsSig = (state.bots || []).map(function (b) {
           return b ? (b.id + ':' + (b.updatedAt || '') + ':' + (b.rows ? b.rows.length : 0) + ':' + (b.columns ? b.columns.length : 0) + ':' + (b.folder || '') + ':' + (b.name || '')) : '';
         }).join('|');
         var prevCustomFoldersSig = (state.customFolders || []).join('|');
 
-        var nextBots = merged.map(sanitizeBotForSave);
         var nextBotsSig = nextBots.map(function (b) {
           return b ? (b.id + ':' + (b.updatedAt || '') + ':' + (b.rows ? b.rows.length : 0) + ':' + (b.columns ? b.columns.length : 0) + ':' + (b.folder || '') + ':' + (b.name || '')) : '';
         }).join('|');
@@ -22294,19 +23210,20 @@
         var isBoot = Boolean(needsServerSignIn && sa.needsAdminBootstrap);
         var authTab = needsServerSignIn
           ? (sa.authTab === 'register' ? 'register' : 'login')
-          : (_tbStaticAuthUi.tab === 'register' ? 'register' : 'login');
+          : ((_tbStaticAuthUi.tab === 'register' || _tbStaticAuthUi.tab === 'admin') ? _tbStaticAuthUi.tab : 'login');
         var rightAuthHtml = '';
         if (needsStaticAuth) {
           var sbReady = Boolean(state.supabaseConfig && state.supabaseConfig.isConnected);
           var signedInEmail = (state.authSession && state.authSession.email) ? String(state.authSession.email).trim() : '';
           var tgInfo = typeof getTelegramWebAppUser === 'function' ? getTelegramWebAppUser() : null;
           var tgDisplay = tgInfo ? ([tgInfo.firstName, tgInfo.lastName].filter(Boolean).join(' ').trim() || tgInfo.username || ('TG-' + tgInfo.id)) : '';
+          var tgDefaultHandle = (tgInfo && tgInfo.username) ? ('@' + normalizeRbacHandleClean(tgInfo.username)) : tgDisplay;
           var staticProf = state.staticSupabaseRbacUser || null;
           var isPendingWaiting = Boolean(signedInEmail || _tbStaticAuthUi.statusCode === 'PENDING_APPROVAL');
           var errMsgS = _tbStaticAuthUi.error || '';
           var okMsgS = _tbStaticAuthUi.msg || '';
           if (isPendingWaiting) {
-            var pendIdent = signedInEmail || (staticProf && staticProf.displayName) || _tbStaticAuthUi.lastIdent || tgDisplay || 'Workspace User';
+            var pendIdent = signedInEmail || (staticProf && (staticProf.displayName || staticProf.telegramUsername)) || _tbStaticAuthUi.lastIdent || tgDisplay || 'Workspace User';
             rightAuthHtml =
               '<div id="static-pending-card" style="display:flex;flex-direction:column;gap:11px;">' +
                 '<div style="display:flex;align-items:center;justify-content:center;gap:8px;">' +
@@ -22327,21 +23244,24 @@
                 '</div>' +
               '</div>';
           } else {
-            var regDefaultName = (greetUser && greetUser.displayName) || tgDisplay || '';
+            var regDefaultName = _tbStaticAuthUi.lastRegName || (greetUser && greetUser.displayName && String(greetUser.displayName).toLowerCase() !== 'umery1969' && String(greetUser.displayName).toLowerCase() !== 'admin' ? greetUser.displayName : '') || tgDisplay || '';
+            var regDefaultTg = _tbStaticAuthUi.lastRegTg || ((tgInfo && tgInfo.username) ? ('@' + normalizeRbacHandleClean(tgInfo.username)) : '');
+            var loginDefaultIdent = _tbStaticAuthUi.lastIdent || tgDefaultHandle || '';
+            var adminDefaultEmail = _tbStaticAuthUi.lastAdminEmail || getStaticPrimaryAdminEmail();
             rightAuthHtml =
               '<div style="display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:4px;">' +
                 '<span style="width:28px;height:28px;border-radius:999px;background:#EFF6FF;color:#0D47A1;display:inline-flex;align-items:center;justify-content:center;">' + icon('shield', 15) + '</span>' +
                 '<h1 style="font-size:18.5px;font-weight:800;color:#0F172A;">' + (isAm ? 'የተጠቃሚ መግቢያ' : 'Authorized Sign In') + '</h1>' +
               '</div>' +
-              '<p style="font-size:12px;color:#64748B;margin-bottom:10px;line-height:1.45;">Sign in to view only the folders, tables, and customers assigned to your account.</p>' +
-              '<div style="display:flex;gap:6px;background:#F1F5F9;padding:4px;border-radius:10px;margin-bottom:11px;">' +
-                '<button type="button" id="static-tab-login" class="btn" style="flex:1;padding:7px 10px;font-size:12px;background:' + (authTab === 'login' ? '#0D47A1;color:#fff;' : 'transparent;color:#475569;') + '">Sign In</button>' +
-                '<button type="button" id="static-tab-register" class="btn" style="flex:1;padding:7px 10px;font-size:12px;background:' + (authTab === 'register' ? '#0D47A1;color:#fff;' : 'transparent;color:#475569;') + '">Request Access</button>' +
+              '<p style="font-size:12px;color:#64748B;margin-bottom:10px;line-height:1.45;">Enter your App Password to open only the folders, tables, and customers allowed by Admin.</p>' +
+              '<div style="display:flex;gap:4px;background:#F1F5F9;padding:4px;border-radius:10px;margin-bottom:11px;flex-wrap:wrap;">' +
+                '<button type="button" id="static-tab-login" class="btn" style="flex:1;min-width:84px;padding:7px 8px;font-size:11.5px;background:' + (authTab === 'login' ? '#0D47A1;color:#fff;' : 'transparent;color:#475569;') + '">User Login</button>' +
+                '<button type="button" id="static-tab-register" class="btn" style="flex:1;min-width:96px;padding:7px 8px;font-size:11.5px;background:' + (authTab === 'register' ? '#0D47A1;color:#fff;' : 'transparent;color:#475569;') + '">Request Access</button>' +
+                '<button type="button" id="static-tab-admin" class="btn" style="flex:1;min-width:105px;padding:7px 8px;font-size:11.5px;background:' + (authTab === 'admin' ? '#0F766E;color:#fff;' : 'transparent;color:#475569;') + '">Admin (Supabase)</button>' +
               '</div>' +
               (tgInfo
-                ? '<div style="padding:8px 10px;background:#FFFBEB;border:1px solid #FCD34D;color:#92400E;border-radius:10px;font-size:11.5px;font-weight:700;margin-bottom:9px;display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;">' +
-                    '<span>⏳ Telegram: ' + esc(tgDisplay) + ' (Pending Allow)</span>' +
-                    '<button type="button" id="static-check-tg-btn" style="font-size:11px;font-weight:800;color:#0D47A1;text-decoration:underline;white-space:nowrap;">Check Allow</button>' +
+                ? '<div style="padding:8px 10px;background:#EFF6FF;border:1px solid #BFDBFE;color:#1E3A8A;border-radius:10px;font-size:11.5px;font-weight:700;margin-bottom:9px;text-align:left;">' +
+                    '<span>✈️ Telegram: <strong>' + esc(tgDisplay) + '</strong> — Enter your App Password below to unlock.</span>' +
                   '</div>'
                 : '') +
               (!sbReady
@@ -22354,27 +23274,45 @@
               (okMsgS ? '<div style="padding:10px 12px;background:#ECFDF5;border:1px solid #6EE7B7;color:#065F46;border-radius:10px;font-size:12px;font-weight:700;margin-bottom:10px;text-align:left;">✓ ' + esc(okMsgS) + '</div>' : '') +
               (authTab === 'login'
                 ? '<form id="static-login-form" style="display:flex;flex-direction:column;gap:10px;text-align:left;" autocomplete="off">' +
-                    '<div><label class="field-label" for="static-ident-inp">Email or Username</label><input id="static-ident-inp" type="text" class="form-input" placeholder="e.g. umery1969@gmail.com or username" value="' + esc(_tbStaticAuthUi.lastIdent || '') + '" required autofocus /></div>' +
-                    '<div><label class="field-label" for="static-pass-inp">Password</label>' +
+                    '<div><label class="field-label" for="static-ident-inp">Name, Username, or @Telegram</label><input id="static-ident-inp" type="text" class="form-input" placeholder="e.g. Shemse or @shemse" value="' + esc(loginDefaultIdent) + '" required autofocus /></div>' +
+                    '<div><label class="field-label" for="static-pass-inp">App Password</label>' +
                       '<div style="display:flex;gap:8px;align-items:center;">' +
-                        '<input id="static-pass-inp" type="' + (state.lockShowCode ? 'text' : 'password') + '" class="form-input" placeholder="Enter password..." required />' +
+                        '<input id="static-pass-inp" type="' + (state.lockShowCode ? 'text' : 'password') + '" autocomplete="new-password" class="form-input" placeholder="Enter App Password..." required />' +
                         '<button type="button" id="static-eye-btn" class="btn btn-outline" style="padding:9px 11px;font-size:11.5px;white-space:nowrap;">' + (state.lockShowCode ? 'Hide' : 'Show') + '</button>' +
                       '</div>' +
                     '</div>' +
-                    '<button type="submit" id="static-login-submit" class="btn btn-dark-blue" style="width:100%;padding:11px 16px;font-size:13.5px;margin-top:2px;">' + icon('login', 16) + '<span>Sign In to Workspace</span></button>' +
+                    '<button type="submit" id="static-login-submit" class="btn btn-dark-blue" style="width:100%;padding:11px 16px;font-size:13.5px;margin-top:2px;">' + icon('login', 16) + '<span>Unlock Workspace</span></button>' +
+                    '<div style="font-size:11px;color:#64748B;line-height:1.4;">Staff &amp; Telegram users unlock with the workspace <strong>App Password</strong> (no Supabase account needed). Admin signs in on <strong>Admin (Supabase)</strong>.</div>' +
                   '</form>'
-                : '<form id="static-register-form" style="display:flex;flex-direction:column;gap:9px;text-align:left;" autocomplete="off">' +
-                    '<div><label class="field-label" for="static-reg-name">Full Name</label><input id="static-reg-name" type="text" class="form-input" value="' + esc(regDefaultName) + '" placeholder="e.g. Abdi / Sisay" required autofocus /></div>' +
-                    '<div><label class="field-label" for="static-reg-email">Email</label><input id="static-reg-email" type="email" class="form-input" placeholder="user@example.com" required /></div>' +
-                    '<div><label class="field-label" for="static-reg-pass">Password (min 6 chars)</label><input id="static-reg-pass" type="password" class="form-input" minlength="6" placeholder="Choose password..." required /></div>' +
-                    '<button type="submit" id="static-reg-submit" class="btn btn-green" style="width:100%;padding:11px 16px;font-size:13.5px;margin-top:2px;">' + icon('user', 16) + '<span>Submit Access Request</span></button>' +
-                  '</form>') +
+                : (authTab === 'register'
+                  ? '<form id="static-register-form" style="display:flex;flex-direction:column;gap:9px;text-align:left;" autocomplete="off">' +
+                      '<div><label class="field-label" for="static-reg-name">Full Name</label><input id="static-reg-name" type="text" class="form-input" value="' + esc(regDefaultName) + '" placeholder="e.g. Shemse / Sisay" required autofocus /></div>' +
+                      '<div><label class="field-label" for="static-reg-tg">Telegram @username (Optional)</label><input id="static-reg-tg" type="text" class="form-input" value="' + esc(regDefaultTg) + '" placeholder="e.g. @shemse" /></div>' +
+                      '<div><label class="field-label" for="static-reg-pass">App Password</label>' +
+                        '<div style="display:flex;gap:8px;align-items:center;">' +
+                          '<input id="static-reg-pass" type="' + (state.lockShowCode ? 'text' : 'password') + '" autocomplete="new-password" class="form-input" placeholder="Enter workspace App Password..." required />' +
+                          '<button type="button" id="static-reg-eye-btn" class="btn btn-outline" style="padding:9px 11px;font-size:11.5px;white-space:nowrap;">' + (state.lockShowCode ? 'Hide' : 'Show') + '</button>' +
+                        '</div>' +
+                      '</div>' +
+                      '<button type="submit" id="static-reg-submit" class="btn btn-green" style="width:100%;padding:11px 16px;font-size:13.5px;margin-top:2px;">' + icon('user', 16) + '<span>Submit Access Request</span></button>' +
+                    '</form>'
+                  : '<form id="static-admin-form" style="display:flex;flex-direction:column;gap:10px;text-align:left;" autocomplete="off">' +
+                      '<div style="font-size:11.5px;color:#0F766E;font-weight:700;background:#F0FDFA;border:1px solid #99F6E4;padding:8px 10px;border-radius:9px;">Admin account (<strong>' + esc(getStaticPrimaryAdminEmail()) + '</strong>) signs in via Supabase Auth.</div>' +
+                      '<div><label class="field-label" for="static-admin-email">Admin Supabase Email</label><input id="static-admin-email" type="email" class="form-input" value="' + esc(adminDefaultEmail) + '" placeholder="umery1969@gmail.com" required autofocus /></div>' +
+                      '<div><label class="field-label" for="static-admin-pass">Supabase Account Password</label>' +
+                        '<div style="display:flex;gap:8px;align-items:center;">' +
+                          '<input id="static-admin-pass" type="' + (state.lockShowCode ? 'text' : 'password') + '" class="form-input" placeholder="Enter Supabase password..." required />' +
+                          '<button type="button" id="static-admin-eye-btn" class="btn btn-outline" style="padding:9px 11px;font-size:11.5px;white-space:nowrap;">' + (state.lockShowCode ? 'Hide' : 'Show') + '</button>' +
+                        '</div>' +
+                      '</div>' +
+                      '<button type="submit" id="static-admin-submit" class="btn btn-dark-blue" style="width:100%;padding:11px 16px;font-size:13.5px;margin-top:2px;">' + icon('shield', 16) + '<span>Sign In as Admin</span></button>' +
+                    '</form>')) +
               '<div style="margin-top:12px;padding:8px 12px;border-radius:10px;background:#EFF6FF;border:1px solid #BFDBFE;display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;font-size:12px;font-weight:700;color:#1E3A8A;">' +
                 '<span>📞 Admin Support:</span><a href="tel:0927267750" class="mono" style="color:#0D47A1;font-weight:800;text-decoration:none;">0927 267 750</a>' +
               '</div>' +
               '<div style="margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:#64748B;">' +
                 '<button type="button" id="static-cloud-setup-btn-foot" style="font-weight:700;color:#0D47A1;text-decoration:underline;">Cloud Settings</button>' +
-                '<button type="button" id="static-forgot-btn" style="font-weight:700;color:#D97706;text-decoration:underline;">Forgot Password?</button>' +
+                '<button type="button" id="static-forgot-btn" style="font-weight:700;color:#D97706;text-decoration:underline;">Admin Forgot Password?</button>' +
               '</div>';
           }
         } else if (!sa.checked) {
@@ -22493,19 +23431,37 @@
                 return true;
               }
             }
-          }
-          if (typeof submitStaticAccessRequestToSupabase === 'function') {
-            var reqRes = await submitStaticAccessRequestToSupabase({ appOpened: false });
-            if (reqRes && reqRes.approved && !reqRes.blocked && getCurrentRbacRole() !== 'none') {
+          } else if (_tbMemAppPassword && (_tbStaticAuthUi.lastIdent || state.staticSupabaseRbacUser)) {
+            var profPend = state.staticSupabaseRbacUser || null;
+            var identPend = String((profPend && (profPend.email || profPend.telegramUsername || profPend.username || profPend.displayName)) || _tbStaticAuthUi.lastIdent || '').trim();
+            var verRes = await verifyStaticAppPasswordLoginToSupabase({
+              identifier: identPend,
+              displayName: profPend && profPend.displayName ? profPend.displayName : undefined,
+              telegramId: profPend && profPend.telegramId ? profPend.telegramId : undefined,
+              telegramUsername: profPend && profPend.telegramUsername ? profPend.telegramUsername : undefined,
+              appPassword: _tbMemAppPassword,
+              appOpened: false,
+              registerIfMissing: false,
+              silent: true
+            });
+            if (verRes && verRes.ok && getCurrentRbacRole() !== 'none') {
               if (_tbStaticAuthUi.pollTimer) { clearInterval(_tbStaticAuthUi.pollTimer); _tbStaticAuthUi.pollTimer = null; }
               _tbStaticAuthUi.statusCode = '';
+              _tbStaticAuthUi.error = '';
+              _tbStaticAuthUi.msg = '';
               stopDailyVoicePlayback(false);
-              markAppOpenedNow(null, 'tg_approval_unlock');
+              var openFmtApp = markAppOpenedNow(null, 'approval_unlock');
               unlockAppSession();
-              await pullAndMergeSupabase('tg_approval_unlock');
+              pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: openFmtApp.fullText });
+              await pullAndMergeSupabase('approval_unlock');
               renderApp(true);
-              showToast('Access approved!');
+              showToast('Access approved! Loading your assigned workspace...');
               return true;
+            } else if (verRes && (verRes.code === 'INVALID_PASSWORD' || verRes.code === 'USER_BLOCKED')) {
+              _tbStaticAuthUi.statusCode = '';
+              _tbStaticAuthUi.error = verRes.error || 'Access denied or App Password changed.';
+              renderLockScreen();
+              return false;
             }
           }
           if (showPendingToast) showToast('Still waiting for Admin approval in Users & Access.');
@@ -22513,9 +23469,11 @@
         };
 
         var stTabLogin = document.getElementById('static-tab-login');
-        if (stTabLogin) stTabLogin.onclick = function () { _tbStaticAuthUi.tab = 'login'; _tbStaticAuthUi.error = ''; _tbStaticAuthUi.statusCode = ''; renderLockScreen(); };
+        if (stTabLogin) stTabLogin.onclick = function () { _tbStaticAuthUi.tab = 'login'; _tbStaticAuthUi.error = ''; _tbStaticAuthUi.msg = ''; _tbStaticAuthUi.statusCode = ''; renderLockScreen(); };
         var stTabReg = document.getElementById('static-tab-register');
         if (stTabReg) stTabReg.onclick = function () { _tbStaticAuthUi.tab = 'register'; _tbStaticAuthUi.error = ''; _tbStaticAuthUi.msg = ''; _tbStaticAuthUi.statusCode = ''; renderLockScreen(); };
+        var stTabAdmin = document.getElementById('static-tab-admin');
+        if (stTabAdmin) stTabAdmin.onclick = function () { _tbStaticAuthUi.tab = 'admin'; _tbStaticAuthUi.error = ''; _tbStaticAuthUi.msg = ''; _tbStaticAuthUi.statusCode = ''; renderLockScreen(); };
         var stEye = document.getElementById('static-eye-btn');
         if (stEye) stEye.onclick = function () {
           var idV = (document.getElementById('static-ident-inp') || {}).value || '';
@@ -22524,6 +23482,25 @@
           state.lockShowCode = !state.lockShowCode;
           renderLockScreen();
           var np = document.getElementById('static-pass-inp');
+          if (np) { np.value = pwV; np.focus(); }
+        };
+        var stRegEye = document.getElementById('static-reg-eye-btn');
+        if (stRegEye) stRegEye.onclick = function () {
+          _tbStaticAuthUi.lastRegName = (document.getElementById('static-reg-name') || {}).value || '';
+          _tbStaticAuthUi.lastRegTg = (document.getElementById('static-reg-tg') || {}).value || '';
+          var pwV = (document.getElementById('static-reg-pass') || {}).value || '';
+          state.lockShowCode = !state.lockShowCode;
+          renderLockScreen();
+          var np = document.getElementById('static-reg-pass');
+          if (np) { np.value = pwV; np.focus(); }
+        };
+        var stAdmEye = document.getElementById('static-admin-eye-btn');
+        if (stAdmEye) stAdmEye.onclick = function () {
+          _tbStaticAuthUi.lastAdminEmail = (document.getElementById('static-admin-email') || {}).value || '';
+          var pwV = (document.getElementById('static-admin-pass') || {}).value || '';
+          state.lockShowCode = !state.lockShowCode;
+          renderLockScreen();
+          var np = document.getElementById('static-admin-pass');
           if (np) { np.value = pwV; np.focus(); }
         };
         var stCloudBtn1 = document.getElementById('static-cloud-setup-btn');
@@ -22539,12 +23516,6 @@
           stRefreshBtn.disabled = true;
           await checkStaticApprovalNow(true);
           if (getCurrentRbacRole() === 'none') stRefreshBtn.disabled = false;
-        };
-        var stCheckTgBtn = document.getElementById('static-check-tg-btn');
-        if (stCheckTgBtn) stCheckTgBtn.onclick = async function () {
-          stCheckTgBtn.disabled = true;
-          await checkStaticApprovalNow(true);
-          stCheckTgBtn.disabled = false;
         };
         if (document.getElementById('static-pending-card')) {
           _tbStaticAuthUi.pollTimer = setInterval(function () {
@@ -22566,27 +23537,172 @@
           _tbStaticAuthUi.error = '';
           _tbStaticAuthUi.msg = '';
           if (!identRaw || !pw) {
-            _tbStaticAuthUi.error = 'Enter your email/username and password.';
+            _tbStaticAuthUi.error = 'Enter your Name, Username, or @Telegram and your App Password.';
             state.lockShake = true;
             renderLockScreen();
             return;
           }
-          var resolvedEmail = identRaw;
-          if (resolvedEmail.indexOf('@') === -1) {
-            var matchedU = matchRbacUserByIdentity(getStaticRbacUsersNormalized(), { username: identRaw, displayName: identRaw, actor: identRaw });
-            if (matchedU && matchedU.email && !isSyntheticRbacEmail(matchedU.email)) {
-              resolvedEmail = matchedU.email;
-            } else if (identRaw.toLowerCase() === 'admin' || identRaw.toLowerCase() === 'umery1969') {
-              resolvedEmail = getStaticPrimaryAdminEmail();
-            } else {
-              _tbStaticAuthUi.error = 'Please sign in using your account Email address (e.g. user@example.com).';
+          var primAdmL = getStaticPrimaryAdminEmail();
+          if (identRaw.toLowerCase() === primAdmL || identRaw.toLowerCase() === 'umery1969') {
+            _tbStaticAuthUi.tab = 'admin';
+            _tbStaticAuthUi.lastAdminEmail = primAdmL;
+            _tbStaticAuthUi.error = 'Admin (' + primAdmL + ') signs in here using Supabase Email & Password.';
+            renderLockScreen();
+            return;
+          }
+          var sbClient = getSbClient();
+          if (!sbClient) {
+            _tbStaticAuthUi.error = 'Supabase Cloud is not connected on this browser yet. Open the Admin link with Cloud Sync or tap Cloud Settings below.';
+            state.lockShake = true;
+            renderLockScreen();
+            return;
+          }
+          var lBtnS = document.getElementById('static-login-submit');
+          if (lBtnS) lBtnS.disabled = true;
+          try {
+            try { localStorage.removeItem(STORAGE_EXPLICIT_SIGNOUT_KEY); } catch (eClrSo) {}
+            var res = await verifyStaticAppPasswordLoginToSupabase({
+              identifier: identRaw,
+              appPassword: pw,
+              appOpened: true,
+              registerIfMissing: false
+            });
+            if (!res || !res.ok) {
+              var code = (res && res.code) || '';
+              if (code === 'ADMIN_SUPABASE_REQUIRED') {
+                _tbStaticAuthUi.tab = 'admin';
+                _tbStaticAuthUi.lastAdminEmail = primAdmL;
+                _tbStaticAuthUi.error = 'Admin (' + primAdmL + ') must sign in on the Admin (Supabase) tab using Supabase Email & Password.';
+                renderLockScreen();
+                return;
+              }
+              if (code === 'PENDING_APPROVAL') {
+                _tbStaticAuthUi.statusCode = 'PENDING_APPROVAL';
+                _tbStaticAuthUi.msg = 'App Password verified! Waiting for Admin approval in Users & Access.';
+                renderLockScreen();
+                return;
+              }
+              if (code === 'NOT_REGISTERED') {
+                _tbStaticAuthUi.tab = 'register';
+                _tbStaticAuthUi.lastRegName = identRaw.replace(/^@+/, '');
+                if (identRaw.indexOf('@') === 0) _tbStaticAuthUi.lastRegTg = identRaw;
+                _tbStaticAuthUi.msg = 'App Password verified! Confirm your Name / Telegram and tap Submit Access Request for Admin approval.';
+                _tbStaticAuthUi.error = '';
+                renderLockScreen();
+                var rPassEl = document.getElementById('static-reg-pass');
+                if (rPassEl) rPassEl.value = pw;
+                return;
+              }
+              _tbStaticAuthUi.error = (res && res.error) || (code === 'INVALID_PASSWORD' ? 'Incorrect App Password. Ask Admin (0927 267 750) for your App Password.' : 'Could not verify App Password.');
               state.lockShake = true;
               renderLockScreen();
               return;
             }
+            var prof = res.profile;
+            setSavedUserGreetingName((prof && prof.displayName) || identRaw);
+            _tbStaticAuthUi.statusCode = '';
+            stopDailyVoicePlayback(false);
+            markAppOpenedNow(null, 'app_pass_login');
+            unlockAppSession();
+            await pullAndMergeSupabase('app_pass_login');
+            renderApp(true);
+            showToast('Welcome, ' + ((prof && (prof.displayName || prof.telegramUsername)) || identRaw) + '!');
+          } catch (errS) {
+            _tbStaticAuthUi.error = (errS && errS.message) || 'Network error verifying App Password.';
+            state.lockShake = true;
+            renderLockScreen();
           }
-          if (isActorBlocked(resolvedEmail)) {
-            _tbStaticAuthUi.error = 'Account "' + resolvedEmail + '" is blocked by Admin.';
+        };
+
+        var stRegForm = document.getElementById('static-register-form');
+        if (stRegForm) stRegForm.onsubmit = async function (e) {
+          e.preventDefault();
+          var nm = (document.getElementById('static-reg-name').value || '').trim();
+          var tgRaw = (document.getElementById('static-reg-tg').value || '').trim();
+          var tgClean = tgRaw ? ('@' + normalizeRbacHandleClean(tgRaw)) : '';
+          var pw = document.getElementById('static-reg-pass').value || '';
+          _tbStaticAuthUi.lastRegName = nm;
+          _tbStaticAuthUi.lastRegTg = tgClean;
+          _tbStaticAuthUi.lastIdent = tgClean || nm;
+          _tbStaticAuthUi.error = '';
+          _tbStaticAuthUi.msg = '';
+          if (!nm || !pw) {
+            _tbStaticAuthUi.error = 'Enter your full name and the workspace App Password.';
+            state.lockShake = true;
+            renderLockScreen();
+            return;
+          }
+          setSavedUserGreetingName(nm);
+          var sbClient = getSbClient();
+          if (!sbClient) {
+            _tbStaticAuthUi.error = 'Supabase Cloud is not connected on this browser yet. Open the Admin link with Cloud Sync or tap Cloud Settings below.';
+            state.lockShake = true;
+            renderLockScreen();
+            return;
+          }
+          var rBtnS = document.getElementById('static-reg-submit');
+          if (rBtnS) rBtnS.disabled = true;
+          try {
+            try { localStorage.removeItem(STORAGE_EXPLICIT_SIGNOUT_KEY); } catch (eClrSo2) {}
+            var regRes = await verifyStaticAppPasswordLoginToSupabase({
+              identifier: tgClean || nm,
+              displayName: nm,
+              telegramUsername: tgClean,
+              appPassword: pw,
+              appOpened: true,
+              registerIfMissing: true
+            });
+            if (!regRes || !regRes.ok) {
+              var rCode = (regRes && regRes.code) || '';
+              if (rCode === 'ADMIN_SUPABASE_REQUIRED') {
+                _tbStaticAuthUi.tab = 'admin';
+                _tbStaticAuthUi.lastAdminEmail = getStaticPrimaryAdminEmail();
+                _tbStaticAuthUi.error = 'Admin (' + getStaticPrimaryAdminEmail() + ') must sign in on Admin (Supabase).';
+                renderLockScreen();
+                return;
+              }
+              if (rCode === 'PENDING_APPROVAL') {
+                _tbStaticAuthUi.statusCode = 'PENDING_APPROVAL';
+                _tbStaticAuthUi.msg = 'Access request submitted! Waiting for Admin approval in Users & Access.';
+                renderLockScreen();
+                return;
+              }
+              _tbStaticAuthUi.error = (regRes && regRes.error) || (rCode === 'INVALID_PASSWORD' ? 'Incorrect App Password. Ask Admin (0927 267 750) for the App Password.' : 'Could not submit access request.');
+              state.lockShake = true;
+              renderLockScreen();
+              return;
+            }
+            var rProf = regRes.profile;
+            _tbStaticAuthUi.statusCode = '';
+            stopDailyVoicePlayback(false);
+            markAppOpenedNow(null, 'app_pass_login');
+            unlockAppSession();
+            await pullAndMergeSupabase('app_pass_login');
+            renderApp(true);
+            showToast('Welcome, ' + ((rProf && rProf.displayName) || nm) + '!');
+          } catch (errR) {
+            _tbStaticAuthUi.error = (errR && errR.message) || 'Network error submitting request.';
+            state.lockShake = true;
+            renderLockScreen();
+          }
+        };
+
+        var stAdminForm = document.getElementById('static-admin-form');
+        if (stAdminForm) stAdminForm.onsubmit = async function (e) {
+          e.preventDefault();
+          var em = (document.getElementById('static-admin-email').value || '').trim().toLowerCase();
+          var pw = document.getElementById('static-admin-pass').value || '';
+          _tbStaticAuthUi.lastAdminEmail = em;
+          _tbStaticAuthUi.error = '';
+          _tbStaticAuthUi.msg = '';
+          if (!em || em.indexOf('@') === -1 || !pw) {
+            _tbStaticAuthUi.error = 'Enter your Admin Supabase email (e.g. ' + getStaticPrimaryAdminEmail() + ') and password.';
+            state.lockShake = true;
+            renderLockScreen();
+            return;
+          }
+          if (isActorBlocked(em)) {
+            _tbStaticAuthUi.error = 'Account "' + em + '" is blocked by Admin.';
             state.lockShake = true;
             renderLockScreen();
             return;
@@ -22598,13 +23714,13 @@
             renderLockScreen();
             return;
           }
-          var lBtnS = document.getElementById('static-login-submit');
-          if (lBtnS) lBtnS.disabled = true;
+          var aBtnS = document.getElementById('static-admin-submit');
+          if (aBtnS) aBtnS.disabled = true;
           try {
-            try { localStorage.removeItem(STORAGE_EXPLICIT_SIGNOUT_KEY); } catch (eClrSo) {}
-            var authRes = await sbClient.auth.signInWithPassword({ email: resolvedEmail, password: pw });
+            try { localStorage.removeItem(STORAGE_EXPLICIT_SIGNOUT_KEY); } catch (eClrSoA) {}
+            var authRes = await sbClient.auth.signInWithPassword({ email: em, password: pw });
             if (authRes.error || !authRes.data || !authRes.data.user) {
-              _tbStaticAuthUi.error = (authRes.error && authRes.error.message) || 'Invalid email or password.';
+              _tbStaticAuthUi.error = (authRes.error && authRes.error.message) || 'Invalid Supabase email or password.';
               state.lockShake = true;
               renderLockScreen();
               return;
@@ -22612,8 +23728,8 @@
             var usr = authRes.data.user;
             state.authSession = { id: usr.id, email: usr.email };
             try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSba1) {}
-            try { localStorage.setItem(STORAGE_SB_EMAIL, usr.email || resolvedEmail); } catch (eSbe1) {}
-            if (state.supabaseConfig) state.supabaseConfig.userEmail = usr.email || resolvedEmail;
+            try { localStorage.setItem(STORAGE_SB_EMAIL, usr.email || em); } catch (eSbe1) {}
+            if (state.supabaseConfig) state.supabaseConfig.userEmail = usr.email || em;
             var rbRes = await refreshStaticSupabaseRbacProfile(sbClient, usr);
             if (isCurrentUserRevoked()) {
               renderApp(true);
@@ -22632,88 +23748,9 @@
             unlockAppSession();
             await pullAndMergeSupabase('static_login');
             renderApp(true);
-            showToast('Signed in as ' + (usr.email || resolvedEmail));
-          } catch (errS) {
-            _tbStaticAuthUi.error = (errS && errS.message) || 'Network error signing in.';
-            state.lockShake = true;
-            renderLockScreen();
-          }
-        };
-
-        var stRegForm = document.getElementById('static-register-form');
-        if (stRegForm) stRegForm.onsubmit = async function (e) {
-          e.preventDefault();
-          var nm = (document.getElementById('static-reg-name').value || '').trim();
-          var em = (document.getElementById('static-reg-email').value || '').trim().toLowerCase();
-          var pw = document.getElementById('static-reg-pass').value || '';
-          _tbStaticAuthUi.lastIdent = em;
-          _tbStaticAuthUi.error = '';
-          _tbStaticAuthUi.msg = '';
-          if (!nm || !em || pw.length < 6) {
-            _tbStaticAuthUi.error = 'Enter your full name, valid email, and a password (min 6 chars).';
-            state.lockShake = true;
-            renderLockScreen();
-            return;
-          }
-          setSavedUserGreetingName(nm);
-          var sbClient = getSbClient();
-          if (!sbClient) {
-            _tbStaticAuthUi.error = 'Supabase Cloud is not connected on this browser yet. Tap Cloud Settings below first.';
-            state.lockShake = true;
-            renderLockScreen();
-            return;
-          }
-          var rBtnS = document.getElementById('static-reg-submit');
-          if (rBtnS) rBtnS.disabled = true;
-          try {
-            try { localStorage.removeItem(STORAGE_EXPLICIT_SIGNOUT_KEY); } catch (eClrSo2) {}
-            var upRes = await sbClient.auth.signUp({
-              email: em,
-              password: pw,
-              options: { data: { full_name: nm, display_name: nm } }
-            });
-            if (upRes.error && String(upRes.error.message || '').toLowerCase().indexOf('already registered') !== -1) {
-              var siRes = await sbClient.auth.signInWithPassword({ email: em, password: pw });
-              if (!siRes.error && siRes.data && siRes.data.user) {
-                upRes = siRes;
-              } else {
-                _tbStaticAuthUi.error = 'Account already registered. Please use Sign In tab with your password.';
-                _tbStaticAuthUi.tab = 'login';
-                renderLockScreen();
-                return;
-              }
-            } else if (upRes.error) {
-              _tbStaticAuthUi.error = upRes.error.message || 'Could not submit access request.';
-              state.lockShake = true;
-              renderLockScreen();
-              return;
-            }
-            if (upRes.data && upRes.data.session && upRes.data.user) {
-              state.authSession = { id: upRes.data.user.id, email: upRes.data.user.email };
-              try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSba2) {}
-              try { localStorage.setItem(STORAGE_SB_EMAIL, upRes.data.user.email || em); } catch (eSbe2) {}
-            }
-            if (typeof submitStaticAccessRequestToSupabase === 'function') {
-              await submitStaticAccessRequestToSupabase({ email: em, displayName: nm, appOpened: true });
-            }
-            if (state.authSession) {
-              var rbUp = await refreshStaticSupabaseRbacProfile(sbClient, upRes.data.user);
-              if (rbUp && !rbUp.denied && getCurrentRbacRole() !== 'none') {
-                _tbStaticAuthUi.statusCode = '';
-                stopDailyVoicePlayback(false);
-                markAppOpenedNow(null, 'static_signup');
-                unlockAppSession();
-                await pullAndMergeSupabase('static_signup');
-                renderApp(true);
-                showToast('Welcome, ' + nm + '!');
-                return;
-              }
-            }
-            _tbStaticAuthUi.statusCode = 'PENDING_APPROVAL';
-            _tbStaticAuthUi.msg = 'Access request submitted! Waiting for Admin approval in Users & Access.';
-            renderLockScreen();
-          } catch (errR) {
-            _tbStaticAuthUi.error = (errR && errR.message) || 'Network error submitting request.';
+            showToast('Signed in as ' + (usr.email || em));
+          } catch (errA) {
+            _tbStaticAuthUi.error = (errA && errA.message) || 'Network error signing in.';
             state.lockShake = true;
             renderLockScreen();
           }
@@ -23087,6 +24124,9 @@
         unlockAppSession();
         pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: unlockFmt.fullText });
         recordAudit('AUTH', null, 'Workspace unlocked with access code', { source: 'LockScreen', skipNotify: true });
+        if (!isServerAuthRequired() && state.supabaseConfig && state.supabaseConfig.isConnected) {
+          await pullAndMergeSupabase('unlock');
+        }
         var unlockedUser = getActiveGreetingUser();
         showToast(unlockedUser
           ? ('እንኳን ደህና መጡ, ' + unlockedUser.displayName + '! · Hiriya Salt Production PLC')
@@ -23307,7 +24347,7 @@
           state.modal = null;
           var mr = document.getElementById('modal-root'); if (mr) mr.innerHTML = '';
         }
-        if (!forceLockRender && (document.getElementById('lock-form') || document.getElementById('static-login-form') || document.getElementById('static-register-form') || document.getElementById('static-pending-card'))) { syncAppHistoryAndBackBtn(); return; }
+        if (!forceLockRender && (document.getElementById('lock-form') || document.getElementById('static-login-form') || document.getElementById('static-register-form') || document.getElementById('static-admin-form') || document.getElementById('static-pending-card'))) { syncAppHistoryAndBackBtn(); return; }
         renderLockScreen();
         syncAppHistoryAndBackBtn();
         return;
@@ -28941,12 +29981,11 @@
       return match ? match[1] : '';
     }
 
-    function buildSupabaseShareLink(url, key, email) {
+    function buildSupabaseShareLink(url, key) {
       var base = window.location.href.split('?')[0].split('#')[0];
       var params = new URLSearchParams();
-      params.set('sb_url', url.trim());
-      params.set('sb_key', key.trim());
-      if (email) params.set('sb_email', email.trim());
+      params.set('sb_url', String(url || '').trim().replace(/\/+$/, ''));
+      params.set('sb_key', String(key || '').trim());
       return base + '?' + params.toString();
     }
 
@@ -29085,10 +30124,10 @@
         try {
           var qPart = raw.indexOf('?') !== -1 ? raw.split('?')[1].split('#')[0] : raw;
           var p = new URLSearchParams(qPart);
-          var lu = p.get('sb_url'), lk = p.get('sb_key'), le = p.get('sb_email');
-          if (!lu || !lk) { m.statusType = 'error'; m.statusMsg = 'Invalid link: missing sb_url or sb_key parameters.'; renderSupabaseModal(m); return; }
-          m.draftUrl = lu; m.draftKey = lk; if (le) m.draftEmail = le;
-          saveCfg(lu, lk, le || cfg.userEmail);
+          var lu = String(p.get('sb_url') || '').trim().replace(/\/+$/, ''), lk = String(p.get('sb_key') || '').trim();
+          if (!isValidSupabaseProjectUrl(lu) || !isValidSupabasePublicAnonKey(lk)) { m.statusType = 'error'; m.statusMsg = 'Invalid link: valid https://*.supabase.co URL and public anon key are required.'; renderSupabaseModal(m); return; }
+          m.draftUrl = lu; m.draftKey = lk;
+          saveCfg(lu, lk, cfg.userEmail);
           await initSupabaseCloud();
           if (typeof _tbStaticAuthUi !== 'undefined' && _tbStaticAuthUi && /not connected/i.test(_tbStaticAuthUi.error || '')) {
             _tbStaticAuthUi.error = '';
@@ -29386,10 +30425,23 @@
                 }
               } else {
                 state.rbacAdmin.cloudStatus = 'supabase';
+                var passFlagMap = {};
+                try {
+                  var pfRes = await client.rpc('tb_admin_list_passcode_flags');
+                  if (pfRes && !pfRes.error && Array.isArray(pfRes.data)) {
+                    pfRes.data.forEach(function (emStr) {
+                      var emLow = String(emStr || '').trim().toLowerCase();
+                      if (emLow) passFlagMap[emLow] = true;
+                    });
+                  }
+                } catch (ePf) {}
                 var cloudRows = Array.isArray(sbRes && sbRes.data) ? sbRes.data : [];
                 cloudRows.forEach(function (cr) {
                   var normC = normalizeStaticRbacUserObj(cr);
-                  if (normC && normC.email) mergedByEmail[normC.email] = normC;
+                  if (normC && normC.email) {
+                    if (passFlagMap[normC.email]) normC.hasAppPasscode = true;
+                    mergedByEmail[normC.email] = normC;
+                  }
                 });
               }
             }
@@ -29599,6 +30651,7 @@
               '</div>' +
               '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
                 (pendingUsers.length ? '<span class="pill-badge" style="background:#D97706;color:#fff;font-size:10.5px;">Pending: ' + pendingUsers.length + '</span>' : '') +
+                (isStaticRbacMode ? '<button type="button" id="rbac-copy-share-btn" class="btn btn-dark-blue" style="padding:5px 10px;font-size:11px;">' + icon('link', 12) + '<span>Copy Telegram / Staff Link</span></button>' : '') +
                 '<button type="button" id="rbac-refresh-btn" class="btn btn-outline" style="padding:5px 10px;font-size:11px;background:#fff;">' + icon('refresh', 12) + '<span>' + (rb.loading ? 'Loading...' : 'Refresh Accounts') + '</span></button>' +
                 '<button type="button" id="rbac-toggle-create" class="btn btn-green" style="padding:5px 11px;font-size:11px;">' + icon('plus', 12) + '<span>' + (m.showRbacCreate ? 'Close Form' : 'Add User') + '</span></button>' +
               '</div>' +
@@ -29631,11 +30684,11 @@
                   '<input id="rbac-new-email" type="email" class="form-input" value="' + esc(dr.email || '') + '" placeholder="Email (optional if TG/Name set)" />' +
                   '<input id="rbac-new-username" class="form-input" value="' + esc(dr.username || '') + '" placeholder="Username (optional)" />' +
                   (isStaticRbacMode
-                    ? '<input id="rbac-new-pass" type="hidden" value="" />'
-                    : '<input id="rbac-new-pass" type="password" class="form-input" minlength="6" placeholder="Password (optional for TG/Name)" />') +
+                    ? '<input id="rbac-new-apppass" type="text" autocomplete="off" class="form-input" value="' + esc(dr.appPasscode || '') + '" placeholder="Custom App Password (optional — blank = Workspace Code)" />'
+                    : '<input id="rbac-new-pass" type="password" class="form-input" minlength="6" placeholder="App Password (optional — blank = Workspace Code)" />') +
                   '<select id="rbac-new-role" class="form-select"><option value="staff"' + (drRole === 'staff' ? ' selected' : '') + '>Staff (Allowed Tables &amp; Customers)</option><option value="manager"' + (drRole === 'manager' ? ' selected' : '') + '>Manager (Allowed Folders/Tables)</option><option value="admin"' + (drRole === 'admin' ? ' selected' : '') + '>Admin (Full Access)</option></select>' +
                 '</div>' +
-                '<div style="font-size:11px;color:#475569;">When this user opens the app via Telegram (@username / TG ID), Voice/Display Name, or Email, only the checked folders, tables, and customers below will show.</div>' +
+                '<div style="font-size:11px;color:#475569;">When this user opens the app in Telegram or any browser, they enter their App Password (custom or Workspace Code) and see only the checked folders, tables, and customers below.</div>' +
                 renderScopeBoxes('rbac-new', [], [], []) +
                 '<div style="display:flex;justify-content:flex-end;gap:8px;"><button type="submit" class="btn btn-dark-blue" style="padding:7px 14px;font-size:12px;">' + (isStaticRbacMode ? 'Save Authorized User' : 'Create User &amp; Save Permissions') + '</button></div>' +
               '</form>';
@@ -29691,6 +30744,7 @@
                             '<span class="pill-badge" style="background:' + rBadgeBg + ';color:#fff;font-size:9.5px;">' + esc(String(ru.role || 'staff').toUpperCase()) + '</span>' +
                             '<span class="pill-badge" style="background:' + sBadgeBg + ';color:#fff;font-size:9.5px;">' + esc(String(ru.status || 'active').toUpperCase()) + '</span>' +
                             (ruUsage && ruUsage.online && !ruUsage.blocked ? '<span class="act-badge act-add">LIVE</span>' : '') +
+                            (ru.hasAppPasscode && ru.role !== 'admin' ? '<span class="pill-badge" style="background:#FEF3C7;color:#92400E;font-size:9.5px;">🔑 Custom App Password</span>' : '') +
                             (isMe ? '<span class="pill-badge" style="background:#E0F2FE;color:#0369A1;font-size:9.5px;">YOU</span>' : '') +
                           '</div>' +
                           '<div class="mono" style="font-size:10.5px;color:#475569;margin-top:2px;">' +
@@ -29717,7 +30771,9 @@
                           '<div><label class="field-label">Role</label><select id="rbac-ed-role" class="form-select"' + (isMe ? ' disabled' : '') + '><option value="staff"' + (ru.role === 'staff' ? ' selected' : '') + '>Staff</option><option value="manager"' + (ru.role === 'manager' ? ' selected' : '') + '>Manager</option><option value="admin"' + (ru.role === 'admin' ? ' selected' : '') + '>Admin</option></select></div>' +
                           '<div><label class="field-label">Status</label><select id="rbac-ed-status" class="form-select"' + (isMe ? ' disabled' : '') + '><option value="active"' + (ru.status === 'active' ? ' selected' : '') + '>Active</option><option value="pending"' + (ru.status === 'pending' ? ' selected' : '') + '>Pending</option><option value="blocked"' + (ru.status === 'blocked' ? ' selected' : '') + '>Blocked</option></select></div>' +
                           (isStaticRbacMode
-                            ? '<input id="rbac-ed-pass" type="hidden" value="" />'
+                            ? (ru.role !== 'admin'
+                              ? '<div style="grid-column:span 2;"><label class="field-label">Custom App Password (optional)</label><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><input id="rbac-ed-apppass" type="text" autocomplete="off" class="form-input" style="flex:1;min-width:170px;" placeholder="' + (ru.hasAppPasscode ? 'Custom passcode set (type new to replace)' : 'Blank = uses Workspace App Password') + '" />' + (ru.hasAppPasscode ? '<label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:700;color:#B45309;cursor:pointer;white-space:nowrap;"><input id="rbac-ed-clear-apppass" type="checkbox" /><span>Reset to Workspace Code</span></label>' : '') + '</div></div>'
+                              : '')
                             : '<div><label class="field-label">New Password (optional)</label><input id="rbac-ed-pass" type="password" class="form-input" placeholder="Leave blank to keep" /></div>') +
                         '</div>' +
                         renderScopeBoxes('rbac-ed', ru.assignedFolders || [], ru.assignedBotIds || [], ru.assignedCustomers || []) +
@@ -29999,6 +31055,14 @@
         if (rbOpenCloudBtn) rbOpenCloudBtn.onclick = function () { openModal('supabase', { authTab: 'login' }); };
         var rbCopySqlBtn = document.getElementById('rbac-copy-sql-btn');
         if (rbCopySqlBtn) rbCopySqlBtn.onclick = function () { copyTextValue(SQL_SETUP_SCRIPT, 'SQL Setup Script'); };
+        var rbCopyShareBtn = document.getElementById('rbac-copy-share-btn');
+        if (rbCopyShareBtn) rbCopyShareBtn.onclick = function () {
+          if (!state.supabaseConfig || !state.supabaseConfig.isConnected || !state.supabaseConfig.url || !state.supabaseConfig.anonKey) {
+            showToast('Connect Supabase Cloud in Cloud Sync first to generate a share link.');
+            return;
+          }
+          copyTextValue(buildSupabaseShareLink(state.supabaseConfig.url, state.supabaseConfig.anonKey), 'Telegram / Staff Cloud link');
+        };
         var rbRefBtn = document.getElementById('rbac-refresh-btn');
         if (rbRefBtn) rbRefBtn.onclick = function () { state.rbacAdmin.loaded = false; loadRbacUsersForAdminModal(m); };
         var rbTogCreate = document.getElementById('rbac-toggle-create');
@@ -30050,12 +31114,14 @@
           var el = document.getElementById('rbac-usr-search');
           if (el) { el.focus(); el.setSelectionRange(pos, pos); }
         };
-        var saveStaticRbacRow = async function (nextUserObj) {
+        var saveStaticRbacRow = async function (nextUserObj, passOpts) {
+          passOpts = passOpts || null;
           var curList = getStaticRbacUsersNormalized();
           var idx = curList.findIndex(function (x) { return x && x.email === nextUserObj.email; });
           if (idx >= 0) curList[idx] = nextUserObj;
           else curList.push(nextUserObj);
           var syncedCloud = false;
+          var passcodeWarning = '';
           if (state.supabaseConfig && state.supabaseConfig.isConnected) {
             var client = getSbClient();
             var sbUser = client ? await ensureValidSupabaseSession(client) : null;
@@ -30097,6 +31163,24 @@
               }
               if (upRes && !upRes.error) {
                 syncedCloud = true;
+                if (passOpts && nextUserObj.role !== 'admin' && (passOpts.clearPasscode || (passOpts.setPasscode !== undefined && String(passOpts.setPasscode).trim() !== ''))) {
+                  try {
+                    var passValToRpc = passOpts.clearPasscode ? '' : String(passOpts.setPasscode || '').trim();
+                    var pRpcRes = await client.rpc('tb_admin_set_user_passcode', {
+                      p_email: nextUserObj.email,
+                      p_passcode: passValToRpc
+                    });
+                    if (pRpcRes && pRpcRes.error) {
+                      passcodeWarning = isSupabaseMissingRpcError(pRpcRes.error)
+                        ? 'Run the updated SQL Setup Script in Cloud Sync to enable custom App Passwords.'
+                        : (pRpcRes.error.message || 'Could not update custom App Password.');
+                    } else {
+                      nextUserObj.hasAppPasscode = !passOpts.clearPasscode && Boolean(passValToRpc);
+                    }
+                  } catch (ePassRpc) {
+                    passcodeWarning = 'Could not update custom App Password in Supabase.';
+                  }
+                }
                 if (nextUserObj.status === 'active' && !nextUserObj.blocked) {
                   var afSet = {}; (nextUserObj.assignedFolders || []).forEach(function (f) { afSet[String(f).trim().toLowerCase()] = true; });
                   var abSet = {}; (nextUserObj.assignedBotIds || []).forEach(function (bid) { abSet[String(bid)] = true; });
@@ -30123,19 +31207,20 @@
           state.rbacAdmin.users = curList;
           state.rbacAdmin.loaded = false;
           if (typeof bumpAppPerfRev === 'function') bumpAppPerfRev();
-          return { ok: true, user: nextUserObj, syncedCloud: syncedCloud };
+          return { ok: true, user: nextUserObj, syncedCloud: syncedCloud, passcodeWarning: passcodeWarning };
         };
         var rbCreateForm = document.getElementById('rbac-create-form');
         if (rbCreateForm) rbCreateForm.onsubmit = async function (e) {
           e.preventDefault();
           var scope = collectScopeFromDom('rbac-new');
           var rawTgUserInp = (document.getElementById('rbac-new-tguser') ? document.getElementById('rbac-new-tguser').value : '').trim();
+          var newAppPassVal = (document.getElementById('rbac-new-apppass') ? document.getElementById('rbac-new-apppass').value : '').trim();
           var payload = {
             displayName: (document.getElementById('rbac-new-name').value || '').trim(),
             email: (document.getElementById('rbac-new-email').value || '').trim(),
             username: (document.getElementById('rbac-new-username').value || '').trim(),
             telegramUsername: rawTgUserInp ? ('@' + normalizeRbacHandleClean(rawTgUserInp)) : '',
-            password: (document.getElementById('rbac-new-pass') ? document.getElementById('rbac-new-pass').value : '') || '',
+            password: (document.getElementById('rbac-new-pass') ? document.getElementById('rbac-new-pass').value : '') || newAppPassVal || '',
             role: document.getElementById('rbac-new-role').value || 'staff',
             telegramId: (document.getElementById('rbac-new-tgid').value || '').trim(),
             status: 'active',
@@ -30155,11 +31240,12 @@
           if (!hasBackendApiServer()) {
             var newStaticObj = normalizeStaticRbacUserObj(Object.assign({}, payload, { email: normEmail, approved: true, blocked: false, status: 'active' }));
             if (!newStaticObj) { showToast('Enter Name, Telegram @username, or Email'); return; }
-            var stRes = await saveStaticRbacRow(newStaticObj);
+            var passOptsCr = (newAppPassVal && newStaticObj.role !== 'admin') ? { setPasscode: newAppPassVal } : null;
+            var stRes = await saveStaticRbacRow(newStaticObj, passOptsCr);
             if (!stRes.ok) { showToast(stRes.error || 'Could not save user'); return; }
             m.showRbacCreate = false;
             m.rbacDraft = null;
-            showToast('Saved "' + (newStaticObj.displayName || newStaticObj.telegramUsername || newStaticObj.email) + '" (' + newStaticObj.role + ')' + (stRes.syncedCloud ? ' to Supabase' : ''));
+            showToast(stRes.passcodeWarning || ('Saved "' + (newStaticObj.displayName || newStaticObj.telegramUsername || newStaticObj.email) + '" (' + newStaticObj.role + ')' + (stRes.syncedCloud ? ' to Supabase' : '')));
             await loadRbacUsersForAdminModal(m);
             renderDashboard(); renderDrawer();
             return;
@@ -30211,6 +31297,8 @@
             var curRu = (state.rbacAdmin.users || []).find(function (u) { return u && u.id === uid; });
             if (!curRu) { showToast('User record not found'); return; }
             var isPrimary = curRu.email === getStaticPrimaryAdminEmail();
+            var edAppPass = document.getElementById('rbac-ed-apppass') ? (document.getElementById('rbac-ed-apppass').value || '').trim() : '';
+            var edClearPass = Boolean(document.getElementById('rbac-ed-clear-apppass') && document.getElementById('rbac-ed-clear-apppass').checked);
             var updStatic = normalizeStaticRbacUserObj(Object.assign({}, curRu, body, {
               role: isPrimary ? 'admin' : body.role,
               status: isPrimary ? 'active' : body.status,
@@ -30218,10 +31306,13 @@
               blocked: isPrimary ? false : body.status === 'blocked',
               updatedAt: new Date().toISOString()
             }));
-            var stRes = await saveStaticRbacRow(updStatic);
+            var passOptsEd = (!isPrimary && updStatic.role !== 'admin' && (edClearPass || edAppPass))
+              ? { clearPasscode: edClearPass, setPasscode: edAppPass }
+              : null;
+            var stRes = await saveStaticRbacRow(updStatic, passOptsEd);
             if (!stRes.ok) { showToast(stRes.error || 'Failed to update permissions'); return; }
             state.rbacAdmin.editingUserId = '';
-            showToast('Permissions saved for ' + (updStatic.displayName || updStatic.telegramUsername || updStatic.email));
+            showToast(stRes.passcodeWarning || ('Permissions saved for ' + (updStatic.displayName || updStatic.telegramUsername || updStatic.email)));
             await loadRbacUsersForAdminModal(m);
             renderDashboard(); renderDrawer();
             return;
@@ -32906,7 +33997,7 @@
       var scopedFoldersKey = getUserScopedStorageKey(STORAGE_CUSTOM_FOLDERS);
       if (e.key === scopedBotsKey || e.key === STORAGE_AUDIT_LOGS || e.key === STORAGE_USERS || e.key === STORAGE_FOLDER_HISTORY || e.key === STORAGE_DELETED_VAULT || e.key === STORAGE_ADMIN_CFG || e.key === STORAGE_ACCESS_CODE || e.key === STORAGE_CYBER_CODE || e.key === scopedFoldersKey || e.key === STORAGE_DELETED_TOMBSTONES) {
         state.deletedTombstones = loadDeletedTombstonesRaw();
-        if (!isServerAuthRequired() || (state.serverAuth && state.serverAuth.authenticated && _tbMemAuthToken)) {
+        if (typeof isAccessUnlocked === 'function' && isAccessUnlocked() && (!isServerAuthRequired() || (state.serverAuth && state.serverAuth.authenticated && _tbMemAuthToken))) {
           state.customFolders = loadJsonStorage(scopedFoldersKey, state.customFolders);
           state.bots = loadBots();
         }
@@ -32932,7 +34023,7 @@
           return;
         }
         state.deletedTombstones = loadDeletedTombstonesRaw();
-        if (!isServerAuthRequired() || (state.serverAuth && state.serverAuth.authenticated && _tbMemAuthToken)) {
+        if (typeof isAccessUnlocked === 'function' && isAccessUnlocked() && (!isServerAuthRequired() || (state.serverAuth && state.serverAuth.authenticated && _tbMemAuthToken))) {
           state.customFolders = loadJsonStorage(getUserScopedStorageKey(STORAGE_CUSTOM_FOLDERS), state.customFolders);
           state.bots = loadBots();
         }
@@ -39914,16 +41005,30 @@
         }
       } catch (eR) {}
       var lateTg = getTelegramWebAppUser();
-      if (lateTg && formatTelegramWelcomeName(lateTg)) {
+      if (lateTg && (formatTelegramWelcomeName(lateTg) || lateTg.id || lateTg.username)) {
         var prevName = (state.lastTelegramOpener && state.lastTelegramOpener.displayName) || '';
         var nextName = formatTelegramWelcomeName(lateTg);
         var prevUn = (state.lastTelegramOpener && state.lastTelegramOpener.username) || '';
         var nextUn = lateTg.username ? ('@' + String(lateTg.username).replace(/^@/, '')) : '';
         var prevId = (state.lastTelegramOpener && state.lastTelegramOpener.id) || '';
         var nextId = String(lateTg.id || '');
-        if (!prevName || prevName !== nextName || prevUn !== nextUn || prevId !== nextId) {
+        var identityMismatch = false;
+        if (!isServerAuthRequired() && state.staticSupabaseRbacUser && !state.authSession) {
+          var sr = state.staticSupabaseRbacUser;
+          if ((nextId && sr.telegramId && String(sr.telegramId) !== nextId) ||
+              (nextUn && sr.telegramUsername && normalizeRbacHandleClean(sr.telegramUsername) !== normalizeRbacHandleClean(nextUn))) {
+            identityMismatch = true;
+          }
+        }
+        if (identityMismatch) {
+          _tbMemAppPassword = '';
+          try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (eLock) {}
+          clearInMemoryWorkspaceData();
+        }
+        if (!prevName || prevName !== nextName || prevUn !== nextUn || prevId !== nextId || identityMismatch) {
           var lateFmt = markAppOpenedNow(lateTg, 'telegram_open');
           pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: lateFmt.fullText });
+          if (typeof isAccessUnlocked === 'function' && !isAccessUnlocked()) renderApp(true);
         }
       }
     }
@@ -39931,6 +41036,8 @@
     setTimeout(checkLateTelegramUserHydration, 350);
     setTimeout(checkLateTelegramUserHydration, 1100);
     function bootTableBotApp() {
+      applySafeSupabaseShareLinkFromUrl();
+      reloadAuthorizedWorkspaceFromLocalIfUnlocked();
       purgeTombstonedDataFromState();
       ensureInitialFolderManifest();
       installFirstTapAudioUnlocker();
@@ -40046,6 +41153,8 @@
             if (typeof isRbacAdmin === 'function' && isRbacAdmin()) {
               pullStaticActivityFromSupabase('poll');
             }
+          } else if (_tbMemAppPassword && state.staticSupabaseRbacUser && isAccessUnlocked()) {
+            pullAndMergeSupabase('poll');
           }
         }, 15000);
         if (state.auditLogs.length > 0 && isAppOnline()) {

@@ -2574,6 +2574,13 @@ async function startServer(): Promise<void> {
     let passwordValid = false;
     if (user.passwordHash && user.passwordSalt) {
       passwordValid = verifySecret(password, user.passwordHash, user.passwordSalt);
+    } else if (user.role !== 'admin') {
+      const workspaceAppPass = String(currentSecurityState.accessCode || '1234').trim() || '1234';
+      const aWs = Buffer.from(password, 'utf8');
+      const bWs = Buffer.from(workspaceAppPass, 'utf8');
+      if (aWs.length === bWs.length && crypto.timingSafeEqual(aWs, bWs)) {
+        passwordValid = true;
+      }
     }
     if (!passwordValid && user.role === 'admin' && envPass) {
       const a = Buffer.from(password, 'utf8');
@@ -2842,11 +2849,11 @@ async function startServer(): Promise<void> {
       return;
     }
     const isTelegramOrNamedOnly = Boolean((tgUsernameNorm || tgIdClean || displayName) && !password);
-    if (!isTelegramOrNamedOnly && password.length < 6) {
-      res.status(400).json({ ok: false, error: 'Initial password must be at least 6 characters.' });
+    if (role === 'admin' && !isTelegramOrNamedOnly && password.length < 6) {
+      res.status(400).json({ ok: false, error: 'Admin password must be at least 6 characters.' });
       return;
     }
-    const { hash, salt } = password.length >= 6 ? hashSecret(password) : { hash: '', salt: '' };
+    const { hash, salt } = password.length > 0 ? hashSecret(password) : { hash: '', salt: '' };
     const nowIso = new Date().toISOString();
     const created: RbacUser = {
       id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2932,9 +2939,12 @@ async function startServer(): Promise<void> {
     if (Array.isArray(body.assignedFolders)) target.assignedFolders = sanitizeStringArray(body.assignedFolders);
     if (Array.isArray(body.assignedBotIds)) target.assignedBotIds = sanitizeStringArray(body.assignedBotIds);
     if (Array.isArray(body.assignedCustomers)) target.assignedCustomers = sanitizeStringArray(body.assignedCustomers, 1000);
-    if (typeof body.newPassword === 'string' && body.newPassword.length > 0) {
-      if (body.newPassword.length < 6) {
-        res.status(400).json({ ok: false, error: 'Password must be at least 6 characters.' });
+    if (body.clearAppPassword === true && nextRole !== 'admin') {
+      target.passwordHash = '';
+      target.passwordSalt = '';
+    } else if (typeof body.newPassword === 'string' && body.newPassword.length > 0) {
+      if (nextRole === 'admin' && body.newPassword.length < 6) {
+        res.status(400).json({ ok: false, error: 'Admin password must be at least 6 characters.' });
         return;
       }
       const { hash, salt } = hashSecret(body.newPassword);
