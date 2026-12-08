@@ -10601,7 +10601,7 @@
       try {
         if (origin === window.location.origin) return true;
         var u = new URL(origin);
-        return u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname.endsWith('.run.app');
+        return u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname.endsWith('.run.app') || u.hostname.endsWith('.github.io');
       } catch (e) {
         return false;
       }
@@ -11140,6 +11140,22 @@
       if (typeof renderApp === 'function') renderApp(true);
     }
 
+    async function odFetchWithRetry(url, opts, maxAttempts) {
+      var attempts = Math.max(1, Number(maxAttempts || 3));
+      var lastErr = null;
+      for (var i = 0; i < attempts; i++) {
+        try {
+          return await fetch(url, opts);
+        } catch (err) {
+          lastErr = err;
+          if (i < attempts - 1) {
+            await new Promise(function (resolve) { setTimeout(resolve, i === 0 ? 550 : 1250); });
+          }
+        }
+      }
+      throw lastErr || new Error('Network fetch failed');
+    }
+
     async function exchangeClientOneDriveCode(code, codeVerifier, redirectUri) {
       var tokenUrl = 'https://login.microsoftonline.com/' + encodeURIComponent(ONEDRIVE_OAUTH_TENANT) + '/oauth2/v2.0/token';
       var body = new URLSearchParams();
@@ -11150,11 +11166,22 @@
       body.set('code_verifier', String(codeVerifier || ''));
       body.set('scope', ONEDRIVE_REQUIRED_SCOPES);
 
-      var tokenRes = await fetch(tokenUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: body.toString()
-      });
+      var tokenRes;
+      try {
+        tokenRes = await odFetchWithRetry(tokenUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: body.toString(),
+          cache: 'no-store'
+        }, 3);
+      } catch (netErr) {
+        var netMsg = (netErr && netErr.message) ? netErr.message : 'Failed to fetch';
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          throw new Error('Internet connection is offline. Reconnect and tap Connect OneDrive again.');
+        }
+        throw new Error('Could not reach Microsoft login server (' + netMsg + '). Check your connection or VPN/ad-blocker and verify https://abdume.github.io/Hiriyaplc.bots/ is added under Azure Single-page application (SPA), then tap Connect OneDrive again.');
+      }
+
       var tokenData = await tokenRes.json().catch(function () { return {}; });
       if (!tokenRes.ok || !tokenData.access_token) {
         var msg = tokenData.error_description || tokenData.error || ('Microsoft token exchange failed (HTTP ' + tokenRes.status + ').');
@@ -11162,16 +11189,32 @@
       }
 
       var claims = parseJwtClaimsSafe(tokenData.id_token || '');
-      var driveRes = await fetch('https://graph.microsoft.com/v1.0/me/drive?$select=id,driveType,owner', {
-        headers: { Authorization: 'Bearer ' + tokenData.access_token }
-      });
-      if (!driveRes.ok) {
-        var dTxt = await driveRes.text().catch(function () { return ''; });
-        throw new Error('Connected Microsoft account, but OneDrive verification failed (HTTP ' + driveRes.status + '): ' + dTxt.slice(0, 180));
+      var driveInfo = {};
+      try {
+        var driveRes = await odFetchWithRetry('https://graph.microsoft.com/v1.0/me/drive?$select=id,driveType,owner', {
+          headers: { Authorization: 'Bearer ' + tokenData.access_token },
+          cache: 'no-store'
+        }, 2);
+        if (driveRes && driveRes.ok) {
+          driveInfo = await driveRes.json().catch(function () { return {}; });
+        } else {
+          var appRootRes = await odFetchWithRetry('https://graph.microsoft.com/v1.0/me/drive/special/approot?$select=id,parentReference', {
+            headers: { Authorization: 'Bearer ' + tokenData.access_token },
+            cache: 'no-store'
+          }, 1).catch(function () { return null; });
+          if (appRootRes && appRootRes.ok) {
+            var arJson = await appRootRes.json().catch(function () { return {}; });
+            if (arJson && arJson.parentReference && arJson.parentReference.driveId) {
+              driveInfo = { id: arJson.parentReference.driveId, driveType: arJson.parentReference.driveType || 'personal' };
+            }
+          }
+        }
+      } catch (driveErr) {
+        // Non-fatal: valid OAuth tokens were already issued; drive metadata enriches on first sync
       }
-      var driveInfo = await driveRes.json().catch(function () { return {}; });
+
       var ownerUser = (driveInfo && driveInfo.owner && driveInfo.owner.user) || {};
-      var accountEmail = claims.email || claims.preferred_username || ownerUser.email || '';
+      var accountEmail = claims.email || claims.preferred_username || claims.upn || ownerUser.email || '';
       var accountName = claims.name || ownerUser.displayName || accountEmail || 'Microsoft Account';
       var accountId = claims.oid || claims.sub || ownerUser.id || '';
 
@@ -11217,11 +11260,12 @@
       body.set('refresh_token', cur.refreshToken);
       body.set('scope', ONEDRIVE_REQUIRED_SCOPES);
 
-      var res = await fetch(tokenUrl, {
+      var res = await odFetchWithRetry(tokenUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: body.toString()
-      });
+        body: body.toString(),
+        cache: 'no-store'
+      }, 2);
       var data = await res.json().catch(function () { return {}; });
       if (!res.ok || !data.access_token) {
         var errText = data.error_description || data.error || ('HTTP ' + res.status);
@@ -11244,11 +11288,11 @@
       opts = opts || {};
       var token = await refreshClientOneDriveToken(st, false);
       var reqHeaders = Object.assign({}, opts.headers || {}, { Authorization: 'Bearer ' + token });
-      var res = await fetch(url, Object.assign({}, opts, { headers: reqHeaders }));
+      var res = await odFetchWithRetry(url, Object.assign({}, opts, { headers: reqHeaders, cache: 'no-store' }), 2);
       if (res.status === 401 && st.refreshToken) {
         token = await refreshClientOneDriveToken(st, true);
         reqHeaders.Authorization = 'Bearer ' + token;
-        res = await fetch(url, Object.assign({}, opts, { headers: reqHeaders }));
+        res = await odFetchWithRetry(url, Object.assign({}, opts, { headers: reqHeaders, cache: 'no-store' }), 2);
       }
       return res;
     }
@@ -11578,11 +11622,8 @@
         } catch (eBc) {}
       };
 
-      try {
-        localStorage.removeItem(STORAGE_ONEDRIVE_PKCE);
-      } catch (eRm) {}
-
       if (checkObj.error || !checkObj.code) {
+        try { localStorage.removeItem(STORAGE_ONEDRIVE_PKCE); } catch (eRm) {}
         var errMsg = checkObj.errorDescription || checkObj.error || 'Microsoft OneDrive sign-in was cancelled or denied.';
         var stErr = loadClientOneDriveState();
         stErr.lastError = errMsg;
@@ -11601,6 +11642,7 @@
 
       try {
         var nextSt = await exchangeClientOneDriveCode(checkObj.code, checkObj.pkce.codeVerifier, getClientOneDriveRedirectUri());
+        try { localStorage.removeItem(STORAGE_ONEDRIVE_PKCE); } catch (eRmOk) {}
         var successPayload = { type: 'ONEDRIVE_AUTH_SUCCESS', accountEmail: nextSt.accountEmail || nextSt.accountName || 'Microsoft Account' };
         notifyParent(successPayload);
         if (bc) { try { bc.close(); } catch (eBcC2) {} }
@@ -11615,6 +11657,7 @@
         window._tbPendingOneDriveInitialSync = true;
         return false;
       } catch (exErr) {
+        try { localStorage.removeItem(STORAGE_ONEDRIVE_PKCE); } catch (eRmErr) {}
         var failMsg = (exErr && exErr.message) ? exErr.message : 'Failed to complete Microsoft OneDrive PKCE exchange.';
         var stFail = loadClientOneDriveState();
         stFail.lastError = failMsg;
@@ -11692,6 +11735,13 @@
           authParams.set('code_challenge_method', 'S256');
           authParams.set('prompt', 'select_account');
           var authUrl = 'https://login.microsoftonline.com/' + encodeURIComponent(ONEDRIVE_OAUTH_TENANT) + '/oauth2/v2.0/authorize?' + authParams.toString();
+
+          var stClear = loadClientOneDriveState();
+          if (stClear.lastError) {
+            stClear.lastError = '';
+            saveClientOneDriveState(stClear);
+            notifyClientOneDriveStatus(stClear);
+          }
 
           if (state.oneDrive) state.oneDrive.redirectUri = redirectUri;
           try {
@@ -11774,6 +11824,8 @@
               var latest = loadClientOneDriveState();
               if (latest.connected) {
                 handleClientAuthPayload({ type: 'ONEDRIVE_AUTH_SUCCESS', accountEmail: latest.accountEmail || latest.accountName || 'Microsoft Account' });
+              } else if (latest.lastError && !localStorage.getItem(STORAGE_ONEDRIVE_PKCE)) {
+                handleClientAuthPayload({ type: 'ONEDRIVE_AUTH_ERROR', error: latest.lastError });
               }
             }
           }
@@ -11786,8 +11838,14 @@
           pollClientTimer = setInterval(async function () {
             if (doneClient) { cleanupClient(); return; }
             var stCheck = loadClientOneDriveState();
-            if (stCheck.connected && !localStorage.getItem(STORAGE_ONEDRIVE_PKCE)) {
+            var hasPendingPkce = false;
+            try { hasPendingPkce = Boolean(localStorage.getItem(STORAGE_ONEDRIVE_PKCE)); } catch (ePk) {}
+            if (stCheck.connected && !hasPendingPkce) {
               handleClientAuthPayload({ type: 'ONEDRIVE_AUTH_SUCCESS', accountEmail: stCheck.accountEmail || stCheck.accountName || 'Microsoft Account' });
+              return;
+            }
+            if (!stCheck.connected && stCheck.lastError && !hasPendingPkce) {
+              handleClientAuthPayload({ type: 'ONEDRIVE_AUTH_ERROR', error: stCheck.lastError });
               return;
             }
             if (popup && popup.closed) {
@@ -24447,7 +24505,8 @@
         : syncing ? '#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE'
         : connected ? '#ECFDF5;color:#065F46;border:1px solid #A7F3D0'
         : '#F1F5F9;color:#475569;border:1px solid #CBD5E1';
-      var statusLabel = od.lastError ? 'Sync Error (Auto-Retry Active)'
+      var statusLabel = od.lastError
+        ? (connected ? 'Sync Error (Auto-Retry Active)' : 'Connection Failed')
         : syncing ? 'Synchronizing to OneDrive...'
         : connected ? ('Connected · ' + esc(od.accountEmail || od.accountName || 'Microsoft Account'))
         : (configured ? 'Not Connected' : 'Server Env Setup Required');
