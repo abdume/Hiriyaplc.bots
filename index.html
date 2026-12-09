@@ -9565,57 +9565,157 @@
       return res;
     }
 
-    async function ensureClientOneDriveFolder(st) {
-      var folderName = st.folderName || 'TableBotBackups';
-      var getUrl = 'https://graph.microsoft.com/v1.0/me/drive/special/approot:/' + encodeURIComponent(folderName);
-      var res = await odGraphFetch(st, getUrl);
-      if (res.ok) {
-        var existing = await res.json();
-        if (existing && existing.id) {
-          st.folderId = existing.id;
-          saveClientOneDriveState(st);
-          return existing.id;
+    async function resolveClientAppRoot(st) {
+      var arRes = await odGraphFetch(st, 'https://graph.microsoft.com/v1.0/me/drive/special/approot?$select=id,name,parentReference');
+      if (!arRes.ok) {
+        var arErr = await arRes.text().catch(function () { return ''; });
+        throw new Error('Could not access OneDrive AppFolder (HTTP ' + arRes.status + '): ' + arErr.slice(0, 180));
+      }
+      var arJson = await arRes.json().catch(function () { return {}; });
+      if (arJson && arJson.parentReference && arJson.parentReference.driveId) {
+        st.driveId = st.driveId || arJson.parentReference.driveId;
+      }
+      return (arJson && arJson.id) || '';
+    }
+
+    async function findChildByNameInFolder(st, parentId, childName) {
+      var listUrl = parentId
+        ? ('https://graph.microsoft.com/v1.0/me/drive/items/' + encodeURIComponent(parentId) + '/children?$select=id,name,folder,eTag,lastModifiedDateTime')
+        : 'https://graph.microsoft.com/v1.0/me/drive/special/approot/children?$select=id,name,folder,eTag,lastModifiedDateTime';
+      var listRes = await odGraphFetch(st, listUrl);
+      if (!listRes.ok) return { res: listRes, item: null };
+      var listData = await listRes.json().catch(function () { return {}; });
+      var items = Array.isArray(listData && listData.value) ? listData.value : [];
+      var targetLow = String(childName || '').trim().toLowerCase();
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        if (it && typeof it.name === 'string' && it.name.trim().toLowerCase() === targetLow) {
+          return { res: listRes, item: it };
         }
       }
-      if (res.status !== 404) {
-        var errTxt = await res.text().catch(function () { return ''; });
-        throw new Error('Failed to check OneDrive AppFolder (HTTP ' + res.status + '): ' + errTxt.slice(0, 180));
-      }
-      var createRes = await odGraphFetch(st, 'https://graph.microsoft.com/v1.0/me/drive/special/approot/children', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: folderName, folder: {}, '@microsoft.conflictBehavior': 'fail' })
-      });
-      if (createRes.ok) {
-        var created = await createRes.json();
-        st.folderId = (created && created.id) || '';
+      return { res: listRes, item: null };
+    }
+
+    async function ensureClientOneDriveFolder(st) {
+      var folderName = st.folderName || 'TableBotBackups';
+      var appRootId = await resolveClientAppRoot(st);
+
+      // 1. Check via children listing on resolved AppFolder item ID (avoids special/approot:/path quirks)
+      var listed = await findChildByNameInFolder(st, appRootId, folderName);
+      if (listed.item && listed.item.id) {
+        st.folderId = listed.item.id;
+        st.directAppRoot = false;
         saveClientOneDriveState(st);
         return st.folderId;
       }
+
+      // Fallback probe via path in case listing omitted hidden/unindexed entry
+      var getUrl = 'https://graph.microsoft.com/v1.0/me/drive/special/approot:/' + encodeURIComponent(folderName);
+      var res = await odGraphFetch(st, getUrl);
+      if (res.ok) {
+        var existing = await res.json().catch(function () { return null; });
+        if (existing && existing.id) {
+          st.folderId = existing.id;
+          st.directAppRoot = false;
+          saveClientOneDriveState(st);
+          return existing.id;
+        }
+      } else if (res.status !== 404 && !listed.res.ok) {
+        var errTxt = await res.text().catch(function () { return ''; });
+        throw new Error('Failed to check OneDrive AppFolder (HTTP ' + res.status + '): ' + errTxt.slice(0, 180));
+      }
+
+      // 2. Create folder inside resolved AppFolder item ID using valid @microsoft.graph.conflictBehavior
+      var createTargetUrl = appRootId
+        ? ('https://graph.microsoft.com/v1.0/me/drive/items/' + encodeURIComponent(appRootId) + '/children')
+        : 'https://graph.microsoft.com/v1.0/me/drive/special/approot/children';
+
+      var createRes = await odGraphFetch(st, createTargetUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: folderName, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' })
+      });
+
+      // Retry without conflictBehavior annotation if Personal MSA rejects optional OData annotation (HTTP 400)
+      if (createRes.status === 400) {
+        createRes = await odGraphFetch(st, createTargetUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: folderName, folder: {} })
+        });
+      }
+
+      if (createRes.ok) {
+        var created = await createRes.json().catch(function () { return null; });
+        st.folderId = (created && created.id) || '';
+        st.directAppRoot = false;
+        saveClientOneDriveState(st);
+        return st.folderId;
+      }
+
       if (createRes.status === 409) {
+        var retryListed = await findChildByNameInFolder(st, appRootId, folderName);
+        if (retryListed.item && retryListed.item.id) {
+          st.folderId = retryListed.item.id;
+          st.directAppRoot = false;
+          saveClientOneDriveState(st);
+          return st.folderId;
+        }
         var retryRes = await odGraphFetch(st, getUrl);
         if (retryRes.ok) {
-          var retryItem = await retryRes.json();
+          var retryItem = await retryRes.json().catch(function () { return null; });
           st.folderId = (retryItem && retryItem.id) || '';
+          st.directAppRoot = false;
           saveClientOneDriveState(st);
           return st.folderId;
         }
       }
+
+      // 3. Final resilient fallback: store directly inside AppFolder root if subfolder POST is restricted on this drive
+      if (appRootId && (createRes.status === 400 || createRes.status === 403)) {
+        st.folderId = appRootId;
+        st.directAppRoot = true;
+        saveClientOneDriveState(st);
+        return appRootId;
+      }
+
       var cTxt = await createRes.text().catch(function () { return ''; });
       throw new Error('Could not create OneDrive folder "' + folderName + '" (HTTP ' + createRes.status + '): ' + cTxt.slice(0, 180));
     }
 
-    async function downloadClientOneDriveBackup(st) {
+    async function findClientBackupMeta(st, folderId) {
       var folderName = st.folderName || 'TableBotBackups';
       var fileName = st.backupFileName || 'tablebot-workspace-latest.json';
-      var metaUrl = 'https://graph.microsoft.com/v1.0/me/drive/special/approot:/' + encodeURIComponent(folderName) + '/' + encodeURIComponent(fileName) + '?$select=id,eTag,lastModifiedDateTime';
+      var parentId = folderId || st.folderId || '';
+      if (parentId) {
+        var listed = await findChildByNameInFolder(st, parentId, fileName);
+        if (listed.item && listed.item.id) return listed.item;
+        if (listed.res.ok && !st.directAppRoot) {
+          // Also check approot root in case a prior fallback stored file there
+          var appRootListed = await findChildByNameInFolder(st, '', fileName);
+          if (appRootListed.item && appRootListed.item.id) return appRootListed.item;
+        }
+        if (listed.res.ok) return null;
+      }
+      var metaUrl = st.directAppRoot
+        ? ('https://graph.microsoft.com/v1.0/me/drive/special/approot:/' + encodeURIComponent(fileName) + '?$select=id,eTag,lastModifiedDateTime')
+        : ('https://graph.microsoft.com/v1.0/me/drive/special/approot:/' + encodeURIComponent(folderName) + '/' + encodeURIComponent(fileName) + '?$select=id,eTag,lastModifiedDateTime');
       var metaRes = await odGraphFetch(st, metaUrl);
       if (metaRes.status === 404) return null;
       if (!metaRes.ok) {
         var mTxt = await metaRes.text().catch(function () { return ''; });
         throw new Error('Failed checking remote OneDrive backup (HTTP ' + metaRes.status + '): ' + mTxt.slice(0, 180));
       }
-      var meta = await metaRes.json();
+      var meta = await metaRes.json().catch(function () { return null; });
+      return (meta && meta.id) ? meta : null;
+    }
+
+    async function downloadClientOneDriveBackup(st) {
+      var folderId = st.folderId || '';
+      if (!folderId) {
+        try { folderId = await ensureClientOneDriveFolder(st); } catch (eEnsure) {}
+      }
+      var meta = await findClientBackupMeta(st, folderId);
       if (!meta || !meta.id) return null;
       var contentRes = await odGraphFetch(st, 'https://graph.microsoft.com/v1.0/me/drive/items/' + encodeURIComponent(meta.id) + '/content');
       if (!contentRes.ok) {
@@ -9695,17 +9795,15 @@
           var conflictMerged = false;
           try {
             st.lastAttemptAt = new Date().toISOString();
-            await ensureClientOneDriveFolder(st);
+            var activeFolderId = await ensureClientOneDriveFolder(st);
 
             var folderName = st.folderName || 'TableBotBackups';
             var fileName = st.backupFileName || 'tablebot-workspace-latest.json';
-            var metaUrl = 'https://graph.microsoft.com/v1.0/me/drive/special/approot:/' + encodeURIComponent(folderName) + '/' + encodeURIComponent(fileName) + '?$select=id,eTag,lastModifiedDateTime';
-            var metaRes = await odGraphFetch(st, metaUrl);
+            var meta = await findClientBackupMeta(st, activeFolderId);
             var remoteETag = '';
-            if (metaRes.ok) {
-              var meta = await metaRes.json().catch(function () { return {}; });
-              remoteETag = (meta && meta.eTag) || '';
-              if (meta && meta.id) st.remoteItemId = meta.id;
+            if (meta && meta.id) {
+              remoteETag = meta.eTag || '';
+              st.remoteItemId = meta.id;
               if (remoteETag && (!st.remoteETag || remoteETag !== st.remoteETag)) {
                 var remoteDown = await downloadClientOneDriveBackup(st);
                 if (remoteDown && remoteDown.payload) {
@@ -9718,6 +9816,9 @@
                   st.remoteETag = remoteETag;
                 }
               }
+            } else {
+              st.remoteItemId = '';
+              st.remoteETag = '';
             }
 
             var attemptUpload = async function (expectedETag) {
@@ -9731,26 +9832,65 @@
                 deletedFolders: snap.deletedFolders || {},
                 deletedBotIds: snap.deletedBotIds || {}
               };
-              var uploadUrl = 'https://graph.microsoft.com/v1.0/me/drive/special/approot:/' + encodeURIComponent(folderName) + '/' + encodeURIComponent(fileName) + ':/content';
+              var bodyStr = JSON.stringify(payload, null, 2);
+              var uploadUrl = st.remoteItemId
+                ? ('https://graph.microsoft.com/v1.0/me/drive/items/' + encodeURIComponent(st.remoteItemId) + '/content')
+                : (activeFolderId
+                    ? ('https://graph.microsoft.com/v1.0/me/drive/items/' + encodeURIComponent(activeFolderId) + ':/' + encodeURIComponent(fileName) + ':/content')
+                    : ('https://graph.microsoft.com/v1.0/me/drive/special/approot:/' + (st.directAppRoot ? '' : (encodeURIComponent(folderName) + '/')) + encodeURIComponent(fileName) + ':/content'));
               var hdrs = { 'Content-Type': 'application/json' };
-              if (expectedETag) hdrs['If-Match'] = expectedETag;
+              if (expectedETag && st.remoteItemId) hdrs['If-Match'] = expectedETag;
               return await odGraphFetch(st, uploadUrl, {
                 method: 'PUT',
                 headers: hdrs,
-                body: JSON.stringify(payload, null, 2)
+                body: bodyStr
               });
             };
 
-            var putRes = await attemptUpload(remoteETag || st.remoteETag || '');
+            var putRes = await attemptUpload(remoteETag || '');
             if (putRes.status === 412) {
               var latestRemote = await downloadClientOneDriveBackup(st);
               if (latestRemote && latestRemote.payload) {
                 var m2 = mergeClientOneDriveSnapshots(getClientWorkspaceSnapshot(), latestRemote.payload, 'conflict');
                 applyClientMergedWorkspace(m2.merged);
                 conflictMerged = true;
+                st.remoteItemId = latestRemote.id || st.remoteItemId;
                 remoteETag = latestRemote.eTag || '';
               }
               putRes = await attemptUpload(remoteETag);
+            } else if ((putRes.status === 404 || putRes.status === 400) && st.remoteItemId) {
+              st.remoteItemId = '';
+              st.remoteETag = '';
+              putRes = await attemptUpload('');
+            }
+            if (!putRes.ok && (putRes.status === 400 || putRes.status === 404) && !st.remoteItemId && activeFolderId) {
+              var createFileRes = await odGraphFetch(st, 'https://graph.microsoft.com/v1.0/me/drive/items/' + encodeURIComponent(activeFolderId) + '/children', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: fileName, file: {} })
+              });
+              if (createFileRes.ok) {
+                var cfJson = await createFileRes.json().catch(function () { return null; });
+                if (cfJson && cfJson.id) {
+                  st.remoteItemId = cfJson.id;
+                  putRes = await attemptUpload('');
+                }
+              } else {
+                var altUploadRes = await odGraphFetch(st, 'https://graph.microsoft.com/v1.0/me/drive/items/' + encodeURIComponent(activeFolderId) + '/children/' + encodeURIComponent(fileName) + '/content', {
+                  method: 'PUT',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    format: 'tablebot-onedrive-backup-v1',
+                    revision: Number(st.currentRevision || 1),
+                    exportedAt: new Date().toISOString(),
+                    customFolders: (getClientWorkspaceSnapshot().customFolders || []),
+                    bots: (getClientWorkspaceSnapshot().bots || []),
+                    deletedFolders: (getClientWorkspaceSnapshot().deletedFolders || {}),
+                    deletedBotIds: (getClientWorkspaceSnapshot().deletedBotIds || {})
+                  }, null, 2)
+                });
+                if (altUploadRes && altUploadRes.ok) putRes = altUploadRes;
+              }
             }
 
             if (!putRes.ok) {

@@ -661,8 +661,62 @@ export function createOneDriveSyncEngine(opts: OneDriveEngineOptions) {
     return res;
   }
 
+  let directAppRootFallback = false;
+
+  async function resolveAppRootId(): Promise<string> {
+    const arRes = await graphFetch('/v1.0/me/drive/special/approot?$select=id,name,parentReference', { method: 'GET' });
+    if (!arRes.ok) {
+      const errTxt = await arRes.text().catch(() => '');
+      throw new Error(`Unable to inspect OneDrive AppFolder (${arRes.status}): ${errTxt.slice(0, 180)}`);
+    }
+    const arJson = (await arRes.json()) as { id?: string; parentReference?: { driveId?: string } };
+    if (arJson.parentReference?.driveId && !state.driveId) {
+      state.driveId = arJson.parentReference.driveId;
+    }
+    return String(arJson.id || '');
+  }
+
+  async function findChildItem(
+    parentId: string,
+    targetName: string,
+  ): Promise<{ ok: boolean; item?: { id: string; name?: string; eTag?: string; lastModifiedDateTime?: string } }> {
+    const listPath = parentId
+      ? `/v1.0/me/drive/items/${encodeURIComponent(parentId)}/children?$select=id,name,folder,eTag,lastModifiedDateTime`
+      : '/v1.0/me/drive/special/approot/children?$select=id,name,folder,eTag,lastModifiedDateTime';
+    const listRes = await graphFetch(listPath, { method: 'GET' });
+    if (!listRes.ok) return { ok: false };
+    const listJson = (await listRes.json().catch(() => ({}))) as {
+      value?: Array<{ id?: string; name?: string; eTag?: string; lastModifiedDateTime?: string }>;
+    };
+    const low = targetName.trim().toLowerCase();
+    for (const item of listJson.value || []) {
+      if (item?.id && typeof item.name === 'string' && item.name.trim().toLowerCase() === low) {
+        return {
+          ok: true,
+          item: {
+            id: item.id,
+            name: item.name,
+            eTag: item.eTag,
+            lastModifiedDateTime: item.lastModifiedDateTime,
+          },
+        };
+      }
+    }
+    return { ok: true };
+  }
+
   async function ensureBackupFolderExists(): Promise<string> {
     const folderName = state.folderName || DEFAULT_FOLDER_NAME;
+    const appRootId = await resolveAppRootId();
+
+    const listed = await findChildItem(appRootId, folderName);
+    if (listed.item?.id) {
+      directAppRootFallback = false;
+      state.folderId = listed.item.id;
+      saveStateToDisk();
+      return state.folderId;
+    }
+
     const probeRes = await graphFetch(
       `/v1.0/me/drive/special/approot:/${encodeURIComponent(folderName)}?$select=id,name`,
       { method: 'GET' },
@@ -670,17 +724,21 @@ export function createOneDriveSyncEngine(opts: OneDriveEngineOptions) {
     if (probeRes.ok) {
       const info = (await probeRes.json()) as { id?: string };
       if (info.id) {
+        directAppRootFallback = false;
         state.folderId = info.id;
         saveStateToDisk();
         return info.id;
       }
-    }
-    if (probeRes.status !== 404) {
+    } else if (probeRes.status !== 404 && !listed.ok) {
       const errTxt = await probeRes.text().catch(() => '');
       throw new Error(`Unable to inspect OneDrive AppFolder (${probeRes.status}): ${errTxt.slice(0, 180)}`);
     }
 
-    const createRes = await graphFetch('/v1.0/me/drive/special/approot/children', {
+    const createPath = appRootId
+      ? `/v1.0/me/drive/items/${encodeURIComponent(appRootId)}/children`
+      : '/v1.0/me/drive/special/approot/children';
+
+    let createRes = await graphFetch(createPath, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -689,27 +747,98 @@ export function createOneDriveSyncEngine(opts: OneDriveEngineOptions) {
         '@microsoft.graph.conflictBehavior': 'fail',
       }),
     });
+    if (createRes.status === 400) {
+      createRes = await graphFetch(createPath, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: folderName,
+          folder: {},
+        }),
+      });
+    }
     if (createRes.ok) {
       const created = (await createRes.json()) as { id?: string };
+      directAppRootFallback = false;
       state.folderId = created.id || '';
       saveStateToDisk();
       return state.folderId;
     }
     if (createRes.status === 409) {
-      // Created concurrently; fetch ID
+      const retryListed = await findChildItem(appRootId, folderName);
+      if (retryListed.item?.id) {
+        directAppRootFallback = false;
+        state.folderId = retryListed.item.id;
+        saveStateToDisk();
+        return state.folderId;
+      }
       const retryProbe = await graphFetch(
         `/v1.0/me/drive/special/approot:/${encodeURIComponent(folderName)}?$select=id,name`,
         { method: 'GET' },
       );
       if (retryProbe.ok) {
         const info = (await retryProbe.json()) as { id?: string };
+        directAppRootFallback = false;
         state.folderId = info.id || '';
         saveStateToDisk();
         return state.folderId;
       }
     }
+    if (appRootId && (createRes.status === 400 || createRes.status === 403)) {
+      directAppRootFallback = true;
+      state.folderId = appRootId;
+      saveStateToDisk();
+      return appRootId;
+    }
     const bodyTxt = await createRes.text().catch(() => '');
     throw new Error(`Failed creating OneDrive backup folder (${createRes.status}): ${bodyTxt.slice(0, 180)}`);
+  }
+
+  async function findRemoteBackupMeta(folderId?: string): Promise<{
+    id: string;
+    eTag: string;
+    lastModifiedDateTime: string;
+  } | null> {
+    const folderName = state.folderName || DEFAULT_FOLDER_NAME;
+    const fileName = state.backupFileName || DEFAULT_FILE_NAME;
+    const targetParentId = folderId || state.folderId || '';
+    if (targetParentId) {
+      const listed = await findChildItem(targetParentId, fileName);
+      if (listed.item?.id) {
+        return {
+          id: listed.item.id,
+          eTag: String(listed.item.eTag || ''),
+          lastModifiedDateTime: String(listed.item.lastModifiedDateTime || ''),
+        };
+      }
+      if (listed.ok && !directAppRootFallback) {
+        const rootListed = await findChildItem('', fileName);
+        if (rootListed.item?.id) {
+          return {
+            id: rootListed.item.id,
+            eTag: String(rootListed.item.eTag || ''),
+            lastModifiedDateTime: String(rootListed.item.lastModifiedDateTime || ''),
+          };
+        }
+      }
+      if (listed.ok) return null;
+    }
+    const metaPath = directAppRootFallback
+      ? `/v1.0/me/drive/special/approot:/${encodeURIComponent(fileName)}?$select=id,eTag,lastModifiedDateTime,size`
+      : `/v1.0/me/drive/special/approot:/${encodeURIComponent(folderName)}/${encodeURIComponent(fileName)}?$select=id,eTag,lastModifiedDateTime,size`;
+    const metaRes = await graphFetch(metaPath, { method: 'GET' });
+    if (metaRes.status === 404) return null;
+    if (!metaRes.ok) {
+      const errTxt = await metaRes.text().catch(() => '');
+      throw new Error(`OneDrive metadata read failed (${metaRes.status}): ${errTxt.slice(0, 180)}`);
+    }
+    const meta = (await metaRes.json()) as { id?: string; eTag?: string; lastModifiedDateTime?: string };
+    if (!meta?.id) return null;
+    return {
+      id: String(meta.id),
+      eTag: String(meta.eTag || ''),
+      lastModifiedDateTime: String(meta.lastModifiedDateTime || ''),
+    };
   }
 
   async function fetchRemoteBackupFile(): Promise<{
@@ -719,23 +848,21 @@ export function createOneDriveSyncEngine(opts: OneDriveEngineOptions) {
     lastModifiedDateTime: string;
     payload: OneDriveBackupFilePayload | null;
   }> {
-    const folderName = state.folderName || DEFAULT_FOLDER_NAME;
-    const fileName = state.backupFileName || DEFAULT_FILE_NAME;
-    const metaPath = `/v1.0/me/drive/special/approot:/${encodeURIComponent(folderName)}/${encodeURIComponent(fileName)}?$select=id,eTag,lastModifiedDateTime,size`;
-    const metaRes = await graphFetch(metaPath, { method: 'GET' });
-    if (metaRes.status === 404) {
+    let folderId = state.folderId || '';
+    if (!folderId) {
+      try {
+        folderId = await ensureBackupFolderExists();
+      } catch {
+        // fallback to path probe
+      }
+    }
+    const meta = await findRemoteBackupMeta(folderId);
+    if (!meta || !meta.id) {
       return { exists: false, id: '', eTag: '', lastModifiedDateTime: '', payload: null };
     }
-    if (!metaRes.ok) {
-      const errTxt = await metaRes.text().catch(() => '');
-      throw new Error(`OneDrive metadata read failed (${metaRes.status}): ${errTxt.slice(0, 180)}`);
-    }
-    const meta = (await metaRes.json()) as { id?: string; eTag?: string; lastModifiedDateTime?: string };
-    const itemId = String(meta.id || '');
-    const eTag = String(meta.eTag || '');
-    const contentPath = itemId
-      ? `/v1.0/me/drive/items/${encodeURIComponent(itemId)}/content`
-      : `/v1.0/me/drive/special/approot:/${encodeURIComponent(folderName)}/${encodeURIComponent(fileName)}:/content`;
+    const itemId = meta.id;
+    const eTag = meta.eTag;
+    const contentPath = `/v1.0/me/drive/items/${encodeURIComponent(itemId)}/content`;
     const contentRes = await graphFetch(contentPath, { method: 'GET' });
     if (!contentRes.ok) {
       const errTxt = await contentRes.text().catch(() => '');
@@ -755,7 +882,7 @@ export function createOneDriveSyncEngine(opts: OneDriveEngineOptions) {
       exists: true,
       id: itemId,
       eTag,
-      lastModifiedDateTime: String(meta.lastModifiedDateTime || ''),
+      lastModifiedDateTime: meta.lastModifiedDateTime,
       payload,
     };
   }
@@ -829,21 +956,19 @@ export function createOneDriveSyncEngine(opts: OneDriveEngineOptions) {
     itemId: string;
     conflictMerged: boolean;
   }> {
-    await ensureBackupFolderExists();
+    const activeFolderId = await ensureBackupFolderExists();
     const folderName = state.folderName || DEFAULT_FOLDER_NAME;
     const fileName = state.backupFileName || DEFAULT_FILE_NAME;
-    const contentPath = `/v1.0/me/drive/special/approot:/${encodeURIComponent(folderName)}/${encodeURIComponent(fileName)}:/content`;
-    const metaPath = `/v1.0/me/drive/special/approot:/${encodeURIComponent(folderName)}/${encodeURIComponent(fileName)}?$select=id,eTag,lastModifiedDateTime`;
 
     let conflictMerged = false;
 
     for (let attempt = 0; attempt < 3; attempt++) {
-      const metaRes = await graphFetch(metaPath, { method: 'GET' });
+      const meta = await findRemoteBackupMeta(activeFolderId);
       let expectedETag = '';
 
-      if (metaRes.status === 200) {
-        const meta = (await metaRes.json()) as { id?: string; eTag?: string };
-        expectedETag = String(meta.eTag || '');
+      if (meta && meta.id) {
+        state.remoteItemId = meta.id;
+        expectedETag = meta.eTag || '';
         const isFirstSyncOrConcurrentChange = Boolean(
           expectedETag && (!state.remoteETag || state.remoteETag !== expectedETag || attempt > 0),
         );
@@ -859,9 +984,9 @@ export function createOneDriveSyncEngine(opts: OneDriveEngineOptions) {
             expectedETag = remote.eTag || expectedETag;
           }
         }
-      } else if (metaRes.status !== 404) {
-        const errTxt = await metaRes.text().catch(() => '');
-        throw new Error(`OneDrive preflight check failed (${metaRes.status}): ${errTxt.slice(0, 180)}`);
+      } else {
+        state.remoteItemId = '';
+        state.remoteETag = '';
       }
 
       const currentSnap = opts.getWorkspaceSnapshot();
@@ -878,13 +1003,17 @@ export function createOneDriveSyncEngine(opts: OneDriveEngineOptions) {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
       };
-      if (expectedETag) {
+      if (expectedETag && state.remoteItemId) {
         headers['If-Match'] = expectedETag;
-      } else {
-        headers['If-None-Match'] = '*';
       }
 
-      const putRes = await graphFetch(contentPath, {
+      const contentPath = state.remoteItemId
+        ? `/v1.0/me/drive/items/${encodeURIComponent(state.remoteItemId)}/content`
+        : activeFolderId
+          ? `/v1.0/me/drive/items/${encodeURIComponent(activeFolderId)}:/${encodeURIComponent(fileName)}:/content`
+          : `/v1.0/me/drive/special/approot:/${directAppRootFallback ? '' : `${encodeURIComponent(folderName)}/`}${encodeURIComponent(fileName)}:/content`;
+
+      let putRes = await graphFetch(contentPath, {
         method: 'PUT',
         headers,
         body: JSON.stringify(payload, null, 2),
@@ -894,6 +1023,29 @@ export function createOneDriveSyncEngine(opts: OneDriveEngineOptions) {
         // Concurrent upload happened between preflight GET and PUT — loop, re-fetch, merge, and retry
         state.remoteETag = '';
         continue;
+      }
+      if ((putRes.status === 404 || putRes.status === 400) && state.remoteItemId) {
+        state.remoteItemId = '';
+        state.remoteETag = '';
+        continue;
+      }
+      if (!putRes.ok && (putRes.status === 400 || putRes.status === 404) && !state.remoteItemId && activeFolderId) {
+        const createFileRes = await graphFetch(`/v1.0/me/drive/items/${encodeURIComponent(activeFolderId)}/children`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: fileName, file: {} }),
+        });
+        if (createFileRes.ok) {
+          const cfJson = (await createFileRes.json().catch(() => null)) as { id?: string } | null;
+          if (cfJson?.id) {
+            state.remoteItemId = cfJson.id;
+            putRes = await graphFetch(`/v1.0/me/drive/items/${encodeURIComponent(cfJson.id)}/content`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload, null, 2),
+            });
+          }
+        }
       }
 
       if (!putRes.ok) {
