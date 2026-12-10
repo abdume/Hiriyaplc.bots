@@ -1,16 +1,14 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, {
+  useState,
+  useEffect,
+  useMemo,
+  useCallback,
+  useRef,
+  lazy,
+  Suspense,
+} from 'react';
 import { BotCardGrid } from './components/BotCardGrid';
-import { TableView } from './components/TableView';
 import { NavigationDrawer } from './components/NavigationDrawer';
-import { ColumnPropertiesModal } from './components/ColumnPropertiesModal';
-import { TelegramModal } from './components/TelegramModal';
-import { FilterModal } from './components/FilterModal';
-import { PivotGraphModal } from './components/PivotGraphModal';
-import { SupabaseModal } from './components/SupabaseModal';
-import { NewBotModal } from './components/NewBotModal';
-import { HelpModal } from './components/HelpModal';
-import { ReportsModal } from './components/ReportsModal';
-import { BotSettingsModal } from './components/BotSettingsModal';
 import { initialBots } from './data/initialBots';
 import { BotTable, ColumnDef, SupabaseConfig, SyncStatus } from './types';
 import {
@@ -22,8 +20,39 @@ import {
   deleteBotFromSupabase,
   subscribeToRealtimeChanges,
 } from './services/supabase';
-import { downloadStandaloneHtmlFile } from './utils/exportHtml';
 import { CheckCircle2, AlertCircle, X, WifiOff } from 'lucide-react';
+
+// Heavy screens/modals are loaded only when needed (code-split).
+const TableView = lazy(() =>
+  import('./components/TableView').then((m) => ({ default: m.TableView })),
+);
+const ColumnPropertiesModal = lazy(() =>
+  import('./components/ColumnPropertiesModal').then((m) => ({ default: m.ColumnPropertiesModal })),
+);
+const TelegramModal = lazy(() =>
+  import('./components/TelegramModal').then((m) => ({ default: m.TelegramModal })),
+);
+const FilterModal = lazy(() =>
+  import('./components/FilterModal').then((m) => ({ default: m.FilterModal })),
+);
+const PivotGraphModal = lazy(() =>
+  import('./components/PivotGraphModal').then((m) => ({ default: m.PivotGraphModal })),
+);
+const SupabaseModal = lazy(() =>
+  import('./components/SupabaseModal').then((m) => ({ default: m.SupabaseModal })),
+);
+const NewBotModal = lazy(() =>
+  import('./components/NewBotModal').then((m) => ({ default: m.NewBotModal })),
+);
+const HelpModal = lazy(() =>
+  import('./components/HelpModal').then((m) => ({ default: m.HelpModal })),
+);
+const ReportsModal = lazy(() =>
+  import('./components/ReportsModal').then((m) => ({ default: m.ReportsModal })),
+);
+const BotSettingsModal = lazy(() =>
+  import('./components/BotSettingsModal').then((m) => ({ default: m.BotSettingsModal })),
+);
 
 const LOCAL_STORAGE_BOTS_KEY = 'tablebot_bots_v1';
 
@@ -40,6 +69,29 @@ function loadInitialBots(): BotTable[] {
     // ignore corrupt localStorage
   }
   return initialBots;
+}
+
+/** Run work after first paint, when the browser is idle. Returns a cancel function. */
+function runWhenIdle(fn: () => void, timeout = 1500): () => void {
+  const w = window as unknown as {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+    cancelIdleCallback?: (id: number) => void;
+  };
+  if (typeof w.requestIdleCallback === 'function') {
+    const id = w.requestIdleCallback(fn, { timeout });
+    return () => {
+      if (typeof w.cancelIdleCallback === 'function') w.cancelIdleCallback(id);
+    };
+  }
+  const id = window.setTimeout(fn, 50);
+  return () => window.clearTimeout(id);
+}
+
+/** True once `open` has been true at least once (keeps a lazy modal mounted afterward). */
+function useEverOpen(open: boolean): boolean {
+  const ref = useRef(open);
+  if (open) ref.current = true;
+  return ref.current;
 }
 
 export default function App() {
@@ -74,6 +126,16 @@ export default function App() {
   );
   const [toast, setToast] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
 
+  // Mount each lazy modal only after its first open.
+  const mountNewBot = useEverOpen(isNewBotOpen);
+  const mountReports = useEverOpen(isReportsOpen);
+  const mountSupabase = useEverOpen(isSupabaseOpen);
+  const mountHelp = useEverOpen(isHelpOpen);
+  const mountFilter = useEverOpen(isFilterOpen);
+  const mountPivot = useEverOpen(isPivotOpen);
+  const mountTelegram = useEverOpen(isTelegramOpen);
+  const mountBotSettings = useEverOpen(isBotSettingsOpen);
+
   const showToast = useCallback((text: string, type: 'success' | 'info' | 'error' = 'success') => {
     setToast({ type, text });
   }, []);
@@ -96,43 +158,81 @@ export default function App() {
     };
   }, []);
 
-  // Persist bots to localStorage on change
+  // Preload the table screen in the background so opening a bot feels instant.
   useEffect(() => {
+    return runWhenIdle(() => {
+      import('./components/TableView').catch(() => {});
+    }, 3000);
+  }, []);
+
+  // Persist bots to localStorage (debounced, off the critical path)
+  const botsRef = useRef<BotTable[]>(bots);
+  botsRef.current = bots;
+
+  const persistLocal = useCallback(() => {
     try {
-      localStorage.setItem(LOCAL_STORAGE_BOTS_KEY, JSON.stringify(bots));
+      localStorage.setItem(LOCAL_STORAGE_BOTS_KEY, JSON.stringify(botsRef.current));
     } catch {
       // ignore quota errors
     }
-  }, [bots]);
+  }, []);
 
-  // Sync with backend workspace API if available (non-blocking)
+  useEffect(() => {
+    const t = window.setTimeout(persistLocal, 500);
+    return () => window.clearTimeout(t);
+  }, [bots, persistLocal]);
+
+  // Flush any pending save when the app is hidden or closed
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') persistLocal();
+    };
+    window.addEventListener('pagehide', persistLocal);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', persistLocal);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [persistLocal]);
+
+  // Sync with backend workspace API if available (background, non-blocking)
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/workspace/data', { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (cancelled || !data || !data.ok || !Array.isArray(data.bots)) return;
-        if (data.bots.length > 0) {
-          setBots((prev) => {
-            const byId = new Map<string, BotTable>();
-            prev.forEach((b) => byId.set(b.id, b));
-            (data.bots as BotTable[]).forEach((srvBot) => {
-              const local = byId.get(srvBot.id);
-              const srvTs = Date.parse(srvBot.updatedAt || '') || 0;
-              const locTs = Date.parse(local?.updatedAt || '') || 0;
-              if (!local || srvTs >= locTs) {
-                byId.set(srvBot.id, srvBot);
-              }
+    const controller = new AbortController();
+    const abortTimer = window.setTimeout(() => controller.abort(), 8000);
+
+    const cancelIdle = runWhenIdle(() => {
+      fetch('/api/workspace/data', { cache: 'no-store', signal: controller.signal })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (cancelled || !data || !data.ok || !Array.isArray(data.bots)) return;
+          if (data.bots.length > 0) {
+            setBots((prev) => {
+              const byId = new Map<string, BotTable>();
+              prev.forEach((b) => byId.set(b.id, b));
+              (data.bots as BotTable[]).forEach((srvBot) => {
+                const local = byId.get(srvBot.id);
+                const srvTs = Date.parse(srvBot.updatedAt || '') || 0;
+                const locTs = Date.parse(local?.updatedAt || '') || 0;
+                if (!local || srvTs >= locTs) {
+                  byId.set(srvBot.id, srvBot);
+                }
+              });
+              return Array.from(byId.values());
             });
-            return Array.from(byId.values());
-          });
-        }
-      })
-      .catch(() => {
-        // Offline or static hosting — rely on localStorage + Supabase
-      });
+          }
+        })
+        .catch(() => {
+          // Offline or static hosting — rely on localStorage + Supabase
+        })
+        .finally(() => window.clearTimeout(abortTimer));
+    });
+
     return () => {
       cancelled = true;
+      cancelIdle();
+      window.clearTimeout(abortTimer);
+      controller.abort();
     };
   }, []);
 
@@ -171,56 +271,69 @@ export default function App() {
     }
   }, [supabaseConfig.isConnected, bots]);
 
-  // Subscribe to Supabase realtime updates when connected
+  // Supabase fetch + realtime subscription (deferred until after first paint)
   useEffect(() => {
     if (!supabaseConfig.isConnected) {
       setSyncStatus('local');
       return;
     }
     setSyncStatus('syncing');
-    fetchBotsFromSupabase()
-      .then((remote) => {
-        if (remote && remote.length > 0) {
-          setBots((prev) => {
-            const map = new Map<string, BotTable>();
-            prev.forEach((b) => map.set(b.id, b));
-            remote.forEach((rb) => {
-              const existing = map.get(rb.id);
-              const rTs = Date.parse(rb.updatedAt || '') || 0;
-              const eTs = Date.parse(existing?.updatedAt || '') || 0;
-              if (!existing || rTs >= eTs) {
-                map.set(rb.id, rb);
-              }
-            });
-            return Array.from(map.values());
-          });
-        }
-        setSyncStatus('synced');
-      })
-      .catch(() => setSyncStatus('error'));
 
-    const unsubscribe = subscribeToRealtimeChanges(
-      (upsertedBot) => {
-        setBots((prev) => {
-          const idx = prev.findIndex((b) => b.id === upsertedBot.id);
-          if (idx === -1) return [upsertedBot, ...prev];
-          const next = [...prev];
-          next[idx] = upsertedBot;
-          return next;
+    let cancelled = false;
+    let unsubscribe: ReturnType<typeof subscribeToRealtimeChanges> | null = null;
+
+    const cancelIdle = runWhenIdle(() => {
+      if (cancelled) return;
+
+      fetchBotsFromSupabase()
+        .then((remote) => {
+          if (cancelled) return;
+          if (remote && remote.length > 0) {
+            setBots((prev) => {
+              const map = new Map<string, BotTable>();
+              prev.forEach((b) => map.set(b.id, b));
+              remote.forEach((rb) => {
+                const existing = map.get(rb.id);
+                const rTs = Date.parse(rb.updatedAt || '') || 0;
+                const eTs = Date.parse(existing?.updatedAt || '') || 0;
+                if (!existing || rTs >= eTs) {
+                  map.set(rb.id, rb);
+                }
+              });
+              return Array.from(map.values());
+            });
+          }
+          setSyncStatus('synced');
+        })
+        .catch(() => {
+          if (!cancelled) setSyncStatus('error');
         });
-        setSyncStatus('synced');
-      },
-      (deletedId) => {
-        setBots((prev) => prev.filter((b) => b.id !== deletedId));
-        if (activeBotId === deletedId) {
-          setActiveBotId(null);
-          setView('grid');
-        }
-      },
-    );
+
+      unsubscribe = subscribeToRealtimeChanges(
+        (upsertedBot) => {
+          setBots((prev) => {
+            const idx = prev.findIndex((b) => b.id === upsertedBot.id);
+            if (idx === -1) return [upsertedBot, ...prev];
+            const next = [...prev];
+            next[idx] = upsertedBot;
+            return next;
+          });
+          setSyncStatus('synced');
+        },
+        (deletedId) => {
+          setBots((prev) => prev.filter((b) => b.id !== deletedId));
+          if (activeBotId === deletedId) {
+            setActiveBotId(null);
+            setView('grid');
+          }
+        },
+      );
+    });
 
     return () => {
-      unsubscribe();
+      cancelled = true;
+      cancelIdle();
+      if (unsubscribe) unsubscribe();
     };
   }, [supabaseConfig.isConnected, supabaseConfig.url, supabaseConfig.anonKey, activeBotId]);
 
@@ -443,6 +556,13 @@ export default function App() {
     showToast('JSON backup downloaded');
   };
 
+  // Loaded only when the user actually exports
+  const handleExportHtml = async () => {
+    const { downloadStandaloneHtmlFile } = await import('./utils/exportHtml');
+    downloadStandaloneHtmlFile(bots);
+    showToast('Standalone HTML exported');
+  };
+
   const handleAddColumn = () => {
     if (!activeBot) return;
     const newCol: ColumnDef = {
@@ -500,8 +620,7 @@ export default function App() {
         handleBackupJson();
         break;
       case 'export_html':
-        downloadStandaloneHtmlFile(bots);
-        showToast('Standalone HTML exported');
+        void handleExportHtml();
         break;
       case 'settings':
         setSettingsBotId(activeBot?.id || bots[0]?.id || null);
@@ -550,32 +669,34 @@ export default function App() {
     <div className="min-h-screen bg-[#F4F6F9] text-[#1E293B] relative">
       {/* Main View: Card Grid or Spreadsheet Table */}
       {view === 'table' && displayedBot ? (
-        <TableView
-          bot={displayedBot}
-          onBack={() => {
-            setView('grid');
-            setFilterPreviewBot(null);
-          }}
-          onUpdateBot={handleUpdateBot}
-          onOpenColumnProperties={(col) => setEditingColumn(col)}
-          onOpenLiveTester={() => {
-            setTelegramBotId(displayedBot.id);
-            setTelegramInitialTab('simulator');
-            setIsTelegramOpen(true);
-          }}
-          onOpenFilterModal={() => setIsFilterOpen(true)}
-          onOpenPivotGraph={() => {
-            setPivotColumn(undefined);
-            setIsPivotOpen(true);
-          }}
-          onOpenReports={() => setIsReportsOpen(true)}
-          onOpenBotSettings={() => {
-            setSettingsBotId(displayedBot.id);
-            setIsBotSettingsOpen(true);
-          }}
-          onExportCsv={() => handleExportCsv(displayedBot)}
-          onAddColumn={handleAddColumn}
-        />
+        <Suspense fallback={<div className="min-h-screen bg-[#F4F6F9]" />}>
+          <TableView
+            bot={displayedBot}
+            onBack={() => {
+              setView('grid');
+              setFilterPreviewBot(null);
+            }}
+            onUpdateBot={handleUpdateBot}
+            onOpenColumnProperties={(col) => setEditingColumn(col)}
+            onOpenLiveTester={() => {
+              setTelegramBotId(displayedBot.id);
+              setTelegramInitialTab('simulator');
+              setIsTelegramOpen(true);
+            }}
+            onOpenFilterModal={() => setIsFilterOpen(true)}
+            onOpenPivotGraph={() => {
+              setPivotColumn(undefined);
+              setIsPivotOpen(true);
+            }}
+            onOpenReports={() => setIsReportsOpen(true)}
+            onOpenBotSettings={() => {
+              setSettingsBotId(displayedBot.id);
+              setIsBotSettingsOpen(true);
+            }}
+            onExportCsv={() => handleExportCsv(displayedBot)}
+            onAddColumn={handleAddColumn}
+          />
+        </Suspense>
       ) : (
         <BotCardGrid
           bots={bots}
@@ -606,100 +727,111 @@ export default function App() {
         onShareApp={handleShareApp}
       />
 
-      {/* Create New Bot Modal */}
-      <NewBotModal
-        isOpen={isNewBotOpen}
-        onClose={() => setIsNewBotOpen(false)}
-        onCreateBot={handleCreateBot}
-      />
+      {/* Modals — loaded on first open, then kept mounted */}
+      <Suspense fallback={null}>
+        {/* Create New Bot Modal */}
+        {mountNewBot && (
+          <NewBotModal
+            isOpen={isNewBotOpen}
+            onClose={() => setIsNewBotOpen(false)}
+            onCreateBot={handleCreateBot}
+          />
+        )}
 
-      {/* Bot Settings Modal */}
-      {settingsBot && (
-        <BotSettingsModal
-          isOpen={isBotSettingsOpen}
-          onClose={() => setIsBotSettingsOpen(false)}
-          bot={settingsBot}
-          existingFolders={existingFolders}
-          onSave={handleUpdateBot}
-        />
-      )}
+        {/* Bot Settings Modal */}
+        {mountBotSettings && settingsBot && (
+          <BotSettingsModal
+            isOpen={isBotSettingsOpen}
+            onClose={() => setIsBotSettingsOpen(false)}
+            bot={settingsBot}
+            existingFolders={existingFolders}
+            onSave={handleUpdateBot}
+          />
+        )}
 
-      {/* Edit Column Properties Modal */}
-      {editingColumn && (
-        <ColumnPropertiesModal
-          column={editingColumn}
-          isOpen={Boolean(editingColumn)}
-          onClose={() => setEditingColumn(null)}
-          onSave={handleSaveColumn}
-          onOpenPivotGraph={(col) => {
-            setEditingColumn(null);
-            setPivotColumn(col);
-            setIsPivotOpen(true);
-          }}
-        />
-      )}
+        {/* Edit Column Properties Modal */}
+        {editingColumn && (
+          <ColumnPropertiesModal
+            column={editingColumn}
+            isOpen={Boolean(editingColumn)}
+            onClose={() => setEditingColumn(null)}
+            onSave={handleSaveColumn}
+            onOpenPivotGraph={(col) => {
+              setEditingColumn(null);
+              setPivotColumn(col);
+              setIsPivotOpen(true);
+            }}
+          />
+        )}
 
-      {/* Telegram Token / Live Tester / Broadcast Modal */}
-      {telegramBot && (
-        <TelegramModal
-          isOpen={isTelegramOpen}
-          onClose={() => setIsTelegramOpen(false)}
-          bot={telegramBot}
-          onUpdateBot={handleUpdateBot}
-          initialTab={telegramInitialTab}
-        />
-      )}
+        {/* Telegram Token / Live Tester / Broadcast Modal */}
+        {mountTelegram && telegramBot && (
+          <TelegramModal
+            isOpen={isTelegramOpen}
+            onClose={() => setIsTelegramOpen(false)}
+            bot={telegramBot}
+            onUpdateBot={handleUpdateBot}
+            initialTab={telegramInitialTab}
+          />
+        )}
 
-      {/* Filter Rows Modal */}
-      {activeBot && (
-        <FilterModal
-          isOpen={isFilterOpen}
-          onClose={() => setIsFilterOpen(false)}
-          bot={activeBot}
-          onApplyFilter={(filtered) => setFilterPreviewBot(filtered)}
-          onResetFilter={() => setFilterPreviewBot(null)}
-        />
-      )}
+        {/* Filter Rows Modal */}
+        {mountFilter && activeBot && (
+          <FilterModal
+            isOpen={isFilterOpen}
+            onClose={() => setIsFilterOpen(false)}
+            bot={activeBot}
+            onApplyFilter={(filtered) => setFilterPreviewBot(filtered)}
+            onResetFilter={() => setFilterPreviewBot(null)}
+          />
+        )}
 
-      {/* Pivot Summary Graph Modal */}
-      {activeBot && (
-        <PivotGraphModal
-          isOpen={isPivotOpen}
-          onClose={() => setIsPivotOpen(false)}
-          bot={activeBot}
-          selectedColumn={pivotColumn}
-        />
-      )}
+        {/* Pivot Summary Graph Modal */}
+        {mountPivot && activeBot && (
+          <PivotGraphModal
+            isOpen={isPivotOpen}
+            onClose={() => setIsPivotOpen(false)}
+            bot={activeBot}
+            selectedColumn={pivotColumn}
+          />
+        )}
 
-      {/* Supabase Cloud Sync Modal */}
-      <SupabaseModal
-        isOpen={isSupabaseOpen}
-        onClose={() => setIsSupabaseOpen(false)}
-        config={supabaseConfig}
-        onConfigSaved={(cfg) => {
-          setSupabaseConfig(cfg);
-          setSyncStatus(cfg.isConnected ? 'synced' : 'local');
-        }}
-        onTriggerSync={handleSyncAllFromOrToSupabase}
-      />
+        {/* Supabase Cloud Sync Modal */}
+        {mountSupabase && (
+          <SupabaseModal
+            isOpen={isSupabaseOpen}
+            onClose={() => setIsSupabaseOpen(false)}
+            config={supabaseConfig}
+            onConfigSaved={(cfg) => {
+              setSupabaseConfig(cfg);
+              setSyncStatus(cfg.isConnected ? 'synced' : 'local');
+            }}
+            onTriggerSync={handleSyncAllFromOrToSupabase}
+          />
+        )}
 
-      {/* Daily / Weekly / Monthly Reports Modal */}
-      <ReportsModal
-        isOpen={isReportsOpen}
-        onClose={() => setIsReportsOpen(false)}
-        bots={bots}
-        onSendTelegramReminder={(customerName, remainingBalance, quality) => {
-          const msg = `Payment Reminder for ${customerName}: Remaining balance $${remainingBalance.toFixed(2)} on order ${quality}`;
-          navigator.clipboard?.writeText(msg).catch(() => {});
-          showToast(`Reminder copied for ${customerName}`);
-        }}
-      />
+        {/* Daily / Weekly / Monthly Reports Modal */}
+        {mountReports && (
+          <ReportsModal
+            isOpen={isReportsOpen}
+            onClose={() => setIsReportsOpen(false)}
+            bots={bots}
+            onSendTelegramReminder={(customerName, remainingBalance, quality) => {
+              const msg = `Payment Reminder for ${customerName}: Remaining balance $${remainingBalance.toFixed(2)} on order ${quality}`;
+              navigator.clipboard?.writeText(msg).catch(() => {});
+              showToast(`Reminder copied for ${customerName}`);
+            }}
+          />
+        )}
 
-      {/* Help & Setup Guide Modal */}
-      <HelpModal
-        isOpen={isHelpOpen}
-        onClose={() => setIsHelpOpen(false)}
-      />
+        {/* Help & Setup Guide Modal */}
+        {mountHelp && (
+          <HelpModal
+            isOpen={isHelpOpen}
+            onClose={() => setIsHelpOpen(false)}
+          />
+        )}
+      </Suspense>
 
       {/* Offline Indicator */}
       {!isOnline && (
