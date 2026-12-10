@@ -199,6 +199,31 @@ interface TelegramRecipientEntry {
   createdAt?: string;
 }
 
+interface UserTablePermissions {
+  addFile: boolean;
+  insertData: boolean;
+  addRows: boolean;
+  addColumns: boolean;
+  editRow: boolean;
+  deleteRow: boolean;
+  statementShow: boolean;
+  reportShow: boolean;
+}
+
+interface UserAccessRule {
+  id: string;
+  label: string;
+  telegramId: string;
+  telegramUsername: string;
+  displayName: string;
+  aliases: string[];
+  role: 'admin' | 'user';
+  allowedFolders: string[];
+  allowedBotIds: string[];
+  permissions: UserTablePermissions;
+  updatedAt?: string;
+}
+
 interface SharedSecurityState {
   accessCode: string;
   accessLockEnabled: boolean;
@@ -210,6 +235,7 @@ interface SharedSecurityState {
   telegramDefaultFolder: string;
   folderLocks: Record<string, FolderLockEntry>;
   revokedUsers: Record<string, RevokedUserEntry>;
+  userAccessRules?: UserAccessRule[];
   telegramKnownChats: KnownTelegramChat[];
   telegramRecipients?: TelegramRecipientEntry[];
   folderTelegramRoutes?: Record<string, string[]>;
@@ -334,6 +360,120 @@ const DEFAULT_NOTIFY_CONFIG: NotifyConfig = {
   updatedAt: new Date().toISOString(),
 };
 
+function createDefaultUserAccessRules(): UserAccessRule[] {
+  return [
+    {
+      id: 'rule_sisayi',
+      label: 'Sisayi',
+      telegramId: '',
+      telegramUsername: '@sisayi',
+      displayName: 'sisayi',
+      aliases: ['sisayi', 'sisai', 'sisayi sale', 'ሲሳይ'],
+      role: 'user',
+      allowedFolders: ['Sisayisale'],
+      allowedBotIds: [],
+      permissions: {
+        addFile: true,
+        insertData: true,
+        addRows: true,
+        addColumns: true,
+        editRow: true,
+        deleteRow: true,
+        statementShow: true,
+        reportShow: true,
+      },
+    },
+    {
+      id: 'rule_shamse',
+      label: 'Shamse / Shemse',
+      telegramId: '',
+      telegramUsername: '@shamse',
+      displayName: 'shamse',
+      aliases: ['shamse', 'shemse', 'shmse', 'smse', '@shemse', 'ሸምሴ', 'ሽምሴ'],
+      role: 'user',
+      allowedFolders: ['shmsesale'],
+      allowedBotIds: [],
+      permissions: {
+        addFile: true,
+        insertData: true,
+        addRows: true,
+        addColumns: true,
+        editRow: true,
+        deleteRow: true,
+        statementShow: true,
+        reportShow: true,
+      },
+    },
+  ];
+}
+
+function normalizeStringList(raw: unknown, maxLen = 120): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const clean = String(item === undefined || item === null ? '' : item).trim().slice(0, maxLen);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+function normalizeUserAccessRule(raw: unknown, idx: number): UserAccessRule | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const src = raw as Record<string, unknown>;
+  const permsSrc = src.permissions && typeof src.permissions === 'object'
+    ? (src.permissions as Record<string, unknown>)
+    : {};
+  const idClean = String(src.id || '').trim().slice(0, 80) || `rule_${Date.now()}_${idx}`;
+  const labelClean = String(src.label || src.displayName || src.telegramUsername || src.telegramId || 'User Rule').trim().slice(0, 120);
+  const tgUsernameRaw = String(src.telegramUsername || '').trim().slice(0, 80);
+  const tgUsername = tgUsernameRaw
+    ? (tgUsernameRaw.startsWith('@') ? tgUsernameRaw : '@' + tgUsernameRaw)
+    : '';
+  return {
+    id: idClean,
+    label: labelClean || 'User Rule',
+    telegramId: String(src.telegramId || '').trim().replace(/[^0-9-]/g, '').slice(0, 40),
+    telegramUsername: tgUsername,
+    displayName: String(src.displayName || '').trim().slice(0, 120),
+    aliases: normalizeStringList(src.aliases, 100),
+    role: src.role === 'admin' ? 'admin' : 'user',
+    allowedFolders: normalizeStringList(src.allowedFolders, 100),
+    allowedBotIds: normalizeStringList(src.allowedBotIds, 100),
+    permissions: {
+      addFile: permsSrc.addFile !== false,
+      insertData: permsSrc.insertData !== false,
+      addRows: permsSrc.addRows !== false,
+      addColumns: permsSrc.addColumns !== false,
+      editRow: permsSrc.editRow !== false,
+      deleteRow: permsSrc.deleteRow !== false,
+      statementShow: permsSrc.statementShow !== false,
+      reportShow: permsSrc.reportShow !== false,
+    },
+    updatedAt: typeof src.updatedAt === 'string' && src.updatedAt ? src.updatedAt.slice(0, 64) : undefined,
+  };
+}
+
+function normalizeUserAccessRules(raw: unknown, fallback?: UserAccessRule[]): UserAccessRule[] {
+  if (!Array.isArray(raw)) {
+    return Array.isArray(fallback) ? fallback : createDefaultUserAccessRules();
+  }
+  const out: UserAccessRule[] = [];
+  const seen = new Set<string>();
+  raw.forEach((item, idx) => {
+    const norm = normalizeUserAccessRule(item, idx);
+    if (!norm) return;
+    if (seen.has(norm.id)) return;
+    seen.add(norm.id);
+    out.push(norm);
+  });
+  return out;
+}
+
 const DEFAULT_SECURITY_STATE: SharedSecurityState = {
   accessCode: '1234',
   accessLockEnabled: true,
@@ -345,6 +485,7 @@ const DEFAULT_SECURITY_STATE: SharedSecurityState = {
   telegramDefaultFolder: '',
   folderLocks: {},
   revokedUsers: {},
+  userAccessRules: createDefaultUserAccessRules(),
   telegramKnownChats: [],
   telegramRecipients: [],
   folderTelegramRoutes: {},
@@ -594,6 +735,7 @@ function loadPersistedSecurityState(): SharedSecurityState {
           cyberSecurityCode: normalizeCode(parsed.cyberSecurityCode) || '1234',
           folderLocks: parsed.folderLocks && typeof parsed.folderLocks === 'object' ? parsed.folderLocks : {},
           revokedUsers: parsed.revokedUsers && typeof parsed.revokedUsers === 'object' ? parsed.revokedUsers : {},
+          userAccessRules: normalizeUserAccessRules(parsed.userAccessRules),
           telegramKnownChats: Array.isArray(parsed.telegramKnownChats) ? parsed.telegramKnownChats : [],
           telegramRecipients: Array.isArray(parsed.telegramRecipients) ? parsed.telegramRecipients : [],
           folderTelegramRoutes: parsed.folderTelegramRoutes && typeof parsed.folderTelegramRoutes === 'object' ? parsed.folderTelegramRoutes : {},
@@ -631,7 +773,11 @@ function loadPersistedSecurityState(): SharedSecurityState {
   } catch (err) {
     console.error('Failed to load security state file:', err);
   }
-  return { ...DEFAULT_SECURITY_STATE, notifyConfig: normalizeNotifyConfig(undefined) };
+  return {
+    ...DEFAULT_SECURITY_STATE,
+    userAccessRules: createDefaultUserAccessRules(),
+    notifyConfig: normalizeNotifyConfig(undefined),
+  };
 }
 
 function loadPersistedActivityStore(): ActivityStore {
@@ -1663,6 +1809,11 @@ async function startServer(): Promise<void> {
         incoming.revokedUsers && typeof incoming.revokedUsers === 'object'
           ? incoming.revokedUsers
           : currentSecurityState.revokedUsers,
+      userAccessRules: Array.isArray(incoming.userAccessRules)
+        ? normalizeUserAccessRules(incoming.userAccessRules)
+        : (Array.isArray(currentSecurityState.userAccessRules)
+            ? currentSecurityState.userAccessRules
+            : createDefaultUserAccessRules()),
       telegramKnownChats: Array.isArray(incoming.telegramKnownChats)
         ? incoming.telegramKnownChats
         : currentSecurityState.telegramKnownChats,
