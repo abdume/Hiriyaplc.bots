@@ -3658,9 +3658,9 @@ async function startServer(): Promise<void> {
       }
       if (viteMiddleware) {
         if (req.path === '/sw.js' || req.path === '/dev-sw.js' || req.path === '/Hiriyaplc.bots/sw.js') {
-          req.url = '/Hiriyaplc.bots/dev-sw.js?dev-sw';
-        } else if (req.path === '/manifest.webmanifest') {
-          req.url = '/Hiriyaplc.bots/manifest.webmanifest';
+          req.url = '/dev-sw.js?dev-sw';
+        } else if (req.path === '/Hiriyaplc.bots/manifest.webmanifest') {
+          req.url = '/manifest.webmanifest';
         }
       }
       next();

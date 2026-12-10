@@ -1,168 +1,310 @@
-/**
- * @license
- * SPDX-License-Identifier: Apache-2.0
- */
-
-import React, { useState, useEffect, useCallback } from 'react';
-import { 
-  BotTable, 
-  ColumnDef, 
-  SupabaseConfig, 
-  SyncStatus, 
-  BotRow 
-} from './types';
-import { initialBots } from './data/initialBots';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { BotCardGrid } from './components/BotCardGrid';
 import { TableView } from './components/TableView';
 import { NavigationDrawer } from './components/NavigationDrawer';
 import { ColumnPropertiesModal } from './components/ColumnPropertiesModal';
-import { SupabaseModal } from './components/SupabaseModal';
 import { TelegramModal } from './components/TelegramModal';
-import { PivotGraphModal } from './components/PivotGraphModal';
 import { FilterModal } from './components/FilterModal';
-import { BotSettingsModal } from './components/BotSettingsModal';
+import { PivotGraphModal } from './components/PivotGraphModal';
+import { SupabaseModal } from './components/SupabaseModal';
+import { NewBotModal } from './components/NewBotModal';
 import { HelpModal } from './components/HelpModal';
 import { ReportsModal } from './components/ReportsModal';
-import { 
-  getSavedSupabaseConfig, 
-  syncBotToSupabase, 
-  fetchBotsFromSupabase, 
-  subscribeToRealtimeChanges, 
+import { BotSettingsModal } from './components/BotSettingsModal';
+import { initialBots } from './data/initialBots';
+import { BotTable, ColumnDef, SupabaseConfig, SyncStatus } from './types';
+import {
+  getSavedSupabaseConfig,
   saveSupabaseConfig,
-  deleteBotFromSupabase
+  getSupabaseClient,
+  fetchBotsFromSupabase,
+  syncBotToSupabase,
+  deleteBotFromSupabase,
+  subscribeToRealtimeChanges,
 } from './services/supabase';
 import { downloadStandaloneHtmlFile } from './utils/exportHtml';
+import { CheckCircle2, AlertCircle, X, WifiOff } from 'lucide-react';
 
-const LOCAL_STORAGE_BOTS_KEY = 'tablebot_data_bots';
+const LOCAL_STORAGE_BOTS_KEY = 'tablebot_bots_v1';
+
+function loadInitialBots(): BotTable[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_BOTS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed as BotTable[];
+      }
+    }
+  } catch {
+    // ignore corrupt localStorage
+  }
+  return initialBots;
+}
 
 export default function App() {
-  // Load initial bots from localStorage or fallback to initialBots
-  const [bots, setBots] = useState<BotTable[]>(() => {
-    try {
-      const saved = localStorage.getItem(LOCAL_STORAGE_BOTS_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch (e) {
-      console.warn('Failed to parse local bots:', e);
-    }
-    return initialBots;
-  });
-
+  const [bots, setBots] = useState<BotTable[]>(loadInitialBots);
+  const [view, setView] = useState<'grid' | 'table'>('grid');
   const [activeBotId, setActiveBotId] = useState<string | null>(null);
-  const [supabaseConfig, setSupabaseConfig] = useState<SupabaseConfig>(getSavedSupabaseConfig);
-  const [syncStatus, setSyncStatus] = useState<SyncStatus>(supabaseConfig.isConnected ? 'syncing' : 'local');
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [filterPreviewBot, setFilterPreviewBot] = useState<BotTable | null>(null);
 
-  // Modals state
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
-  const [isSupabaseModalOpen, setIsSupabaseModalOpen] = useState(false);
-  const [isTelegramModalOpen, setIsTelegramModalOpen] = useState(false);
-  const [telegramModalTab, setTelegramModalTab] = useState<'token' | 'broadcast' | 'simulator'>('token');
-  const [botForSettings, setBotForSettings] = useState<BotTable | null>(null);
-  const [isHelpModalOpen, setIsHelpModalOpen] = useState(false);
-  const [isFilterModalOpen, setIsFilterModalOpen] = useState(false);
-  const [isPivotGraphOpen, setIsPivotGraphOpen] = useState(false);
-  const [isReportsModalOpen, setIsReportsModalOpen] = useState(false);
-  const [selectedColumnForEdit, setSelectedColumnForEdit] = useState<ColumnDef | null>(null);
+  const [isNewBotOpen, setIsNewBotOpen] = useState(false);
+  const [isReportsOpen, setIsReportsOpen] = useState(false);
+  const [isSupabaseOpen, setIsSupabaseOpen] = useState(false);
+  const [isHelpOpen, setIsHelpOpen] = useState(false);
+  const [isFilterOpen, setIsFilterOpen] = useState(false);
+  const [isPivotOpen, setIsPivotOpen] = useState(false);
+  const [pivotColumn, setPivotColumn] = useState<ColumnDef | undefined>(undefined);
+  const [editingColumn, setEditingColumn] = useState<ColumnDef | null>(null);
 
-  const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3000);
-  };
+  const [isTelegramOpen, setIsTelegramOpen] = useState(false);
+  const [telegramInitialTab, setTelegramInitialTab] = useState<'token' | 'broadcast' | 'simulator'>('token');
+  const [telegramBotId, setTelegramBotId] = useState<string | null>(null);
 
-  // Save to localStorage whenever bots change
+  const [isBotSettingsOpen, setIsBotSettingsOpen] = useState(false);
+  const [settingsBotId, setSettingsBotId] = useState<string | null>(null);
+
+  const [supabaseConfig, setSupabaseConfig] = useState<SupabaseConfig>(getSavedSupabaseConfig);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
+    getSavedSupabaseConfig().isConnected ? 'synced' : 'local',
+  );
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+  const [toast, setToast] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
+
+  const showToast = useCallback((text: string, type: 'success' | 'info' | 'error' = 'success') => {
+    setToast({ type, text });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // Track browser online/offline status
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  // Persist bots to localStorage on change
   useEffect(() => {
     try {
       localStorage.setItem(LOCAL_STORAGE_BOTS_KEY, JSON.stringify(bots));
-    } catch (e) {
-      console.error('Failed to save bots to localStorage', e);
+    } catch {
+      // ignore quota errors
     }
   }, [bots]);
 
-  // Supabase Real-time Cloud Sync & initial fetch
+  // Sync with backend workspace API if available (non-blocking)
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/workspace/data', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data || !data.ok || !Array.isArray(data.bots)) return;
+        if (data.bots.length > 0) {
+          setBots((prev) => {
+            const byId = new Map<string, BotTable>();
+            prev.forEach((b) => byId.set(b.id, b));
+            (data.bots as BotTable[]).forEach((srvBot) => {
+              const local = byId.get(srvBot.id);
+              const srvTs = Date.parse(srvBot.updatedAt || '') || 0;
+              const locTs = Date.parse(local?.updatedAt || '') || 0;
+              if (!local || srvTs >= locTs) {
+                byId.set(srvBot.id, srvBot);
+              }
+            });
+            return Array.from(byId.values());
+          });
+        }
+      })
+      .catch(() => {
+        // Offline or static hosting — rely on localStorage + Supabase
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleSyncAllFromOrToSupabase = useCallback(async () => {
+    if (!supabaseConfig.isConnected) {
+      setSyncStatus('local');
+      return;
+    }
+    setSyncStatus('syncing');
+    try {
+      const remoteBots = await fetchBotsFromSupabase();
+      if (remoteBots && remoteBots.length > 0) {
+        setBots((prev) => {
+          const map = new Map<string, BotTable>();
+          prev.forEach((b) => map.set(b.id, b));
+          remoteBots.forEach((rb) => {
+            const existing = map.get(rb.id);
+            const rTs = Date.parse(rb.updatedAt || '') || 0;
+            const eTs = Date.parse(existing?.updatedAt || '') || 0;
+            if (!existing || rTs >= eTs) {
+              map.set(rb.id, rb);
+            }
+          });
+          return Array.from(map.values());
+        });
+      } else {
+        const client = getSupabaseClient();
+        const userId = client ? (await client.auth.getUser()).data.user?.id : undefined;
+        if (userId) {
+          await Promise.all(bots.map((b) => syncBotToSupabase(b, userId)));
+        }
+      }
+      setSyncStatus('synced');
+    } catch {
+      setSyncStatus('error');
+    }
+  }, [supabaseConfig.isConnected, bots]);
+
+  // Subscribe to Supabase realtime updates when connected
   useEffect(() => {
     if (!supabaseConfig.isConnected) {
       setSyncStatus('local');
       return;
     }
-
-    let unsubscribe = () => {};
-
-    const initCloud = async () => {
-      setSyncStatus('syncing');
-      try {
-        const cloudBots = await fetchBotsFromSupabase();
-        if (cloudBots && cloudBots.length > 0) {
-          setBots(cloudBots);
-        } else {
-          // If Supabase table is empty, upload current initial bots
-          for (const b of bots) {
-            await syncBotToSupabase(b);
-          }
+    setSyncStatus('syncing');
+    fetchBotsFromSupabase()
+      .then((remote) => {
+        if (remote && remote.length > 0) {
+          setBots((prev) => {
+            const map = new Map<string, BotTable>();
+            prev.forEach((b) => map.set(b.id, b));
+            remote.forEach((rb) => {
+              const existing = map.get(rb.id);
+              const rTs = Date.parse(rb.updatedAt || '') || 0;
+              const eTs = Date.parse(existing?.updatedAt || '') || 0;
+              if (!existing || rTs >= eTs) {
+                map.set(rb.id, rb);
+              }
+            });
+            return Array.from(map.values());
+          });
         }
         setSyncStatus('synced');
+      })
+      .catch(() => setSyncStatus('error'));
 
-        // Subscribe to real-time changes from other tabs/devices
-        unsubscribe = subscribeToRealtimeChanges(
-          (upsertedBot) => {
-            setBots(prev => {
-              const idx = prev.findIndex(b => b.id === upsertedBot.id);
-              if (idx >= 0) {
-                const copy = [...prev];
-                copy[idx] = upsertedBot;
-                return copy;
-              }
-              return [upsertedBot, ...prev];
-            });
-            showToast(`Real-time update: ${upsertedBot.name}`);
-          },
-          (deletedBotId) => {
-            setBots(prev => prev.filter(b => b.id !== deletedBotId));
-          }
-        );
-      } catch (err) {
-        console.error('Supabase init error:', err);
-        setSyncStatus('error');
-      }
-    };
-
-    initCloud();
+    const unsubscribe = subscribeToRealtimeChanges(
+      (upsertedBot) => {
+        setBots((prev) => {
+          const idx = prev.findIndex((b) => b.id === upsertedBot.id);
+          if (idx === -1) return [upsertedBot, ...prev];
+          const next = [...prev];
+          next[idx] = upsertedBot;
+          return next;
+        });
+        setSyncStatus('synced');
+      },
+      (deletedId) => {
+        setBots((prev) => prev.filter((b) => b.id !== deletedId));
+        if (activeBotId === deletedId) {
+          setActiveBotId(null);
+          setView('grid');
+        }
+      },
+    );
 
     return () => {
       unsubscribe();
     };
-  }, [supabaseConfig.isConnected, supabaseConfig.url, supabaseConfig.anonKey]);
+  }, [supabaseConfig.isConnected, supabaseConfig.url, supabaseConfig.anonKey, activeBotId]);
 
-  // Helper to sync single bot change to Supabase
-  const pushBotToSupabase = useCallback(async (botToSync: BotTable) => {
-    if (!supabaseConfig.isConnected) return;
-    setSyncStatus('syncing');
-    const success = await syncBotToSupabase(botToSync);
-    setSyncStatus(success ? 'synced' : 'error');
-  }, [supabaseConfig.isConnected]);
+  const existingFolders = useMemo(() => {
+    const set = new Set<string>(['General', 'Customer Ledger', 'Sales & Orders', 'Crypto Alerts', 'Support Tickets']);
+    bots.forEach((b) => {
+      if (b.folder) set.add(b.folder);
+    });
+    return Array.from(set);
+  }, [bots]);
 
-  // Bot updates handler
-  const handleUpdateBot = (updatedBot: BotTable) => {
-    setBots(prev => prev.map(b => b.id === updatedBot.id ? updatedBot : b));
-    pushBotToSupabase(updatedBot);
+  const activeBot = useMemo(
+    () => bots.find((b) => b.id === activeBotId) || null,
+    [bots, activeBotId],
+  );
+
+  const displayedBot = filterPreviewBot && activeBot && filterPreviewBot.id === activeBot.id
+    ? filterPreviewBot
+    : activeBot;
+
+  const settingsBot = useMemo(
+    () => bots.find((b) => b.id === settingsBotId) || activeBot || bots[0] || null,
+    [bots, settingsBotId, activeBot],
+  );
+
+  const telegramBot = useMemo(
+    () => bots.find((b) => b.id === telegramBotId) || activeBot || bots[0] || null,
+    [bots, telegramBotId, activeBot],
+  );
+
+  const persistBotToServer = (bot: BotTable) => {
+    fetch('/api/workspace/bot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bot, actor: supabaseConfig.userEmail || 'Workspace' }),
+    }).catch(() => {
+      // ignore when server unavailable
+    });
   };
 
-  const handleInstantCreateNewBot = () => {
-    const existingNames = new Set(bots.map(b => b.name));
+  const handleUpdateBot = (updatedBot: BotTable) => {
+    const withTimestamp: BotTable = {
+      ...updatedBot,
+      updatedAt: updatedBot.updatedAt || new Date().toISOString(),
+    };
+    setBots((prev) => prev.map((b) => (b.id === withTimestamp.id ? withTimestamp : b)));
+    if (filterPreviewBot && filterPreviewBot.id === withTimestamp.id) {
+      setFilterPreviewBot(null);
+    }
+    persistBotToServer(withTimestamp);
+    if (supabaseConfig.isConnected) {
+      setSyncStatus('syncing');
+      syncBotToSupabase(withTimestamp, supabaseConfig.userId)
+        .then((ok) => setSyncStatus(ok ? 'synced' : 'local'))
+        .catch(() => setSyncStatus('error'));
+    }
+  };
+
+  const handleCreateBot = (newBot: BotTable) => {
+    setBots((prev) => [newBot, ...prev]);
+    setActiveBotId(newBot.id);
+    setView('table');
+    setFilterPreviewBot(null);
+    persistBotToServer(newBot);
+    if (supabaseConfig.isConnected) {
+      setSyncStatus('syncing');
+      syncBotToSupabase(newBot, supabaseConfig.userId)
+        .then((ok) => setSyncStatus(ok ? 'synced' : 'local'))
+        .catch(() => setSyncStatus('error'));
+    }
+    showToast(`Created "${newBot.name}"`);
+  };
+
+  const handleCreateBlankBot = () => {
+    const existingNames = new Set(bots.map((b) => b.name));
     let botName = 'New Bot';
     if (existingNames.has(botName)) {
       let counter = 2;
-      while (existingNames.has(`New Bot ${counter}`)) {
-        counter++;
-      }
+      while (existingNames.has(`New Bot ${counter}`)) counter++;
       botName = `New Bot ${counter}`;
     }
 
-    const nowId = Date.now();
     const newBot: BotTable = {
-      id: 'bot_' + nowId,
+      id: `bot_${Date.now()}`,
       name: botName,
       description: 'Telegram Bot & Live Table',
       folder: 'General',
@@ -172,112 +314,29 @@ export default function App() {
       updatedAt: new Date().toISOString(),
       columns: [
         {
-          id: `col_uid_${nowId}`,
-          name: 'User ID',
-          type: 'text',
-          widthMultiplier: 1.0,
-          currency: 'None',
-          thousandSeparator: false,
-          decimals: 0,
-          style: { bold: false, italic: false, align: 'left', color: '#1E293B', bgColor: '#FFFFFF' },
-          includeInGraph: true
-        },
-        {
-          id: `col_uname_${nowId}`,
-          name: 'Username',
-          type: 'text',
-          widthMultiplier: 1.1,
-          currency: 'None',
-          thousandSeparator: false,
-          decimals: 0,
-          style: { bold: false, italic: false, align: 'left', color: '#0D47A1', bgColor: '#FFFFFF' },
-          includeInGraph: true
-        },
-        {
-          id: `col_msg_${nowId}`,
-          name: 'Message',
-          type: 'text',
-          widthMultiplier: 1.5,
-          currency: 'None',
-          thousandSeparator: false,
-          decimals: 0,
-          style: { bold: false, italic: false, align: 'left', color: '#1E293B', bgColor: '#FFFFFF' },
-          includeInGraph: false
-        },
-        {
-          id: `col_amt_${nowId}`,
-          name: 'Amount',
-          type: 'amount',
-          widthMultiplier: 1.1,
-          currency: '$',
-          thousandSeparator: true,
-          decimals: 2,
-          style: { bold: true, italic: false, align: 'right', color: '#E65100', bgColor: '#FFFFFF' },
-          includeInGraph: true
-        }
-      ],
-      rows: []
-    };
-
-    setBots(prev => [newBot, ...prev]);
-    pushBotToSupabase(newBot);
-    showToast(`Created "${botName}" — tap headers or settings to customize`);
-    setActiveBotId(newBot.id);
-  };
-
-  const handleCreateBlankBot = () => {
-    const existingNames = new Set(bots.map(b => b.name));
-    let blankName = `Blank Table ${bots.length + 1}`;
-    if (existingNames.has(blankName)) {
-      blankName = `Blank Table ${Date.now().toString().slice(-4)}`;
-    }
-
-    const nowId = Date.now();
-    const blankBot: BotTable = {
-      id: 'bot_' + nowId,
-      name: blankName,
-      description: 'Quick-created blank spreadsheet table',
-      folder: 'General',
-      telegramToken: '',
-      botStatus: 'simulator',
-      isFavorite: false,
-      updatedAt: new Date().toISOString(),
-      columns: [
-        {
           id: 'c_user',
-          name: 'User ID',
+          name: 'User ID / Name',
           type: 'text',
-          widthMultiplier: 1.1,
+          widthMultiplier: 1.3,
           currency: 'None',
           thousandSeparator: false,
           decimals: 0,
           style: { bold: false, italic: false, align: 'left', color: '#1E293B', bgColor: '#FFFFFF' },
-          includeInGraph: true
+          includeInGraph: true,
         },
         {
-          id: 'c_uname',
-          name: 'Username',
-          type: 'text',
-          widthMultiplier: 1.1,
-          currency: 'None',
-          thousandSeparator: false,
-          decimals: 0,
-          style: { bold: false, italic: false, align: 'left', color: '#0D47A1', bgColor: '#FFFFFF' },
-          includeInGraph: true
-        },
-        {
-          id: 'c_msg',
-          name: 'Message',
+          id: 'c_item',
+          name: 'Item / Message',
           type: 'text',
           widthMultiplier: 1.4,
           currency: 'None',
           thousandSeparator: false,
           decimals: 0,
           style: { bold: false, italic: false, align: 'left', color: '#1E293B', bgColor: '#FFFFFF' },
-          includeInGraph: false
+          includeInGraph: true,
         },
         {
-          id: 'c_amt',
+          id: 'c_amount',
           name: 'Amount',
           type: 'amount',
           widthMultiplier: 1.1,
@@ -285,121 +344,94 @@ export default function App() {
           thousandSeparator: true,
           decimals: 2,
           style: { bold: true, italic: false, align: 'right', color: '#E65100', bgColor: '#FFFFFF' },
-          includeInGraph: true
-        }
+          includeInGraph: true,
+        },
+        {
+          id: 'c_status',
+          name: 'Status',
+          type: 'text',
+          widthMultiplier: 1.0,
+          currency: 'None',
+          thousandSeparator: false,
+          decimals: 0,
+          style: { bold: false, italic: false, align: 'center', color: '#2E7D32', bgColor: '#FFFFFF' },
+          includeInGraph: true,
+        },
       ],
-      rows: []
+      rows: [],
     };
-
-    setBots(prev => [blankBot, ...prev]);
-    pushBotToSupabase(blankBot);
-    showToast(`Created "${blankBot.name}"`);
-    setActiveBotId(blankBot.id);
+    handleCreateBot(newBot);
   };
 
-  const handleDeleteBot = async (botId: string) => {
-    const target = bots.find(b => b.id === botId);
-    if (!target) return;
-    if (confirm(`Are you sure you want to delete "${target.name}"?`)) {
-      setBots(prev => prev.filter(b => b.id !== botId));
-      if (activeBotId === botId) setActiveBotId(null);
-      if (supabaseConfig.isConnected) {
-        await deleteBotFromSupabase(botId);
-      }
-      showToast(`Deleted "${target.name}"`);
+  const handleDeleteBot = (botId: string) => {
+    const target = bots.find((b) => b.id === botId);
+    setBots((prev) => prev.filter((b) => b.id !== botId));
+    if (activeBotId === botId) {
+      setActiveBotId(null);
+      setView('grid');
+      setFilterPreviewBot(null);
     }
+    fetch(`/api/workspace/bot/${encodeURIComponent(botId)}`, { method: 'DELETE' }).catch(() => {});
+    if (supabaseConfig.isConnected) {
+      deleteBotFromSupabase(botId).catch(() => {});
+    }
+    if (target) showToast(`Deleted "${target.name}"`, 'info');
   };
 
   const handleDuplicateBot = (botId: string) => {
-    const target = bots.find(b => b.id === botId);
-    if (!target) return;
-    const duplicated: BotTable = {
-      ...target,
-      id: 'bot_' + Date.now(),
-      name: `${target.name} (Copy)`,
-      updatedAt: new Date().toISOString()
+    const source = bots.find((b) => b.id === botId);
+    if (!source) return;
+    const copy: BotTable = {
+      ...source,
+      id: `bot_${Date.now()}`,
+      name: `${source.name} (Copy)`,
+      updatedAt: new Date().toISOString(),
+      columns: source.columns.map((c) => ({ ...c, style: { ...c.style } })),
+      rows: source.rows.map((r) => ({ ...r })),
     };
-    setBots(prev => [duplicated, ...prev]);
-    pushBotToSupabase(duplicated);
-    showToast(`Duplicated "${target.name}"`);
+    setBots((prev) => [copy, ...prev]);
+    persistBotToServer(copy);
+    if (supabaseConfig.isConnected) {
+      syncBotToSupabase(copy, supabaseConfig.userId).catch(() => {});
+    }
+    showToast(`Duplicated "${source.name}"`);
   };
 
   const handleRenameBot = (botId: string) => {
-    const target = bots.find(b => b.id === botId);
-    if (!target) return;
-    setBotForSettings(target);
+    setSettingsBotId(botId);
+    setIsBotSettingsOpen(true);
   };
 
-  const handleAddColumnToActiveBot = () => {
-    const activeBot = bots.find(b => b.id === activeBotId);
-    if (!activeBot) return;
-
-    const colName = `Column ${activeBot.columns.length + 1}`;
-
-    const newCol: ColumnDef = {
-      id: 'col_' + Date.now(),
-      name: colName,
-      type: 'text',
-      widthMultiplier: 1.0,
-      currency: 'None',
-      thousandSeparator: false,
-      decimals: 0,
-      style: { bold: false, italic: false, align: 'left', color: '#1E293B', bgColor: '#FFFFFF' },
-      includeInGraph: true
-    };
-
-    const updated: BotTable = {
-      ...activeBot,
-      columns: [...activeBot.columns, newCol],
-      updatedAt: new Date().toISOString()
-    };
-
-    handleUpdateBot(updated);
-    showToast(`Added "${colName}" — tap header to rename or edit`);
-  };
-
-  const handleSaveColumnProperties = (updatedCol: ColumnDef) => {
-    const activeBot = bots.find(b => b.id === activeBotId);
-    if (!activeBot) return;
-
-    const updatedCols = activeBot.columns.map(c => c.id === updatedCol.id ? updatedCol : c);
-    const updated: BotTable = {
-      ...activeBot,
-      columns: updatedCols,
-      updatedAt: new Date().toISOString()
-    };
-    handleUpdateBot(updated);
-    setSelectedColumnForEdit(null);
-    showToast(`Updated properties for "${updatedCol.name}"`);
-  };
-
-  // CSV Export for bot table
   const handleExportCsv = (bot: BotTable) => {
-    const headers = bot.columns.map(c => `"${c.name.replace(/"/g, '""')}"`).join(',');
-    const rows = bot.rows.map(r => {
-      return bot.columns.map(c => {
-        const val = r[c.id];
-        return `"${String(val !== undefined ? val : '').replace(/"/g, '""')}"`;
-      }).join(',');
-    }).join('\n');
+    const headers = ['#', ...bot.columns.map((c) => c.name)];
+    const csvLines = [headers.map((h) => `"${String(h).replace(/"/g, '""')}"`).join(',')];
+    bot.rows.forEach((row, idx) => {
+      const vals = [
+        String(idx + 1),
+        ...bot.columns.map((col) => {
+          const val = row[col.id];
+          const str = val === undefined || val === null ? '' : String(val);
+          return `"${str.replace(/"/g, '""')}"`;
+        }),
+      ];
+      csvLines.push(vals.join(','));
+    });
 
-    const csvContent = `${headers}\n${rows}`;
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${bot.name.replace(/\s+/g, '_')}_data.csv`;
+    a.download = `${bot.name.replace(/[^a-zA-Z0-9_-]+/g, '_')}_${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    showToast(`Exported ${bot.name} to CSV`);
+    showToast(`Exported ${bot.name}.csv`);
   };
 
-  // Backup Bots as downloadable JSON
-  const handleExportJsonBackup = () => {
-    const jsonStr = JSON.stringify(bots, null, 2);
-    const blob = new Blob([jsonStr], { type: 'application/json' });
+  const handleBackupJson = () => {
+    const payload = JSON.stringify({ exportedAt: new Date().toISOString(), bots }, null, 2);
+    const blob = new Blob([payload], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -408,114 +440,154 @@ export default function App() {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    showToast('Downloaded full bots JSON backup');
+    showToast('JSON backup downloaded');
   };
 
-  // Drawer Navigation router
-  const handleDrawerNavigate = (view: string) => {
-    switch (view) {
+  const handleAddColumn = () => {
+    if (!activeBot) return;
+    const newCol: ColumnDef = {
+      id: `col_${Date.now()}`,
+      name: `Column ${activeBot.columns.length + 1}`,
+      type: 'text',
+      widthMultiplier: 1.0,
+      currency: 'None',
+      thousandSeparator: false,
+      decimals: 0,
+      style: { bold: false, italic: false, align: 'left', color: '#1E293B', bgColor: '#FFFFFF' },
+      includeInGraph: true,
+    };
+    const updatedBot: BotTable = {
+      ...activeBot,
+      columns: [...activeBot.columns, newCol],
+      updatedAt: new Date().toISOString(),
+    };
+    handleUpdateBot(updatedBot);
+    setEditingColumn(newCol);
+  };
+
+  const handleSaveColumn = (updatedCol: ColumnDef) => {
+    if (!activeBot) return;
+    const updatedBot: BotTable = {
+      ...activeBot,
+      columns: activeBot.columns.map((c) => (c.id === updatedCol.id ? updatedCol : c)),
+      updatedAt: new Date().toISOString(),
+    };
+    handleUpdateBot(updatedBot);
+    setEditingColumn(null);
+  };
+
+  const handleDrawerNavigate = (
+    target: 'all_bots' | 'reports' | 'supabase' | 'telegram' | 'backup' | 'settings' | 'help' | 'export_html',
+  ) => {
+    switch (target) {
       case 'all_bots':
+        setView('grid');
         setActiveBotId(null);
+        setFilterPreviewBot(null);
         break;
       case 'reports':
-        setIsReportsModalOpen(true);
+        setIsReportsOpen(true);
         break;
       case 'supabase':
-        setIsSupabaseModalOpen(true);
+        setIsSupabaseOpen(true);
         break;
       case 'telegram':
-        setTelegramModalTab('token');
-        setIsTelegramModalOpen(true);
+        setTelegramBotId(activeBot?.id || bots[0]?.id || null);
+        setTelegramInitialTab('token');
+        setIsTelegramOpen(true);
         break;
       case 'backup':
-        handleExportJsonBackup();
+        handleBackupJson();
         break;
       case 'export_html':
         downloadStandaloneHtmlFile(bots);
-        showToast('Exported Standalone Single-File HTML');
+        showToast('Standalone HTML exported');
+        break;
+      case 'settings':
+        setSettingsBotId(activeBot?.id || bots[0]?.id || null);
+        setIsBotSettingsOpen(true);
         break;
       case 'help':
-        setIsHelpModalOpen(true);
-        break;
-      case 'settings': {
-        const target = bots.find(b => b.id === activeBotId) || bots[0];
-        if (target) {
-          setBotForSettings(target);
-        } else {
-          showToast('Create a bot first to configure settings');
-        }
-        break;
-      }
-      default:
+        setIsHelpOpen(true);
         break;
     }
   };
 
-  const handleSignOut = () => {
-    saveSupabaseConfig('', '', 'local-user@tablebot.app');
-    setSupabaseConfig({
-      url: '',
-      anonKey: '',
-      userEmail: 'local-user@tablebot.app',
-      isConnected: false
-    });
+  const handleSignOut = async () => {
+    const client = getSupabaseClient();
+    if (client) {
+      await client.auth.signOut().catch(() => {});
+    }
+    saveSupabaseConfig('', '', 'umery1969@gmail.com');
+    setSupabaseConfig({ url: '', anonKey: '', userEmail: 'umery1969@gmail.com', isConnected: false });
     setSyncStatus('local');
-    showToast('Signed out. Local Storage mode active.');
+    showToast('Switched to Local Mode', 'info');
   };
 
-  const handleShareApp = () => {
+  const handleShareApp = async () => {
+    const shareUrl = window.location.href;
     if (navigator.share) {
-      navigator.share({
-        title: 'TableBot - Telegram Bot Manager & Cloud Database',
-        text: 'Manage Telegram bots with Table Notes spreadsheet view & Supabase sync!',
-        url: window.location.href
-      }).catch(() => {});
-    } else {
-      navigator.clipboard.writeText(window.location.href);
-      showToast('App link copied to clipboard!');
+      try {
+        await navigator.share({
+          title: 'TableBot - Telegram Bot Manager & Cloud Database',
+          text: 'Manage Telegram bots, customer ledgers, and live spreadsheet tables.',
+          url: shareUrl,
+        });
+        return;
+      } catch {
+        // user cancelled or unsupported in iframe — fallback to clipboard
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      showToast('App link copied to clipboard');
+    } catch {
+      showToast('Ready to share from your browser address bar', 'info');
     }
   };
-
-  const activeBot = bots.find(b => b.id === activeBotId);
 
   return (
-    <div className="min-h-screen bg-[#F4F6F9] text-gray-900 font-sans antialiased">
-      
-      {/* Toast Banner */}
-      {toastMessage && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white text-xs sm:text-sm font-semibold px-4 py-2.5 rounded-full shadow-2xl animate-in fade-in slide-in-from-top-4 duration-200 flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-emerald-400" />
-          <span>{toastMessage}</span>
-        </div>
-      )}
-
-      {/* Screen 1: Spreadsheet Table View */}
-      {activeBot ? (
+    <div className="min-h-screen bg-[#F4F6F9] text-[#1E293B] relative">
+      {/* Main View: Card Grid or Spreadsheet Table */}
+      {view === 'table' && displayedBot ? (
         <TableView
-          bot={activeBot}
-          onBack={() => setActiveBotId(null)}
-          onUpdateBot={handleUpdateBot}
-          onOpenColumnProperties={(col) => setSelectedColumnForEdit(col)}
-          onOpenLiveTester={() => {
-            setTelegramModalTab('simulator');
-            setIsTelegramModalOpen(true);
+          bot={displayedBot}
+          onBack={() => {
+            setView('grid');
+            setFilterPreviewBot(null);
           }}
-          onOpenFilterModal={() => setIsFilterModalOpen(true)}
-          onOpenPivotGraph={() => setIsPivotGraphOpen(true)}
-          onOpenReports={() => setIsReportsModalOpen(true)}
-          onOpenBotSettings={() => setBotForSettings(activeBot)}
-          onExportCsv={() => handleExportCsv(activeBot)}
-          onAddColumn={handleAddColumnToActiveBot}
+          onUpdateBot={handleUpdateBot}
+          onOpenColumnProperties={(col) => setEditingColumn(col)}
+          onOpenLiveTester={() => {
+            setTelegramBotId(displayedBot.id);
+            setTelegramInitialTab('simulator');
+            setIsTelegramOpen(true);
+          }}
+          onOpenFilterModal={() => setIsFilterOpen(true)}
+          onOpenPivotGraph={() => {
+            setPivotColumn(undefined);
+            setIsPivotOpen(true);
+          }}
+          onOpenReports={() => setIsReportsOpen(true)}
+          onOpenBotSettings={() => {
+            setSettingsBotId(displayedBot.id);
+            setIsBotSettingsOpen(true);
+          }}
+          onExportCsv={() => handleExportCsv(displayedBot)}
+          onAddColumn={handleAddColumn}
         />
       ) : (
-        /* Screen 2: Main Dashboard ("All Bots") */
         <BotCardGrid
           bots={bots}
           onOpenDrawer={() => setIsDrawerOpen(true)}
-          onOpenReports={() => setIsReportsModalOpen(true)}
-          onSelectBot={(id) => setActiveBotId(id)}
+          onOpenReports={() => setIsReportsOpen(true)}
+          onSelectBot={(id) => {
+            setActiveBotId(id);
+            setFilterPreviewBot(null);
+            setView('table');
+          }}
           onCreateBlankBot={handleCreateBlankBot}
-          onCreateNewBot={handleInstantCreateNewBot}
+          onCreateNewBot={() => setIsNewBotOpen(true)}
           onDeleteBot={handleDeleteBot}
           onDuplicateBot={handleDuplicateBot}
           onRenameBot={handleRenameBot}
@@ -524,7 +596,7 @@ export default function App() {
         />
       )}
 
-      {/* Left Slide-Out Navigation Drawer */}
+      {/* Navigation Drawer */}
       <NavigationDrawer
         isOpen={isDrawerOpen}
         onClose={() => setIsDrawerOpen(false)}
@@ -534,105 +606,127 @@ export default function App() {
         onShareApp={handleShareApp}
       />
 
+      {/* Create New Bot Modal */}
+      <NewBotModal
+        isOpen={isNewBotOpen}
+        onClose={() => setIsNewBotOpen(false)}
+        onCreateBot={handleCreateBot}
+      />
+
+      {/* Bot Settings Modal */}
+      {settingsBot && (
+        <BotSettingsModal
+          isOpen={isBotSettingsOpen}
+          onClose={() => setIsBotSettingsOpen(false)}
+          bot={settingsBot}
+          existingFolders={existingFolders}
+          onSave={handleUpdateBot}
+        />
+      )}
+
       {/* Edit Column Properties Modal */}
-      {selectedColumnForEdit && (
+      {editingColumn && (
         <ColumnPropertiesModal
-          column={selectedColumnForEdit}
-          isOpen={Boolean(selectedColumnForEdit)}
-          onClose={() => setSelectedColumnForEdit(null)}
-          onSave={handleSaveColumnProperties}
-          onOpenPivotGraph={() => {
-            setSelectedColumnForEdit(null);
-            setIsPivotGraphOpen(true);
+          column={editingColumn}
+          isOpen={Boolean(editingColumn)}
+          onClose={() => setEditingColumn(null)}
+          onSave={handleSaveColumn}
+          onOpenPivotGraph={(col) => {
+            setEditingColumn(null);
+            setPivotColumn(col);
+            setIsPivotOpen(true);
           }}
+        />
+      )}
+
+      {/* Telegram Token / Live Tester / Broadcast Modal */}
+      {telegramBot && (
+        <TelegramModal
+          isOpen={isTelegramOpen}
+          onClose={() => setIsTelegramOpen(false)}
+          bot={telegramBot}
+          onUpdateBot={handleUpdateBot}
+          initialTab={telegramInitialTab}
+        />
+      )}
+
+      {/* Filter Rows Modal */}
+      {activeBot && (
+        <FilterModal
+          isOpen={isFilterOpen}
+          onClose={() => setIsFilterOpen(false)}
+          bot={activeBot}
+          onApplyFilter={(filtered) => setFilterPreviewBot(filtered)}
+          onResetFilter={() => setFilterPreviewBot(null)}
+        />
+      )}
+
+      {/* Pivot Summary Graph Modal */}
+      {activeBot && (
+        <PivotGraphModal
+          isOpen={isPivotOpen}
+          onClose={() => setIsPivotOpen(false)}
+          bot={activeBot}
+          selectedColumn={pivotColumn}
         />
       )}
 
       {/* Supabase Cloud Sync Modal */}
       <SupabaseModal
-        isOpen={isSupabaseModalOpen}
-        onClose={() => setIsSupabaseModalOpen(false)}
+        isOpen={isSupabaseOpen}
+        onClose={() => setIsSupabaseOpen(false)}
         config={supabaseConfig}
-        onConfigSaved={(updatedCfg) => {
-          setSupabaseConfig(updatedCfg);
-          setSyncStatus(updatedCfg.isConnected ? 'synced' : 'local');
-          showToast(updatedCfg.isConnected ? 'Connected to Supabase Cloud!' : 'Operating in Local Mode');
+        onConfigSaved={(cfg) => {
+          setSupabaseConfig(cfg);
+          setSyncStatus(cfg.isConnected ? 'synced' : 'local');
         }}
-        onTriggerSync={() => {
-          if (bots.length > 0) {
-            bots.forEach(b => pushBotToSupabase(b));
-            showToast('Synchronized all bot tables to Supabase Cloud');
-          }
-        }}
+        onTriggerSync={handleSyncAllFromOrToSupabase}
       />
 
-      {/* Telegram Bot Token, Broadcast & Simulator Modal */}
-      {isTelegramModalOpen && (
-        <TelegramModal
-          isOpen={isTelegramModalOpen}
-          onClose={() => setIsTelegramModalOpen(false)}
-          bot={activeBot || bots[0]}
-          onUpdateBot={handleUpdateBot}
-          initialTab={telegramModalTab}
-        />
-      )}
-
-      {/* Pivot Summary Graph Modal */}
-      {isPivotGraphOpen && (activeBot || bots[0]) && (
-        <PivotGraphModal
-          isOpen={isPivotGraphOpen}
-          onClose={() => setIsPivotGraphOpen(false)}
-          bot={activeBot || bots[0]}
-          selectedColumn={selectedColumnForEdit || undefined}
-        />
-      )}
-
-      {/* Filter Rows Modal */}
-      {isFilterModalOpen && activeBot && (
-        <FilterModal
-          isOpen={isFilterModalOpen}
-          onClose={() => setIsFilterModalOpen(false)}
-          bot={activeBot}
-          onApplyFilter={handleUpdateBot}
-          onResetFilter={() => {
-            showToast('Filter reset to all rows');
-          }}
-        />
-      )}
-
-      {/* Bot Settings / Rename Modal */}
-      {botForSettings && (
-        <BotSettingsModal
-          isOpen={Boolean(botForSettings)}
-          onClose={() => setBotForSettings(null)}
-          bot={botForSettings}
-          existingFolders={Array.from(new Set(bots.map(b => b.folder || 'General')))}
-          onSave={(updated) => {
-            handleUpdateBot(updated);
-            showToast(`Saved settings for "${updated.name}"`);
-          }}
-        />
-      )}
-
-      {/* Help Modal */}
-      <HelpModal
-        isOpen={isHelpModalOpen}
-        onClose={() => setIsHelpModalOpen(false)}
-      />
-
-      {/* Daily, Weekly & Monthly Reports Modal */}
+      {/* Daily / Weekly / Monthly Reports Modal */}
       <ReportsModal
-        isOpen={isReportsModalOpen}
-        onClose={() => setIsReportsModalOpen(false)}
+        isOpen={isReportsOpen}
+        onClose={() => setIsReportsOpen(false)}
         bots={bots}
         onSendTelegramReminder={(customerName, remainingBalance, quality) => {
-          setIsReportsModalOpen(false);
-          setTelegramModalTab('broadcast');
-          setIsTelegramModalOpen(true);
-          showToast(`Prepared payment reminder for ${customerName} ($${remainingBalance.toFixed(2)})`);
+          const msg = `Payment Reminder for ${customerName}: Remaining balance $${remainingBalance.toFixed(2)} on order ${quality}`;
+          navigator.clipboard?.writeText(msg).catch(() => {});
+          showToast(`Reminder copied for ${customerName}`);
         }}
       />
 
+      {/* Help & Setup Guide Modal */}
+      <HelpModal
+        isOpen={isHelpOpen}
+        onClose={() => setIsHelpOpen(false)}
+      />
+
+      {/* Offline Indicator */}
+      {!isOnline && (
+        <div className="fixed bottom-4 left-4 z-50 flex items-center gap-2 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white shadow-lg">
+          <WifiOff size={14} />
+          <span>Offline Mode — Changes saved locally</span>
+        </div>
+      )}
+
+      {/* Non-blocking Toast Banner */}
+      {toast && (
+        <div className="fixed top-16 right-4 z-50 max-w-xs bg-slate-900 text-white px-4 py-2.5 rounded-xl shadow-xl border border-slate-700 flex items-center gap-2.5 text-xs font-medium animate-in fade-in slide-in-from-top-2">
+          {toast.type === 'error' ? (
+            <AlertCircle size={15} className="text-red-400 shrink-0" />
+          ) : (
+            <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
+          )}
+          <span className="flex-1">{toast.text}</span>
+          <button
+            onClick={() => setToast(null)}
+            className="text-slate-400 hover:text-white transition"
+            aria-label="Dismiss"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
     </div>
   );
 }
