@@ -2,10 +2,8 @@
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
-import type { NextFunction, Request, Response } from 'express';
+import type { Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
-import { createOneDriveSyncEngine, type OneDrivePublicStatus } from './server/onedrive.ts';
 
 interface TtsCacheEntry {
   audioBase64: string;
@@ -302,61 +300,6 @@ interface ActivityStore {
 
 const STATE_FILE = path.resolve(process.cwd(), '.tablebot-security.json');
 const ACTIVITY_FILE = path.resolve(process.cwd(), '.tablebot-activity.json');
-const WORKSPACE_FILE = path.resolve(process.cwd(), '.tablebot-workspace.json');
-const ONEDRIVE_FILE = path.resolve(process.cwd(), '.tablebot-onedrive.json');
-
-interface WorkspaceColumn {
-  id: string;
-  name?: string;
-  type?: string;
-  [k: string]: unknown;
-}
-
-interface WorkspaceRow {
-  id: string;
-  _assignedTo?: string;
-  _assignedUsers?: string[];
-  _owner?: string;
-  _actor?: string;
-  _customerName?: string;
-  [k: string]: unknown;
-}
-
-interface WorkspaceBot {
-  id: string;
-  name: string;
-  folder?: string;
-  description?: string;
-  columns: WorkspaceColumn[];
-  rows: WorkspaceRow[];
-  telegramToken?: string;
-  webhookUrl?: string;
-  webhookSecret?: string;
-  webhookActive?: boolean;
-  botStatus?: string;
-  isFavorite?: boolean;
-  isLedgerTable?: boolean;
-  ledgerCalendarMode?: string;
-  createdBy?: string;
-  lastEditedBy?: string;
-  updatedAt?: string;
-  _rev?: number;
-  _deletedRowIds?: Record<string, string>;
-  [k: string]: unknown;
-}
-
-interface WorkspaceStore {
-  bots: WorkspaceBot[];
-  customFolders: string[];
-  updatedAt: string;
-}
-
-interface SseTicketRecord {
-  keys: string[];
-  createdAt: number;
-  expiresAt: number;
-}
-
 function resolveAppPort(): number {
   const idx = process.argv.indexOf('--port');
   if (idx !== -1 && process.argv[idx + 1]) {
@@ -715,194 +658,11 @@ function loadPersistedActivityStore(): ActivityStore {
   return createDefaultActivityStore();
 }
 
-
-function sanitizeStringArray(arr: unknown, maxLen = 300): string[] {
-  if (!Array.isArray(arr)) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of arr) {
-    const val = String(item === undefined || item === null ? '' : item).trim().slice(0, 120);
-    if (!val) continue;
-    const key = val.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(val);
-    if (out.length >= maxLen) break;
-  }
-  return out;
-}
-
-
-function loadPersistedWorkspaceStore(): WorkspaceStore {
-  try {
-    if (fs.existsSync(WORKSPACE_FILE)) {
-      const raw = fs.readFileSync(WORKSPACE_FILE, 'utf8');
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<WorkspaceStore>;
-        return {
-          bots: Array.isArray(parsed.bots) ? (parsed.bots as WorkspaceBot[]) : [],
-          customFolders: sanitizeStringArray(parsed.customFolders),
-          updatedAt: String(parsed.updatedAt || new Date().toISOString()),
-        };
-      }
-    }
-  } catch (err) {
-    console.error('Failed to load workspace store:', err);
-  }
-  return { bots: [], customFolders: [], updatedAt: new Date().toISOString() };
-}
-
-let onedriveSyncHook: ((reason: string) => void) | null = null;
-
-function saveWorkspaceStoreToDisk(next: WorkspaceStore, opts?: { skipOneDriveEnqueue?: boolean; reason?: string }): void {
-  try {
-    const tmpFile = `${WORKSPACE_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(next, null, 2), 'utf8');
-    fs.renameSync(tmpFile, WORKSPACE_FILE);
-  } catch {
-    try {
-      fs.writeFileSync(WORKSPACE_FILE, JSON.stringify(next, null, 2), 'utf8');
-    } catch (innerErr) {
-      console.error('Failed to persist workspace store:', innerErr);
-    }
-  }
-  if (!opts?.skipOneDriveEnqueue && onedriveSyncHook) {
-    onedriveSyncHook(opts?.reason || 'workspace_updated');
-  }
-}
-
 let currentSecurityState: SharedSecurityState = loadPersistedSecurityState();
 let activityStore: ActivityStore = loadPersistedActivityStore();
-let workspaceStore: WorkspaceStore = loadPersistedWorkspaceStore();
-
-const sseTickets = new Map<string, SseTicketRecord>();
-const sseClients = new Map<Response, { keys: string[]; connectedAt: number }>();
+const sseClients = new Set<Response>();
 let lastHeartbeatBroadcastAt = 0;
 const recentAppOpenNotifyMap = new Map<string, number>();
-
-function disconnectBlockedSseClients(keysToMatch: string[], reason?: string): void {
-  const cleanKeys = keysToMatch.map((k) => String(k || '').trim()).filter(Boolean);
-  if (cleanKeys.length === 0) return;
-  for (const [tKey, tick] of sseTickets.entries()) {
-    if ((tick.keys || []).some((tk) => cleanKeys.some((ck) => matchesIdentity(tk, ck)))) {
-      sseTickets.delete(tKey);
-    }
-  }
-  for (const [clientRes, meta] of sseClients.entries()) {
-    if ((meta.keys || []).some((tk) => cleanKeys.some((ck) => matchesIdentity(tk, ck)))) {
-      try {
-        clientRes.write(
-          `event: access_revoked\ndata: ${JSON.stringify({ reason: reason || 'Blocked & logged out by Admin / Cyber Control.' })}\n\n`,
-        );
-        clientRes.end();
-      } catch {
-        // ignore closed stream
-      }
-      sseClients.delete(clientRes);
-    }
-  }
-}
-
-function openAuthMiddleware(_req: Request, _res: Response, next: NextFunction): void {
-  next();
-}
-
-function normalizeFolderNameServer(raw: unknown): string {
-  const s = String(raw === undefined || raw === null ? '' : raw).trim();
-  return s || 'General';
-}
-
-
-function isBotTombstonedServer(bot: WorkspaceBot): boolean {
-  if (!bot || !bot.id) return true;
-  if (currentSecurityState.deletedBotIds && currentSecurityState.deletedBotIds[bot.id]) return true;
-  const fLow = normalizeFolderNameServer(bot.folder).toLowerCase();
-  if (currentSecurityState.deletedFolders && currentSecurityState.deletedFolders[fLow]) return true;
-  return false;
-}
-
-
-function sanitizeDeletedRowIdsServer(map: unknown, maxEntries = 5000): Record<string, string> {
-  if (!map || typeof map !== 'object') return {};
-  const entries: Array<[string, number, string]> = [];
-  for (const [k, raw] of Object.entries(map as Record<string, unknown>)) {
-    const rid = String(k || '').trim();
-    if (!rid) continue;
-    const iso = typeof raw === 'string'
-      ? raw
-      : (raw && typeof raw === 'object' && 'deletedAt' in raw ? String((raw as Record<string, unknown>).deletedAt || '') : '');
-    const ms = iso ? Date.parse(iso) : 0;
-    if (!Number.isFinite(ms) || ms <= 0) continue;
-    entries.push([rid, ms, new Date(ms).toISOString()]);
-  }
-  entries.sort((a, b) => b[1] - a[1]);
-  const out: Record<string, string> = {};
-  for (const [rid, , iso] of entries.slice(0, maxEntries)) {
-    out[rid] = iso;
-  }
-  return out;
-}
-
-function getRowTimestampMsServer(r: WorkspaceRow | null | undefined): number {
-  if (!r || typeof r !== 'object') return 0;
-  const raw = r._updatedAt || r._createdAt || '';
-  const ms = raw ? Date.parse(String(raw)) : 0;
-  return Number.isFinite(ms) && ms > 0 ? ms : 0;
-}
-
-function mergeDeletedRowIdsServer(existingMap: unknown, incomingMap: unknown, incomingRows?: WorkspaceRow[]): Record<string, string> {
-  const merged = new Map<string, { ms: number; iso: string }>();
-  const rowTsById = new Map<string, number>();
-  for (const r of incomingRows || []) {
-    if (r && r.id) rowTsById.set(String(r.id), getRowTimestampMsServer(r));
-  }
-  const cleanExisting = sanitizeDeletedRowIdsServer(existingMap);
-  const cleanIncoming = sanitizeDeletedRowIdsServer(incomingMap);
-  for (const [rid, iso] of Object.entries(cleanExisting)) {
-    const ms = Date.parse(iso) || 0;
-    const rMs = rowTsById.get(rid) || 0;
-    // If an incoming row explicitly restored the record with a newer timestamp and removed it from incomingMap, honor restoration
-    if (!cleanIncoming[rid] && rMs > ms + 1000) continue;
-    merged.set(rid, { ms, iso });
-  }
-  for (const [rid, iso] of Object.entries(cleanIncoming)) {
-    const ms = Date.parse(iso) || 0;
-    const prev = merged.get(rid);
-    if (!prev || ms > prev.ms) merged.set(rid, { ms, iso });
-  }
-  const outObj: Record<string, string> = {};
-  for (const [rid, val] of merged.entries()) outObj[rid] = val.iso;
-  return sanitizeDeletedRowIdsServer(outObj, 5000);
-}
-
-function stripDeletedRowsServer(rows: WorkspaceRow[], deletedMap: Record<string, string>): WorkspaceRow[] {
-  if (!Array.isArray(rows)) return [];
-  const delKeys = deletedMap ? Object.keys(deletedMap) : [];
-  if (delKeys.length === 0) return rows;
-  return rows.filter((r) => {
-    if (!r || !r.id) return false;
-    const delIso = deletedMap[String(r.id)];
-    if (!delIso) return true;
-    const delMs = Date.parse(delIso) || 0;
-    const rowMs = getRowTimestampMsServer(r);
-    return rowMs > 0 && rowMs > delMs + 1000;
-  });
-}
-
-function getOpenWorkspaceData(store: WorkspaceStore): { bots: WorkspaceBot[]; customFolders: string[] } {
-  const activeBots = (store.bots || [])
-    .filter((b) => b && !isBotTombstonedServer(b))
-    .map((b) => {
-      const cleanDel = sanitizeDeletedRowIdsServer(b._deletedRowIds);
-      if (Object.keys(cleanDel).length === 0) return b;
-      return { ...b, _deletedRowIds: cleanDel, rows: stripDeletedRowsServer(b.rows || [], cleanDel) };
-    });
-  const visibleFolders = (store.customFolders || []).filter((f) => {
-    const fl = normalizeFolderNameServer(f).toLowerCase();
-    return !(currentSecurityState.deletedFolders && currentSecurityState.deletedFolders[fl]);
-  });
-  return { bots: activeBots, customFolders: visibleFolders };
-}
 
 function saveSecurityStateToDisk(next: SharedSecurityState): void {
   try {
@@ -933,30 +693,27 @@ function saveActivityStoreToDisk(next: ActivityStore): void {
 }
 
 function broadcastSecurityUpdate(payload: SharedSecurityState): void {
-  const msg = `event: security_update\ndata: ${JSON.stringify(sanitizeSecurityStateForClient(payload))}\n\n`;
-  for (const [client] of sseClients.entries()) {
+  const safePayload = sanitizeSecurityStateForClient(payload);
+  const data = `event: security_update\ndata: ${JSON.stringify(safePayload)}\n\n`;
+  for (const client of sseClients) {
     try {
-      client.write(msg);
+      client.write(data);
     } catch {
       sseClients.delete(client);
     }
   }
 }
 
-function getOpenActivitySnapshot(store: ActivityStore) {
+function broadcastActivityUpdate(store: ActivityStore): void {
   const unreadCount = (store.notifications || []).filter((n) => !n.read).length;
-  return {
+  const data = `event: activity_update\ndata: ${JSON.stringify({
     users: store.users,
     logs: store.logs.slice(0, 250),
     notifications: (store.notifications || []).slice(0, 120),
     unreadCount,
     updatedAt: store.updatedAt,
-  };
-}
-
-function broadcastActivityUpdate(store: ActivityStore): void {
-  const data = `event: activity_update\ndata: ${JSON.stringify(getOpenActivitySnapshot(store))}\n\n`;
-  for (const [client] of sseClients.entries()) {
+  })}\n\n`;
+  for (const client of sseClients) {
     try {
       client.write(data);
     } catch {
@@ -972,30 +729,7 @@ function broadcastUserNotification(notif: UserNotificationRecord): void {
     unreadCount,
     notifyConfig: sanitizeNotifyConfigForClient(currentSecurityState.notifyConfig),
   })}\n\n`;
-  for (const [client] of sseClients.entries()) {
-    try {
-      client.write(data);
-    } catch {
-      sseClients.delete(client);
-    }
-  }
-}
-
-function broadcastWorkspaceUpdate(): void {
-  const payload = JSON.stringify({ updatedAt: workspaceStore.updatedAt });
-  const data = `event: workspace_update\ndata: ${payload}\n\n`;
-  for (const [client] of sseClients.entries()) {
-    try {
-      client.write(data);
-    } catch {
-      sseClients.delete(client);
-    }
-  }
-}
-
-function broadcastOneDriveStatus(status: OneDrivePublicStatus): void {
-  const data = `event: onedrive_status\ndata: ${JSON.stringify(status)}\n\n`;
-  for (const [client] of sseClients.entries()) {
+  for (const client of sseClients) {
     try {
       client.write(data);
     } catch {
@@ -1871,231 +1605,6 @@ async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
 
-  const oneDriveEngine = createOneDriveSyncEngine({
-    stateFilePath: ONEDRIVE_FILE,
-    getWorkspaceSnapshot: () => ({
-      bots: workspaceStore.bots || [],
-      customFolders: workspaceStore.customFolders || [],
-      updatedAt: workspaceStore.updatedAt,
-      deletedFolders: currentSecurityState.deletedFolders || {},
-      deletedBotIds: currentSecurityState.deletedBotIds || {},
-    }),
-    applyMergedWorkspaceSnapshot: (merged, _source) => {
-      workspaceStore = {
-        bots: (merged.bots || []) as WorkspaceBot[],
-        customFolders: sanitizeStringArray(merged.customFolders),
-        updatedAt: merged.updatedAt || new Date().toISOString(),
-      };
-      if (merged.deletedFolders || merged.deletedBotIds) {
-        currentSecurityState = {
-          ...currentSecurityState,
-          deletedFolders: merged.deletedFolders || currentSecurityState.deletedFolders || {},
-          deletedBotIds: merged.deletedBotIds || currentSecurityState.deletedBotIds || {},
-          updatedAt: new Date().toISOString(),
-        };
-        saveSecurityStateToDisk(currentSecurityState);
-        broadcastSecurityUpdate(currentSecurityState);
-      }
-      saveWorkspaceStoreToDisk(workspaceStore, { skipOneDriveEnqueue: true });
-      broadcastWorkspaceUpdate();
-    },
-    authenticateSession: openAuthMiddleware,
-    requireAdmin: openAuthMiddleware,
-    onStatusChange: (status) => broadcastOneDriveStatus(status),
-    logActivity: (entry) => {
-      activityStore.logs.unshift({
-        id: `log_od_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-        timestamp: new Date().toISOString(),
-        actor: entry.actor,
-        action: entry.action,
-        source: 'OneDrive',
-        platform: 'OneDrive',
-        botName: 'OneDrive Sync',
-        summary: entry.summary,
-      });
-      if (activityStore.logs.length > 500) activityStore.logs = activityStore.logs.slice(0, 500);
-      saveActivityStoreToDisk(activityStore);
-      broadcastActivityUpdate(activityStore);
-    },
-    getActorFromReq: (req) => {
-      const hdrActor = String(req.headers['x-actor'] || '').trim();
-      return hdrActor || currentSecurityState.adminEmail || 'Workspace';
-    },
-  });
-  onedriveSyncHook = (reason: string) => oneDriveEngine.enqueueSync(reason);
-  oneDriveEngine.registerRoutes(app);
-
-  // -------- Open Session Status & SSE Ticket Endpoints --------
-  app.get('/api/auth/status', (_req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    cleanupExpiredServerBlocks();
-    res.json({
-      ok: true,
-      authenticated: true,
-      adminEmailHint: currentSecurityState.adminEmail || 'umery1969@gmail.com',
-    });
-  });
-
-  app.post('/api/auth/sse-ticket', (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const keys = [body.actor, body.deviceId, body.telegramId, body.telegramUsername]
-      .map((v) => String(v || '').trim())
-      .filter(Boolean);
-    const ticket = crypto.randomBytes(24).toString('hex');
-    sseTickets.set(ticket, {
-      keys,
-      createdAt: Date.now(),
-      expiresAt: Date.now() + 30_000,
-    });
-    res.json({ ok: true, ticket });
-  });
-
-  // -------- Workspace Customer Data Endpoints --------
-  app.get('/api/workspace/data', (_req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    const openData = getOpenWorkspaceData(workspaceStore);
-    res.json({
-      ok: true,
-      bots: openData.bots,
-      customFolders: openData.customFolders,
-      updatedAt: workspaceStore.updatedAt,
-    });
-  });
-
-  app.post('/api/workspace/seed', (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const incomingBots = Array.isArray(body.bots) ? (body.bots as WorkspaceBot[]) : [];
-    const incomingFolders = sanitizeStringArray(body.customFolders);
-
-    let addedBots = 0;
-    let addedRows = 0;
-    for (const ib of incomingBots) {
-      if (!ib || !ib.id || typeof ib.name !== 'string') continue;
-      if (isBotTombstonedServer(ib)) continue;
-      const existingIdx = workspaceStore.bots.findIndex((b) => b.id === ib.id);
-      if (existingIdx < 0) {
-        const cleanDel = sanitizeDeletedRowIdsServer(ib._deletedRowIds);
-        workspaceStore.bots.push({
-          ...ib,
-          folder: normalizeFolderNameServer(ib.folder),
-          columns: Array.isArray(ib.columns) ? ib.columns : [],
-          _deletedRowIds: cleanDel,
-          rows: stripDeletedRowsServer(Array.isArray(ib.rows) ? ib.rows : [], cleanDel),
-        });
-        addedBots++;
-      } else {
-        const cur = workspaceStore.bots[existingIdx];
-        const mergedDel = mergeDeletedRowIdsServer(cur._deletedRowIds, ib._deletedRowIds, cur.rows || []);
-        cur._deletedRowIds = mergedDel;
-        cur.rows = stripDeletedRowsServer(cur.rows || [], mergedDel);
-        const existingRowIds = new Set((cur.rows || []).map((r) => r.id));
-        const extraRows = stripDeletedRowsServer(ib.rows || [], mergedDel).filter((r) => r && r.id && !existingRowIds.has(r.id));
-        if (extraRows.length > 0) {
-          cur.rows = [...(cur.rows || []), ...extraRows];
-          addedRows += extraRows.length;
-        }
-      }
-    }
-    const folderSet = new Set(workspaceStore.customFolders || []);
-    for (const f of incomingFolders) folderSet.add(normalizeFolderNameServer(f));
-    workspaceStore.customFolders = Array.from(folderSet);
-    if (addedBots > 0 || addedRows > 0 || incomingFolders.length > 0) {
-      workspaceStore.updatedAt = new Date().toISOString();
-      saveWorkspaceStoreToDisk(workspaceStore);
-      broadcastWorkspaceUpdate();
-    }
-    res.json({
-      ok: true,
-      addedBots,
-      addedRows,
-      totalBots: workspaceStore.bots.length,
-      updatedAt: workspaceStore.updatedAt,
-    });
-  });
-
-  app.post('/api/workspace/bot', (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const incoming = (body.bot && typeof body.bot === 'object' ? body.bot : body) as WorkspaceBot;
-    if (!incoming || !incoming.id || typeof incoming.name !== 'string') {
-      res.status(400).json({ ok: false, error: 'Valid table payload with id and name is required.' });
-      return;
-    }
-
-    const incomingFolder = normalizeFolderNameServer(incoming.folder);
-    const existingIdx = workspaceStore.bots.findIndex((b) => b.id === incoming.id);
-    const existingBot = existingIdx >= 0 ? workspaceStore.bots[existingIdx] : null;
-    const nowIso = new Date().toISOString();
-    const rawIncomingRows = Array.isArray(incoming.rows) ? incoming.rows : [];
-    const mergedDelMap = mergeDeletedRowIdsServer(existingBot?._deletedRowIds, incoming._deletedRowIds, rawIncomingRows);
-    const editorActor =
-      String(incoming.lastEditedBy || body.actor || currentSecurityState.adminEmail || 'Workspace').trim() || 'Workspace';
-
-    const savedBot: WorkspaceBot = {
-      ...incoming,
-      folder: incomingFolder,
-      columns: Array.isArray(incoming.columns) ? incoming.columns : existingBot?.columns || [],
-      _deletedRowIds: mergedDelMap,
-      rows: stripDeletedRowsServer(rawIncomingRows, mergedDelMap),
-      lastEditedBy: editorActor,
-      updatedAt: nowIso,
-    };
-    if (existingIdx >= 0) workspaceStore.bots[existingIdx] = savedBot;
-    else workspaceStore.bots.unshift(savedBot);
-
-    if (!workspaceStore.customFolders.some((f) => f.toLowerCase() === incomingFolder.toLowerCase())) {
-      workspaceStore.customFolders.push(incomingFolder);
-    }
-    workspaceStore.updatedAt = nowIso;
-    saveWorkspaceStoreToDisk(workspaceStore);
-    broadcastWorkspaceUpdate();
-    res.json({ ok: true, bot: savedBot, updatedAt: nowIso });
-  });
-
-  app.post('/api/workspace/folder', (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const folderName = normalizeFolderNameServer(body.folderName);
-    if (!folderName) {
-      res.status(400).json({ ok: false, error: 'Folder name required.' });
-      return;
-    }
-    if (!workspaceStore.customFolders.some((f) => f.toLowerCase() === folderName.toLowerCase())) {
-      workspaceStore.customFolders.push(folderName);
-      workspaceStore.updatedAt = new Date().toISOString();
-      saveWorkspaceStoreToDisk(workspaceStore);
-      broadcastWorkspaceUpdate();
-    }
-    res.json({ ok: true, folderName, updatedAt: workspaceStore.updatedAt });
-  });
-
-  app.delete('/api/workspace/bot/:botId', (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const botId = String(req.params.botId || '').trim();
-    const before = workspaceStore.bots.length;
-    workspaceStore.bots = workspaceStore.bots.filter((b) => b.id !== botId);
-    if (workspaceStore.bots.length !== before) {
-      workspaceStore.updatedAt = new Date().toISOString();
-      saveWorkspaceStoreToDisk(workspaceStore);
-      broadcastWorkspaceUpdate();
-    }
-    res.json({ ok: true, deleted: before !== workspaceStore.bots.length });
-  });
-
-  app.delete('/api/workspace/folder/:folderName', (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const folderName = normalizeFolderNameServer(req.params.folderName).toLowerCase();
-    workspaceStore.bots = workspaceStore.bots.filter((b) => normalizeFolderNameServer(b.folder).toLowerCase() !== folderName);
-    workspaceStore.customFolders = (workspaceStore.customFolders || []).filter((f) => normalizeFolderNameServer(f).toLowerCase() !== folderName);
-    workspaceStore.updatedAt = new Date().toISOString();
-    saveWorkspaceStoreToDisk(workspaceStore);
-    broadcastWorkspaceUpdate();
-    res.json({ ok: true });
-  });
-
-  // -------- Security State, SSE & Activity Endpoints --------
   app.get('/api/security-state', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     cleanupExpiredServerBlocks();
@@ -2234,27 +1743,23 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/security-events', (req: Request, res: Response) => {
-    const ticket = String(req.query.ticket || '').trim();
-    const tickRec = ticket ? sseTickets.get(ticket) : undefined;
-    if (ticket) sseTickets.delete(ticket);
-    if (!tickRec || Date.now() > tickRec.expiresAt) {
-      res.status(401).json({ ok: false, error: 'Valid SSE ticket required.' });
-      return;
-    }
-
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
     cleanupExpiredServerBlocks();
-    sseClients.set(res, {
-      keys: tickRec.keys || [],
-      connectedAt: Date.now(),
-    });
+    sseClients.add(res);
     res.write(`event: security_update\ndata: ${JSON.stringify(sanitizeSecurityStateForClient(currentSecurityState))}\n\n`);
-    res.write(`event: activity_update\ndata: ${JSON.stringify(getOpenActivitySnapshot(activityStore))}\n\n`);
-    res.write(`event: onedrive_status\ndata: ${JSON.stringify(oneDriveEngine.getPublicStatus(req))}\n\n`);
+    res.write(
+      `event: activity_update\ndata: ${JSON.stringify({
+        users: activityStore.users,
+        logs: activityStore.logs.slice(0, 250),
+        notifications: (activityStore.notifications || []).slice(0, 120),
+        unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
+        updatedAt: activityStore.updatedAt,
+      })}\n\n`,
+    );
 
     const heartbeat = setInterval(() => {
       try {
@@ -2280,13 +1785,12 @@ async function startServer(): Promise<void> {
       telegramId: req.query.telegramId,
       telegramUsername: req.query.telegramUsername,
     });
-    const openAct = getOpenActivitySnapshot(activityStore);
     res.json({
       ok: true,
-      users: openAct.users,
-      logs: openAct.logs,
-      notifications: openAct.notifications,
-      unreadCount: openAct.unreadCount,
+      users: activityStore.users,
+      logs: activityStore.logs.slice(0, 250),
+      notifications: (activityStore.notifications || []).slice(0, 120),
+      unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
       notifyConfig: sanitizeNotifyConfigForClient(currentSecurityState.notifyConfig),
       updatedAt: activityStore.updatedAt,
       serverTime: new Date().toISOString(),
@@ -2300,12 +1804,12 @@ async function startServer(): Promise<void> {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const uaInfo = parseUserAgent(req.headers['user-agent']);
     const ip = extractClientIp(req);
+    const actor = String(body.actor || '').trim();
+    const deviceId = String(body.deviceId || '').trim();
     const telegramId = String(body.telegramId || '').trim();
     const telegramUsername = String(body.telegramUsername || '').trim();
     const telegramFullName = String(body.telegramFullName || '').trim();
     const customDeviceLabel = String(body.deviceLabel || '').trim();
-    const deviceId = String(body.deviceId || '').trim();
-    const actor = String(body.actor || body.label || telegramFullName || telegramUsername || '').trim();
     const platform = telegramId ? 'Telegram' : String(body.platform || uaInfo.platform);
     const source = telegramId ? 'Telegram' : String(body.source || uaInfo.source);
     const deltaSeconds = Number(body.deltaSeconds) || 0;
@@ -2315,8 +1819,8 @@ async function startServer(): Promise<void> {
     let isNew = false;
     if (actor || deviceId || telegramId) {
       const up = upsertServerTrackedUser({
-        actor: actor || telegramId || deviceId,
-        label: String(body.label || actor || telegramFullName || '').trim() || undefined,
+        actor,
+        label: String(body.label || actor || ''),
         deviceId,
         deviceLabel: customDeviceLabel || uaInfo.deviceLabel,
         telegramId,
@@ -2329,11 +1833,11 @@ async function startServer(): Promise<void> {
       if (telegramFullName && up && up.user) up.user.telegramFullName = telegramFullName;
       isNew = up.isNew;
       if (appOpened || isNew) {
-        const displayActor = String(body.label || actor || telegramFullName || up.user?.label || deviceId || 'User').trim();
+        const displayActor = String(body.label || actor || deviceId || 'User');
         const createdNotif = maybeCreateUserNotification({
           action: 'APP_OPEN',
           actor: displayActor,
-          label: displayActor,
+          label: String(body.label || actor || ''),
           source,
           platform,
           deviceId,
@@ -2377,14 +1881,13 @@ async function startServer(): Promise<void> {
       broadcastActivityUpdate(activityStore);
     }
 
-    const openAct = getOpenActivitySnapshot(activityStore);
     res.json({
       ok: true,
       blockStatus,
-      users: openAct.users,
-      logs: openAct.logs,
-      notifications: openAct.notifications,
-      unreadCount: openAct.unreadCount,
+      users: activityStore.users,
+      logs: activityStore.logs.slice(0, 250),
+      notifications: (activityStore.notifications || []).slice(0, 120),
+      unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
       securityState: sanitizeSecurityStateForClient(currentSecurityState),
       serverTime: new Date().toISOString(),
     });
@@ -2396,7 +1899,6 @@ async function startServer(): Promise<void> {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const uaInfo = parseUserAgent(req.headers['user-agent']);
     const ip = extractClientIp(req);
-    const defaultActor = String(body.actor || body.label || '').trim() || 'User';
 
     const rawEntries = Array.isArray(body.entries)
       ? body.entries
@@ -2410,7 +1912,7 @@ async function startServer(): Promise<void> {
       const e = item as Record<string, unknown>;
       const action = String(e.action || '').trim().toUpperCase();
       if (!action) continue;
-      const actor = String(e.actor || defaultActor).trim() || 'User';
+      const actor = String(e.actor || body.actor || '').trim();
       const deviceId = String(e.deviceId || body.deviceId || '').trim();
       const telegramId = String(e.telegramId || body.telegramId || '').trim();
       const telegramUsername = String(e.telegramUsername || body.telegramUsername || '').trim();
@@ -2431,7 +1933,7 @@ async function startServer(): Promise<void> {
         activityStore.logs.unshift({
           id: logId,
           timestamp: ts,
-          actor,
+          actor: actor || deviceId || 'Unknown',
           action,
           source,
           deviceId,
@@ -2456,7 +1958,7 @@ async function startServer(): Promise<void> {
         if (notifyAction && !e.skipNotify) {
           maybeCreateUserNotification({
             action: notifyAction,
-            actor,
+            actor: actor || deviceId || 'Unknown',
             source,
             platform,
             deviceId,
@@ -2474,21 +1976,22 @@ async function startServer(): Promise<void> {
         }
       }
 
-      upsertServerTrackedUser({
-        actor,
-        label: String(e.label || body.label || actor).trim() || actor,
-        deviceId,
-        deviceLabel,
-        telegramId,
-        telegramUsername,
-        platform,
-        source,
-        ip: isTgSource ? '' : ip,
-        action,
-        botName,
-        timestamp: ts,
-      });
-      changed = true;
+      if (actor || deviceId || telegramId) {
+        upsertServerTrackedUser({
+          actor,
+          deviceId,
+          deviceLabel,
+          telegramId,
+          telegramUsername,
+          platform,
+          source,
+          ip: isTgSource ? '' : ip,
+          action,
+          botName,
+          timestamp: ts,
+        });
+        changed = true;
+      }
     }
 
     if (changed) {
@@ -2498,13 +2001,12 @@ async function startServer(): Promise<void> {
       broadcastActivityUpdate(activityStore);
     }
 
-    const openAct = getOpenActivitySnapshot(activityStore);
     res.json({
       ok: true,
-      users: openAct.users,
-      logs: openAct.logs,
-      notifications: openAct.notifications,
-      unreadCount: openAct.unreadCount,
+      users: activityStore.users,
+      logs: activityStore.logs.slice(0, 250),
+      notifications: (activityStore.notifications || []).slice(0, 120),
+      unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
       updatedAt: activityStore.updatedAt,
     });
   });
@@ -2519,7 +2021,7 @@ async function startServer(): Promise<void> {
     const deviceIds = Array.isArray(body.deviceIds)
       ? body.deviceIds.map((d) => String(d || '').trim()).filter(Boolean)
       : [];
-    const byActor = String(body.byActor || currentSecurityState.adminEmail || 'Admin').trim() || 'Admin';
+    const byActor = String(body.byActor || 'Admin').trim();
     const durationMins = Number(body.durationMins) || 0;
     const reason = String(body.reason || 'Blocked & logged out by Admin / Cyber Security. All app data hidden.').trim();
     const nowIso = new Date().toISOString();
@@ -2530,6 +2032,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    // Collect any linked deviceIds/telegramIds from matching tracked users
     const matchedUsers = activityStore.users.filter((u) =>
       keysToMatch.some(
         (k) =>
@@ -2565,7 +2068,6 @@ async function startServer(): Promise<void> {
           durationMins,
         };
       }
-      disconnectBlockedSseClients(Array.from(expandedKeys), reason);
       if (matchedUsers.length > 0) {
         for (const mu of matchedUsers) {
           mu.blocked = true;
@@ -2807,7 +2309,7 @@ async function startServer(): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
-    const actor = String(body.actor || currentSecurityState.adminEmail || 'Admin').trim() || 'Admin';
+    const actor = String(body.actor || 'Test Worker').trim();
     const nowIso = new Date().toISOString();
     const todayStr = nowIso.slice(0, 10);
     const sampleChangeReport = sanitizeChangeReport(body.changeReport) || {
@@ -2879,7 +2381,7 @@ async function startServer(): Promise<void> {
     const tokenInput = typeof body.telegramBotToken === 'string' ? sanitizeTelegramBotToken(body.telegramBotToken) : '';
     const activeToken = tokenInput || cfg.telegramBotToken || '';
     if (!activeToken) {
-      res.status(400).json({ ok: false, error: 'Please connect or enter a valid Telegram Bot Token first.' });
+      res.status(400).json({ ok: false, error: 'Please connect or enter a Telegram Bot Token first.' });
       return;
     }
 
@@ -2952,7 +2454,6 @@ async function startServer(): Promise<void> {
   app.post('/api/telegram/send-overdue-report', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const folderName = String(body.folderName || 'Selected Folder').trim();
     const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
     const tokenInput = typeof body.telegramBotToken === 'string' ? sanitizeTelegramBotToken(body.telegramBotToken) : '';
     const activeToken = tokenInput || cfg.telegramBotToken || '';
@@ -2967,6 +2468,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const folderName = String(body.folderName || 'Selected Folder').trim();
     const headerText = String(body.headerText || 'ከ 10 ቀን በላይ ከወሰዱ የሆነቸዉ የልከፈሉ ሰም ዝርዝር በዚ ሰምንት መዝገት አለበቸዉ').trim();
     const messageText = String(body.messageText || '').trim();
     const htmlDocument = typeof body.htmlDocument === 'string' ? body.htmlDocument : '';
@@ -2975,7 +2477,7 @@ async function startServer(): Promise<void> {
     const wantPhoto = body.sendPhoto !== false && imagesRaw.length > 0;
     const wantMessage = body.sendMessage !== false && Boolean(messageText);
     const wantDocument = body.sendDocument !== false && Boolean(htmlDocument);
-    const actor = String(body.actor || currentSecurityState.adminEmail || 'Admin').trim() || 'Admin';
+    const actor = String(body.actor || 'Admin').trim();
 
     const splitTelegramChunks = (text: string, limit = 3900): string[] => {
       if (text.length <= limit) return [text];
@@ -3139,7 +2641,7 @@ async function startServer(): Promise<void> {
         timestamp: nowIso,
         actor,
         action: 'TRANSMIT',
-        source: 'Workspace',
+        source: 'Admin',
         botName: folderName,
         summary: `Sent >${body.minDays || 10}d overdue table (${folderName}) to ${sentCount} Telegram user(s): ${results.filter((r) => r.ok).map((r) => r.target || r.name).join(', ')}`,
       });
