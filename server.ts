@@ -222,6 +222,8 @@ interface UserAccessRule {
   allowedTables: string[];
   allowedBotIds: string[];
   permissions: UserTablePermissions;
+  createdAt?: string;
+  ruleSetAt?: string;
   updatedAt?: string;
 }
 
@@ -269,6 +271,32 @@ interface SharedSecurityState {
   source: string;
 }
 
+interface HomepageTableReceipt {
+  id: string;
+  name: string;
+  folder: string;
+  seenAt: string;
+}
+
+interface UserHomepageReceipt {
+  key: string;
+  ruleId?: string;
+  ruleLabel?: string;
+  ruleUpdatedAt?: string;
+  actor: string;
+  label?: string;
+  telegramId?: string;
+  telegramUsername?: string;
+  telegramFullName?: string;
+  deviceId?: string;
+  deviceLabel?: string;
+  platform?: string;
+  source?: string;
+  seenAt: string;
+  folders: string[];
+  tables: HomepageTableReceipt[];
+}
+
 interface TrackedUserRecord {
   id: string;
   label: string;
@@ -298,6 +326,11 @@ interface TrackedUserRecord {
   lastSeen: string;
   lastAction?: string;
   lastBotName?: string;
+  homepageSeenAt?: string;
+  homepageRuleId?: string;
+  homepageRuleUpdatedAt?: string;
+  homepageFolders?: string[];
+  homepageTables?: HomepageTableReceipt[];
 }
 
 interface ActivityLogRecord {
@@ -322,6 +355,7 @@ interface ActivityStore {
   users: TrackedUserRecord[];
   logs: ActivityLogRecord[];
   notifications: UserNotificationRecord[];
+  homepageReceipts?: Record<string, UserHomepageReceipt>;
   updatedAt: string;
 }
 
@@ -458,7 +492,17 @@ function normalizeUserAccessRule(raw: unknown, idx: number): UserAccessRule | nu
       statementShow: permsSrc.statementShow !== false,
       reportShow: permsSrc.reportShow !== false,
     },
-    updatedAt: typeof src.updatedAt === 'string' && src.updatedAt ? src.updatedAt.slice(0, 64) : undefined,
+    createdAt: typeof src.createdAt === 'string' && src.createdAt
+      ? src.createdAt.slice(0, 64)
+      : (typeof src.ruleSetAt === 'string' && src.ruleSetAt
+          ? src.ruleSetAt.slice(0, 64)
+          : (typeof src.updatedAt === 'string' && src.updatedAt ? src.updatedAt.slice(0, 64) : undefined)),
+    ruleSetAt: typeof src.ruleSetAt === 'string' && src.ruleSetAt
+      ? src.ruleSetAt.slice(0, 64)
+      : (typeof src.updatedAt === 'string' && src.updatedAt ? src.updatedAt.slice(0, 64) : undefined),
+    updatedAt: typeof src.updatedAt === 'string' && src.updatedAt
+      ? src.updatedAt.slice(0, 64)
+      : (typeof src.ruleSetAt === 'string' && src.ruleSetAt ? src.ruleSetAt.slice(0, 64) : undefined),
   };
 }
 
@@ -577,6 +621,7 @@ function createDefaultActivityStore(): ActivityStore {
     ],
     logs: [],
     notifications: [],
+    homepageReceipts: {},
     updatedAt: nowIso,
   };
 }
@@ -794,10 +839,14 @@ function loadPersistedActivityStore(): ActivityStore {
         const users = Array.isArray(parsed.users) && parsed.users.length > 0 ? parsed.users : defaults.users;
         const logs = Array.isArray(parsed.logs) ? parsed.logs.slice(0, 400) : [];
         const notifications = Array.isArray(parsed.notifications) ? parsed.notifications.slice(0, 200) : [];
+        const homepageReceipts = parsed.homepageReceipts && typeof parsed.homepageReceipts === 'object'
+          ? (parsed.homepageReceipts as Record<string, UserHomepageReceipt>)
+          : {};
         return {
           users,
           logs,
           notifications,
+          homepageReceipts,
           updatedAt: parsed.updatedAt || new Date().toISOString(),
         };
       }
@@ -860,6 +909,7 @@ function broadcastActivityUpdate(store: ActivityStore): void {
     users: store.users,
     logs: store.logs.slice(0, 250),
     notifications: (store.notifications || []).slice(0, 120),
+    homepageReceipts: store.homepageReceipts || {},
     unreadCount,
     updatedAt: store.updatedAt,
   })}\n\n`;
@@ -1751,6 +1801,119 @@ function upsertServerTrackedUser(input: {
   return { user: existing, isNew };
 }
 
+function sanitizeHomepageSeenPayload(
+  raw: unknown,
+  fallbackIdentity: {
+    actor?: string;
+    label?: string;
+    telegramId?: string;
+    telegramUsername?: string;
+    telegramFullName?: string;
+    deviceId?: string;
+    deviceLabel?: string;
+    platform?: string;
+    source?: string;
+  },
+): UserHomepageReceipt | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const src = raw as Record<string, unknown>;
+  const seenAt = typeof src.seenAt === 'string' && src.seenAt ? src.seenAt.slice(0, 64) : new Date().toISOString();
+  const ruleId = typeof src.ruleId === 'string' ? src.ruleId.trim().slice(0, 80) : '';
+  const ruleLabel = typeof src.ruleLabel === 'string' ? src.ruleLabel.trim().slice(0, 120) : '';
+  const ruleUpdatedAt = typeof src.ruleUpdatedAt === 'string' ? src.ruleUpdatedAt.trim().slice(0, 64) : '';
+  const actor = String(src.actor || fallbackIdentity.actor || '').trim().slice(0, 120);
+  const label = String(src.label || fallbackIdentity.label || actor || '').trim().slice(0, 120);
+  const telegramId = String(src.telegramId || fallbackIdentity.telegramId || '').trim().replace(/[^0-9-]/g, '').slice(0, 40);
+  const tgUnRaw = String(src.telegramUsername || fallbackIdentity.telegramUsername || '').trim().slice(0, 80);
+  const telegramUsername = tgUnRaw ? (tgUnRaw.startsWith('@') ? tgUnRaw : `@${tgUnRaw}`) : '';
+  const telegramFullName = String(src.telegramFullName || fallbackIdentity.telegramFullName || '').trim().slice(0, 120);
+  const deviceId = String(src.deviceId || fallbackIdentity.deviceId || '').trim().slice(0, 80);
+  const deviceLabel = String(src.deviceLabel || fallbackIdentity.deviceLabel || '').trim().slice(0, 120);
+  const platform = String(src.platform || fallbackIdentity.platform || '').trim().slice(0, 40);
+  const source = String(src.source || fallbackIdentity.source || '').trim().slice(0, 60);
+
+  const folders = normalizeStringList(src.folders, 120).slice(0, 80);
+  const tables: HomepageTableReceipt[] = [];
+  const seenTableKeys = new Set<string>();
+  if (Array.isArray(src.tables)) {
+    for (const item of src.tables.slice(0, 200)) {
+      if (!item || typeof item !== 'object') continue;
+      const t = item as Record<string, unknown>;
+      const tId = String(t.id || '').trim().slice(0, 100);
+      const tName = String(t.name || '').trim().slice(0, 160);
+      const tFolder = String(t.folder || 'General').trim().slice(0, 120) || 'General';
+      if (!tId && !tName) continue;
+      const dedup = `${tId}::${tFolder.toLowerCase()}::${tName.toLowerCase()}`;
+      if (seenTableKeys.has(dedup)) continue;
+      seenTableKeys.add(dedup);
+      tables.push({
+        id: tId,
+        name: tName || tId,
+        folder: tFolder,
+        seenAt: typeof t.seenAt === 'string' && t.seenAt ? t.seenAt.slice(0, 64) : seenAt,
+      });
+    }
+  }
+
+  const key =
+    (ruleId ? `rule:${ruleId}` : '') ||
+    (telegramId ? `tg:${telegramId}` : '') ||
+    (telegramUsername ? `un:${telegramUsername.toLowerCase()}` : '') ||
+    (actor ? `act:${normKey(actor)}` : '') ||
+    (deviceId ? `dev:${normKey(deviceId)}` : '');
+  if (!key) return null;
+
+  return {
+    key,
+    ruleId: ruleId || undefined,
+    ruleLabel: ruleLabel || undefined,
+    ruleUpdatedAt: ruleUpdatedAt || undefined,
+    actor: actor || label || telegramUsername || telegramId || deviceId || 'User',
+    label: label || undefined,
+    telegramId: telegramId || undefined,
+    telegramUsername: telegramUsername || undefined,
+    telegramFullName: telegramFullName || undefined,
+    deviceId: deviceId || undefined,
+    deviceLabel: deviceLabel || undefined,
+    platform: platform || undefined,
+    source: source || undefined,
+    seenAt,
+    folders,
+    tables,
+  };
+}
+
+function upsertServerHomepageReceipt(receipt: UserHomepageReceipt, trackedUser?: TrackedUserRecord): void {
+  if (!activityStore.homepageReceipts || typeof activityStore.homepageReceipts !== 'object') {
+    activityStore.homepageReceipts = {};
+  }
+  const prev = activityStore.homepageReceipts[receipt.key];
+  const prevMs = prev && prev.seenAt ? Date.parse(prev.seenAt) || 0 : 0;
+  const nextMs = Date.parse(receipt.seenAt) || Date.now();
+  if (nextMs >= prevMs) {
+    activityStore.homepageReceipts[receipt.key] = receipt;
+  }
+  const keys = Object.keys(activityStore.homepageReceipts);
+  if (keys.length > 150) {
+    keys
+      .sort((a, b) => (Date.parse(activityStore.homepageReceipts![b].seenAt) || 0) - (Date.parse(activityStore.homepageReceipts![a].seenAt) || 0))
+      .slice(150)
+      .forEach((oldKey) => {
+        delete activityStore.homepageReceipts![oldKey];
+      });
+  }
+  if (trackedUser) {
+    const tuPrevMs = trackedUser.homepageSeenAt ? Date.parse(trackedUser.homepageSeenAt) || 0 : 0;
+    if (nextMs >= tuPrevMs) {
+      trackedUser.homepageSeenAt = receipt.seenAt;
+      if (receipt.ruleId) trackedUser.homepageRuleId = receipt.ruleId;
+      if (receipt.ruleUpdatedAt) trackedUser.homepageRuleUpdatedAt = receipt.ruleUpdatedAt;
+      trackedUser.homepageFolders = receipt.folders;
+      trackedUser.homepageTables = receipt.tables;
+    }
+  }
+}
+
 async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
@@ -1911,6 +2074,7 @@ async function startServer(): Promise<void> {
         users: activityStore.users,
         logs: activityStore.logs.slice(0, 250),
         notifications: (activityStore.notifications || []).slice(0, 120),
+        homepageReceipts: activityStore.homepageReceipts || {},
         unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
         updatedAt: activityStore.updatedAt,
       })}\n\n`,
@@ -1945,6 +2109,7 @@ async function startServer(): Promise<void> {
       users: activityStore.users,
       logs: activityStore.logs.slice(0, 250),
       notifications: (activityStore.notifications || []).slice(0, 120),
+      homepageReceipts: activityStore.homepageReceipts || {},
       unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
       notifyConfig: sanitizeNotifyConfigForClient(currentSecurityState.notifyConfig),
       updatedAt: activityStore.updatedAt,
@@ -1972,6 +2137,19 @@ async function startServer(): Promise<void> {
     const appOpenTime = String(body.appOpenTime || new Date().toISOString());
 
     let isNew = false;
+    let homepageReceiptUpdated = false;
+    let trackedUserRef: TrackedUserRecord | undefined;
+    const hpReceipt = sanitizeHomepageSeenPayload(body.homepageSeen, {
+      actor,
+      label: String(body.label || actor || ''),
+      telegramId,
+      telegramUsername,
+      telegramFullName,
+      deviceId,
+      deviceLabel: customDeviceLabel || uaInfo.deviceLabel,
+      platform,
+      source,
+    });
     if (actor || deviceId || telegramId) {
       const up = upsertServerTrackedUser({
         actor,
@@ -1985,8 +2163,13 @@ async function startServer(): Promise<void> {
         ip,
         deltaSeconds,
       });
+      trackedUserRef = up.user;
       if (telegramFullName && up && up.user) up.user.telegramFullName = telegramFullName;
       isNew = up.isNew;
+      if (hpReceipt) {
+        upsertServerHomepageReceipt(hpReceipt, up.user);
+        homepageReceiptUpdated = true;
+      }
       if (appOpened || isNew) {
         const displayActor = String(body.label || actor || deviceId || 'User');
         const createdNotif = maybeCreateUserNotification({
@@ -2027,11 +2210,16 @@ async function startServer(): Promise<void> {
       }
       activityStore.updatedAt = new Date().toISOString();
       saveActivityStoreToDisk(activityStore);
+    } else if (hpReceipt) {
+      upsertServerHomepageReceipt(hpReceipt, trackedUserRef);
+      homepageReceiptUpdated = true;
+      activityStore.updatedAt = new Date().toISOString();
+      saveActivityStoreToDisk(activityStore);
     }
 
     const blockStatus = getBlockStatusForIdentity({ actor, deviceId, telegramId, telegramUsername });
     const nowMs = Date.now();
-    if (isNew || appOpened || nowMs - lastHeartbeatBroadcastAt > 8000) {
+    if (isNew || appOpened || homepageReceiptUpdated || nowMs - lastHeartbeatBroadcastAt > 8000) {
       lastHeartbeatBroadcastAt = nowMs;
       broadcastActivityUpdate(activityStore);
     }
@@ -2042,6 +2230,7 @@ async function startServer(): Promise<void> {
       users: activityStore.users,
       logs: activityStore.logs.slice(0, 250),
       notifications: (activityStore.notifications || []).slice(0, 120),
+      homepageReceipts: activityStore.homepageReceipts || {},
       unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
       securityState: sanitizeSecurityStateForClient(currentSecurityState),
       serverTime: new Date().toISOString(),
@@ -2162,6 +2351,7 @@ async function startServer(): Promise<void> {
       logs: activityStore.logs.slice(0, 250),
       notifications: (activityStore.notifications || []).slice(0, 120),
       unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
+      homepageReceipts: activityStore.homepageReceipts || {},
       updatedAt: activityStore.updatedAt,
     });
   });

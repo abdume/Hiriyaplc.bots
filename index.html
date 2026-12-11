@@ -2951,6 +2951,7 @@
       print: '<polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect width="12" height="8" x="6" y="14"/>',
       pdf: '<path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/>',
       check: '<polyline points="20 6 9 17 4 12"/>',
+      checkCircle: '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
       chevronDown: '<path d="m6 9 6 6 6-6"/>',
       refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
       zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
@@ -3985,7 +3986,9 @@
         allowedTables: splitList(raw.allowedTables),
         allowedBotIds: splitList(raw.allowedBotIds),
         permissions: normalizeClientUserTablePermissions(raw.permissions),
-        updatedAt: raw.updatedAt || new Date().toISOString()
+        createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : (typeof raw.ruleSetAt === 'string' && raw.ruleSetAt ? raw.ruleSetAt : (typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : undefined)),
+        ruleSetAt: typeof raw.ruleSetAt === 'string' && raw.ruleSetAt ? raw.ruleSetAt : (typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : undefined),
+        updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : (typeof raw.ruleSetAt === 'string' && raw.ruleSetAt ? raw.ruleSetAt : undefined)
       };
     }
 
@@ -4020,6 +4023,7 @@
       botLocks: {},
       revokedUsers: {},
       userAccessRules: createDefaultUserAccessRules(),
+      userHomepageReceipts: {},
       telegramKnownChats: [],
       telegramRecipients: [],
       folderTelegramRoutes: {},
@@ -7191,9 +7195,33 @@
       await syncNotifyConfigToServer({ telegramBotToken: tk });
     }
 
+    function mergeUserHomepageReceiptsMap(incomingMap) {
+      if (!incomingMap || typeof incomingMap !== 'object') return false;
+      if (!state.adminConfig.userHomepageReceipts || typeof state.adminConfig.userHomepageReceipts !== 'object') {
+        state.adminConfig.userHomepageReceipts = {};
+      }
+      var curMap = state.adminConfig.userHomepageReceipts;
+      var changed = false;
+      Object.keys(incomingMap).forEach(function (k) {
+        var inc = incomingMap[k];
+        if (!inc || typeof inc !== 'object' || !inc.seenAt) return;
+        var prev = curMap[k];
+        var prevMs = prev && prev.seenAt ? (Date.parse(prev.seenAt) || 0) : 0;
+        var incMs = Date.parse(inc.seenAt) || 0;
+        if (!prev || incMs > prevMs || (incMs === prevMs && JSON.stringify(prev.tables || []) !== JSON.stringify(inc.tables || []))) {
+          curMap[k] = Object.assign({}, inc);
+          changed = true;
+        }
+      });
+      return changed;
+    }
+
     function mergeServerActivityState(data) {
       if (!data || typeof data !== 'object') return;
       var dirty = false;
+      if (data.homepageReceipts && typeof data.homepageReceipts === 'object') {
+        if (mergeUserHomepageReceiptsMap(data.homepageReceipts)) dirty = true;
+      }
       if (Array.isArray(data.users) && data.users.length > 0) {
         var userMap = {};
         var mergedUsers = [];
@@ -7215,6 +7243,15 @@
             if ((lu.adds || 0) > (su.adds || 0)) su.adds = lu.adds;
             if ((lu.edits || 0) > (su.edits || 0)) su.edits = lu.edits;
             if ((lu.deletes || 0) > (su.deletes || 0)) su.deletes = lu.deletes;
+            var luHpMs = lu.homepageSeenAt ? (Date.parse(lu.homepageSeenAt) || 0) : 0;
+            var suHpMs = su.homepageSeenAt ? (Date.parse(su.homepageSeenAt) || 0) : 0;
+            if (luHpMs > suHpMs) {
+              su.homepageSeenAt = lu.homepageSeenAt;
+              su.homepageRuleId = lu.homepageRuleId || su.homepageRuleId;
+              su.homepageRuleUpdatedAt = lu.homepageRuleUpdatedAt || su.homepageRuleUpdatedAt;
+              su.homepageFolders = lu.homepageFolders || su.homepageFolders;
+              su.homepageTables = lu.homepageTables || su.homepageTables;
+            }
             if (lu.blocked && !su.blocked && (!su.unblockedAt || new Date(lu.loggedOutAt || 0) > new Date(su.unblockedAt || 0))) {
               su.blocked = true;
               su.blockExpiresAt = lu.blockExpiresAt || su.blockExpiresAt || null;
@@ -7327,6 +7364,9 @@
       var idInfo = getClientIdentityDetails();
       if (!hasBackendApiServer()) {
         var optsClient = extraOpts || {};
+        if (optsClient.homepageSeen && typeof upsertLocalHomepageReceipt === 'function') {
+          upsertLocalHomepageReceipt(optsClient.homepageSeen);
+        }
         if (actionOpt === 'APP_OPEN' || optsClient.appOpened) {
           maybeCreateClientNotification({
             action: 'APP_OPEN',
@@ -7354,26 +7394,28 @@
           : (state.lastHeartbeatAt > 0 ? Math.min(30, Math.max(0, Math.round((now - state.lastHeartbeatAt) / 1000))) : 5);
         state.lastHeartbeatAt = now;
         var opts = extraOpts || {};
+        var reqPayload = {
+          actor: idInfo.actor,
+          label: idInfo.actor,
+          deviceId: idInfo.deviceId,
+          deviceLabel: idInfo.deviceLabel,
+          platform: idInfo.platform,
+          source: idInfo.source,
+          telegramId: idInfo.telegramId,
+          telegramUsername: idInfo.telegramUsername,
+          telegramFullName: idInfo.telegramFullName,
+          action: actionOpt || '',
+          appOpened: Boolean(opts.appOpened),
+          appOpenTime: opts.appOpenTime || '',
+          appOpenDisplay: opts.appOpenDisplay || '',
+          deltaSeconds: document.hidden ? 0 : delta
+        };
+        if (opts.homepageSeen) reqPayload.homepageSeen = opts.homepageSeen;
         var res = await fetch('/api/activity/heartbeat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           keepalive: true,
-          body: JSON.stringify({
-            actor: idInfo.actor,
-            label: idInfo.actor,
-            deviceId: idInfo.deviceId,
-            deviceLabel: idInfo.deviceLabel,
-            platform: idInfo.platform,
-            source: idInfo.source,
-            telegramId: idInfo.telegramId,
-            telegramUsername: idInfo.telegramUsername,
-            telegramFullName: idInfo.telegramFullName,
-            action: actionOpt || '',
-            appOpened: Boolean(opts.appOpened),
-            appOpenTime: opts.appOpenTime || '',
-            appOpenDisplay: opts.appOpenDisplay || '',
-            deltaSeconds: document.hidden ? 0 : delta
-          })
+          body: JSON.stringify(reqPayload)
         });
         if (!res || !res.ok) return false;
         var data = await res.json();
@@ -8927,6 +8969,352 @@
       } catch (e) {
         return String(dateStr);
       }
+    }
+
+    function formatDateAndMinutes(dateStr) {
+      if (!dateStr) return '—';
+      try {
+        var d = new Date(dateStr);
+        if (isNaN(d.getTime())) return String(dateStr);
+        var dd = String(d.getDate()).padStart(2, '0');
+        var mm = String(d.getMonth() + 1).padStart(2, '0');
+        var yyyy = d.getFullYear();
+        var hh24 = d.getHours();
+        var ap = hh24 >= 12 ? 'PM' : 'AM';
+        var hh12 = hh24 % 12 || 12;
+        var min = String(d.getMinutes()).padStart(2, '0');
+        return dd + '/' + mm + '/' + yyyy + ' · ' + String(hh12).padStart(2, '0') + ':' + min + ' ' + ap;
+      } catch (e) {
+        return String(dateStr);
+      }
+    }
+
+    function toDatetimeLocalValue(dateStr) {
+      try {
+        var d = dateStr ? new Date(dateStr) : new Date();
+        if (isNaN(d.getTime())) d = new Date();
+        return d.getFullYear() + '-' +
+          String(d.getMonth() + 1).padStart(2, '0') + '-' +
+          String(d.getDate()).padStart(2, '0') + 'T' +
+          String(d.getHours()).padStart(2, '0') + ':' +
+          String(d.getMinutes()).padStart(2, '0');
+      } catch (e) {
+        return '';
+      }
+    }
+
+    function upsertLocalHomepageReceipt(receipt) {
+      if (!receipt || typeof receipt !== 'object') return null;
+      if (!state.adminConfig || typeof state.adminConfig !== 'object') return null;
+      if (!state.adminConfig.userHomepageReceipts || typeof state.adminConfig.userHomepageReceipts !== 'object') {
+        state.adminConfig.userHomepageReceipts = {};
+      }
+      var key = String(receipt.key || (receipt.ruleId ? ('rule:' + receipt.ruleId) : '') || (receipt.telegramId ? ('tg:' + receipt.telegramId) : '') || (receipt.telegramUsername ? ('un:' + String(receipt.telegramUsername).toLowerCase()) : '') || (receipt.actor ? ('act:' + String(receipt.actor).trim().toLowerCase()) : '') || ('dev:' + String(receipt.deviceId || 'unknown').toLowerCase())).trim();
+      var normalized = {
+        key: key,
+        ruleId: receipt.ruleId ? String(receipt.ruleId) : '',
+        ruleLabel: receipt.ruleLabel ? String(receipt.ruleLabel) : '',
+        ruleUpdatedAt: receipt.ruleUpdatedAt ? String(receipt.ruleUpdatedAt) : '',
+        actor: String(receipt.actor || 'User'),
+        label: String(receipt.label || receipt.actor || 'User'),
+        telegramId: receipt.telegramId ? String(receipt.telegramId) : '',
+        telegramUsername: receipt.telegramUsername ? String(receipt.telegramUsername) : '',
+        telegramFullName: receipt.telegramFullName ? String(receipt.telegramFullName) : '',
+        deviceId: receipt.deviceId ? String(receipt.deviceId) : '',
+        deviceLabel: receipt.deviceLabel ? String(receipt.deviceLabel) : '',
+        platform: receipt.platform ? String(receipt.platform) : '',
+        source: receipt.source ? String(receipt.source) : '',
+        seenAt: receipt.seenAt || new Date().toISOString(),
+        folders: Array.isArray(receipt.folders) ? receipt.folders.slice(0, 80) : [],
+        tables: Array.isArray(receipt.tables) ? receipt.tables.slice(0, 200) : []
+      };
+      var prev = state.adminConfig.userHomepageReceipts[key];
+      var prevMs = prev && prev.seenAt ? (Date.parse(prev.seenAt) || 0) : 0;
+      var nextMs = Date.parse(normalized.seenAt) || Date.now();
+      if (!prev || nextMs >= prevMs) {
+        state.adminConfig.userHomepageReceipts[key] = normalized;
+      }
+      (state.workspaceUsers || []).forEach(function (u) {
+        if (!u) return;
+        var matchesU =
+          (normalized.telegramId && u.telegramId && String(u.telegramId) === normalized.telegramId) ||
+          (normalized.telegramUsername && u.telegramUsername && normalizeAccessIdentityToken(u.telegramUsername) === normalizeAccessIdentityToken(normalized.telegramUsername)) ||
+          matchesUserRecordKey(u, normalized.actor);
+        if (matchesU) {
+          var uPrevMs = u.homepageSeenAt ? (Date.parse(u.homepageSeenAt) || 0) : 0;
+          if (nextMs >= uPrevMs) {
+            u.homepageSeenAt = normalized.seenAt;
+            if (normalized.ruleId) u.homepageRuleId = normalized.ruleId;
+            if (normalized.ruleUpdatedAt) u.homepageRuleUpdatedAt = normalized.ruleUpdatedAt;
+            u.homepageFolders = normalized.folders;
+            u.homepageTables = normalized.tables;
+          }
+        }
+      });
+      saveAdminState({ defer: true });
+      broadcastLocalSync('homepage_seen');
+      return normalized;
+    }
+
+    function emitUserHomepageArrivalIfApplicable(folders, activeAllBots) {
+      if (!isAccessUnlocked() || isCurrentUserRevoked()) return;
+      if (isCyberSessionUnlocked()) return;
+      var matchedRule = (typeof findMatchingUserAccessRule === 'function') ? findMatchingUserAccessRule() : null;
+      var isRestrictedSession = !isFullWorkspaceAdmin() || Boolean(matchedRule && matchedRule.role !== 'admin');
+      if (!isRestrictedSession) return;
+      var sigInfo = getUserIdentitySignals();
+      var idInfo = getClientIdentityDetails();
+      var folderList = Array.isArray(folders) ? folders.slice(0, 80) : [];
+      var tableList = Array.isArray(activeAllBots) ? activeAllBots.slice(0, 200) : [];
+      var ruleId = matchedRule ? String(matchedRule.id || '') : '';
+      var ruleStamp = matchedRule ? String(matchedRule.ruleSetAt || matchedRule.updatedAt || matchedRule.createdAt || '') : '';
+      var tblSig = tableList.map(function (b) { return String(b.id || '') + ':' + String(b.name || ''); }).join(',');
+      var sigStr = [ruleId, ruleStamp, idInfo.actor, idInfo.telegramId, folderList.join(','), tblSig].join('|');
+      var lastRep = state._lastHomepageDeliveryReport || null;
+      var nowMs = Date.now();
+      if (lastRep && lastRep.sig === sigStr && (nowMs - (lastRep.at || 0)) < 45000) return;
+
+      var nowIso = new Date().toISOString();
+      var tgUnFormatted = sigInfo.tgUsername
+        ? ('@' + sigInfo.tgUsername)
+        : (idInfo.telegramUsername || (matchedRule && matchedRule.telegramUsername) || '');
+      var receiptPayload = {
+        key: ruleId ? ('rule:' + ruleId) : (idInfo.telegramId ? ('tg:' + idInfo.telegramId) : ('act:' + String(idInfo.actor || 'user').trim().toLowerCase())),
+        ruleId: ruleId,
+        ruleLabel: matchedRule ? (matchedRule.label || matchedRule.displayName || '') : '',
+        ruleUpdatedAt: ruleStamp,
+        actor: idInfo.actor,
+        label: (matchedRule && (matchedRule.label || matchedRule.displayName)) || sigInfo.tgFullName || sigInfo.savedName || idInfo.actor,
+        telegramId: sigInfo.tgId || idInfo.telegramId || '',
+        telegramUsername: tgUnFormatted,
+        telegramFullName: sigInfo.tgFullName || idInfo.telegramFullName || '',
+        deviceId: idInfo.deviceId || '',
+        deviceLabel: idInfo.deviceLabel || '',
+        platform: idInfo.platform || '',
+        source: idInfo.source || '',
+        seenAt: nowIso,
+        folders: folderList,
+        tables: tableList.map(function (b) {
+          return {
+            id: String(b.id || ''),
+            name: String(b.name || ''),
+            folder: normalizeFolderName(b.folder || 'General'),
+            seenAt: nowIso
+          };
+        })
+      };
+      state._lastHomepageDeliveryReport = { sig: sigStr, at: nowMs };
+      upsertLocalHomepageReceipt(receiptPayload);
+      pushActivityHeartbeat(0, 'HOMEPAGE_VIEW', { homepageSeen: receiptPayload });
+    }
+
+    function doesRuleExpectedBotMatch(rule, bot) {
+      if (!rule || !bot || isBotTombstoned(bot)) return false;
+      if (rule.role === 'admin') return true;
+      var allowedTables = Array.isArray(rule.allowedTables) ? rule.allowedTables : [];
+      var allowedBotIds = Array.isArray(rule.allowedBotIds) ? rule.allowedBotIds : [];
+      var allowedFolders = Array.isArray(rule.allowedFolders) ? rule.allowedFolders : [];
+      var hasSpecific = allowedTables.length > 0 || allowedBotIds.length > 0;
+      if (!hasSpecific) {
+        var bFld = normalizeFolderName(bot.folder);
+        return allowedFolders.some(function (af) { return isFolderTokenMatch(af, bFld); });
+      }
+      if (ruleMatchesSpecificBot(rule, bot)) return true;
+      var bFolder = normalizeFolderName(bot.folder);
+      var bFolderAllowed = allowedFolders.some(function (af) { return isFolderTokenMatch(af, bFolder); });
+      if (!bFolderAllowed) return false;
+      var activeBots = (state.bots || []).filter(function (x) { return x && !isBotTombstoned(x); });
+      var folderHasScopedTable = activeBots.some(function (x) {
+        return normalizeFolderName(x.folder).toLowerCase() === bFolder.toLowerCase() && ruleMatchesSpecificBot(rule, x);
+      }) || allowedTables.some(function (at) {
+        var p = parseTableScopeToken(at);
+        return p && p.folder && isFolderTokenMatch(p.folder, bFolder);
+      });
+      return !folderHasScopedTable;
+    }
+
+    function getUserHomepageReceiptForRule(rule) {
+      if (!rule) return null;
+      var candidates = [];
+      var receiptsMap = (state.adminConfig && state.adminConfig.userHomepageReceipts && typeof state.adminConfig.userHomepageReceipts === 'object')
+        ? state.adminConfig.userHomepageReceipts
+        : {};
+      Object.keys(receiptsMap).forEach(function (k) {
+        var rec = receiptsMap[k];
+        if (!rec || !rec.seenAt) return;
+        var idMatch = (rec.ruleId && rule.id && String(rec.ruleId) === String(rule.id)) ||
+          doesRuleMatchSignalList(rule, [rec.actor, rec.label, rec.telegramUsername, rec.telegramFullName, rec.ruleLabel], rec.telegramId, rec.telegramUsername);
+        if (idMatch) candidates.push(rec);
+      });
+      (state.workspaceUsers || []).forEach(function (u) {
+        if (!u || !u.homepageSeenAt) return;
+        var uMatch = (u.homepageRuleId && rule.id && String(u.homepageRuleId) === String(rule.id)) ||
+          doesRuleMatchSignalList(rule, [u.actor, u.label, u.telegramUsername, u.telegramFullName, u.id], u.telegramId, u.telegramUsername);
+        if (uMatch) {
+          candidates.push({
+            key: 'wu:' + u.id,
+            ruleId: u.homepageRuleId || '',
+            ruleUpdatedAt: u.homepageRuleUpdatedAt || '',
+            actor: u.actor || u.label || u.id,
+            label: u.label || u.actor || u.id,
+            telegramId: u.telegramId || '',
+            telegramUsername: u.telegramUsername || '',
+            telegramFullName: u.telegramFullName || '',
+            deviceLabel: u.deviceLabel || u.source || '',
+            seenAt: u.homepageSeenAt,
+            folders: Array.isArray(u.homepageFolders) ? u.homepageFolders : [],
+            tables: Array.isArray(u.homepageTables) ? u.homepageTables : []
+          });
+        }
+      });
+      if (candidates.length === 0) return null;
+      candidates.sort(function (a, b) {
+        return (Date.parse(b.seenAt || 0) || 0) - (Date.parse(a.seenAt || 0) || 0);
+      });
+      return candidates[0];
+    }
+
+    function getRuleHomepageDeliveryStatus(rule, allWorkspaceBots) {
+      var botsList = Array.isArray(allWorkspaceBots) ? allWorkspaceBots : ((state.bots || []).filter(function (b) { return b && !isBotTombstoned(b); }));
+      var receipt = getUserHomepageReceiptForRule(rule);
+      var ruleStampIso = (rule && (rule.ruleSetAt || rule.updatedAt || rule.createdAt)) || '';
+      var ruleMs = ruleStampIso ? (Date.parse(ruleStampIso) || 0) : 0;
+      var seenIso = receipt ? (receipt.seenAt || '') : '';
+      var seenMs = seenIso ? (Date.parse(seenIso) || 0) : 0;
+      var hasReceipt = Boolean(receipt && seenMs > 0);
+      var isLatest = hasReceipt && (!ruleMs || seenMs >= (ruleMs - 5000));
+
+      var expectedBots = botsList.filter(function (b) { return doesRuleExpectedBotMatch(rule, b); });
+      var expFolderList = [];
+      var expFolderSeen = {};
+      var addExpFolder = function (fn) {
+        var clean = normalizeFolderName(fn);
+        if (!clean) return;
+        var low = clean.toLowerCase();
+        if (!expFolderSeen[low]) {
+          expFolderSeen[low] = true;
+          expFolderList.push(clean);
+        }
+      };
+      (rule && Array.isArray(rule.allowedFolders) ? rule.allowedFolders : []).forEach(addExpFolder);
+      expectedBots.forEach(function (b) { addExpFolder(b.folder); });
+
+      var recFolders = (receipt && Array.isArray(receipt.folders)) ? receipt.folders : [];
+      var recTables = (receipt && Array.isArray(receipt.tables)) ? receipt.tables : [];
+
+      var folderStatuses = expFolderList.map(function (fn) {
+        var fHit = hasReceipt && (
+          recFolders.some(function (rf) { return isFolderTokenMatch(rf, fn); }) ||
+          recTables.some(function (rt) { return isFolderTokenMatch(rt.folder || '', fn); })
+        );
+        return { name: fn, seen: Boolean(fHit) };
+      });
+      // Include any extra folders actually present on user homepage
+      recFolders.forEach(function (rf) {
+        var rfLow = normalizeFolderName(rf).toLowerCase();
+        if (rfLow && !expFolderSeen[rfLow]) {
+          expFolderSeen[rfLow] = true;
+          folderStatuses.push({ name: rf, seen: true, extra: true });
+        }
+      });
+
+      var seenTableKeySet = {};
+      var tableStatuses = expectedBots.map(function (b) {
+        var bFld = normalizeFolderName(b.folder || 'General');
+        var bNorm = normalizeAccessIdentityToken(b.name || '');
+        var hit = hasReceipt && recTables.some(function (rt) {
+          if (!rt) return false;
+          if (rt.id && b.id && String(rt.id) === String(b.id)) return true;
+          var rf = normalizeFolderName(rt.folder || 'General');
+          var rn = normalizeAccessIdentityToken(rt.name || '');
+          return isFolderTokenMatch(rf, bFld) && bNorm && rn && bNorm === rn;
+        });
+        seenTableKeySet[String(b.id || '')] = true;
+        return { id: b.id, name: b.name, folder: bFld, seen: Boolean(hit) };
+      });
+      recTables.forEach(function (rt) {
+        if (!rt) return;
+        var rId = String(rt.id || '');
+        if (rId && seenTableKeySet[rId]) return;
+        var rFld = normalizeFolderName(rt.folder || 'General');
+        var alreadyByName = tableStatuses.some(function (ts) {
+          return isFolderTokenMatch(ts.folder, rFld) && normalizeAccessIdentityToken(ts.name) === normalizeAccessIdentityToken(rt.name || '');
+        });
+        if (!alreadyByName) {
+          tableStatuses.push({ id: rId, name: rt.name || rId, folder: rFld, seen: true, extra: true });
+        }
+      });
+
+      var seenTableCount = tableStatuses.filter(function (t) { return t.seen; }).length;
+      var seenFolderCount = folderStatuses.filter(function (f) { return f.seen; }).length;
+
+      return {
+        receipt: receipt,
+        hasReceipt: hasReceipt,
+        isLatest: isLatest,
+        seenAt: seenIso,
+        ruleSetAt: ruleStampIso,
+        folderStatuses: folderStatuses,
+        tableStatuses: tableStatuses,
+        seenTableCount: seenTableCount,
+        totalExpectedTables: expectedBots.length,
+        seenFolderCount: seenFolderCount,
+        totalExpectedFolders: expFolderList.length
+      };
+    }
+
+    function getAdminFolderCheckReceivers(folderName) {
+      if (!folderName) return [];
+      var rules = getConfiguredUserAccessRules();
+      var out = [];
+      for (var i = 0; i < rules.length; i++) {
+        var r = rules[i];
+        if (!r || r.role === 'admin') continue;
+        var st = getRuleHomepageDeliveryStatus(r);
+        if (!st.hasReceipt) continue;
+        var folderSeen = st.folderStatuses.some(function (fs) {
+          return fs.seen && isFolderTokenMatch(fs.name, folderName);
+        });
+        if (folderSeen) {
+          var seenTablesInFld = st.tableStatuses.filter(function (ts) {
+            return ts.seen && isFolderTokenMatch(ts.folder, folderName);
+          }).map(function (ts) { return ts.name; });
+          out.push({
+            ruleLabel: r.label || r.displayName || r.telegramUsername || (st.receipt && st.receipt.label) || 'User',
+            seenAt: st.seenAt,
+            isLatest: st.isLatest,
+            tables: seenTablesInFld
+          });
+        }
+      }
+      return out;
+    }
+
+    function getAdminBotCheckReceivers(bot) {
+      if (!bot) return [];
+      var rules = getConfiguredUserAccessRules();
+      var out = [];
+      var bFld = normalizeFolderName(bot.folder || 'General');
+      var bNorm = normalizeAccessIdentityToken(bot.name || '');
+      for (var i = 0; i < rules.length; i++) {
+        var r = rules[i];
+        if (!r || r.role === 'admin') continue;
+        var st = getRuleHomepageDeliveryStatus(r);
+        if (!st.hasReceipt) continue;
+        var tblSeen = st.tableStatuses.some(function (ts) {
+          if (!ts.seen) return false;
+          if (ts.id && bot.id && String(ts.id) === String(bot.id)) return true;
+          return isFolderTokenMatch(ts.folder || '', bFld) && bNorm && normalizeAccessIdentityToken(ts.name || '') === bNorm;
+        });
+        if (tblSeen) {
+          out.push({
+            ruleLabel: r.label || r.displayName || r.telegramUsername || (st.receipt && st.receipt.label) || 'User',
+            seenAt: st.seenAt,
+            isLatest: st.isLatest
+          });
+        }
+      }
+      return out;
     }
 
     function formatDurationUsed(totalSeconds) {
@@ -13163,10 +13551,22 @@
         var assignedLabel = assignedRecs.length > 0
           ? assignedRecs.map(function (r) { return r.telegramUsername || r.name || r.chatId; }).slice(0, 2).join(', ') + (assignedRecs.length > 2 ? (' +' + (assignedRecs.length - 2)) : '')
           : '';
+        var hpFolderChecks = (isAdmDash && typeof getAdminFolderCheckReceivers === 'function') ? getAdminFolderCheckReceivers(f) : [];
+        var hpFolderTip = hpFolderChecks.map(function (c) {
+          return c.ruleLabel + ' @ ' + formatDateAndMinutes(c.seenAt) + (c.tables && c.tables.length ? (' (' + c.tables.join(', ') + ')') : '');
+        }).join(' | ');
+        var hpFolderBadgeHtml = hpFolderChecks.length > 0
+          ? (function () {
+              var allLatestF = hpFolderChecks.every(function (c) { return c.isLatest; });
+              var fLbl = hpFolderChecks.length === 1 ? hpFolderChecks[0].ruleLabel : (hpFolderChecks.length + ' users');
+              return '<span class="pill-badge" style="display:inline-flex;align-items:center;gap:3px;padding:2px 7px;font-size:10px;font-weight:800;border:1px solid ' + (allLatestF ? '#6EE7B7;background:#ECFDF5;color:#065F46' : '#FCD34D;background:#FFFBEB;color:#92400E') + ';" title="Reached User Homepage: ' + esc(hpFolderTip) + '">' + icon('checkCircle', 11) + '<span class="truncate" style="max-width:74px;">' + esc(fLbl) + '</span></span>';
+            })()
+          : '';
         fHtml += '</div>' +
           '<div class="card-footer">' +
             '<span class="card-time-stamp" data-live-ago="' + esc(folderLatestIso || '') + '" title="Last updated">' + icon('clock', 11) + '<span>' + esc(folderStamp) + '</span></span>' +
             '<div style="display:inline-flex;align-items:center;gap:5px;">' +
+              hpFolderBadgeHtml +
               (assignedRecs.length > 0
                 ? '<button type="button" class="folder-mini-btn" data-send-assigned-folder="' + esc(f) + '" style="padding:3px 7px;font-size:10.5px;background:#ECFDF5;border-color:#6EE7B7;color:#065F46;font-weight:800;" title="Send &gt;10d overdue table for ' + esc(f) + ' to ' + esc(assignedLabel) + '">' + icon('send', 12) + '<span class="truncate" style="max-width:86px;">' + esc(assignedLabel) + '</span></button>'
                 : '') +
@@ -13236,12 +13636,15 @@
             activeUsers.slice(0, 8).map(function (tu) {
               var on = isUserOnlineNow(tu.lastSeen) && !tu.blocked;
               var devIcon = tu.platform === 'Telegram' ? '✈️' : tu.platform === 'Phone' ? '📱' : '💻';
+              var hpTblArr = Array.isArray(tu.homepageTables) ? tu.homepageTables : [];
+              var hpTblNames = hpTblArr.map(function (ht) { return (ht.folder ? ht.folder + '/' : '') + (ht.name || ''); }).filter(Boolean).join(', ');
               return '<div style="display:inline-flex;align-items:center;gap:6px;padding:5px 9px;border-radius:8px;font-size:11px;border:1px solid ' + (tu.blocked ? '#FECACA;background:#FEF2F2;color:#B91C1C;' : on ? '#86EFAC;background:#F0FDF4;color:#166534;' : '#BAE6FD;background:#F0F9FF;color:#0369A1;') + '">' +
                 (on ? '<span style="width:7px;height:7px;border-radius:999px;background:#10B981;display:inline-block;"></span>' : '') +
                 '<span>' + devIcon + '</span>' +
                 '<span style="font-weight:800;">' + esc(tu.label || tu.id) + '</span>' +
                 (tu.telegramId ? '<span class="mono" style="font-size:10px;background:rgba(2,132,199,0.12);padding:1px 5px;border-radius:4px;">TG:' + esc(tu.telegramId) + '</span>' : '') +
-                '<span class="mono" style="font-size:10px;">Use: ' + formatDurationUsed(tu.activeSeconds || 0) + ' &middot; ' + formatRealDateTime(tu.lastSeen) + '</span>' +
+                '<span class="mono" style="font-size:10px;">Use: ' + formatDurationUsed(tu.activeSeconds || 0) + ' &middot; ' + formatDateAndMinutes(tu.lastSeen) + '</span>' +
+                (tu.homepageSeenAt ? '<span style="display:inline-flex;align-items:center;gap:3px;font-size:10px;font-weight:800;background:#ECFDF5;color:#065F46;border:1px solid #6EE7B7;padding:1px 6px;border-radius:999px;" title="Homepage seen ' + esc(formatDateAndMinutes(tu.homepageSeenAt)) + (hpTblNames ? (' · Tables: ' + esc(hpTblNames)) : '') + '">' + icon('checkCircle', 11) + '<span>HP ' + hpTblArr.length + ' tbl</span></span>' : '') +
                 (tu.blocked ? '<span class="act-badge act-block">BLOCKED</span>' : (on ? '<span class="act-badge act-add">LIVE</span>' : '')) +
               '</div>';
             }).join('') +
@@ -13261,7 +13664,7 @@
                 (lg.telegramId ? '<span class="mono" style="font-size:10px;background:#E0F2FE;color:#0369A1;padding:1px 5px;border-radius:4px;">TG:' + esc(lg.telegramId) + '</span>' : '') +
                 '<span class="truncate" style="color:#475569;">' + esc(lg.botName) + ': ' + esc(lg.summary) + '</span>' +
               '</div>' +
-              '<span class="mono" style="font-size:10.5px;color:#475569;white-space:nowrap;">' + formatRealDateTime(lg.timestamp) + '</span>' +
+              '<span class="mono" style="font-size:10.5px;color:#475569;white-space:nowrap;" title="' + esc(formatRealDateTime(lg.timestamp)) + '">' + formatDateAndMinutes(lg.timestamp) + '</span>' +
             '</div>';
           });
           sHtml += '</div>';
@@ -13307,6 +13710,15 @@
           '</div>';
         }
 
+        var hpBotChecks = (isAdmDash && typeof getAdminBotCheckReceivers === 'function') ? getAdminBotCheckReceivers(b) : [];
+        var hpBotBadgeHtml = hpBotChecks.length > 0
+          ? (function () {
+              var allLatestB = hpBotChecks.every(function (c) { return c.isLatest; });
+              var bLbl = hpBotChecks.length === 1 ? hpBotChecks[0].ruleLabel : (hpBotChecks.length + ' users');
+              var bTip = hpBotChecks.map(function (c) { return c.ruleLabel + ' @ ' + formatDateAndMinutes(c.seenAt); }).join(' | ');
+              return '<span class="pill-badge" style="display:inline-flex;align-items:center;gap:3px;padding:2px 6px;font-size:9.5px;font-weight:800;border:1px solid ' + (allLatestB ? '#6EE7B7;background:#ECFDF5;color:#065F46' : '#FCD34D;background:#FFFBEB;color:#92400E') + ';" title="Visible on User Homepage: ' + esc(bTip) + '">' + icon('checkCircle', 11) + '<span class="truncate" style="max-width:68px;">' + esc(bLbl) + '</span></span>';
+            })()
+          : '';
         cHtml += '</div>' +
           '<div class="card-footer">' +
             '<span class="card-time-stamp" data-live-ago="' + esc(b.updatedAt || '') + '"' + (inOpenFolder ? ' data-live-ago-mode="folder"' : '') + ' title="Updated: ' + esc(formatRealDateTime(b.updatedAt)) + '">' +
@@ -13315,7 +13727,10 @@
               (b.isUpdatedExcel ? '<span class="daily-chip" style="background:#ECFDF5;color:#047857;border:1px solid #A7F3D0;" title="' + esc(b.excelUpdateNote || ('Updated from Excel' + (b.excelSourceFileName ? ': ' + b.excelSourceFileName : ''))) + '">Updated Excel</span>' : '') +
               (cardIsDaily ? '<span class="daily-chip">Daily</span>' : '') +
             '</span>' +
-            '<span class="quick-table-btn" title="Open Table">' + icon(cardAnyLockedNow ? 'lock' : 'sheetNote', 16) + '</span>' +
+            '<div style="display:inline-flex;align-items:center;gap:5px;">' +
+              hpBotBadgeHtml +
+              '<span class="quick-table-btn" title="Open Table">' + icon(cardAnyLockedNow ? 'lock' : 'sheetNote', 16) + '</span>' +
+            '</div>' +
           '</div></div>';
         return cHtml;
       }
@@ -13608,6 +14023,7 @@
 
       document.getElementById('app').innerHTML = html;
       bindDashboardEvents();
+      emitUserHomepageArrivalIfApplicable(folders, activeAllBots);
     }
 
     function bindDashboardEvents() {
@@ -14642,6 +15058,32 @@
       return { pastedCount: pastedCount, addedRows: addedRows, addedCols: addedCols };
     }
 
+    function getDefaultColumnTextColor(colType) {
+      if (colType === 'amount') return '#E65100';
+      if (colType === 'formula') return '#6D28D9';
+      if (colType === 'number') return '#0D47A1';
+      return '#1E293B';
+    }
+
+    function hasCustomColumnTextColor(col) {
+      if (!col || !col.style || !col.style.color) return false;
+      var cNorm = String(col.style.color).trim().toUpperCase();
+      if (!cNorm) return false;
+      if (col.style.customColor === true) return true;
+      if (col.type === 'amount') return cNorm !== '#E65100' && cNorm !== '#1E293B' && cNorm !== '#0F172A';
+      if (col.type === 'formula') return cNorm !== '#6D28D9' && cNorm !== '#1E293B' && cNorm !== '#0F172A';
+      if (col.type === 'number') return cNorm !== '#0D47A1' && cNorm !== '#1E293B' && cNorm !== '#0F172A';
+      return cNorm !== '#1E293B' && cNorm !== '#0F172A';
+    }
+
+    function resolveEffectiveColumnTextColor(col, isCustNameCell) {
+      if (hasCustomColumnTextColor(col)) {
+        return String(col.style.color).trim();
+      }
+      if (isCustNameCell) return '#065F46';
+      return getDefaultColumnTextColor(col ? col.type : 'text');
+    }
+
     function renderTableRowHtml(bot, row, idx, selBounds, preCtx) {
       var isSel = !!state.selectedRowIds[row.id];
       var rowHtml = '<tr data-row-id="' + esc(row.id) + '" class="' + (isSel ? 'selected' : '') + '">' +
@@ -14713,7 +15155,7 @@
           var isAmt = col.type === 'amount';
           var isFrm = col.type === 'formula';
           var isNum = col.type === 'number';
-          var color = isAmt ? '#E65100' : isFrm ? '#6D28D9' : isNum ? '#0D47A1' : (st.color || '#1E293B');
+          var color = resolveEffectiveColumnTextColor(col, false);
           var fw = (st.bold || isAmt || isFrm) ? '700' : '400';
           var fs = st.italic ? 'italic' : 'normal';
           var cellFontSize = (st.fontSize && Number(st.fontSize) >= 10) ? Math.min(32, Number(st.fontSize)) : 13;
@@ -14721,6 +15163,7 @@
           var custColMatch = custColMatchPre;
           var cleanCustCell = (typeof normalizeCustomerLabel === 'function') ? normalizeCustomerLabel(dispCellTxt) : String(dispCellTxt || '').trim();
           var isCustNameCell = Boolean(custColMatch && custColMatch.id === col.id && cleanCustCell !== '');
+          var effectiveCellColor = resolveEffectiveColumnTextColor(col, isCustNameCell);
           var canStmtInCell = !preCtx || preCtx.canStmtShow !== false;
           var isPayCellTarget = Boolean(
             rowDet &&
@@ -14747,7 +15190,7 @@
             : (isCustNameCell
               ? ' title="Click cell or Statement button to view ' + esc(cleanCustCell) + ' account transactions, all columns & balance' + esc(commentTip) + '"'
               : ' title="Click to write/edit · Drag, long-press, or right-click for toolbar' + esc(commentTip) + '"');
-          var innerSpanHtml = '<span class="' + ((isAmt || isFrm || isNum) ? 'mono' : '') + (isAmt ? ' cell-amount' : '') + '" style="color:' + esc(isCustNameCell ? '#065F46' : color) + ';font-weight:' + (isCustNameCell ? '700' : fw) + ';font-style:' + fs + ';font-size:' + cellFontSize + 'px;line-height:1.35;">' + esc(dispCellTxt) + '</span>' + payHistBadgeHtml;
+          var innerSpanHtml = '<span class="' + ((isAmt || isFrm || isNum) ? 'mono' : '') + (isAmt ? ' cell-amount' : '') + '" style="color:' + esc(effectiveCellColor) + ';font-weight:' + (isCustNameCell ? '700' : fw) + ';font-style:' + fs + ';font-size:' + cellFontSize + 'px;line-height:1.35;">' + esc(dispCellTxt) + '</span>' + payHistBadgeHtml;
           var cellContentHtml = (isCustNameCell && canStmtInCell)
             ? ('<div class="cell-cust-wrap">' + innerSpanHtml + '<button type="button" class="cell-cust-stmt-btn" data-cust-stmt-name="' + esc(cleanCustCell) + '" title="Open ' + esc(cleanCustCell) + ' Statement">' + icon('ledger', 11) + '<span>Statement</span></button></div>')
             : innerSpanHtml;
@@ -15245,7 +15688,9 @@
         if (col.type === 'amount' || col.type === 'number' || col.type === 'formula') {
           var sumVal = colSums[col.id] || 0;
           var formattedSum = formatNumericValue(sumVal, col);
-          var badgeCol = col.type === 'amount' ? '#E65100' : col.type === 'formula' ? '#6D28D9' : '#0D47A1';
+          var badgeCol = hasCustomColumnTextColor(col)
+            ? String(col.style.color).trim()
+            : (col.type === 'amount' ? '#E65100' : col.type === 'formula' ? '#6D28D9' : '#0D47A1');
           var colSt = col.style || {};
           var colFs = (colSt.fontSize && Number(colSt.fontSize) >= 10) ? Math.min(32, Number(colSt.fontSize)) : 13;
           var sumFs = (col.sumFontSize && Number(col.sumFontSize) >= 12) ? Math.min(34, Number(col.sumFontSize)) : Math.max(17, colFs + 4);
@@ -20587,11 +21032,13 @@
           allowedFolders: [],
           allowedTables: [],
           allowedBotIds: [],
-          permissions: Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS)
+          permissions: Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS),
+          ruleSetAt: new Date().toISOString()
         });
         if (!draft.permissions) draft.permissions = Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS);
         if (!Array.isArray(draft.allowedBotIds)) draft.allowedBotIds = [];
         if (!Array.isArray(draft.allowedTables)) draft.allowedTables = [];
+        if (!draft.ruleSetAt) draft.ruleSetAt = draft.updatedAt || draft.createdAt || new Date().toISOString();
         m.permDraft = draft;
 
         var selectableUsers = [];
@@ -20836,6 +21283,16 @@
               }).join('') +
             '</div>' +
           '</div>' +
+          '<div style="padding:9px 11px;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+            '<div style="display:flex;flex-direction:column;gap:2px;">' +
+              '<label class="field-label" style="margin:0;color:#1E3A8A;" for="cyp-rule-set-time">Rule Set Time (Date &amp; Minutes)</label>' +
+              '<span id="cyp-rule-time-preview" class="mono" style="font-size:11px;font-weight:700;color:#0D47A1;">' + esc(formatDateAndMinutes(draft.ruleSetAt)) + '</span>' +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+              '<input id="cyp-rule-set-time" type="datetime-local" class="form-input mono" style="width:auto;padding:5px 8px;font-size:11.5px;background:#fff;" value="' + esc(toDatetimeLocalValue(draft.ruleSetAt)) + '" />' +
+              '<button type="button" id="cyp-rule-time-now" class="btn btn-outline" style="padding:5px 9px;font-size:11px;background:#fff;">Now</button>' +
+            '</div>' +
+          '</div>' +
           '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
             '<button type="button" id="cyp-save-rule" class="btn btn-green" style="flex:1.4;">' + icon('check', 14) + '<span>' + (draft.id ? 'Save User Rule' : 'Add User Rule') + '</span></button>' +
             '<button type="button" id="cyp-reset-form" class="btn btn-outline" style="flex:1;">Clear Form</button>' +
@@ -20846,7 +21303,7 @@
             '<span style="font-size:12px;font-weight:800;color:#0F172A;">Configured User &amp; Folder/Table Rules (' + accessRules.length + ')</span>' +
             '<button type="button" id="cyp-restore-defaults" class="btn btn-outline" style="padding:4px 9px;font-size:11px;">Restore Sisayi / Shamse Defaults</button>' +
           '</div>' +
-          '<div style="display:flex;flex-direction:column;gap:8px;max-height:260px;overflow-y:auto;">' +
+          '<div style="display:flex;flex-direction:column;gap:8px;max-height:300px;overflow-y:auto;">' +
             (accessRules.length === 0
               ? '<div style="padding:14px;text-align:center;color:#64748B;font-size:12px;">No user rules configured.</div>'
               : accessRules.map(function (r) {
@@ -20862,6 +21319,20 @@
                     var cleanTn = String(tn || '').trim();
                     if (cleanTn && !seenRL[cleanTn.toLowerCase()]) { seenRL[cleanTn.toLowerCase()] = true; resolvedTableLabels.push(cleanTn); }
                   });
+                  var hpStat = getRuleHomepageDeliveryStatus(r, allWorkspaceBots);
+                  var ruleSetIso = r.ruleSetAt || r.updatedAt || r.createdAt || '';
+                  var ruleSetDisplay = ruleSetIso ? formatDateAndMinutes(ruleSetIso) : 'Default';
+                  var hpBadgeHtml = hpStat.hasReceipt
+                    ? (hpStat.isLatest
+                        ? '<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:800;background:#ECFDF5;color:#065F46;border:1px solid #6EE7B7;" title="User Homepage loaded with current rule">' + icon('checkCircle', 12) + '<span>Reached User Homepage &middot; ' + esc(formatDateAndMinutes(hpStat.seenAt)) + ' (' + esc(timeAgo(hpStat.seenAt)) + ')</span></span>'
+                        : '<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:800;background:#FFFBEB;color:#92400E;border:1px solid #FCD34D;" title="Rule updated after last User Homepage view">' + icon('check', 11) + '<span>Updated &middot; Last Homepage: ' + esc(formatDateAndMinutes(hpStat.seenAt)) + ' (' + esc(timeAgo(hpStat.seenAt)) + ')</span></span>')
+                    : '<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:700;background:#F1F5F9;color:#64748B;border:1px solid #CBD5E1;">&#9675; Waiting User Homepage</span>';
+                  var folderCheckChips = (hpStat.folderStatuses || []).map(function (fs) {
+                    return '<span style="display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border-radius:6px;font-size:10px;font-weight:700;' + (fs.seen ? 'background:#ECFDF5;color:#065F46;border:1px solid #6EE7B7;' : 'background:#F8FAFC;color:#64748B;border:1px dashed #CBD5E1;') + '">' + (fs.seen ? icon('check', 10) : '<span>&#9675;</span>') + '<span>📁 ' + esc(fs.name) + '</span></span>';
+                  }).join('');
+                  var tableCheckChips = (hpStat.tableStatuses || []).map(function (ts) {
+                    return '<span style="display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border-radius:6px;font-size:10px;font-weight:700;' + (ts.seen ? 'background:#DCFCE7;color:#166534;border:1px solid #4ADE80;' : 'background:#F8FAFC;color:#64748B;border:1px dashed #CBD5E1;') + '" title="' + (ts.seen ? ('Shown on user homepage @ ' + esc(formatDateAndMinutes(hpStat.seenAt))) : 'Not yet opened on user homepage') + '">' + (ts.seen ? icon('check', 10) : '<span>&#9675;</span>') + '<span>' + esc((ts.folder ? ts.folder + ' / ' : '') + ts.name) + '</span></span>';
+                  }).join('');
                   return '<div style="padding:10px 12px;border:1px solid ' + (m.editRuleId === r.id ? '#2563EB;background:#EFF6FF' : '#E2E8F0;background:#fff') + ';border-radius:10px;display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">' +
                     '<div style="min-width:0;flex:1;">' +
                       '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
@@ -20869,9 +21340,14 @@
                         '<span class="pill-badge" style="background:' + (r.role === 'admin' ? '#DBEAFE;color:#1E40AF' : '#FEF3C7;color:#92400E') + ';font-size:10px;">' + (r.role === 'admin' ? 'ADMIN' : 'RESTRICTED') + '</span>' +
                         (r.telegramId ? '<span class="mono" style="font-size:10.5px;background:#E0F2FE;color:#0369A1;padding:1px 6px;border-radius:4px;">ID: ' + esc(r.telegramId) + '</span>' : '') +
                         (r.telegramUsername ? '<span style="font-size:10.5px;background:#F1F5F9;color:#334155;padding:1px 6px;border-radius:4px;">' + esc(r.telegramUsername) + '</span>' : '') +
+                        hpBadgeHtml +
                       '</div>' +
-                      '<div style="font-size:11px;color:#334155;margin-top:4px;"><strong>Folders:</strong> ' + esc((r.allowedFolders || []).join(', ') || (resolvedTableLabels.length ? 'Auto from Tables' : 'None')) + (resolvedTableLabels.length ? (' &middot; <strong>Tables (' + resolvedTableLabels.length + '):</strong> ' + esc(resolvedTableLabels.join(', '))) : '') + '</div>' +
-                      '<div style="font-size:10.5px;color:#047857;margin-top:2px;"><strong>Allowed (' + pList.length + '/8):</strong> ' + esc(pList.join(', ') || 'Read-only view') + '</div>' +
+                      '<div class="mono" style="font-size:10.5px;color:#1E40AF;margin-top:4px;"><strong>Rule Set:</strong> ' + esc(ruleSetDisplay) + (hpStat.hasReceipt ? (' &middot; <strong style="color:#065F46;">User Homepage Visible:</strong> ' + hpStat.seenFolderCount + '/' + Math.max(hpStat.totalExpectedFolders, hpStat.folderStatuses.length) + ' folder(s), ' + hpStat.seenTableCount + '/' + Math.max(hpStat.totalExpectedTables, hpStat.tableStatuses.length) + ' table(s)') : '') + '</div>' +
+                      '<div style="font-size:11px;color:#334155;margin-top:3px;"><strong>Folders:</strong> ' + esc((r.allowedFolders || []).join(', ') || (resolvedTableLabels.length ? 'Auto from Tables' : 'None')) + (resolvedTableLabels.length ? (' &middot; <strong>Tables (' + resolvedTableLabels.length + '):</strong> ' + esc(resolvedTableLabels.join(', '))) : '') + '</div>' +
+                      ((folderCheckChips || tableCheckChips)
+                        ? '<div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:5px;">' + folderCheckChips + tableCheckChips + '</div>'
+                        : '') +
+                      '<div style="font-size:10.5px;color:#047857;margin-top:4px;"><strong>Allowed (' + pList.length + '/8):</strong> ' + esc(pList.join(', ') || 'Read-only view') + '</div>' +
                     '</div>' +
                     '<div style="display:flex;gap:6px;flex-shrink:0;">' +
                       '<button type="button" class="btn btn-outline cyp-rule-edit" data-rid="' + esc(r.id) + '" style="padding:4px 9px;font-size:11px;">Edit</button>' +
@@ -20919,6 +21395,8 @@
               var remTxt = u.blocked ? (expAt ? ('TIMED · ' + formatRemainingBlockTime(expAt)) : 'PERMANENT BLOCK') : (isUserOnlineNow(u.lastSeen) ? 'LIVE NOW' : 'ACTIVE');
               var isOn = isUserOnlineNow(u.lastSeen) && !u.blocked;
               var devIcon = u.platform === 'Telegram' ? '✈️' : u.platform === 'Phone' ? '📱' : u.role === 'admin' ? '👑' : '💻';
+              var hpTblsU = Array.isArray(u.homepageTables) ? u.homepageTables : [];
+              var hpFldsU = Array.isArray(u.homepageFolders) ? u.homepageFolders : [];
               return '<div style="padding:10px 12px;border:1px solid ' + (u.blocked ? '#FECACA;background:#FEF2F2' : isOn ? '#86EFAC;background:#F0FDF4' : '#E2E8F0;background:#fff') + ';border-radius:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
                 '<div style="min-width:0;flex:1;">' +
                   '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
@@ -20928,7 +21406,8 @@
                     '<span style="font-size:10.5px;background:#EFF6FF;color:#1D4ED8;padding:1px 6px;border-radius:4px;font-weight:700;">' + esc(u.deviceLabel || u.source || 'Browser') + '</span>' +
                     (u.telegramId ? '<span class="mono" style="font-size:10.5px;background:#E0F2FE;color:#0369A1;padding:1px 6px;border-radius:4px;font-weight:700;">TG ID: ' + esc(u.telegramId) + (u.telegramUsername ? ' (' + esc(u.telegramUsername) + ')' : '') + '</span>' : '') +
                   '</div>' +
-                  '<div class="mono" style="font-size:10.5px;color:#475569;margin-top:4px;">Use Time: <strong>' + formatDurationUsed(u.activeSeconds || 0) + '</strong> &middot; Last: <strong>' + formatRealDateTime(u.lastSeen) + '</strong> (' + timeAgo(u.lastSeen) + ') &middot; First: ' + formatRealDateTime(u.firstSeen || u.lastSeen) + '</div>' +
+                  '<div class="mono" style="font-size:10.5px;color:#475569;margin-top:4px;">Use Time: <strong>' + formatDurationUsed(u.activeSeconds || 0) + '</strong> &middot; Last: <strong>' + formatDateAndMinutes(u.lastSeen) + '</strong> (' + timeAgo(u.lastSeen) + ') &middot; First: ' + formatDateAndMinutes(u.firstSeen || u.lastSeen) + '</div>' +
+                  (u.homepageSeenAt ? '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:4px;font-size:10.5px;color:#065F46;font-weight:700;">' + icon('checkCircle', 12) + '<span>Homepage Check: ' + esc(formatDateAndMinutes(u.homepageSeenAt)) + ' &middot; ' + hpFldsU.length + ' folder(s), ' + hpTblsU.length + ' table(s)' + (hpTblsU.length ? (': ' + esc(hpTblsU.map(function (t) { return (t.folder ? t.folder + '/' : '') + t.name; }).slice(0, 6).join(', '))) : '') + '</span></div>' : '') +
                   '<div class="mono" style="font-size:10.5px;color:#64748B;margin-top:2px;">Open:' + (u.opens || 0) + ' Add:' + (u.adds || 0) + ' Edit:' + (u.edits || 0) + ' Del:' + (u.deletes || 0) + (u.deviceId ? ' &middot; Device:' + esc(u.deviceId) : '') + (u.ip ? ' &middot; IP:' + esc(u.ip) : '') + '</div>' +
                 '</div>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
@@ -21103,6 +21582,7 @@
           var alEl = document.getElementById('cyp-aliases');
           var fEl = document.getElementById('cyp-folders-txt');
           var tEl = document.getElementById('cyp-tables-txt');
+          var rtEl = document.getElementById('cyp-rule-set-time');
           if (dEl) m.permDraft.displayName = dEl.value.trim();
           if (rEl) m.permDraft.role = rEl.value === 'admin' ? 'admin' : 'user';
           if (idEl) m.permDraft.telegramId = idEl.value.trim();
@@ -21110,6 +21590,10 @@
           if (alEl) m.permDraft.aliases = splitCsv(alEl.value);
           if (fEl) m.permDraft.allowedFolders = splitCsv(fEl.value);
           if (tEl) m.permDraft.allowedTables = splitCsv(tEl.value);
+          if (rtEl && rtEl.value) {
+            var rtMs = Date.parse(rtEl.value);
+            if (!isNaN(rtMs)) m.permDraft.ruleSetAt = new Date(rtMs).toISOString();
+          }
           var checkedIds = [];
           document.querySelectorAll('.cyp-table-chk:checked').forEach(function (c) {
             var bid = c.getAttribute('data-bot-id') || c.value;
@@ -21205,6 +21689,27 @@
             el.oninput = function () { m.permDirty = true; syncDraftInputsToState(); };
           }
         });
+        var ruleTimeEl = document.getElementById('cyp-rule-set-time');
+        var ruleTimePrevEl = document.getElementById('cyp-rule-time-preview');
+        var syncRuleSetTimeInput = function () {
+          m.permDirty = true;
+          syncDraftInputsToState();
+          if (ruleTimePrevEl && m.permDraft && m.permDraft.ruleSetAt) {
+            ruleTimePrevEl.textContent = formatDateAndMinutes(m.permDraft.ruleSetAt);
+          }
+        };
+        if (ruleTimeEl) {
+          ruleTimeEl.oninput = syncRuleSetTimeInput;
+          ruleTimeEl.onchange = syncRuleSetTimeInput;
+        }
+        var ruleTimeNowBtn = document.getElementById('cyp-rule-time-now');
+        if (ruleTimeNowBtn) ruleTimeNowBtn.onclick = function () {
+          var nowStr = new Date().toISOString();
+          if (m.permDraft) m.permDraft.ruleSetAt = nowStr;
+          if (ruleTimeEl) ruleTimeEl.value = toDatetimeLocalValue(nowStr);
+          if (ruleTimePrevEl) ruleTimePrevEl.textContent = formatDateAndMinutes(nowStr);
+          m.permDirty = true;
+        };
         var tblFilterEl = document.getElementById('cyp-tbl-folder-filter');
         if (tblFilterEl) tblFilterEl.onchange = applyTableFilterDom;
         var tblSearchEl = document.getElementById('cyp-tbl-search');
@@ -21314,7 +21819,8 @@
               allowedFolders: [],
               allowedTables: [],
               allowedBotIds: [],
-              permissions: Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS)
+              permissions: Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS),
+              ruleSetAt: new Date().toISOString()
             };
             m.statusMsg = null;
           }
@@ -21343,7 +21849,8 @@
             allowedFolders: [],
             allowedTables: [],
             allowedBotIds: [],
-            permissions: Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS)
+            permissions: Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS),
+            ruleSetAt: new Date().toISOString()
           };
           renderCyberControlModal(m);
         };
@@ -21356,6 +21863,7 @@
           var role = document.getElementById('cyp-role').value === 'admin' ? 'admin' : 'user';
           var foldersRaw = (document.getElementById('cyp-folders-txt').value || '').trim();
           var tablesRaw = (document.getElementById('cyp-tables-txt').value || '').trim();
+          var ruleTimeVal = (document.getElementById('cyp-rule-set-time') || {}).value || '';
           if (!disp && !tgId && !tgUser && !aliasesRaw) {
             m.statusType = 'error';
             m.statusMsg = 'Enter at least a Display Name, Telegram User ID, or @username.';
@@ -21372,6 +21880,11 @@
             var bid = chk.getAttribute('data-bot-id') || chk.value;
             if (bid && !seenBid[bid]) { seenBid[bid] = true; checkedBotIds.push(bid); }
           });
+          var curRules = getConfiguredUserAccessRules().slice();
+          var existingRule = m.editRuleId ? curRules.find(function (r) { return r.id === m.editRuleId; }) : null;
+          var nowIso = new Date().toISOString();
+          var parsedRuleMs = ruleTimeVal ? Date.parse(ruleTimeVal) : NaN;
+          var resolvedRuleSetIso = !isNaN(parsedRuleMs) ? new Date(parsedRuleMs).toISOString() : nowIso;
           var savedRule = normalizeClientUserAccessRule({
             id: m.editRuleId || ('rule_' + Date.now()),
             label: disp || tgUser || tgId,
@@ -21384,9 +21897,10 @@
             allowedTables: splitCsv(tablesRaw),
             allowedBotIds: checkedBotIds,
             permissions: perms,
-            updatedAt: new Date().toISOString()
+            createdAt: (existingRule && existingRule.createdAt) ? existingRule.createdAt : nowIso,
+            ruleSetAt: resolvedRuleSetIso,
+            updatedAt: nowIso
           });
-          var curRules = getConfiguredUserAccessRules().slice();
           var idx = curRules.findIndex(function (r) { return r.id === savedRule.id; });
           if (idx >= 0) curRules[idx] = savedRule;
           else curRules.unshift(savedRule);
@@ -21395,10 +21909,10 @@
           m.permDraft = null;
           m.permDirty = false;
           m.statusType = 'success';
-          m.statusMsg = 'Saved permission rule for "' + (savedRule.label || savedRule.displayName) + '".';
+          m.statusMsg = 'Saved permission rule for "' + (savedRule.label || savedRule.displayName) + '" (Rule Set: ' + formatDateAndMinutes(savedRule.ruleSetAt) + ').';
           bumpAppPerfRev();
           pushSharedSecurityState('user_permissions');
-          recordAudit('AUTH', null, mgr + ' updated User/Folder permissions for "' + (savedRule.label || savedRule.displayName) + '"', { actor: mgr, source: 'Security' });
+          recordAudit('AUTH', null, mgr + ' updated User/Folder permissions for "' + (savedRule.label || savedRule.displayName) + '" @ ' + formatDateAndMinutes(savedRule.ruleSetAt), { actor: mgr, source: 'Security' });
           renderApp(true);
           renderCyberControlModal(m);
         };
@@ -22725,6 +23239,8 @@
       var sumFontSizeVal = (d.sumFontSize && Number(d.sumFontSize) >= 12) ? Math.min(32, Number(d.sumFontSize)) : Math.max(17, fontSizeVal + 4);
       var isNumericLike = (d.type === 'amount' || d.type === 'number' || d.type === 'formula');
       var previewLabel = isNumericLike ? prevStr : (d.type === 'date' ? formatAutoDateStr(d, new Date()) : 'Sample Text 123');
+      var effectivePreviewColor = resolveEffectiveColumnTextColor(d, false);
+      var effectivePreviewBg = st.bgColor || '#FFFFFF';
 
       if (isNumericLike) {
         html += '<div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:10px;">' +
@@ -22757,12 +23273,22 @@
             '</div>' +
             '<div style="padding:8px 10px;background:linear-gradient(180deg,#EFF6FF 0%,#DBEAFE 100%);border:1.5px solid #60A5FA;border-radius:8px;display:flex;align-items:center;justify-content:space-between;">' +
               '<span style="font-size:11px;font-weight:800;color:#1E3A8A;">Σ Last Row Sum Preview</span>' +
-              '<span class="mono table-sum-val" style="font-size:' + sumFontSizeVal + 'px;color:' + (d.type === 'amount' ? '#E65100' : d.type === 'formula' ? '#6D28D9' : '#0D47A1') + ';">' + esc(prevStr) + '</span>' +
+              '<span id="col-sum-preview-val" class="mono table-sum-val" style="font-size:' + sumFontSizeVal + 'px;color:' + esc(effectivePreviewColor) + ';">' + esc(prevStr) + '</span>' +
             '</div>' +
           '</div>' +
         '</div>';
       }
 
+      var colorPresets = [
+        { c: '', lbl: 'Default' },
+        { c: '#0F172A', lbl: 'Black' },
+        { c: '#0D47A1', lbl: 'Blue' },
+        { c: '#047857', lbl: 'Green' },
+        { c: '#DC2626', lbl: 'Red' },
+        { c: '#E65100', lbl: 'Orange' },
+        { c: '#6D28D9', lbl: 'Purple' },
+        { c: '#BE185D', lbl: 'Pink' }
+      ];
       html += '<div><div style="display:flex;justify-content:space-between;margin-bottom:6px;"><label class="field-label" style="margin:0;">Text / Number Size &amp; Styles Toolbar</label>' +
           '<button type="button" id="st-reset" style="font-size:11.5px;color:#64748B;font-weight:600;">Reset</button></div>' +
           '<div style="background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;padding:10px 12px;margin-bottom:8px;display:flex;flex-direction:column;gap:8px;">' +
@@ -22781,18 +23307,30 @@
               }).join('') +
             '</div>' +
           '</div>' +
-          '<div style="display:flex;align-items:center;gap:6px;padding:6px 10px;background:#F1F5F9;border-radius:10px;border:1px solid #E2E8F0;flex-wrap:wrap;">' +
-            '<button type="button" id="st-bold" class="btn ' + (st.bold ? 'btn-primary' : 'btn-outline') + '" style="padding:5px 10px;font-weight:900;">B</button>' +
-            '<button type="button" id="st-italic" class="btn ' + (st.italic ? 'btn-primary' : 'btn-outline') + '" style="padding:5px 10px;font-style:italic;">I</button>' +
-            '<button type="button" data-align="left" class="btn ' + (st.align === 'left' ? 'btn-primary' : 'btn-outline') + '" style="padding:5px 9px;">L</button>' +
-            '<button type="button" data-align="center" class="btn ' + (st.align === 'center' ? 'btn-primary' : 'btn-outline') + '" style="padding:5px 9px;">C</button>' +
-            '<button type="button" data-align="right" class="btn ' + (st.align === 'right' ? 'btn-primary' : 'btn-outline') + '" style="padding:5px 9px;">R</button>' +
-            '<label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;margin-left:6px;">Text <input type="color" id="st-color" value="' + esc(st.color || '#1E293B') + '" /></label>' +
-            '<label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;">Fill <input type="color" id="st-bg" value="' + esc(st.bgColor || '#FFFFFF') + '" /></label>' +
+          '<div style="display:flex;flex-direction:column;gap:8px;padding:8px 10px;background:#F1F5F9;border-radius:10px;border:1px solid #E2E8F0;">' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+              '<button type="button" id="st-bold" class="btn ' + (st.bold ? 'btn-primary' : 'btn-outline') + '" style="padding:5px 10px;font-weight:900;">B</button>' +
+              '<button type="button" id="st-italic" class="btn ' + (st.italic ? 'btn-primary' : 'btn-outline') + '" style="padding:5px 10px;font-style:italic;">I</button>' +
+              '<button type="button" data-align="left" class="btn ' + (st.align === 'left' ? 'btn-primary' : 'btn-outline') + '" style="padding:5px 9px;">L</button>' +
+              '<button type="button" data-align="center" class="btn ' + (st.align === 'center' ? 'btn-primary' : 'btn-outline') + '" style="padding:5px 9px;">C</button>' +
+              '<button type="button" data-align="right" class="btn ' + (st.align === 'right' ? 'btn-primary' : 'btn-outline') + '" style="padding:5px 9px;">R</button>' +
+              '<label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;margin-left:6px;font-weight:700;">Text <input type="color" id="st-color" value="' + esc(effectivePreviewColor) + '" /><span id="st-color-hex" class="mono" style="font-size:10px;color:#475569;">' + esc(effectivePreviewColor) + '</span></label>' +
+              '<label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;font-weight:700;">Fill <input type="color" id="st-bg" value="' + esc(effectivePreviewBg) + '" /></label>' +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' +
+              '<span style="font-size:10.5px;font-weight:700;color:#475569;">Text Colors:</span>' +
+              colorPresets.map(function (cp) {
+                var isDefPreset = !cp.c;
+                var isCurPreset = isDefPreset ? !hasCustomColumnTextColor(d) : (hasCustomColumnTextColor(d) && String(effectivePreviewColor).toUpperCase() === cp.c.toUpperCase());
+                return '<button type="button" class="st-color-preset" data-col-preset="' + esc(cp.c) + '" style="display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:999px;font-size:10px;font-weight:700;cursor:pointer;border:1.5px solid ' + (isCurPreset ? '#0D47A1;background:#EFF6FF;color:#0D47A1' : '#CBD5E1;background:#fff;color:#334155') + ';">' +
+                  (cp.c ? '<span style="width:10px;height:10px;border-radius:999px;background:' + cp.c + ';display:inline-block;"></span>' : '') +
+                  '<span>' + esc(cp.lbl) + '</span></button>';
+              }).join('') +
+            '</div>' +
           '</div>' +
           '<div style="margin-top:8px;padding:10px;border:1px dashed #CBD5E1;border-radius:10px;background:#F8FAFC;text-align:center;">' +
             '<div style="font-size:10px;color:#94A3B8;text-transform:uppercase;margin-bottom:4px;">Live Cell Preview (' + fontSizeVal + 'px)</div>' +
-            '<span class="mono" style="display:inline-block;padding:6px 14px;border-radius:6px;background:' + esc(st.bgColor || '#fff') + ';color:' + esc(st.color || '#1E293B') + ';font-weight:' + (st.bold ? 700 : 400) + ';font-style:' + (st.italic ? 'italic' : 'normal') + ';font-size:' + fontSizeVal + 'px;">' + esc(previewLabel) + '</span>' +
+            '<span id="st-preview-badge" class="mono" style="display:inline-block;padding:6px 14px;border-radius:6px;background:' + esc(effectivePreviewBg) + ';color:' + esc(effectivePreviewColor) + ';font-weight:' + (st.bold ? 700 : 400) + ';font-style:' + (st.italic ? 'italic' : 'normal') + ';font-size:' + fontSizeVal + 'px;">' + esc(previewLabel) + '</span>' +
           '</div></div>' +
           '<div style="border-top:1px solid #E2E8F0;padding-top:12px;display:flex;flex-direction:column;gap:10px;">' +
             '<button type="button" id="col-open-pivot" class="btn" style="background:#EFF6FF;color:#0D47A1;width:100%;">' + icon('pie', 15) + '<span>Open Pivot Summary Graph</span></button>' +
@@ -22928,10 +23466,11 @@
       document.querySelectorAll('[data-ctype]').forEach(function (b) {
         b.onclick = function () {
           d.type = b.getAttribute('data-ctype');
-          if (d.type === 'amount') { st.bold = true; st.color = '#E65100'; st.align = 'right'; }
-          else if (d.type === 'formula') { st.bold = true; st.color = '#6D28D9'; st.align = 'right'; if (d.decimals === undefined) d.decimals = 2; }
-          else if (d.type === 'number') { st.align = 'right'; }
-          else if (d.type === 'date') { d.autoInsertDate = false; }
+          if (d.type === 'amount') { st.bold = true; if (!st.customColor) st.color = '#E65100'; st.align = 'right'; }
+          else if (d.type === 'formula') { st.bold = true; if (!st.customColor) st.color = '#6D28D9'; st.align = 'right'; if (d.decimals === undefined) d.decimals = 2; }
+          else if (d.type === 'number') { if (!st.customColor) st.color = '#0D47A1'; st.align = 'right'; }
+          else if (d.type === 'date') { d.autoInsertDate = false; if (!st.customColor) st.color = '#1E293B'; }
+          else { if (!st.customColor) st.color = '#1E293B'; }
           renderColumnModal(m);
         };
       });
@@ -23042,12 +23581,67 @@
       document.getElementById('st-bold').onclick = function () { st.bold = !st.bold; renderColumnModal(m); };
       document.getElementById('st-italic').onclick = function () { st.italic = !st.italic; renderColumnModal(m); };
       document.querySelectorAll('[data-align]').forEach(function (b) { b.onclick = function () { st.align = b.getAttribute('data-align'); renderColumnModal(m); }; });
-      document.getElementById('st-color').oninput = function (e) { st.color = e.target.value; renderColumnModal(m); };
-      document.getElementById('st-bg').oninput = function (e) { st.bgColor = e.target.value; renderColumnModal(m); };
+      var applyLiveColumnPreviewColors = function () {
+        var effCol = resolveEffectiveColumnTextColor(d, false);
+        var effBg = st.bgColor || '#FFFFFF';
+        var prevBadge = document.getElementById('st-preview-badge');
+        if (prevBadge) {
+          prevBadge.style.color = effCol;
+          prevBadge.style.background = effBg;
+        }
+        var hexLbl = document.getElementById('st-color-hex');
+        if (hexLbl) hexLbl.textContent = effCol;
+        var sumPrevEl = document.getElementById('col-sum-preview-val');
+        if (sumPrevEl) sumPrevEl.style.color = effCol;
+        var stColInpNow = document.getElementById('st-color');
+        if (stColInpNow && stColInpNow.value.toUpperCase() !== effCol.toUpperCase()) {
+          stColInpNow.value = effCol;
+        }
+        document.querySelectorAll('.st-color-preset').forEach(function (pb) {
+          var pv = pb.getAttribute('data-col-preset') || '';
+          var activeP = !pv ? !hasCustomColumnTextColor(d) : (hasCustomColumnTextColor(d) && effCol.toUpperCase() === pv.toUpperCase());
+          pb.style.borderColor = activeP ? '#0D47A1' : '#CBD5E1';
+          pb.style.background = activeP ? '#EFF6FF' : '#fff';
+          pb.style.color = activeP ? '#0D47A1' : '#334155';
+        });
+      };
+      var stColorEl = document.getElementById('st-color');
+      if (stColorEl) {
+        var onPickTextColor = function (e) {
+          st.color = e.target.value;
+          st.customColor = true;
+          applyLiveColumnPreviewColors();
+        };
+        stColorEl.oninput = onPickTextColor;
+        stColorEl.onchange = onPickTextColor;
+      }
+      var stBgEl = document.getElementById('st-bg');
+      if (stBgEl) {
+        var onPickBgColor = function (e) {
+          st.bgColor = e.target.value;
+          applyLiveColumnPreviewColors();
+        };
+        stBgEl.oninput = onPickBgColor;
+        stBgEl.onchange = onPickBgColor;
+      }
+      document.querySelectorAll('.st-color-preset').forEach(function (pb) {
+        pb.onclick = function () {
+          var pv = pb.getAttribute('data-col-preset') || '';
+          if (!pv) {
+            delete st.customColor;
+            st.color = getDefaultColumnTextColor(d.type);
+          } else {
+            st.color = pv;
+            st.customColor = true;
+          }
+          applyLiveColumnPreviewColors();
+        };
+      });
       document.getElementById('st-reset').onclick = function () {
-        st.bold = d.type === 'amount'; st.italic = false; st.fontSize = 13; delete d.sumFontSize;
-        st.align = (d.type === 'amount' || d.type === 'number') ? 'right' : 'left';
-        st.color = d.type === 'amount' ? '#E65100' : '#1E293B'; st.bgColor = '#FFFFFF';
+        st.bold = d.type === 'amount' || d.type === 'formula'; st.italic = false; st.fontSize = 13; delete d.sumFontSize;
+        st.align = (d.type === 'amount' || d.type === 'number' || d.type === 'formula') ? 'right' : 'left';
+        delete st.customColor;
+        st.color = getDefaultColumnTextColor(d.type); st.bgColor = '#FFFFFF';
         renderColumnModal(m);
       };
       document.querySelectorAll('[data-dcal]').forEach(function (b) {
@@ -23072,6 +23666,19 @@
       if (colSaveBtn) colSaveBtn.onclick = function () {
         if (!guardWriteAction('Edit Column Properties', 'editRow', bot)) return;
         d.name = (d.name || '').trim() || 'Untitled Column';
+        var liveColorEl = document.getElementById('st-color');
+        if (liveColorEl && liveColorEl.value) {
+          var liveHex = String(liveColorEl.value).trim();
+          var defColHex = getDefaultColumnTextColor(d.type);
+          if (liveHex.toUpperCase() !== defColHex.toUpperCase() || st.customColor === true) {
+            st.color = liveHex;
+            st.customColor = true;
+          } else {
+            st.color = liveHex;
+          }
+        }
+        var liveBgEl = document.getElementById('st-bg');
+        if (liveBgEl && liveBgEl.value) st.bgColor = liveBgEl.value;
         if (d.type === 'formula') {
           var fBoxNow = document.getElementById('col-formula-expr');
           if (fBoxNow) d.formulaExpr = fBoxNow.value;
@@ -26127,11 +26734,13 @@
             userList.map(function (tu) {
               var on = isUserOnlineNow(tu.lastSeen) && !tu.blocked;
               var devIcon = tu.platform === 'Telegram' ? '✈️' : tu.platform === 'Phone' ? '📱' : '💻';
+              var hpCnt = Array.isArray(tu.homepageTables) ? tu.homepageTables.length : 0;
               return '<button type="button" class="adm-tg-pick" data-uid="' + esc(tu.id) + '" style="display:inline-flex;align-items:center;gap:6px;padding:5px 9px;border-radius:8px;font-size:11px;border:1px solid ' + (tu.blocked ? '#FECACA;background:#FEF2F2;color:#B91C1C;' : on ? '#86EFAC;background:#ECFDF5;color:#065F46;' : '#7DD3FC;background:#fff;color:#0F172A;') + '">' +
                 '<span>' + devIcon + '</span>' +
                 '<strong>' + esc(tu.label) + '</strong>' +
                 (tu.telegramId ? '<span class="mono" style="font-size:10px;background:#E0F2FE;color:#0369A1;padding:1px 4px;border-radius:4px;">TG:' + esc(tu.telegramId) + '</span>' : '') +
-                '<span class="mono" style="font-size:10px;color:#475569;">Use:' + formatDurationUsed(tu.activeSeconds || 0) + ' &middot; ' + formatRealDateTime(tu.lastSeen) + '</span>' +
+                '<span class="mono" style="font-size:10px;color:#475569;">Use:' + formatDurationUsed(tu.activeSeconds || 0) + ' &middot; ' + formatDateAndMinutes(tu.lastSeen) + '</span>' +
+                (tu.homepageSeenAt ? '<span style="display:inline-flex;align-items:center;gap:2px;font-size:10px;font-weight:800;color:#065F46;background:#DCFCE7;padding:1px 5px;border-radius:999px;" title="Homepage: ' + esc(formatDateAndMinutes(tu.homepageSeenAt)) + '">' + icon('checkCircle', 10) + '<span>' + hpCnt + '</span></span>' : '') +
                 (tu.blocked ? '<span class="act-badge act-block">BLOCKED</span>' : on ? '<span class="act-badge act-add">LIVE</span>' : '') +
               '</button>';
             }).join('') +
@@ -26166,7 +26775,7 @@
                   '<td><span style="font-size:11px;background:#EFF6FF;color:#1565C0;padding:2px 6px;border-radius:4px;font-weight:600;white-space:nowrap;">' + esc(lg.deviceLabel || lg.source || 'Browser') + '</span></td>' +
                   '<td style="font-weight:600;color:#0D47A1;">' + esc(lg.botName || 'Workspace') + '</td>' +
                   '<td style="max-width:250px;">' + esc(lg.summary) + '</td>' +
-                  '<td class="mono" style="font-size:10.5px;color:#334155;white-space:nowrap;"><div>' + formatRealDateTime(lg.timestamp) + '</div><div style="font-size:9.5px;color:#64748B;">' + timeAgo(lg.timestamp) + '</div></td></tr>';
+                  '<td class="mono" style="font-size:10.5px;color:#334155;white-space:nowrap;" title="' + esc(formatRealDateTime(lg.timestamp)) + '"><div>' + formatDateAndMinutes(lg.timestamp) + '</div><div style="font-size:9.5px;color:#64748B;">' + timeAgo(lg.timestamp) + '</div></td></tr>';
               }).join('')) +
           '</tbody></table></div>';
       } else if (m.tab === 'users') {
@@ -26211,6 +26820,8 @@
               var blkLbl = u.blocked ? (expAt ? ('TIMED · ' + formatRemainingBlockTime(expAt)) : 'BLOCKED / LOGGED OUT') : (isOn ? 'LIVE NOW' : (u.role || 'editor'));
               var isCyberMgrUser = matchesActorIdentity(u.id, 'abdulfeta') || matchesActorIdentity(u.label, 'abdulfeta') || matchesActorIdentity(u.id, state.adminConfig.cyberSecurityManager);
               var devIcon = u.platform === 'Telegram' ? '✈️' : u.platform === 'Phone' ? '📱' : isCyberMgrUser ? '' : '💻';
+              var hpTblsAdm = Array.isArray(u.homepageTables) ? u.homepageTables : [];
+              var hpFldsAdm = Array.isArray(u.homepageFolders) ? u.homepageFolders : [];
               return '<div style="padding:10px 12px;border:1px solid ' + (u.blocked ? '#FECACA;background:#FEF2F2' : isOn ? '#86EFAC;background:#F0FDF4' : '#E2E8F0;background:#fff') + ';border-radius:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
                 '<div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">' +
                   (isCyberMgrUser ? assetImgHtml(BRAND_ASSETS.abdulfetaPhoto, 'abdulfeta-avatar abdulfeta-avatar-md', u.label, u.label + ' — Manager of Cyber Security') : '<span style="font-size:20px;">' + devIcon + '</span>') +
@@ -26219,7 +26830,8 @@
                     '<span style="font-size:10.5px;background:#EFF6FF;color:#1D4ED8;padding:1px 6px;border-radius:4px;font-weight:700;">' + esc(u.deviceLabel || u.source || 'Browser') + '</span>' +
                     (u.telegramId ? '<span class="mono" style="font-size:10.5px;background:#E0F2FE;color:#0369A1;padding:1px 6px;border-radius:4px;font-weight:700;">TG ID: ' + esc(u.telegramId) + (u.telegramUsername ? ' (' + esc(u.telegramUsername) + ')' : '') + '</span>' : '') +
                   '</div>' +
-                  '<div class="mono" style="font-size:10.5px;color:#334155;margin-top:4px;">Use Time: <strong>' + formatDurationUsed(u.activeSeconds || 0) + '</strong> &middot; Last Used: <strong>' + formatRealDateTime(u.lastSeen) + '</strong> (' + timeAgo(u.lastSeen) + ') &middot; First: ' + formatRealDateTime(u.firstSeen || u.lastSeen) + '</div>' +
+                  '<div class="mono" style="font-size:10.5px;color:#334155;margin-top:4px;">Use Time: <strong>' + formatDurationUsed(u.activeSeconds || 0) + '</strong> &middot; Last Used: <strong>' + formatDateAndMinutes(u.lastSeen) + '</strong> (' + timeAgo(u.lastSeen) + ') &middot; First: ' + formatDateAndMinutes(u.firstSeen || u.lastSeen) + '</div>' +
+                  (u.homepageSeenAt ? '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:3px;font-size:10.5px;color:#065F46;font-weight:700;">' + icon('checkCircle', 12) + '<span>Homepage Check: ' + esc(formatDateAndMinutes(u.homepageSeenAt)) + ' &middot; ' + hpFldsAdm.length + ' folder(s), ' + hpTblsAdm.length + ' table(s)' + (hpTblsAdm.length ? (': ' + esc(hpTblsAdm.map(function (t) { return (t.folder ? t.folder + '/' : '') + t.name; }).slice(0, 6).join(', '))) : '') + '</span></div>' : '') +
                   '<div class="mono" style="font-size:10.5px;color:#64748B;margin-top:2px;">Opens: <strong>' + (u.opens || 0) + '</strong> &middot; Adds: <strong>' + (u.adds || 0) + '</strong> &middot; Edits: <strong>' + (u.edits || 0) + '</strong> &middot; Deletes: <strong>' + (u.deletes || 0) + '</strong>' + (u.deviceId ? ' &middot; ID: ' + esc(u.deviceId) : '') + (u.ip ? ' &middot; IP: ' + esc(u.ip) : '') + '</div></div>' +
                 '</div>' +
                 '<div style="display:flex;gap:6px;">' +
@@ -28733,8 +29345,8 @@
                 cols.map(function (c) {
                   var cellText = formatCell(r[c.id], c, r, sb);
                   var isNumCol = c.type === 'amount' || c.type === 'number' || c.type === 'formula';
-                  var colColor = c.type === 'formula' ? '#6D28D9' : c.type === 'amount' ? '#E65100' : c.type === 'number' ? '#0D47A1' : '#0F172A';
-                  return '<td class="' + (isNumCol ? 'mono' : '') + '" style="padding:4px 8px;white-space:nowrap;text-align:' + (isNumCol ? 'right' : 'left') + ';color:' + colColor + ';font-weight:' + (c.type === 'formula' || c.type === 'amount' ? '700' : '500') + ';">' + esc(cellText) + '</td>';
+                  var colColor = resolveEffectiveColumnTextColor(c, false);
+                  return '<td class="' + (isNumCol ? 'mono' : '') + '" style="padding:4px 8px;white-space:nowrap;text-align:' + (isNumCol ? 'right' : 'left') + ';color:' + esc(colColor) + ';font-weight:' + ((c.style && c.style.bold) || c.type === 'formula' || c.type === 'amount' ? '700' : '500') + ';">' + esc(cellText) + '</td>';
                 }).join('') +
               '</tr>';
             }).join('')
@@ -28745,10 +29357,10 @@
           if (c.type === 'amount' || c.type === 'number' || c.type === 'formula') {
             var sumVal = colSums[c.id] || 0;
             var formattedSum = formatNumericValue(sumVal, c);
-            var badgeCol = c.type === 'amount' ? '#E65100' : c.type === 'formula' ? '#6D28D9' : '#0D47A1';
+            var badgeCol = hasCustomColumnTextColor(c) ? String(c.style.color).trim() : (c.type === 'amount' ? '#E65100' : c.type === 'formula' ? '#6D28D9' : '#0D47A1');
             return '<td style="padding:6px 8px;text-align:right;white-space:nowrap;background:linear-gradient(180deg,#EFF6FF 0%,#DBEAFE 100%);border-top:2px solid #1E3A8A;">' +
               '<div style="font-size:9.5px;text-transform:uppercase;color:#1E3A8A;font-weight:800;">Σ ' + esc(c.name) + '</div>' +
-              '<div class="mono" style="font-size:12px;font-weight:900;color:' + badgeCol + ';">' + esc(formattedSum) + '</div>' +
+              '<div class="mono" style="font-size:12px;font-weight:900;color:' + esc(badgeCol) + ';">' + esc(formattedSum) + '</div>' +
             '</td>';
           } else if (!labelPlaced) {
             labelPlaced = true;
@@ -28762,8 +29374,8 @@
               '<span style="font-weight:800;color:#1E3A8A;">Σ Last Row Sum (' + allRows.length + ' rows):</span>' +
               summableCols.map(function (sc) {
                 var fSum = formatNumericValue(colSums[sc.id] || 0, sc);
-                var pillCol = sc.type === 'formula' ? '#6D28D9' : sc.type === 'amount' ? '#E65100' : '#0D47A1';
-                return '<span style="background:#fff;border:1px solid #CBD5E1;border-radius:999px;padding:2px 8px;font-weight:800;color:' + pillCol + ';">' +
+                var pillCol = hasCustomColumnTextColor(sc) ? String(sc.style.color).trim() : (sc.type === 'formula' ? '#6D28D9' : sc.type === 'amount' ? '#E65100' : '#0D47A1');
+                return '<span style="background:#fff;border:1px solid #CBD5E1;border-radius:999px;padding:2px 8px;font-weight:800;color:' + esc(pillCol) + ';">' +
                   '<span style="color:#475569;font-weight:700;">' + esc(sc.name) + ':</span> <span class="mono">' + esc(fSum) + '</span>' +
                 '</span>';
               }).join('') +
@@ -28980,13 +29592,15 @@
 
     function renderDashboardActivityStripOnly() {
       if (typeof isFullWorkspaceAdmin === 'function' && !isFullWorkspaceAdmin()) return;
-      var curStrip = document.getElementById('dash-audit-strip');
-      if (!curStrip || !state.adminConfig.showDashboardActivity || state.activeBotId) return;
+      if (state.activeBotId || state.modal || state.drawerOpen || state.activeCardMenuId || state.activeFolderMenuId) return;
+      var aeDash = document.activeElement;
+      if (aeDash && (aeDash.id === 'inp-dash-search' || aeDash.id === 'inp-folder-search')) return;
       var activeUsers = (state.workspaceUsers || []).filter(function (u) {
         return u && u.id && String(u.id).toLowerCase() !== 'abdulfeta' &&
           (u.source !== 'Security' || u.blocked || isUserOnlineNow(u.lastSeen));
       });
-      if (activeUsers.length === 0 && (!state.auditLogs || state.auditLogs.length === 0)) return;
+      var hasReceipts = Boolean(state.adminConfig && state.adminConfig.userHomepageReceipts && Object.keys(state.adminConfig.userHomepageReceipts).length > 0);
+      if (activeUsers.length === 0 && (!state.auditLogs || state.auditLogs.length === 0) && !hasReceipts) return;
       renderDashboard();
     }
 
@@ -29058,7 +29672,13 @@
         state.workspaceUsers = loadJsonStorage(STORAGE_USERS, state.workspaceUsers);
         state.folderHistory = loadJsonStorage(STORAGE_FOLDER_HISTORY, state.folderHistory);
         state.deletedVault = loadJsonStorage(STORAGE_DELETED_VAULT, state.deletedVault);
-        state.adminConfig = Object.assign({}, DEFAULT_ADMIN_CFG, loadJsonStorage(STORAGE_ADMIN_CFG, {}));
+        var prevReceiptsSt = (state.adminConfig && state.adminConfig.userHomepageReceipts) ? state.adminConfig.userHomepageReceipts : {};
+        var loadedAdmSt = loadJsonStorage(STORAGE_ADMIN_CFG, {});
+        state.adminConfig = Object.assign({}, DEFAULT_ADMIN_CFG, loadedAdmSt);
+        state.adminConfig.userHomepageReceipts = Object.assign({}, prevReceiptsSt);
+        if (loadedAdmSt && loadedAdmSt.userHomepageReceipts) {
+          mergeUserHomepageReceiptsMap(loadedAdmSt.userHomepageReceipts);
+        }
         purgeTombstonedDataFromState();
         if (isCurrentUserRevoked()) forceLogoutCurrentUser('Your account was blocked or logged out by Admin. App data is hidden.');
         renderApp(true);
@@ -29082,7 +29702,13 @@
         state.workspaceUsers = loadJsonStorage(STORAGE_USERS, state.workspaceUsers);
         state.folderHistory = loadJsonStorage(STORAGE_FOLDER_HISTORY, state.folderHistory);
         state.deletedVault = loadJsonStorage(STORAGE_DELETED_VAULT, state.deletedVault);
-        state.adminConfig = Object.assign({}, DEFAULT_ADMIN_CFG, loadJsonStorage(STORAGE_ADMIN_CFG, {}));
+        var prevReceiptsBc = (state.adminConfig && state.adminConfig.userHomepageReceipts) ? state.adminConfig.userHomepageReceipts : {};
+        var loadedAdmBc = loadJsonStorage(STORAGE_ADMIN_CFG, {});
+        state.adminConfig = Object.assign({}, DEFAULT_ADMIN_CFG, loadedAdmBc);
+        state.adminConfig.userHomepageReceipts = Object.assign({}, prevReceiptsBc);
+        if (loadedAdmBc && loadedAdmBc.userHomepageReceipts) {
+          mergeUserHomepageReceiptsMap(loadedAdmBc.userHomepageReceipts);
+        }
         purgeTombstonedDataFromState();
         if (state.adminConfig.cyberSecurityCode) {
           try { localStorage.setItem(STORAGE_CYBER_CODE, normalizeSecurityCode(state.adminConfig.cyberSecurityCode)); } catch (e) {}
