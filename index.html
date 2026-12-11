@@ -2852,6 +2852,7 @@
     var STORAGE_TABLE_REP_COLLAPSED = 'tablebot_table_rep_collapsed_v1';
     var STORAGE_REPORT_CAL_MODE = 'tablebot_report_cal_mode_v1';
     var STORAGE_TABLE_DESKTOP_FIT = 'tablebot_table_desktop_fit_v1';
+    var STORAGE_TABLE_ZOOM = 'tablebot_table_zoom_v1';
     var STORAGE_NOTIFY_DEVICE_AS = 'tablebot_notify_device_receiver_v1';
     var STORAGE_NOTIFICATIONS = 'tablebot_notifications_v1';
     var STORAGE_LOCAL_TG_NOTIFY_TOKEN = 'tablebot_local_tg_notify_token_v1';
@@ -5786,6 +5787,7 @@
       reportCalendarMode: (function () { try { var v = localStorage.getItem(STORAGE_REPORT_CAL_MODE); return v === 'gregorian' ? 'gregorian' : 'ethiopian'; } catch (e) { return 'ethiopian'; } })(),
       sigmaFooterHidden: (function () { try { return localStorage.getItem(STORAGE_SIGMA_HIDDEN) === '1'; } catch (e) { return false; } })(),
       tableDesktopFit: (function () { try { var v = localStorage.getItem(STORAGE_TABLE_DESKTOP_FIT); return v === null ? true : (v !== '0'); } catch (e) { return true; } })(),
+      tableZoom: (function () { try { var z = parseFloat(localStorage.getItem(STORAGE_TABLE_ZOOM) || '1'); return (!isNaN(z) && z >= 0.6 && z <= 1.6) ? Math.round(z * 10) / 10 : 1; } catch (e) { return 1; } })(),
       _lastRenderedTableBotId: null,
       _resetTableScroll: false,
       _scrollAnchorRowId: null,
@@ -14945,6 +14947,14 @@
             '</div>' +
             '<div class="dash-subbar-group">' +
               '<button type="button" class="header-action-btn" id="btn-table-col-fit" title="Toggle Fit All Columns to PC Screen vs Wide Horizontal Scroll" style="' + (state.tableDesktopFit !== false ? 'background:rgba(16,185,129,0.28);border-color:rgba(167,243,208,0.55);' : '') + '">' + icon('table', 14) + '<span>' + (state.tableDesktopFit !== false ? 'Fit Cols: ON' : 'Wide Scroll') + '</span></button>' +
+              (function () {
+                var curZ = (typeof state.tableZoom === 'number' && !isNaN(state.tableZoom)) ? Math.max(0.6, Math.min(1.6, Math.round(state.tableZoom * 10) / 10)) : 1;
+                return '<div class="folder-pager-wrap" style="background:rgba(255,255,255,0.12);border-color:rgba(255,255,255,0.22);gap:2px;" title="Table Zoom In / Zoom Out">' +
+                  '<button type="button" class="folder-icon-btn on-dark" id="btn-table-zoom-out" title="Zoom Out (-)" style="width:26px;height:26px;font-size:15px;font-weight:900;"' + (curZ <= 0.6 ? ' disabled' : '') + '>&minus;</button>' +
+                  '<button type="button" id="btn-table-zoom-reset" class="folder-pager-label num-tab" title="Click to reset table zoom to 100%" style="background:transparent;border:none;color:#fff;cursor:pointer;min-width:40px;padding:0 4px;">' + Math.round(curZ * 100) + '%</button>' +
+                  '<button type="button" class="folder-icon-btn on-dark" id="btn-table-zoom-in" title="Zoom In (+)" style="width:26px;height:26px;font-size:15px;font-weight:900;"' + (curZ >= 1.6 ? ' disabled' : '') + '>+</button>' +
+                '</div>';
+              })() +
               '<div class="folder-pager-wrap" style="background:rgba(255,255,255,0.12);border-color:rgba(255,255,255,0.22);" title="' + (hasMultiFilesInFolder ? 'Switch table in folder' : 'Scroll next page') + '">' +
                 '<button type="button" class="folder-icon-btn on-dark" id="btn-table-prev-page" title="' + (hasMultiFilesInFolder ? 'Previous Table in Folder' : 'Scroll Up') + '" style="width:26px;height:26px;"' + (hasMultiFilesInFolder && curBotPageIdx <= 0 ? ' disabled' : '') + '>' + icon('chevronLeft', 14) + '</button>' +
                 '<span id="tbl-pager-lbl" class="folder-pager-label num-tab" data-multi-files="' + (hasMultiFilesInFolder ? '1' : '0') + '">' + (hasMultiFilesInFolder ? ((curBotPageIdx + 1) + '/' + totalFolderFilePages) : (bot.rows.length + 'r')) + '</span>' +
@@ -14974,7 +14984,8 @@
 
       var isWritingCell = Boolean(state.editingCell);
       var tblWrapCls = 'table-wrap' + (isWritingCell ? ' is-writing' : (state.sigmaFooterHidden ? ' sigma-hidden' : ''));
-      html += '<div class="' + tblWrapCls + '"><table class="sheet-table' + (isFitDesktop ? ' is-fit-desktop' : '') + '"><thead><tr>' +
+      var activeTblZoom = (typeof state.tableZoom === 'number' && !isNaN(state.tableZoom)) ? Math.max(0.6, Math.min(1.6, Math.round(state.tableZoom * 10) / 10)) : 1;
+      html += '<div class="' + tblWrapCls + '"><table class="sheet-table' + (isFitDesktop ? ' is-fit-desktop' : '') + '"' + (activeTblZoom !== 1 ? (' style="zoom:' + activeTblZoom + ';"') : '') + '><thead><tr>' +
         '<th class="frozen-col"><input type="checkbox" id="chk-select-all" ' + (visibleRows.length > 0 && selCount === visibleRows.length ? 'checked' : '') + ' /></th>';
 
       bot.columns.forEach(function (col) {
@@ -15533,6 +15544,7 @@
         window._tbWheelHoriz = null;
       }
       window._tbHScrollWrap = null;
+      window._tbRefreshHScroll = null;
     }
 
     function bindTableEvents(bot, visibleRows, selBounds, selectedCellsMeta) {
@@ -15542,6 +15554,33 @@
         state.tableDesktopFit = (state.tableDesktopFit === false);
         try { localStorage.setItem(STORAGE_TABLE_DESKTOP_FIT, state.tableDesktopFit ? '1' : '0'); } catch (e) {}
         renderTableView(bot);
+      };
+      var applyTableZoom = function (nextZoom) {
+        var clamped = Math.max(0.6, Math.min(1.6, Math.round((Number(nextZoom) || 1) * 10) / 10));
+        state.tableZoom = clamped;
+        try { localStorage.setItem(STORAGE_TABLE_ZOOM, String(clamped)); } catch (e) {}
+        var tblEl = document.querySelector('.sheet-table');
+        if (tblEl) tblEl.style.zoom = clamped === 1 ? '' : String(clamped);
+        var rstBtn = document.getElementById('btn-table-zoom-reset');
+        if (rstBtn) rstBtn.textContent = Math.round(clamped * 100) + '%';
+        var outBtn = document.getElementById('btn-table-zoom-out');
+        if (outBtn) outBtn.disabled = clamped <= 0.6;
+        var inBtn = document.getElementById('btn-table-zoom-in');
+        if (inBtn) inBtn.disabled = clamped >= 1.6;
+        if (typeof window._tbRefreshHScroll === 'function') window._tbRefreshHScroll();
+        if (typeof window._tbResizeReposition === 'function') window._tbResizeReposition();
+      };
+      var zoomOutBtn = document.getElementById('btn-table-zoom-out');
+      if (zoomOutBtn) zoomOutBtn.onclick = function () {
+        applyTableZoom((typeof state.tableZoom === 'number' ? state.tableZoom : 1) - 0.1);
+      };
+      var zoomInBtn = document.getElementById('btn-table-zoom-in');
+      if (zoomInBtn) zoomInBtn.onclick = function () {
+        applyTableZoom((typeof state.tableZoom === 'number' ? state.tableZoom : 1) + 0.1);
+      };
+      var zoomResetBtn = document.getElementById('btn-table-zoom-reset');
+      if (zoomResetBtn) zoomResetBtn.onclick = function () {
+        applyTableZoom(1);
       };
 
       (function setupDesktopTableHorizontalScroll() {
@@ -15557,7 +15596,8 @@
         var syncingFrom = null;
         var refreshHScroll = function () {
           if (!hBar || !hTrack || !hSpacer) return;
-          var tableW = Math.max(wrapEl.scrollWidth || 0, tableEl.scrollWidth || 0);
+          var rectW = (tableEl.getBoundingClientRect && tableEl.getBoundingClientRect().width) ? Math.round(tableEl.getBoundingClientRect().width) : 0;
+          var tableW = Math.max(wrapEl.scrollWidth || 0, rectW || (tableEl.scrollWidth || 0));
           var viewW = wrapEl.clientWidth || 0;
           if (viewW > 0 && tableW > viewW + 3) {
             hBar.classList.remove('is-hidden');
@@ -15610,6 +15650,7 @@
         wrapEl.addEventListener('wheel', wheelHandler, { passive: false });
 
         window._tbHScrollResize = refreshHScroll;
+        window._tbRefreshHScroll = refreshHScroll;
         window.addEventListener('resize', refreshHScroll);
         refreshHScroll();
         if (typeof requestAnimationFrame === 'function') {
@@ -30462,6 +30503,7 @@
         if (botIdFilter && botIdFilter !== 'all') return b.id === botIdFilter;
         if (opts.includeAllCustomerTables) {
           if (!hasStatementFinancialSupport(b)) return false;
+          if (opts.excludeCollectionOnly && isCollectionOnlyBot(b)) return false;
         } else if (!isLedgerBot(b)) {
           return false;
         }
@@ -33627,9 +33669,27 @@
     function isCollectionOnlyBot(bot, det) {
       if (!bot || bot.isLedgerTable === true) return false;
       det = det || detectLedgerColumns(bot);
-      if (!det || det.payAmtCol || det.saleAmtCol || det.hasProductPriceCols || !det.genericTotalCol) return false;
-      var nm = String(bot.name || '');
+      if (!det) return false;
+      var nm = String(bot.name || '').trim();
+      var hasSaleSignal = Boolean(det.saleAmtCol || det.hasProductPriceCols);
+      var isNamedDailyPaid = /(?:daliy|daily)\s*paid|\bpaid\s*(?:only|list|log|sheet)\b|(?:daliy|daily)\s*(?:cash|income|collect)/i.test(nm) ||
+        (/\bpaid\b/i.test(nm) && !/\b(?:sale|sales|credit|order|ledger|statement|romin\w*|remain\w*|bal\w*)\b|ሽያጭ|ብድር/i.test(nm));
+      if (isNamedDailyPaid && !hasSaleSignal && !det.balCol) {
+        return Boolean(det.payAmtCol || det.genericTotalCol);
+      }
+      if (det.payAmtCol || hasSaleSignal || !det.genericTotalCol) return false;
       return /የተሰበሰበ|collect|ገቢ|cash|receipt|income/i.test(nm) && !/sale|credit|order|ሽያጭ|ብድር/i.test(nm);
+    }
+
+    function isDailyPaidAuxiliaryBot(bot, det) {
+      if (!bot || bot.isLedgerTable === true) return false;
+      det = det || detectLedgerColumns(bot);
+      if (isCollectionOnlyBot(bot, det)) return true;
+      var nm = String(bot.name || '').trim();
+      if (/(?:daliy|daily)\s*paid|paid\s*(?:only|list|log|sheet)/i.test(nm) && !/\b(?:sale|sales|credit|ledger|statement)\b/i.test(nm)) {
+        return true;
+      }
+      return false;
     }
 
     function computeTableFooterColumnSums(bot, rows, hasSearchFilter, isDraftRows) {
@@ -33747,10 +33807,11 @@
       }
       var rows = Array.isArray(bot.rows) ? bot.rows : [];
       if (isCollectionOnlyBot(bot, det)) {
+        var colPayAmtTarget = det.payAmtCol || det.genericTotalCol;
         var colPaySum = 0;
         for (var ci = 0; ci < rows.length; ci++) {
           if (!rows[ci]) continue;
-          var pv = readLedgerNumericCell(rows[ci], det.genericTotalCol, bot);
+          var pv = colPayAmtTarget ? readLedgerNumericCell(rows[ci], colPayAmtTarget, bot) : 0;
           if (pv > 0) colPaySum = roundEtb2(colPaySum + pv);
         }
         return {
@@ -33827,6 +33888,103 @@
       return { supported: false, credit: 0, paid: 0, remaining: 0, custCount: 0, txCount: 0 };
     }
 
+    var SISAYI_FOLDER_NORM_LIST = ['sisaisale', 'sisaisales', 'sisayisale', 'sisayisales', 'sisaysale', 'sisaysales', 'sisayesale', 'sisaesale', 'sisaisel', 'sisai', 'sisayi'];
+    function isSisayiFolderName(folderName) {
+      var clean = normalizeFolderName(folderName || '');
+      if (!clean) return false;
+      var norm = clean.toLowerCase().replace(/[\s_\-]+/g, '');
+      return SISAYI_FOLDER_NORM_LIST.indexOf(norm) !== -1 || /(?:sis[ae][yi]?|ሲሳይ)/i.test(clean);
+    }
+
+    function isSisayiMainTableName(botName) {
+      var raw = String(botName || '').trim();
+      if (!raw) return false;
+      if (isDailyPaidAuxiliaryBot({ name: raw })) return false;
+      var norm = raw.toLowerCase().replace(/[\s_\-]+/g, '');
+      return /^(?:sis[ae][yi]{0,2}sale(?:s|main|table|ledger|customerledger)?|sis[ae][yi]{0,2}(?:main|ledger))$/.test(norm) ||
+        /^sis[ae][yi]?i?\s*(?:sales?|main)\b/i.test(raw);
+    }
+
+    function getSisayiMainTargetBots(includeLocked, onlyFolderName) {
+      var targetFldLow = onlyFolderName ? normalizeFolderName(onlyFolderName).toLowerCase() : '';
+      var eligible = (state.bots || []).filter(function (b) {
+        if (!b || isBotTombstoned(b)) return false;
+        if (typeof canUserAccessBot === 'function' && !canUserAccessBot(b)) return false;
+        if (typeof hasUserPermission === 'function' && !hasUserPermission('statementShow', b)) return false;
+        if (targetFldLow && normalizeFolderName(b.folder).toLowerCase() !== targetFldLow) return false;
+        var det = detectLedgerColumns(b);
+        if (isStockOrProductionOnlyBot(b, det) || isDailyPaidAuxiliaryBot(b, det)) return false;
+        return true;
+      });
+
+      // Prefer exact Sisayisale main table(s) (inside Sisayi folder first, then anywhere accessible)
+      var exactInSisayiFolder = eligible.filter(function (b) {
+        return isSisayiFolderName(b.folder) && isSisayiMainTableName(b.name);
+      });
+      if (exactInSisayiFolder.length > 0) {
+        var unl1 = includeLocked ? exactInSisayiFolder : exactInSisayiFolder.filter(function (b) { return isBotUnlocked(b); });
+        return { all: exactInSisayiFolder, active: unl1, isLockedOnly: exactInSisayiFolder.length > 0 && unl1.length === 0 };
+      }
+
+      var exactAnywhere = eligible.filter(function (b) { return isSisayiMainTableName(b.name); });
+      if (exactAnywhere.length > 0) {
+        var unl2 = includeLocked ? exactAnywhere : exactAnywhere.filter(function (b) { return isBotUnlocked(b); });
+        return { all: exactAnywhere, active: unl2, isLockedOnly: exactAnywhere.length > 0 && unl2.length === 0 };
+      }
+
+      // Fallback: non-daily-paid, non-collection sale/ledger tables inside Sisayi folder(s)
+      var folderMain = eligible.filter(function (b) {
+        if (!isSisayiFolderName(b.folder)) return false;
+        var d = detectLedgerColumns(b);
+        return Boolean(b.isLedgerTable === true || d.saleAmtCol || d.hasProductPriceCols || d.balCol || hasStatementFinancialSupport(b));
+      });
+      if (folderMain.length > 0) {
+        var unl3 = includeLocked ? folderMain : folderMain.filter(function (b) { return isBotUnlocked(b); });
+        return { all: folderMain, active: unl3, isLockedOnly: folderMain.length > 0 && unl3.length === 0 };
+      }
+
+      var fuzzyMain = eligible.filter(function (b) {
+        return /(?:sis[ae][yi]?|ሲሳይ)/i.test(String(b.name || '')) && hasStatementFinancialSupport(b);
+      });
+      var unl4 = includeLocked ? fuzzyMain : fuzzyMain.filter(function (b) { return isBotUnlocked(b); });
+      return { all: fuzzyMain, active: unl4, isLockedOnly: fuzzyMain.length > 0 && unl4.length === 0 };
+    }
+
+    function computeSisayiMainRemainingBalance(calMode, includeLocked) {
+      var picked = getSisayiMainTargetBots(includeLocked, '');
+      if (picked.all.length === 0) return null;
+      var anyLocked = picked.all.some(function (b) { return !isBotUnlocked(b); });
+      if (picked.isLockedOnly) {
+        return {
+          label: 'Sisayisale',
+          matchedFolder: normalizeFolderName(picked.all[0].folder || 'Sisayisale'),
+          matchedCount: 1,
+          tableCount: 0,
+          isLockedOnly: true,
+          hasLockedData: true,
+          remainingBalance: 0
+        };
+      }
+      var remSum = 0;
+      var supCnt = 0;
+      picked.active.forEach(function (b) {
+        var bs = computeBotRominbalceSummary(b, calMode, includeLocked);
+        if (bs.supported) {
+          supCnt++;
+          remSum = roundEtb2(remSum + bs.remaining);
+        }
+      });
+      return {
+        label: 'Sisayisale',
+        matchedFolder: normalizeFolderName(picked.active[0] ? picked.active[0].folder : (picked.all[0].folder || 'Sisayisale')),
+        matchedCount: 1,
+        tableCount: supCnt,
+        isLockedOnly: false,
+        hasLockedData: anyLocked,
+        remainingBalance: remSum
+      };
+    }
+
     function computeSingleFolderRominbalce(folderName, calMode, includeLocked) {
       var cleanF = normalizeFolderName(folderName);
       if ((typeof canUserAccessFolder === 'function' && !canUserAccessFolder(cleanF)) || (typeof hasUserPermission === 'function' && !hasUserPermission('statementShow', cleanF))) {
@@ -33848,13 +34006,26 @@
       });
       var unlockedBots = allFolderBots.filter(function (b) { return isBotUnlocked(b); });
       var targetBots = includeLocked ? allFolderBots : unlockedBots;
-      var isLockedOnly = allFolderBots.length > 0 && unlockedBots.length === 0;
+      var effectiveTargetBots = targetBots.filter(function (b) { return !isDailyPaidAuxiliaryBot(b); });
+      var sisayiMainLockedOnly = false;
+      if (isSisayiFolderName(cleanF)) {
+        var sisayiMainScoped = getSisayiMainTargetBots(includeLocked, cleanF);
+        if (sisayiMainScoped) {
+          if (sisayiMainScoped.active.length > 0) {
+            effectiveTargetBots = sisayiMainScoped.active;
+          } else if (sisayiMainScoped.isLockedOnly) {
+            effectiveTargetBots = [];
+            sisayiMainLockedOnly = true;
+          }
+        }
+      }
+      var isLockedOnly = (allFolderBots.length > 0 && unlockedBots.length === 0) || sisayiMainLockedOnly;
       var hasLockedBots = allFolderBots.length > unlockedBots.length || (isFolderLocked(cleanF) && !isFolderUnlocked(cleanF));
       var totalCredit = 0;
       var totalPaid = 0;
       var totalRemaining = 0;
       var supportedCount = 0;
-      targetBots.forEach(function (b) {
+      effectiveTargetBots.forEach(function (b) {
         var bs = computeBotRominbalceSummary(b, calMode, includeLocked);
         if (bs.supported) {
           supportedCount++;
@@ -34237,7 +34408,7 @@
             if (typeof hasUserPermission === 'function' && !hasUserPermission('statementShow', b)) return false;
             if (!isAllScope && normalizeFolderName(b.folder).toLowerCase() !== String(scopeFld).trim().toLowerCase()) return false;
             var d = detectLedgerColumns(b);
-            if (isStockOrProductionOnlyBot(b, d)) return false;
+            if (isStockOrProductionOnlyBot(b, d) || isDailyPaidAuxiliaryBot(b, d)) return false;
             if (hasCustomerStatementSupport(b)) return true;
             return Boolean(d.balCol || d.saleAmtCol || d.genericTotalCol || d.hasProductPriceCols || d.payAmtCol);
           });
@@ -34269,9 +34440,13 @@
             return acc + (item.supportedCount || 0);
           }, 0);
           if (statementTables.length > 0 || anyBalanceTablesCount > 0) {
+            var isSisayiScopeDash = !isAllScope && isSisayiFolderName(scopeFld);
+            var sisayiMainDash = isSisayiScopeDash ? getSisayiMainTargetBots(false, scopeFld) : null;
             var ledgerData = buildCustomerLedgerData({
               folder: scopeFld,
+              botId: (sisayiMainDash && sisayiMainDash.active.length === 1) ? sisayiMainDash.active[0].id : 'all',
               includeAllCustomerTables: true,
+              excludeCollectionOnly: true,
               includeLocked: false,
               calendarMode: calMode
             });
@@ -34300,7 +34475,7 @@
             allFoldersSummary,
             false
           );
-          sisayiInfo = computeMatchedFoldersRemainingBalance(
+          sisayiInfo = computeSisayiMainRemainingBalance(calMode, false) || computeMatchedFoldersRemainingBalance(
             'Sisayisale',
             ['sisaisale', 'sisaisales', 'sisayisale', 'sisayisales', 'sisaysale', 'sisaysales', 'sisayesale', 'sisaesale', 'sisaisel', 'sisai', 'sisayi'],
             /(?:sis[ae][yi]?|ሲሳይ)/i,
