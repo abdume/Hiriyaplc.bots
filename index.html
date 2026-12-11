@@ -3919,6 +3919,7 @@
           role: 'user',
           allowedFolders: ['Sisayisale'],
           allowedTables: [],
+          allowedBotIds: [],
           permissions: Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS)
         },
         {
@@ -3931,6 +3932,7 @@
           role: 'user',
           allowedFolders: ['shmsesale'],
           allowedTables: [],
+          allowedBotIds: [],
           permissions: Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS)
         }
       ];
@@ -3958,6 +3960,7 @@
         role: role,
         allowedFolders: splitList(raw.allowedFolders),
         allowedTables: splitList(raw.allowedTables),
+        allowedBotIds: splitList(raw.allowedBotIds),
         permissions: normalizeClientUserTablePermissions(raw.permissions),
         updatedAt: raw.updatedAt || new Date().toISOString()
       };
@@ -7264,8 +7267,9 @@
           renderAdminModal(state.modal);
         }
       } else if (state.modal && state.modal.type === 'cyber_control' && !state.modal.gateRecoveryOpen) {
-        var cyInp = document.getElementById('cy-blk-inp');
-        if (document.activeElement !== cyInp && document.activeElement !== document.getElementById('cy-gate-inp')) {
+        var aeCy = document.activeElement;
+        var typingCy = aeCy && (aeCy.id === 'cy-blk-inp' || aeCy.id === 'cy-gate-inp' || (aeCy.id && aeCy.id.indexOf('cyp-') === 0) || (aeCy.className && String(aeCy.className).indexOf('cyp-') !== -1));
+        if (!typingCy && !(state.modal.tab === 'permissions' && (state.modal.permDirty || state.modal.editRuleId))) {
           renderCyberControlModal(state.modal);
         }
       } else if (!state.activeBotId && !state.modal) {
@@ -8631,15 +8635,65 @@
       return false;
     }
 
+    function parseTableScopeToken(allowedRaw) {
+      var aClean = String(allowedRaw || '').trim();
+      if (!aClean) return null;
+      var sepIdx = aClean.indexOf('::');
+      var sepLen = 2;
+      if (sepIdx === -1) {
+        sepIdx = aClean.indexOf(' / ');
+        sepLen = 3;
+      }
+      if (sepIdx > 0) {
+        var fp = aClean.slice(0, sepIdx).trim();
+        var tp = aClean.slice(sepIdx + sepLen).trim();
+        if (fp && tp) return { folder: fp, table: tp, raw: aClean };
+      }
+      return { folder: '', table: aClean, raw: aClean };
+    }
+
     function isTableTokenMatch(allowedRaw, bot) {
       if (!allowedRaw || !bot) return false;
       var aClean = String(allowedRaw).trim();
       if (!aClean) return false;
       if (String(bot.id || '') === aClean) return true;
-      if (String(bot.name || '').trim().toLowerCase() === aClean.toLowerCase()) return true;
+      var bNameLow = String(bot.name || '').trim().toLowerCase();
+      if (bNameLow && bNameLow === aClean.toLowerCase()) return true;
+      var parsed = parseTableScopeToken(aClean);
+      if (parsed && parsed.folder) {
+        if (!isFolderTokenMatch(parsed.folder, normalizeFolderName(bot.folder))) return false;
+        var ptLow = parsed.table.toLowerCase();
+        if (String(bot.id || '') === parsed.table || (bNameLow && bNameLow === ptLow)) return true;
+        var ptTok = normalizeAccessIdentityToken(parsed.table);
+        var btTok = normalizeAccessIdentityToken(bot.name || '');
+        return Boolean(ptTok && btTok && ptTok === btTok);
+      }
       var aTok = normalizeAccessIdentityToken(aClean);
       var bTok = normalizeAccessIdentityToken(bot.name || '');
       return Boolean(aTok && bTok && aTok === bTok);
+    }
+
+    function ruleMatchesSpecificBot(rule, bot) {
+      if (!rule || !bot) return false;
+      var allowedBotIds = Array.isArray(rule.allowedBotIds) ? rule.allowedBotIds : [];
+      var allowedTables = Array.isArray(rule.allowedTables) ? rule.allowedTables : [];
+      var botIdStr = String(bot.id || '');
+      if (allowedBotIds.indexOf(botIdStr) !== -1) return true;
+      var bFolderLow = normalizeFolderName(bot.folder).toLowerCase();
+      var bNameNorm = normalizeAccessIdentityToken(bot.name || '');
+      if (allowedBotIds.length > 0 && bNameNorm) {
+        // If exact bot IDs were chosen for another table with the exact same folder+name, do not leak siblings by name
+        var hasSiblingIdInSameFolder = (state.bots || []).some(function (ob) {
+          return ob && ob.id !== bot.id && !isBotTombstoned(ob) &&
+            allowedBotIds.indexOf(String(ob.id || '')) !== -1 &&
+            normalizeFolderName(ob.folder).toLowerCase() === bFolderLow &&
+            normalizeAccessIdentityToken(ob.name || '') === bNameNorm;
+        });
+        if (hasSiblingIdInSameFolder) {
+          return allowedTables.some(function (at) { return String(at || '').trim() === botIdStr; });
+        }
+      }
+      return allowedTables.some(function (at) { return isTableTokenMatch(at, bot); });
     }
 
     function getRawWorkspaceFolders() {
@@ -8672,11 +8726,12 @@
       var allowedFolders = Array.isArray(rule.allowedFolders) ? rule.allowedFolders : [];
       if (allowedFolders.some(function (af) { return isFolderTokenMatch(af, cleanF); })) return true;
       var allowedTables = Array.isArray(rule.allowedTables) ? rule.allowedTables : [];
-      if (allowedFolders.length === 0 && allowedTables.length > 0) {
+      var allowedBotIds = Array.isArray(rule.allowedBotIds) ? rule.allowedBotIds : [];
+      if (allowedTables.length > 0 || allowedBotIds.length > 0) {
         return (state.bots || []).some(function (b) {
           return b && !isBotTombstoned(b) &&
             normalizeFolderName(b.folder).toLowerCase() === cleanF.toLowerCase() &&
-            allowedTables.some(function (at) { return isTableTokenMatch(at, b); });
+            ruleMatchesSpecificBot(rule, b);
         });
       }
       return false;
@@ -8689,16 +8744,39 @@
       if (!rule) return false;
       if (rule.role === 'admin') return true;
       var allowedTables = Array.isArray(rule.allowedTables) ? rule.allowedTables : [];
+      var allowedBotIds = Array.isArray(rule.allowedBotIds) ? rule.allowedBotIds : [];
       var allowedFolders = Array.isArray(rule.allowedFolders) ? rule.allowedFolders : [];
-      if (allowedTables.length > 0) {
-        var tblMatch = allowedTables.some(function (at) { return isTableTokenMatch(at, bot); });
-        if (!tblMatch) return false;
-        if (allowedFolders.length > 0) {
-          return allowedFolders.some(function (af) { return isFolderTokenMatch(af, normalizeFolderName(bot.folder)); });
-        }
-        return true;
+      var hasSpecificTables = allowedTables.length > 0 || allowedBotIds.length > 0;
+      if (!hasSpecificTables) {
+        return canUserAccessFolder(bot.folder);
       }
-      return canUserAccessFolder(bot.folder);
+      if (ruleMatchesSpecificBot(rule, bot)) return true;
+
+      // Per-folder scoping: if specific tables were picked in OTHER folder(s) while this folder is in allowedFolders with no per-table restriction in it, allow whole folder.
+      var bFolder = normalizeFolderName(bot.folder);
+      var bFolderAllowed = allowedFolders.some(function (af) { return isFolderTokenMatch(af, bFolder); });
+      if (!bFolderAllowed) return false;
+
+      var activeBots = (state.bots || []).filter(function (x) { return x && !isBotTombstoned(x); });
+      var folderHasScopedTable = activeBots.some(function (x) {
+        return normalizeFolderName(x.folder).toLowerCase() === bFolder.toLowerCase() && ruleMatchesSpecificBot(rule, x);
+      }) || allowedTables.some(function (at) {
+        var p = parseTableScopeToken(at);
+        return p && p.folder && isFolderTokenMatch(p.folder, bFolder);
+      });
+      if (folderHasScopedTable) return false;
+
+      // Check that every specified table token/id resolves to a known table in another folder (so an unmatched typo never leaks all tables)
+      var allBotsAny = Array.isArray(state.bots) ? state.bots : [];
+      var allBotIdsResolved = allowedBotIds.every(function (bid) {
+        return allBotsAny.some(function (x) { return x && String(x.id || '') === String(bid || ''); });
+      });
+      var allTableTokensResolved = allowedTables.every(function (at) {
+        var p = parseTableScopeToken(at);
+        if (p && p.folder) return true;
+        return activeBots.some(function (x) { return isTableTokenMatch(at, x); });
+      });
+      return allBotIdsResolved && allTableTokensResolved;
     }
 
     function getActiveUserPermissions() {
@@ -8755,7 +8833,7 @@
       var sig = getUserIdentitySignals();
       var isAdm = isFullWorkspaceAdmin() ? '1' : '0';
       var rule = findMatchingUserAccessRule();
-      var rPart = rule ? (rule.id + ':' + rule.role + ':' + JSON.stringify(rule.allowedFolders) + ':' + JSON.stringify(rule.allowedTables) + ':' + JSON.stringify(rule.permissions)) : 'none';
+      var rPart = rule ? (rule.id + ':' + rule.role + ':' + JSON.stringify(rule.allowedFolders) + ':' + JSON.stringify(rule.allowedTables) + ':' + JSON.stringify(rule.allowedBotIds || []) + ':' + JSON.stringify(rule.permissions)) : 'none';
       return [isAdm, sig.tgId, sig.tgUsername, sig.savedName, sig.guestActor, sig.authEmail, rPart].join('|');
     }
 
@@ -19219,6 +19297,9 @@
       flushPendingPersist();
       state.modal = Object.assign({ type: type }, opt);
       renderModal();
+      if (type === 'cyber_control' && typeof pullServerActivityState === 'function' && hasBackendApiServer()) {
+        pullServerActivityState('cyber_open');
+      }
     }
 
     function closeModal() {
@@ -20263,28 +20344,161 @@
           role: 'user',
           allowedFolders: [],
           allowedTables: [],
+          allowedBotIds: [],
           permissions: Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS)
         });
         if (!draft.permissions) draft.permissions = Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS);
+        if (!Array.isArray(draft.allowedBotIds)) draft.allowedBotIds = [];
+        if (!Array.isArray(draft.allowedTables)) draft.allowedTables = [];
         m.permDraft = draft;
+
+        var selectableUsers = [];
+        var seenSelectableKeys = {};
+        var pushSelectableUser = function (cand) {
+          if (!cand) return;
+          var dispN = String(cand.displayName || cand.label || '').trim();
+          var tgIdN = String(cand.telegramId || '').trim();
+          var tgUserN = String(cand.telegramUsername || '').trim();
+          if (tgUserN && tgUserN.charAt(0) !== '@') tgUserN = '@' + tgUserN;
+          if (!dispN && !tgIdN && !tgUserN) return;
+          var dedupKey = tgIdN
+            ? ('tg:' + tgIdN)
+            : (tgUserN ? ('un:' + tgUserN.toLowerCase()) : ('nm:' + normalizeAccessIdentityToken(dispN)));
+          if (!dedupKey || seenSelectableKeys[dedupKey]) return;
+          seenSelectableKeys[dedupKey] = true;
+          var matchedExistingRule = accessRules.find(function (ar) {
+            return doesRuleMatchSignalList(ar, [dispN, cand.actor || '', cand.label || '', tgUserN], tgIdN, tgUserN.replace(/^@+/, ''));
+          }) || null;
+          selectableUsers.push({
+            key: String(cand.key || dedupKey),
+            displayName: dispN,
+            label: String(cand.label || dispN || tgUserN || tgIdN).trim(),
+            telegramId: tgIdN,
+            telegramUsername: tgUserN,
+            aliases: Array.isArray(cand.aliases) ? cand.aliases.filter(Boolean) : [],
+            sourceTag: cand.sourceTag || 'User',
+            existingRuleId: matchedExistingRule ? matchedExistingRule.id : ''
+          });
+        };
+        userList.forEach(function (u) {
+          pushSelectableUser({
+            key: 'wu:' + u.id,
+            label: u.telegramFullName || u.label || u.actor || u.id,
+            displayName: u.telegramFullName || u.label || u.actor || '',
+            actor: u.actor || u.id,
+            telegramId: u.telegramId || '',
+            telegramUsername: u.telegramUsername || '',
+            aliases: [u.actor, u.label, u.telegramFullName].filter(Boolean),
+            sourceTag: u.telegramId ? 'Telegram' : (u.source || u.platform || 'Browser')
+          });
+        });
+        (state.adminConfig.telegramKnownChats || []).forEach(function (kc) {
+          if (!kc || !kc.chatId) return;
+          var lbl = String(kc.label || kc.chatId).trim();
+          var atM = lbl.match(/@([a-zA-Z0-9_]+)/);
+          var uname = atM ? ('@' + atM[1]) : '';
+          var cleanName = lbl.replace(/\(\s*-?\d+\s*\)/g, '').replace(/@[a-zA-Z0-9_]+/g, '').trim() || uname || String(kc.chatId);
+          pushSelectableUser({
+            key: 'kc:' + kc.chatId,
+            label: cleanName,
+            displayName: cleanName,
+            telegramId: String(kc.chatId),
+            telegramUsername: uname,
+            aliases: [cleanName, uname].filter(Boolean),
+            sourceTag: 'TG Chat'
+          });
+        });
+        (state.adminConfig.telegramRecipients || []).forEach(function (tr) {
+          if (!tr) return;
+          pushSelectableUser({
+            key: 'tr:' + (tr.id || tr.chatId || tr.telegramUsername || tr.name),
+            label: tr.name || tr.telegramUsername || tr.chatId || '',
+            displayName: tr.name || '',
+            telegramId: tr.chatId ? String(tr.chatId) : '',
+            telegramUsername: tr.telegramUsername || '',
+            aliases: [tr.name, tr.telegramUsername].filter(Boolean),
+            sourceTag: 'TG Saved'
+          });
+        });
+        (state.auditLogs || []).slice(0, 120).forEach(function (lg) {
+          if (!lg) return;
+          if (!lg.telegramId && !lg.telegramUsername && (!lg.actor || String(lg.actor).toLowerCase() === 'abdulfeta')) return;
+          pushSelectableUser({
+            key: 'lg:' + (lg.telegramId || lg.telegramUsername || lg.actor),
+            label: lg.telegramFullName || lg.actor || lg.telegramUsername || '',
+            displayName: lg.telegramFullName || lg.actor || '',
+            actor: lg.actor || '',
+            telegramId: lg.telegramId || '',
+            telegramUsername: lg.telegramUsername || '',
+            aliases: [lg.actor, lg.telegramFullName].filter(Boolean),
+            sourceTag: lg.telegramId ? 'TG Activity' : (lg.source || 'Activity')
+          });
+        });
+        accessRules.forEach(function (ar) {
+          pushSelectableUser({
+            key: 'ar:' + ar.id,
+            label: ar.label || ar.displayName || ar.telegramUsername || ar.telegramId,
+            displayName: ar.displayName || ar.label || '',
+            telegramId: ar.telegramId || '',
+            telegramUsername: ar.telegramUsername || '',
+            aliases: ar.aliases || [],
+            sourceTag: 'Rule'
+          });
+        });
+
         var selFolderSet = {};
         (draft.allowedFolders || []).forEach(function (fn) { selFolderSet[String(fn || '').trim().toLowerCase()] = true; });
-        var selTableSet = {};
-        (draft.allowedTables || []).forEach(function (tn) { selTableSet[String(tn || '').trim().toLowerCase()] = true; });
+        var selBotIdSet = {};
+        (draft.allowedBotIds || []).forEach(function (bid) { selBotIdSet[String(bid || '').trim()] = true; });
+        var botNameCountMap = {};
+        allWorkspaceBots.forEach(function (b) {
+          var nk = normalizeAccessIdentityToken(b.name || '');
+          if (nk) botNameCountMap[nk] = (botNameCountMap[nk] || 0) + 1;
+        });
+        var botsByFolderGroup = {};
+        allWorkspaceBots.forEach(function (b) {
+          var bf = normalizeFolderName(b.folder || 'General');
+          if (!botsByFolderGroup[bf]) botsByFolderGroup[bf] = [];
+          botsByFolderGroup[bf].push(b);
+        });
+        var isFolderDraftChecked = function (fn) {
+          return Boolean(selFolderSet[String(fn || '').toLowerCase()] || (draft.allowedFolders || []).some(function (af) { return isFolderTokenMatch(af, fn); }));
+        };
+        var orderedTableFolders = Object.keys(botsByFolderGroup).sort(function (a, b) {
+          var ca = isFolderDraftChecked(a) ? 0 : 1;
+          var cb = isFolderDraftChecked(b) ? 0 : 1;
+          if (ca !== cb) return ca - cb;
+          return a.localeCompare(b);
+        });
+        var formatBotRuleDisplayToken = function (b) {
+          var bf = normalizeFolderName(b.folder || 'General');
+          return bf + ' / ' + b.name;
+        };
+        var isBotCheckedInDraft = function (b) {
+          if (!b) return false;
+          var bidStr = String(b.id || '');
+          if (selBotIdSet[bidStr]) return true;
+          return ruleMatchesSpecificBot(draft, b);
+        };
+        var tblFolderFilter = m.tblFolderFilter || 'all';
+        var tblSearchQ = String(m.tblSearchQuery || '').trim().toLowerCase();
 
         bodyHtml = '<div style="padding:12px 14px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:12px;display:flex;flex-direction:column;gap:10px;">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
             '<div style="font-size:13px;font-weight:800;color:#0F172A;">' + (draft.id ? ('Edit User Access Rule: ' + esc(draft.label || draft.displayName || draft.telegramUsername || draft.telegramId)) : 'Add User &amp; Folder/Table Permission Rule') + '</div>' +
             (draft.id ? '<button type="button" id="cyp-new-btn" class="btn btn-outline" style="padding:4px 10px;font-size:11px;">+ New User Rule</button>' : '') +
           '</div>' +
-          (userList.length > 0
+          (selectableUsers.length > 0
             ? '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-                '<span style="font-size:11px;font-weight:700;color:#475569;">Quick-fill from detected user:</span>' +
-                '<select id="cyp-pick-detected" class="form-select" style="flex:1;min-width:190px;padding:5px 8px;font-size:11.5px;">' +
-                  '<option value="">-- Choose detected Telegram / Browser user --</option>' +
-                  userList.map(function (u) {
-                    var info = (u.label || u.id) + (u.telegramId ? (' · TG:' + u.telegramId) : '') + (u.telegramUsername ? (' (' + u.telegramUsername + ')') : '');
-                    return '<option value="' + esc(u.id) + '">' + esc(info) + '</option>';
+                '<span style="font-size:11px;font-weight:700;color:#475569;">Select User (' + selectableUsers.length + '):</span>' +
+                '<select id="cyp-pick-detected" class="form-select" style="flex:1;min-width:210px;padding:6px 9px;font-size:11.5px;">' +
+                  '<option value="">-- Choose Telegram / Browser user to add or edit rule --</option>' +
+                  selectableUsers.map(function (su) {
+                    var info = su.label +
+                      (su.telegramId ? (' · ID:' + su.telegramId) : '') +
+                      (su.telegramUsername ? (' (' + su.telegramUsername + ')') : '') +
+                      ' [' + su.sourceTag + (su.existingRuleId ? ' · Has Rule' : '') + ']';
+                    return '<option value="' + esc(su.key) + '">' + esc(info) + '</option>';
                   }).join('') +
                 '</select>' +
               '</div>'
@@ -20302,32 +20516,72 @@
             '<div><label class="field-label">Label / Extra Aliases (comma)</label><input id="cyp-aliases" class="form-input" value="' + esc((draft.aliases || []).join(', ')) + '" placeholder="sisayi, sisai, shamse, shemse" /></div>' +
           '</div>' +
           '<div>' +
-            '<label class="field-label">Assigned Folder(s) (non-admin sees ONLY checked folders)</label>' +
-            '<div style="display:flex;gap:6px;flex-wrap:wrap;padding:8px;background:#fff;border:1px solid #CBD5E1;border-radius:8px;margin-bottom:6px;max-height:95px;overflow-y:auto;">' +
+            '<label class="field-label">Assigned Folder(s) (checked folders allow all tables inside unless specific tables are checked below)</label>' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;padding:8px;background:#fff;border:1px solid #CBD5E1;border-radius:8px;margin-bottom:6px;max-height:110px;overflow-y:auto;">' +
               (allWorkspaceFolders.length === 0
                 ? '<span style="font-size:11px;color:#64748B;">No folders yet</span>'
                 : allWorkspaceFolders.map(function (fn) {
-                    var chk = selFolderSet[fn.toLowerCase()] || (draft.allowedFolders || []).some(function (af) { return isFolderTokenMatch(af, fn); });
+                    var chk = isFolderDraftChecked(fn);
+                    var fnBotCount = (botsByFolderGroup[fn] || []).length;
                     return '<label style="display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:6px;border:1px solid ' + (chk ? '#2563EB;background:#EFF6FF;color:#1E40AF' : '#E2E8F0;background:#F8FAFC;color:#334155') + ';font-size:11.5px;font-weight:700;cursor:pointer;">' +
                       '<input type="checkbox" class="cyp-folder-chk" value="' + esc(fn) + '" ' + (chk ? 'checked' : '') + ' />' +
-                      '<span>' + esc(fn) + '</span></label>';
+                      '<span>' + esc(fn) + ' (' + fnBotCount + ')</span></label>';
                   }).join('')) +
             '</div>' +
-            '<input id="cyp-folders-txt" class="form-input" value="' + esc((draft.allowedFolders || []).join(', ')) + '" placeholder="Assigned folder names (comma-separated, e.g. Sisayisale)" />' +
+            '<input id="cyp-folders-txt" class="form-input" value="' + esc((draft.allowedFolders || []).join(', ')) + '" placeholder="Assigned folder names (comma-separated, e.g. General, Sisayisale)" />' +
           '</div>' +
           '<div>' +
-            '<label class="field-label">Optional Specific Table(s) Override (leave blank = all tables inside assigned folders)</label>' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:4px;">' +
+              '<label class="field-label" style="margin:0;">Allow Specific Table(s) (' + allWorkspaceBots.length + ' total — pick any 1 or more tables in any folder, e.g. General: sale, stock)</label>' +
+              '<div style="display:flex;gap:4px;">' +
+                '<button type="button" id="cyp-tbl-sel-visible" class="btn btn-outline" style="padding:3px 8px;font-size:10.5px;">Select Visible</button>' +
+                '<button type="button" id="cyp-tbl-clear-all" class="btn btn-outline" style="padding:3px 8px;font-size:10.5px;">Clear Tables</button>' +
+              '</div>' +
+            '</div>' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;">' +
+              '<select id="cyp-tbl-folder-filter" class="form-select" style="flex:1;min-width:150px;padding:5px 8px;font-size:11.5px;">' +
+                '<option value="all"' + (tblFolderFilter === 'all' ? ' selected' : '') + '>All Folders (' + allWorkspaceBots.length + ' tables)</option>' +
+                orderedTableFolders.map(function (fn) {
+                  return '<option value="' + esc(fn) + '"' + (tblFolderFilter === fn ? ' selected' : '') + '>' + esc(fn) + ' (' + botsByFolderGroup[fn].length + ' tables)</option>';
+                }).join('') +
+              '</select>' +
+              '<input id="cyp-tbl-search" class="form-input" style="flex:1.2;min-width:150px;padding:5px 8px;font-size:11.5px;" value="' + esc(m.tblSearchQuery || '') + '" placeholder="Search table name (e.g. sale, stock)..." />' +
+            '</div>' +
             (allWorkspaceBots.length > 0
-              ? '<div style="display:flex;gap:6px;flex-wrap:wrap;padding:8px;background:#fff;border:1px solid #CBD5E1;border-radius:8px;margin-bottom:6px;max-height:95px;overflow-y:auto;">' +
-                  allWorkspaceBots.slice(0, 60).map(function (b) {
-                    var chkT = selTableSet[String(b.id || '').toLowerCase()] || selTableSet[String(b.name || '').trim().toLowerCase()];
-                    return '<label style="display:inline-flex;align-items:center;gap:5px;padding:3px 7px;border-radius:6px;border:1px solid ' + (chkT ? '#059669;background:#ECFDF5;color:#065F46' : '#E2E8F0;background:#F8FAFC;color:#334155') + ';font-size:11px;font-weight:600;cursor:pointer;">' +
-                      '<input type="checkbox" class="cyp-table-chk" value="' + esc(b.name) + '" ' + (chkT ? 'checked' : '') + ' />' +
-                      '<span>' + esc(b.folder || 'General') + ' / ' + esc(b.name) + '</span></label>';
+              ? '<div id="cyp-tbl-groups-wrap" style="display:flex;flex-direction:column;gap:8px;padding:8px;background:#fff;border:1px solid #CBD5E1;border-radius:8px;margin-bottom:6px;max-height:190px;overflow-y:auto;">' +
+                  orderedTableFolders.map(function (fn) {
+                    var grpBots = botsByFolderGroup[fn] || [];
+                    var grpMatchCount = 0;
+                    var grpHtml = grpBots.map(function (b) {
+                      var chkT = isBotCheckedInDraft(b);
+                      var folderVisible = (tblFolderFilter === 'all' || tblFolderFilter === fn);
+                      var searchVisible = !tblSearchQ ||
+                        String(b.name || '').toLowerCase().indexOf(tblSearchQ) !== -1 ||
+                        fn.toLowerCase().indexOf(tblSearchQ) !== -1;
+                      var itemVisible = folderVisible && searchVisible;
+                      if (itemVisible) grpMatchCount++;
+                      var rowCnt = Array.isArray(b.rows) ? b.rows.length : 0;
+                      return '<label class="cyp-table-item" data-item-folder="' + esc(fn) + '" data-item-name="' + esc(String(b.name || '').toLowerCase()) + '" style="display:' + (itemVisible ? 'inline-flex' : 'none') + ';align-items:center;gap:5px;padding:4px 8px;border-radius:6px;border:1px solid ' + (chkT ? '#059669;background:#ECFDF5;color:#065F46' : '#E2E8F0;background:#F8FAFC;color:#334155') + ';font-size:11.5px;font-weight:600;cursor:pointer;">' +
+                        '<input type="checkbox" class="cyp-table-chk" data-bot-id="' + esc(b.id) + '" data-bot-name="' + esc(b.name) + '" data-bot-folder="' + esc(fn) + '" data-bot-token="' + esc(formatBotRuleDisplayToken(b)) + '" value="' + esc(b.id) + '" ' + (chkT ? 'checked' : '') + ' />' +
+                        '<span>' + esc(b.name) + '</span>' +
+                        '<span style="font-size:10px;color:#64748B;">(' + rowCnt + ')</span>' +
+                      '</label>';
+                    }).join('');
+                    var grpCheckedCount = grpBots.filter(isBotCheckedInDraft).length;
+                    return '<div class="cyp-tbl-group" data-group-folder="' + esc(fn) + '" style="display:' + (grpMatchCount > 0 ? 'flex' : 'none') + ';flex-direction:column;gap:5px;padding-bottom:6px;border-bottom:1px dashed #E2E8F0;">' +
+                      '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">' +
+                        '<span style="font-size:11px;font-weight:800;color:#0F172A;">📁 ' + esc(fn) + ' (' + grpBots.length + ' tables' + (grpCheckedCount > 0 ? (' · ' + grpCheckedCount + ' allowed') : '') + ')</span>' +
+                        '<div style="display:flex;gap:4px;">' +
+                          '<button type="button" class="cyp-grp-all" data-gfolder="' + esc(fn) + '" style="font-size:10px;font-weight:700;color:#047857;padding:1px 6px;border:1px solid #A7F3D0;border-radius:5px;background:#ECFDF5;">Allow All</button>' +
+                          '<button type="button" class="cyp-grp-none" data-gfolder="' + esc(fn) + '" style="font-size:10px;font-weight:700;color:#64748B;padding:1px 6px;border:1px solid #CBD5E1;border-radius:5px;background:#F8FAFC;">None</button>' +
+                        '</div>' +
+                      '</div>' +
+                      '<div style="display:flex;gap:5px;flex-wrap:wrap;">' + grpHtml + '</div>' +
+                    '</div>';
                   }).join('') +
                 '</div>'
-              : '') +
-            '<input id="cyp-tables-txt" class="form-input" value="' + esc((draft.allowedTables || []).join(', ')) + '" placeholder="Optional table names or IDs (comma-separated)..." />' +
+              : '<div style="padding:8px;font-size:11px;color:#64748B;background:#fff;border:1px solid #CBD5E1;border-radius:8px;margin-bottom:6px;">No tables in workspace yet.</div>') +
+            '<input id="cyp-tables-txt" class="form-input" value="' + esc((draft.allowedTables || []).join(', ')) + '" placeholder="Selected table names (leave blank = all tables inside checked folders)..." />' +
           '</div>' +
           '<div>' +
             '<label class="field-label">Permitted Actions on Assigned Tables</label>' +
@@ -20355,6 +20609,17 @@
               ? '<div style="padding:14px;text-align:center;color:#64748B;font-size:12px;">No user rules configured.</div>'
               : accessRules.map(function (r) {
                   var pList = USER_PERMISSION_META.filter(function (pm) { return r.permissions && r.permissions[pm.key] !== false; }).map(function (pm) { return pm.label; });
+                  var resolvedTableLabels = [];
+                  var seenRL = {};
+                  (r.allowedBotIds || []).forEach(function (bid) {
+                    var mb = allWorkspaceBots.find(function (xb) { return String(xb.id || '') === String(bid || ''); });
+                    var lbl = mb ? ((mb.folder || 'General') + ' / ' + mb.name) : bid;
+                    if (lbl && !seenRL[lbl.toLowerCase()]) { seenRL[lbl.toLowerCase()] = true; resolvedTableLabels.push(lbl); }
+                  });
+                  (r.allowedTables || []).forEach(function (tn) {
+                    var cleanTn = String(tn || '').trim();
+                    if (cleanTn && !seenRL[cleanTn.toLowerCase()]) { seenRL[cleanTn.toLowerCase()] = true; resolvedTableLabels.push(cleanTn); }
+                  });
                   return '<div style="padding:10px 12px;border:1px solid ' + (m.editRuleId === r.id ? '#2563EB;background:#EFF6FF' : '#E2E8F0;background:#fff') + ';border-radius:10px;display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">' +
                     '<div style="min-width:0;flex:1;">' +
                       '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
@@ -20363,7 +20628,7 @@
                         (r.telegramId ? '<span class="mono" style="font-size:10.5px;background:#E0F2FE;color:#0369A1;padding:1px 6px;border-radius:4px;">ID: ' + esc(r.telegramId) + '</span>' : '') +
                         (r.telegramUsername ? '<span style="font-size:10.5px;background:#F1F5F9;color:#334155;padding:1px 6px;border-radius:4px;">' + esc(r.telegramUsername) + '</span>' : '') +
                       '</div>' +
-                      '<div style="font-size:11px;color:#334155;margin-top:4px;"><strong>Folders:</strong> ' + esc((r.allowedFolders || []).join(', ') || 'None') + (r.allowedTables && r.allowedTables.length ? (' &middot; <strong>Tables:</strong> ' + esc(r.allowedTables.join(', '))) : '') + '</div>' +
+                      '<div style="font-size:11px;color:#334155;margin-top:4px;"><strong>Folders:</strong> ' + esc((r.allowedFolders || []).join(', ') || (resolvedTableLabels.length ? 'Auto from Tables' : 'None')) + (resolvedTableLabels.length ? (' &middot; <strong>Tables (' + resolvedTableLabels.length + '):</strong> ' + esc(resolvedTableLabels.join(', '))) : '') + '</div>' +
                       '<div style="font-size:10.5px;color:#047857;margin-top:2px;"><strong>Allowed (' + pList.length + '/8):</strong> ' + esc(pList.join(', ') || 'Read-only view') + '</div>' +
                     '</div>' +
                     '<div style="display:flex;gap:6px;flex-shrink:0;">' +
@@ -20584,40 +20849,233 @@
         document.getElementById('cy-quick-lock-screen').onclick = function () { openModal('access_code'); };
         document.getElementById('cy-quick-folder-lock').onclick = function () { openModal('folder_lock'); };
       } else if (m.tab === 'permissions') {
+        var splitCsv = function (str) {
+          return String(str || '').split(/[\n,;]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+        };
+        var syncDraftInputsToState = function () {
+          if (!m.permDraft) return;
+          var dEl = document.getElementById('cyp-display');
+          var rEl = document.getElementById('cyp-role');
+          var idEl = document.getElementById('cyp-tg-id');
+          var unEl = document.getElementById('cyp-tg-user');
+          var alEl = document.getElementById('cyp-aliases');
+          var fEl = document.getElementById('cyp-folders-txt');
+          var tEl = document.getElementById('cyp-tables-txt');
+          if (dEl) m.permDraft.displayName = dEl.value.trim();
+          if (rEl) m.permDraft.role = rEl.value === 'admin' ? 'admin' : 'user';
+          if (idEl) m.permDraft.telegramId = idEl.value.trim();
+          if (unEl) m.permDraft.telegramUsername = unEl.value.trim();
+          if (alEl) m.permDraft.aliases = splitCsv(alEl.value);
+          if (fEl) m.permDraft.allowedFolders = splitCsv(fEl.value);
+          if (tEl) m.permDraft.allowedTables = splitCsv(tEl.value);
+          var checkedIds = [];
+          document.querySelectorAll('.cyp-table-chk:checked').forEach(function (c) {
+            var bid = c.getAttribute('data-bot-id') || c.value;
+            if (bid) checkedIds.push(bid);
+          });
+          m.permDraft.allowedBotIds = checkedIds;
+          var pObj = {};
+          document.querySelectorAll('.cyp-perm-chk').forEach(function (chk) {
+            pObj[chk.getAttribute('data-pkey')] = !!chk.checked;
+          });
+          if (Object.keys(pObj).length > 0) m.permDraft.permissions = pObj;
+        };
+        var updateTableLabelStyles = function () {
+          document.querySelectorAll('.cyp-table-chk').forEach(function (chk) {
+            var lbl = chk.closest('label');
+            if (!lbl) return;
+            if (chk.checked) {
+              lbl.style.borderColor = '#059669';
+              lbl.style.background = '#ECFDF5';
+              lbl.style.color = '#065F46';
+            } else {
+              lbl.style.borderColor = '#E2E8F0';
+              lbl.style.background = '#F8FAFC';
+              lbl.style.color = '#334155';
+            }
+          });
+        };
         var syncRuleFolderText = function () {
           var checked = [];
-          document.querySelectorAll('.cyp-folder-chk:checked').forEach(function (c) { checked.push(c.value); });
+          document.querySelectorAll('.cyp-folder-chk').forEach(function (c) {
+            var lbl = c.closest('label');
+            if (c.checked) {
+              checked.push(c.value);
+              if (lbl) { lbl.style.borderColor = '#2563EB'; lbl.style.background = '#EFF6FF'; lbl.style.color = '#1E40AF'; }
+            } else if (lbl) {
+              lbl.style.borderColor = '#E2E8F0'; lbl.style.background = '#F8FAFC'; lbl.style.color = '#334155';
+            }
+          });
           var fTxt = document.getElementById('cyp-folders-txt');
           if (fTxt) fTxt.value = checked.join(', ');
+          m.permDirty = true;
+          syncDraftInputsToState();
         };
         var syncRuleTableText = function () {
-          var checkedT = [];
-          document.querySelectorAll('.cyp-table-chk:checked').forEach(function (c) { checkedT.push(c.value); });
+          var checkedTokens = [];
+          var checkedIds = [];
+          var seenTok = {};
+          document.querySelectorAll('.cyp-table-chk:checked').forEach(function (c) {
+            var bid = c.getAttribute('data-bot-id') || c.value;
+            var tok = c.getAttribute('data-bot-token') || c.getAttribute('data-bot-name') || c.value;
+            if (bid) checkedIds.push(bid);
+            if (tok && !seenTok[tok.toLowerCase()]) {
+              seenTok[tok.toLowerCase()] = true;
+              checkedTokens.push(tok);
+            }
+          });
           var tTxt = document.getElementById('cyp-tables-txt');
-          if (tTxt) tTxt.value = checkedT.join(', ');
+          if (tTxt) tTxt.value = checkedTokens.join(', ');
+          m.permDirty = true;
+          if (m.permDraft) {
+            m.permDraft.allowedBotIds = checkedIds;
+            m.permDraft.allowedTables = checkedTokens;
+          }
+          updateTableLabelStyles();
         };
+        var applyTableFilterDom = function () {
+          var fVal = (document.getElementById('cyp-tbl-folder-filter') || {}).value || 'all';
+          var qVal = String((document.getElementById('cyp-tbl-search') || {}).value || '').trim().toLowerCase();
+          m.tblFolderFilter = fVal;
+          m.tblSearchQuery = qVal;
+          document.querySelectorAll('.cyp-tbl-group').forEach(function (grp) {
+            var gf = grp.getAttribute('data-group-folder') || '';
+            var folderMatch = (fVal === 'all' || fVal === gf);
+            var visibleInGrp = 0;
+            grp.querySelectorAll('.cyp-table-item').forEach(function (item) {
+              var nm = item.getAttribute('data-item-name') || '';
+              var show = folderMatch && (!qVal || nm.indexOf(qVal) !== -1 || gf.toLowerCase().indexOf(qVal) !== -1);
+              item.style.display = show ? 'inline-flex' : 'none';
+              if (show) visibleInGrp++;
+            });
+            grp.style.display = visibleInGrp > 0 ? 'flex' : 'none';
+          });
+        };
+
         document.querySelectorAll('.cyp-folder-chk').forEach(function (chk) { chk.onchange = syncRuleFolderText; });
         document.querySelectorAll('.cyp-table-chk').forEach(function (chk) { chk.onchange = syncRuleTableText; });
+        document.querySelectorAll('.cyp-perm-chk').forEach(function (chk) {
+          chk.onchange = function () { m.permDirty = true; syncDraftInputsToState(); };
+        });
+        ['cyp-display', 'cyp-role', 'cyp-tg-id', 'cyp-tg-user', 'cyp-aliases'].forEach(function (elId) {
+          var el = document.getElementById(elId);
+          if (el) {
+            el.oninput = function () { m.permDirty = true; syncDraftInputsToState(); };
+          }
+        });
+        var tblFilterEl = document.getElementById('cyp-tbl-folder-filter');
+        if (tblFilterEl) tblFilterEl.onchange = applyTableFilterDom;
+        var tblSearchEl = document.getElementById('cyp-tbl-search');
+        if (tblSearchEl) tblSearchEl.oninput = applyTableFilterDom;
+        document.querySelectorAll('.cyp-grp-all').forEach(function (btn) {
+          btn.onclick = function () {
+            var gf = btn.getAttribute('data-gfolder') || '';
+            document.querySelectorAll('.cyp-table-chk').forEach(function (c) {
+              if ((c.getAttribute('data-bot-folder') || '') === gf) c.checked = true;
+            });
+            syncRuleTableText();
+          };
+        });
+        document.querySelectorAll('.cyp-grp-none').forEach(function (btn) {
+          btn.onclick = function () {
+            var gf = btn.getAttribute('data-gfolder') || '';
+            document.querySelectorAll('.cyp-table-chk').forEach(function (c) {
+              if ((c.getAttribute('data-bot-folder') || '') === gf) c.checked = false;
+            });
+            syncRuleTableText();
+          };
+        });
+        var selVisBtn = document.getElementById('cyp-tbl-sel-visible');
+        if (selVisBtn) selVisBtn.onclick = function () {
+          document.querySelectorAll('.cyp-table-item').forEach(function (item) {
+            if (item.style.display !== 'none') {
+              var c = item.querySelector('.cyp-table-chk');
+              if (c) c.checked = true;
+            }
+          });
+          syncRuleTableText();
+        };
+        var clearTblsBtn = document.getElementById('cyp-tbl-clear-all');
+        if (clearTblsBtn) clearTblsBtn.onclick = function () {
+          document.querySelectorAll('.cyp-table-chk').forEach(function (c) { c.checked = false; });
+          syncRuleTableText();
+        };
+        var fTxtEl = document.getElementById('cyp-folders-txt');
+        var syncFoldersFromTextInput = function () {
+          if (!fTxtEl) return;
+          var fList = splitCsv(fTxtEl.value);
+          document.querySelectorAll('.cyp-folder-chk').forEach(function (c) {
+            var chkF = fList.some(function (af) { return isFolderTokenMatch(af, c.value); });
+            c.checked = chkF;
+            var lbl = c.closest('label');
+            if (lbl) {
+              lbl.style.borderColor = chkF ? '#2563EB' : '#E2E8F0';
+              lbl.style.background = chkF ? '#EFF6FF' : '#F8FAFC';
+              lbl.style.color = chkF ? '#1E40AF' : '#334155';
+            }
+          });
+          m.permDirty = true;
+          if (m.permDraft) m.permDraft.allowedFolders = fList;
+        };
+        if (fTxtEl) {
+          fTxtEl.oninput = syncFoldersFromTextInput;
+          fTxtEl.onchange = syncFoldersFromTextInput;
+        }
+        var tTxtEl = document.getElementById('cyp-tables-txt');
+        var syncTablesFromTextInput = function () {
+          if (!tTxtEl) return;
+          var tList = splitCsv(tTxtEl.value);
+          var matchedIds = [];
+          document.querySelectorAll('.cyp-table-chk').forEach(function (c) {
+            var bid = c.getAttribute('data-bot-id') || c.value;
+            var bObj = allWorkspaceBots.find(function (xb) { return String(xb.id || '') === String(bid || ''); });
+            var hit = bObj ? tList.some(function (at) { return isTableTokenMatch(at, bObj); }) : false;
+            c.checked = hit;
+            if (hit && bid) matchedIds.push(bid);
+          });
+          m.permDirty = true;
+          if (m.permDraft) {
+            m.permDraft.allowedTables = tList;
+            m.permDraft.allowedBotIds = matchedIds;
+          }
+          updateTableLabelStyles();
+        };
+        if (tTxtEl) {
+          tTxtEl.oninput = syncTablesFromTextInput;
+          tTxtEl.onchange = syncTablesFromTextInput;
+        }
 
         var pickDetEl = document.getElementById('cyp-pick-detected');
         if (pickDetEl) pickDetEl.onchange = function () {
-          var uid = pickDetEl.value;
-          if (!uid) return;
-          var u = userList.find(function (x) { return String(x.id) === String(uid); });
-          if (!u) return;
-          m.editRuleId = '';
-          m.permDraft = {
-            id: '',
-            label: u.telegramFullName || u.label || u.actor || '',
-            telegramId: u.telegramId || '',
-            telegramUsername: u.telegramUsername || '',
-            displayName: u.telegramFullName || u.label || u.actor || '',
-            aliases: [u.actor, u.label].filter(Boolean),
-            role: 'user',
-            allowedFolders: [],
-            allowedTables: [],
-            permissions: Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS)
-          };
+          var skey = pickDetEl.value;
+          if (!skey) return;
+          var su = selectableUsers.find(function (x) { return String(x.key) === String(skey); });
+          if (!su) return;
+          var existingRule = su.existingRuleId ? accessRules.find(function (r) { return r.id === su.existingRuleId; }) : null;
+          if (existingRule) {
+            m.editRuleId = existingRule.id;
+            m.permDraft = JSON.parse(JSON.stringify(existingRule));
+            m.permDirty = false;
+            m.statusType = 'success';
+            m.statusMsg = 'Loaded existing rule for "' + (existingRule.label || su.label) + '". Update folders/tables below and save.';
+          } else {
+            m.editRuleId = '';
+            m.permDirty = true;
+            m.permDraft = {
+              id: '',
+              label: su.label || su.displayName || su.telegramUsername || su.telegramId || '',
+              telegramId: su.telegramId || '',
+              telegramUsername: su.telegramUsername || '',
+              displayName: su.displayName || su.label || '',
+              aliases: (su.aliases || []).filter(Boolean),
+              role: 'user',
+              allowedFolders: [],
+              allowedTables: [],
+              allowedBotIds: [],
+              permissions: Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS)
+            };
+            m.statusMsg = null;
+          }
           renderCyberControlModal(m);
         };
 
@@ -20625,11 +21083,13 @@
         if (newRuleBtn) newRuleBtn.onclick = function () {
           m.editRuleId = '';
           m.permDraft = null;
+          m.permDirty = false;
           renderCyberControlModal(m);
         };
         var resetRuleBtn = document.getElementById('cyp-reset-form');
         if (resetRuleBtn) resetRuleBtn.onclick = function () {
           m.editRuleId = '';
+          m.permDirty = false;
           m.permDraft = {
             id: '',
             label: '',
@@ -20640,6 +21100,7 @@
             role: 'user',
             allowedFolders: [],
             allowedTables: [],
+            allowedBotIds: [],
             permissions: Object.assign({}, DEFAULT_USER_TABLE_PERMISSIONS)
           };
           renderCyberControlModal(m);
@@ -20663,9 +21124,12 @@
           document.querySelectorAll('.cyp-perm-chk').forEach(function (chk) {
             perms[chk.getAttribute('data-pkey')] = !!chk.checked;
           });
-          var splitCsv = function (str) {
-            return String(str || '').split(/[\n,;]+/).map(function (s) { return s.trim(); }).filter(Boolean);
-          };
+          var checkedBotIds = [];
+          var seenBid = {};
+          document.querySelectorAll('.cyp-table-chk:checked').forEach(function (chk) {
+            var bid = chk.getAttribute('data-bot-id') || chk.value;
+            if (bid && !seenBid[bid]) { seenBid[bid] = true; checkedBotIds.push(bid); }
+          });
           var savedRule = normalizeClientUserAccessRule({
             id: m.editRuleId || ('rule_' + Date.now()),
             label: disp || tgUser || tgId,
@@ -20676,6 +21140,7 @@
             role: role,
             allowedFolders: splitCsv(foldersRaw),
             allowedTables: splitCsv(tablesRaw),
+            allowedBotIds: checkedBotIds,
             permissions: perms,
             updatedAt: new Date().toISOString()
           });
@@ -20686,6 +21151,7 @@
           state.adminConfig.userAccessRules = curRules;
           m.editRuleId = '';
           m.permDraft = null;
+          m.permDirty = false;
           m.statusType = 'success';
           m.statusMsg = 'Saved permission rule for "' + (savedRule.label || savedRule.displayName) + '".';
           bumpAppPerfRev();
@@ -20701,6 +21167,7 @@
             var found = accessRules.find(function (r) { return r.id === rid; });
             if (!found) return;
             m.editRuleId = rid;
+            m.permDirty = false;
             m.permDraft = JSON.parse(JSON.stringify(found));
             renderCyberControlModal(m);
           };
@@ -20711,7 +21178,7 @@
             var rid = btn.getAttribute('data-rid');
             var curRules = getConfiguredUserAccessRules().filter(function (r) { return r.id !== rid; });
             state.adminConfig.userAccessRules = curRules;
-            if (m.editRuleId === rid) { m.editRuleId = ''; m.permDraft = null; }
+            if (m.editRuleId === rid) { m.editRuleId = ''; m.permDraft = null; m.permDirty = false; }
             m.statusType = 'success';
             m.statusMsg = 'Removed user permission rule.';
             bumpAppPerfRev();

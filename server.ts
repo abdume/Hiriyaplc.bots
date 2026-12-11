@@ -219,6 +219,7 @@ interface UserAccessRule {
   aliases: string[];
   role: 'admin' | 'user';
   allowedFolders: string[];
+  allowedTables: string[];
   allowedBotIds: string[];
   permissions: UserTablePermissions;
   updatedAt?: string;
@@ -371,6 +372,7 @@ function createDefaultUserAccessRules(): UserAccessRule[] {
       aliases: ['sisayi', 'sisai', 'sisayi sale', 'ሲሳይ'],
       role: 'user',
       allowedFolders: ['Sisayisale'],
+      allowedTables: [],
       allowedBotIds: [],
       permissions: {
         addFile: true,
@@ -392,6 +394,7 @@ function createDefaultUserAccessRules(): UserAccessRule[] {
       aliases: ['shamse', 'shemse', 'shmse', 'smse', '@shemse', 'ሸምሴ', 'ሽምሴ'],
       role: 'user',
       allowedFolders: ['shmsesale'],
+      allowedTables: [],
       allowedBotIds: [],
       permissions: {
         addFile: true,
@@ -442,8 +445,9 @@ function normalizeUserAccessRule(raw: unknown, idx: number): UserAccessRule | nu
     displayName: String(src.displayName || '').trim().slice(0, 120),
     aliases: normalizeStringList(src.aliases, 100),
     role: src.role === 'admin' ? 'admin' : 'user',
-    allowedFolders: normalizeStringList(src.allowedFolders, 100),
-    allowedBotIds: normalizeStringList(src.allowedBotIds, 100),
+    allowedFolders: normalizeStringList(src.allowedFolders, 300),
+    allowedTables: normalizeStringList(src.allowedTables, 300),
+    allowedBotIds: normalizeStringList(src.allowedBotIds, 300),
     permissions: {
       addFile: permsSrc.addFile !== false,
       insertData: permsSrc.insertData !== false,
