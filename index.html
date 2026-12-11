@@ -1042,6 +1042,33 @@
       background: #FEE2E2; color: #DC2626;
       box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.22);
     }
+    .tb-pad-head-acts {
+      display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+    }
+    .tb-pad-fx {
+      height: 40px; min-width: 44px; padding: 0 11px; border-radius: 999px; border: 1.5px solid #DDD6FE;
+      background: #F5F3FF; color: #6D28D9; font-size: 13px; font-weight: 800; font-style: italic;
+      display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+      transition: background 0.14s, border-color 0.14s;
+    }
+    .tb-pad-fx:hover, .tb-pad-fx.is-active {
+      background: #6D28D9; color: #FFFFFF; border-color: #6D28D9;
+    }
+    .tb-pad-fx-drawer {
+      margin-top: 10px; padding: 10px 11px; border-radius: 14px;
+      background: #F5F3FF; border: 1px solid #DDD6FE;
+      display: flex; flex-direction: column; gap: 8px;
+      max-height: 46vh; overflow-y: auto;
+    }
+    .tb-pad-fx-chips {
+      display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+    }
+    .tb-pad-fx-chip {
+      padding: 4px 9px; border-radius: 999px; border: 1px solid #C4B5FD;
+      background: #FFFFFF; color: #5B21B6; font-size: 11px; font-weight: 800;
+      cursor: pointer; white-space: nowrap;
+    }
+    .tb-pad-fx-chip:hover { background: #EDE9FE; }
     .tb-pad-input {
       width: 100%; border: 2px solid #0B57D0; border-radius: 999px;
       padding: 12px 18px; font-size: 16px; font-weight: 500;
@@ -1683,6 +1710,30 @@
       background: #EDE9FE; color: #4C1D95; border: 1px solid #DDD6FE;
     }
     .tb-formula-preview.is-error { background: #FEF2F2; color: #B91C1C; border-color: #FECACA; }
+    .tb-fb-box {
+      background: #FFFFFF; border: 1px solid #DDD6FE; border-radius: 10px;
+      padding: 10px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .tb-fb-tabs { display: flex; gap: 5px; flex-wrap: wrap; }
+    .tb-fb-tab {
+      padding: 4px 10px; border-radius: 8px; border: 1px solid #C4B5FD;
+      background: #F5F3FF; color: #5B21B6; font-size: 11px; font-weight: 800; cursor: pointer;
+    }
+    .tb-fb-tab.active {
+      background: #6D28D9; color: #FFFFFF; border-color: #6D28D9;
+    }
+    .tb-fb-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 7px;
+    }
+    .tb-fb-lbl {
+      display: block; font-size: 10px; font-weight: 700; color: #5B21B6;
+      text-transform: uppercase; margin-bottom: 3px;
+    }
+    .tb-fb-inp {
+      width: 100%; padding: 6px 8px; border-radius: 8px; border: 1px solid #CBD5E1;
+      font-size: 11.5px; background: #FFFFFF; color: #0F172A; outline: none;
+    }
+    .tb-fb-inp:focus { border-color: #6D28D9; box-shadow: 0 0 0 2px rgba(109, 40, 217, 0.14); }
     .btn {
       display: inline-flex; align-items: center; justify-content: center; gap: 6px;
       padding: 9px 15px; border-radius: 10px; font-size: 12.5px; font-weight: 700;
@@ -10259,6 +10310,18 @@
       return count;
     }
 
+    function isFormulaColumnType(t) {
+      return t === 'formula' || t === 'sumif';
+    }
+
+    function isFormulaCol(col) {
+      return Boolean(col && (col.type === 'formula' || col.type === 'sumif'));
+    }
+
+    function isCellFormulaValue(val) {
+      return val !== undefined && val !== null && String(val).trim().charAt(0) === '=';
+    }
+
     function parseNumSafe(val) {
       if (typeof val === 'number') return isFinite(val) ? val : NaN;
       if (val === undefined || val === null || val === '' || typeof val === 'boolean') return NaN;
@@ -10288,9 +10351,214 @@
       }
     }
 
+    function findClosingParen(str, openIdx) {
+      var depth = 1;
+      var quote = '';
+      for (var i = openIdx + 1; i < str.length; i++) {
+        var ch = str.charAt(i);
+        if (quote) {
+          if (ch === '\\') { i++; continue; }
+          if (ch === quote) quote = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'") { quote = ch; continue; }
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+          depth--;
+          if (depth === 0) return i;
+        }
+      }
+      return -1;
+    }
+
+    function splitTopLevelFormulaArgs(inner) {
+      var s = String(inner === undefined || inner === null ? '' : inner);
+      var out = [];
+      var pDepth = 0, bDepth = 0, cDepth = 0;
+      var quote = '';
+      var start = 0;
+      for (var i = 0; i < s.length; i++) {
+        var ch = s.charAt(i);
+        if (quote) {
+          if (ch === '\\') { i++; continue; }
+          if (ch === quote) quote = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'") { quote = ch; continue; }
+        if (ch === '(') pDepth++;
+        else if (ch === ')') pDepth = Math.max(0, pDepth - 1);
+        else if (ch === '[') bDepth++;
+        else if (ch === ']') bDepth = Math.max(0, bDepth - 1);
+        else if (ch === '{') cDepth++;
+        else if (ch === '}') cDepth = Math.max(0, cDepth - 1);
+        else if ((ch === ',' || ch === ';') && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+          out.push(s.slice(start, i).trim());
+          start = i + 1;
+        }
+      }
+      out.push(s.slice(start).trim());
+      if (out.length === 1 && out[0] === '') return [];
+      return out;
+    }
+
+    function unwrapFormulaOuterQuotes(s) {
+      var t = String(s === undefined || s === null ? '' : s).trim();
+      if (t.length >= 2) {
+        var f = t.charAt(0), l = t.charAt(t.length - 1);
+        if ((f === '"' && l === '"') || (f === "'" && l === "'")) {
+          return t.slice(1, -1).replace(/\\(["'])/g, '$1');
+        }
+      }
+      return t;
+    }
+
+    function isQuotedFormulaLiteral(s) {
+      var t = String(s === undefined || s === null ? '' : s).trim();
+      if (t.length < 2) return false;
+      var f = t.charAt(0), l = t.charAt(t.length - 1);
+      if ((f !== '"' && f !== "'") || l !== f) return false;
+      for (var i = 1; i < t.length - 1; i++) {
+        if (t.charAt(i) === '\\') { i++; continue; }
+        if (t.charAt(i) === f) return false;
+      }
+      return true;
+    }
+
+    function stripOuterMatchingParens(s) {
+      var t = String(s || '').trim();
+      while (t.length >= 2 && t.charAt(0) === '(' && findClosingParen(t, 0) === t.length - 1) {
+        t = t.slice(1, -1).trim();
+      }
+      return t;
+    }
+
+    function colLettersToZeroIndex(letters) {
+      var s = String(letters || '').toUpperCase().trim();
+      if (!/^[A-Z]{1,3}$/.test(s)) return -1;
+      var idx = 0;
+      for (var i = 0; i < s.length; i++) {
+        idx = idx * 26 + (s.charCodeAt(i) - 64);
+      }
+      return idx - 1;
+    }
+
+    function matchBotColumnsByName(rawName, bot, preferNotCol) {
+      if (!bot || !Array.isArray(bot.columns)) return [];
+      var target = String(rawName || '').trim().toLowerCase();
+      if (!target) return [];
+      var matches = [];
+      for (var i = 0; i < bot.columns.length; i++) {
+        var c = bot.columns[i];
+        if (!c) continue;
+        var cn = String(c.name || '').trim().toLowerCase();
+        var cid = String(c.id || '').trim().toLowerCase();
+        if (cn === target || cid === target) matches.push(c);
+      }
+      if (matches.length > 1 && preferNotCol) {
+        var filtered = matches.filter(function (c) { return c.id !== preferNotCol.id; });
+        if (filtered.length > 0) return filtered;
+      }
+      return matches;
+    }
+
+    function resolveFormulaRangeOrCol(rawToken, bot, curCol) {
+      var tok = String(rawToken === undefined || rawToken === null ? '' : rawToken).trim();
+      if (!tok || !bot || !Array.isArray(bot.columns)) {
+        return { valid: false, cols: [], startRowIdx: null, endRowIdx: null, isSingleCell: false, hasExplicitRange: false };
+      }
+      var startRowIdx = null;
+      var endRowIdx = null;
+      var isSingleCell = false;
+      var hasExplicitRange = false;
+      var base = tok;
+
+      var mBracketRange = tok.match(/^(.+?)\[\s*(\d+)\s*(?::|-|\.\.)\s*(\d+)\s*\]$/);
+      var mBracketSingle = !mBracketRange ? tok.match(/^(.+?)\[\s*(\d+)\s*\]$/) : null;
+      var mColonRange = (!mBracketRange && !mBracketSingle) ? tok.match(/^(.+?)\s*:\s*(\d+)\s*:\s*(\d+)$/) : null;
+
+      if (mBracketRange) {
+        base = mBracketRange[1].trim();
+        var r1 = Math.max(1, parseInt(mBracketRange[2], 10));
+        var r2 = Math.max(1, parseInt(mBracketRange[3], 10));
+        startRowIdx = Math.min(r1, r2) - 1;
+        endRowIdx = Math.max(r1, r2) - 1;
+        hasExplicitRange = true;
+      } else if (mBracketSingle) {
+        base = mBracketSingle[1].trim();
+        var rs = Math.max(1, parseInt(mBracketSingle[2], 10));
+        startRowIdx = rs - 1;
+        endRowIdx = rs - 1;
+        isSingleCell = true;
+        hasExplicitRange = true;
+      } else if (mColonRange) {
+        base = mColonRange[1].trim();
+        var c1 = Math.max(1, parseInt(mColonRange[2], 10));
+        var c2 = Math.max(1, parseInt(mColonRange[3], 10));
+        startRowIdx = Math.min(c1, c2) - 1;
+        endRowIdx = Math.max(c1, c2) - 1;
+        hasExplicitRange = true;
+      }
+
+      var unbraced = base;
+      var wasBraced = false;
+      if (/^\{[\s\S]+\}$/.test(base)) {
+        wasBraced = true;
+        unbraced = base.slice(1, -1).trim();
+      }
+      var cols = matchBotColumnsByName(unbraced, bot, hasExplicitRange ? null : curCol);
+      if (cols.length > 0) {
+        return {
+          valid: true,
+          cols: cols,
+          startRowIdx: startRowIdx,
+          endRowIdx: endRowIdx,
+          isSingleCell: isSingleCell,
+          hasExplicitRange: hasExplicitRange
+        };
+      }
+
+      if (!wasBraced && !hasExplicitRange) {
+        var mA1Range = tok.match(/^([A-Za-z]{1,2})(\d+)\s*:\s*([A-Za-z]{1,2})(\d+)$/);
+        if (mA1Range) {
+          var ci1 = colLettersToZeroIndex(mA1Range[1]);
+          var ci2 = colLettersToZeroIndex(mA1Range[3]);
+          var ar1 = Math.max(1, parseInt(mA1Range[2], 10));
+          var ar2 = Math.max(1, parseInt(mA1Range[4], 10));
+          if (ci1 >= 0 && ci1 === ci2 && ci1 < bot.columns.length) {
+            return {
+              valid: true,
+              cols: [bot.columns[ci1]],
+              startRowIdx: Math.min(ar1, ar2) - 1,
+              endRowIdx: Math.max(ar1, ar2) - 1,
+              isSingleCell: false,
+              hasExplicitRange: true
+            };
+          }
+        }
+        var mA1Cell = tok.match(/^([A-Za-z]{1,2})(\d+)$/);
+        if (mA1Cell) {
+          var ciS = colLettersToZeroIndex(mA1Cell[1]);
+          var arS = Math.max(1, parseInt(mA1Cell[2], 10));
+          if (ciS >= 0 && ciS < bot.columns.length) {
+            return {
+              valid: true,
+              cols: [bot.columns[ciS]],
+              startRowIdx: arS - 1,
+              endRowIdx: arS - 1,
+              isSingleCell: true,
+              hasExplicitRange: true
+            };
+          }
+        }
+      }
+
+      return { valid: false, cols: [], startRowIdx: null, endRowIdx: null, isSingleCell: false, hasExplicitRange: false };
+    }
+
     function getFormulaRefNumeric(row, oc, bot, depth) {
       if (!row || !oc) return NaN;
-      if (oc.type === 'formula') return evalFormulaCell(row, oc, bot, depth || 0);
+      if (isFormulaCol(oc) || isCellFormulaValue(row[oc.id])) return evalFormulaCell(row, oc, bot, depth || 0);
+      if (oc.type === 'checkbox') return row[oc.id] ? 1 : 0;
       if (oc.type === 'amount' || oc.type === 'number') return parseNumSafe(row[oc.id]);
       return parseNumSafe(row[oc.id]);
     }
@@ -10348,17 +10616,668 @@
       return resolved;
     }
 
+    function shouldSkipSummarySelfRow(r, rIdx, ctx, targetCols) {
+      if (!r || !ctx || !ctx.col || !Array.isArray(targetCols)) return !r;
+      var touchesCurCol = targetCols.some(function (tc) { return tc && tc.id === ctx.col.id; });
+      if (!touchesCurCol) return false;
+      if (ctx.row && (r === ctx.row || (ctx.row.id && r.id === ctx.row.id))) return true;
+      var cellRaw = r[ctx.col.id];
+      if (isCellFormulaValue(cellRaw) && /\b(?:SUMIF|SUMIFS|COUNTIF|FILTER)\s*\(/i.test(String(cellRaw))) {
+        return true;
+      }
+      return false;
+    }
+
+    function getFormulaRowColValue(r, oc, bot, depth) {
+      if (!r || !oc) return { raw: '', str: '', num: NaN, isBlank: true };
+      var raw = r[oc.id];
+      var rawStr = (raw !== undefined && raw !== null) ? String(raw).trim() : '';
+      var num = NaN;
+      var dispStr = rawStr;
+      if (isFormulaCol(oc) || isCellFormulaValue(rawStr)) {
+        num = evalFormulaCell(r, oc, bot, depth);
+        if (!isNaN(num)) dispStr = String(num);
+        return { raw: raw, str: dispStr, num: num, isBlank: (rawStr === '' && isNaN(num)) };
+      }
+      if (oc.type === 'checkbox') {
+        var bVal = Boolean(raw);
+        return { raw: raw, str: bVal ? 'true' : 'false', num: bVal ? 1 : 0, isBlank: false };
+      }
+      if (oc.type === 'date' && rawStr !== '') {
+        dispStr = formatAutoDateStr(oc, parseFlexibleDate(raw, undefined, oc));
+        return { raw: raw, str: dispStr, num: NaN, isBlank: false };
+      }
+      num = parseNumSafe(raw);
+      return { raw: raw, str: dispStr, num: num, isBlank: (rawStr === '' && isNaN(num)) };
+    }
+
+    function resolveCriteriaStringValue(criteriaRaw, ctx) {
+      var critTrim = String(criteriaRaw === undefined || criteriaRaw === null ? '' : criteriaRaw).trim();
+      if (critTrim === '') return '';
+      if (isQuotedFormulaLiteral(critTrim)) {
+        return unwrapFormulaOuterQuotes(critTrim);
+      }
+      if (ctx && ctx.bot) {
+        var ref = resolveFormulaRangeOrCol(critTrim, ctx.bot, null);
+        if (ref.valid && ref.cols.length > 0) {
+          var targetR = ctx.row;
+          if (ref.isSingleCell && Array.isArray(ctx.bot.rows) && ref.startRowIdx !== null) {
+            targetR = ctx.bot.rows[ref.startRowIdx] || null;
+          }
+          if (targetR) {
+            var valObj = getFormulaRowColValue(targetR, ref.cols[0], ctx.bot, (ctx.depth || 0) + 1);
+            if (!isNaN(valObj.num) && (ref.cols[0].type === 'amount' || ref.cols[0].type === 'number' || isFormulaCol(ref.cols[0]))) {
+              return String(valObj.num);
+            }
+            return valObj.str;
+          }
+          return '';
+        }
+        if (/^\s*["']/.test(critTrim) && critTrim.indexOf('&') !== -1) {
+          var partsAmp = critTrim.split('&');
+          if (partsAmp.length === 2 && isQuotedFormulaLiteral(partsAmp[0])) {
+            var opPart = unwrapFormulaOuterQuotes(partsAmp[0]);
+            var rhsScalar = evalFormulaScalar(partsAmp[1], ctx);
+            if (!isNaN(rhsScalar)) return opPart + String(rhsScalar);
+          }
+        }
+      }
+      return critTrim;
+    }
+
+    function matchesFormulaCriteria(candObj, criteriaStr) {
+      var cStr = String(criteriaStr === undefined || criteriaStr === null ? '' : criteriaStr).trim();
+      var op = '';
+      var rhs = cStr;
+      var mOp = cStr.match(/^(>=|<=|<>|!=|>|<|=)(.*)$/);
+      if (mOp) {
+        op = mOp[1];
+        rhs = String(mOp[2] || '').trim();
+        if (isQuotedFormulaLiteral(rhs)) rhs = unwrapFormulaOuterQuotes(rhs);
+      }
+      var candStr = String(candObj.str || '').trim();
+      var candRawStr = (candObj.raw !== undefined && candObj.raw !== null) ? String(candObj.raw).trim() : '';
+      var candNum = candObj.num;
+      var rhsNum = (rhs === '') ? NaN : parseNumSafe(rhs);
+
+      if (op === '>' || op === '>=' || op === '<' || op === '<=') {
+        if (isNaN(candNum) || isNaN(rhsNum)) return false;
+        if (op === '>') return candNum > rhsNum;
+        if (op === '>=') return candNum >= rhsNum;
+        if (op === '<') return candNum < rhsNum;
+        return candNum <= rhsNum;
+      }
+      if (op === '<>' || op === '!=') {
+        if (rhs === '') return !candObj.isBlank;
+        if (!isNaN(candNum) && !isNaN(rhsNum)) return Math.abs(candNum - rhsNum) > 1e-9;
+        return candStr.toLowerCase() !== rhs.toLowerCase() && candRawStr.toLowerCase() !== rhs.toLowerCase();
+      }
+      if (rhs === '') return candObj.isBlank;
+      if (rhs.indexOf('*') !== -1 || rhs.indexOf('?') !== -1) {
+        var pat = '^' + rhs.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[\\s\\S]*').replace(/\?/g, '.') + '$';
+        var wcRe = new RegExp(pat, 'i');
+        return wcRe.test(candStr) || wcRe.test(candRawStr);
+      }
+      if (!isNaN(candNum) && !isNaN(rhsNum) && /^-?\s*[0-9,]+(?:\.[0-9]+)?\s*$/.test(rhs)) {
+        return Math.abs(candNum - rhsNum) < 1e-9;
+      }
+      var rLow = rhs.toLowerCase();
+      return candStr.toLowerCase() === rLow || candRawStr.toLowerCase() === rLow;
+    }
+
+    function splitTopLevelBinaryOp(expr, opsList) {
+      var s = String(expr || '');
+      var pDepth = 0, bDepth = 0, cDepth = 0;
+      var quote = '';
+      for (var i = 0; i < s.length; i++) {
+        var ch = s.charAt(i);
+        if (quote) {
+          if (ch === '\\') { i++; continue; }
+          if (ch === quote) quote = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'") { quote = ch; continue; }
+        if (ch === '(') pDepth++;
+        else if (ch === ')') pDepth = Math.max(0, pDepth - 1);
+        else if (ch === '[') bDepth++;
+        else if (ch === ']') bDepth = Math.max(0, bDepth - 1);
+        else if (ch === '{') cDepth++;
+        else if (ch === '}') cDepth = Math.max(0, cDepth - 1);
+        else if (pDepth === 0 && bDepth === 0 && cDepth === 0) {
+          for (var oi = 0; oi < opsList.length; oi++) {
+            var op = opsList[oi];
+            if (s.slice(i, i + op.length) === op) {
+              return { op: op, left: s.slice(0, i).trim(), right: s.slice(i + op.length).trim() };
+            }
+          }
+        }
+      }
+      return null;
+    }
+
+    function evalFilterOperandForRow(sideExpr, r, rIdx, ctx) {
+      var s = String(sideExpr === undefined || sideExpr === null ? '' : sideExpr).trim();
+      if (isQuotedFormulaLiteral(s)) {
+        var u = unwrapFormulaOuterQuotes(s);
+        var un = (u === '') ? NaN : parseNumSafe(u);
+        return { str: u, num: un, isStringLiteral: true, isBlank: (u === '') };
+      }
+      if (ctx && ctx.bot) {
+        var ref = resolveFormulaRangeOrCol(s, ctx.bot, null);
+        if (ref.valid && ref.cols.length > 0) {
+          var targetR = r;
+          if (ref.isSingleCell && Array.isArray(ctx.bot.rows) && ref.startRowIdx !== null) {
+            targetR = ctx.bot.rows[ref.startRowIdx] || null;
+          }
+          if (!targetR) return { str: '', num: NaN, isStringLiteral: false, isBlank: true };
+          var vObj = getFormulaRowColValue(targetR, ref.cols[0], ctx.bot, (ctx.depth || 0) + 1);
+          return { str: vObj.str, num: vObj.num, isStringLiteral: false, isBlank: vObj.isBlank };
+        }
+      }
+      var rowCtx = { bot: ctx.bot, row: r, rowIdx: rIdx, col: ctx.col, depth: (ctx.depth || 0) + 1 };
+      var scalarN = evalFormulaScalar(s, rowCtx);
+      if (!isNaN(scalarN)) {
+        return { str: String(scalarN), num: scalarN, isStringLiteral: false, isBlank: false };
+      }
+      return { str: s, num: parseNumSafe(s), isStringLiteral: false, isBlank: (s === '') };
+    }
+
+    function evalFilterConditionOnRow(condExpr, r, rIdx, ctx) {
+      var s = stripOuterMatchingParens(condExpr);
+      if (!s) return false;
+      var orSplit = splitTopLevelBinaryOp(s, ['+', '||']);
+      if (orSplit && orSplit.left && orSplit.right && !/^[0-9.\s]+$/.test(orSplit.left)) {
+        if (/^(?:\(|[^+\-*\/]*[=<>!])/.test(orSplit.left) || /^(?:\(|[^+\-*\/]*[=<>!])/.test(orSplit.right)) {
+          return evalFilterConditionOnRow(orSplit.left, r, rIdx, ctx) || evalFilterConditionOnRow(orSplit.right, r, rIdx, ctx);
+        }
+      }
+      var andSplit = splitTopLevelBinaryOp(s, ['*', '&&']);
+      if (andSplit && andSplit.left && andSplit.right) {
+        if (/^(?:\(|[^+\-*\/]*[=<>!])/.test(andSplit.left) || /^(?:\(|[^+\-*\/]*[=<>!])/.test(andSplit.right)) {
+          return evalFilterConditionOnRow(andSplit.left, r, rIdx, ctx) && evalFilterConditionOnRow(andSplit.right, r, rIdx, ctx);
+        }
+      }
+      var cmp = splitTopLevelBinaryOp(s, ['==', '>=', '<=', '<>', '!=', '=', '>', '<']);
+      if (cmp) {
+        var lhs = evalFilterOperandForRow(cmp.left, r, rIdx, ctx);
+        var rhs = evalFilterOperandForRow(cmp.right, r, rIdx, ctx);
+        var op = cmp.op === '==' ? '=' : cmp.op;
+        if (op === '>' || op === '>=' || op === '<' || op === '<=') {
+          if (isNaN(lhs.num) || isNaN(rhs.num)) return false;
+          if (op === '>') return lhs.num > rhs.num;
+          if (op === '>=') return lhs.num >= rhs.num;
+          if (op === '<') return lhs.num < rhs.num;
+          return lhs.num <= rhs.num;
+        }
+        if (op === '<>' || op === '!=') {
+          if (rhs.isBlank) return !lhs.isBlank;
+          if (!lhs.isStringLiteral && !rhs.isStringLiteral && !isNaN(lhs.num) && !isNaN(rhs.num)) {
+            return Math.abs(lhs.num - rhs.num) > 1e-9;
+          }
+          return String(lhs.str || '').trim().toLowerCase() !== String(rhs.str || '').trim().toLowerCase();
+        }
+        if (rhs.isBlank) return lhs.isBlank;
+        if (String(rhs.str || '').indexOf('*') !== -1 || String(rhs.str || '').indexOf('?') !== -1) {
+          var patF = '^' + String(rhs.str || '').replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[\\s\\S]*').replace(/\?/g, '.') + '$';
+          return new RegExp(patF, 'i').test(String(lhs.str || '').trim());
+        }
+        if (!isNaN(lhs.num) && !isNaN(rhs.num) && (!rhs.isStringLiteral || /^-?\s*[0-9,]+(?:\.[0-9]+)?\s*$/.test(rhs.str))) {
+          return Math.abs(lhs.num - rhs.num) < 1e-9;
+        }
+        return String(lhs.str || '').trim().toLowerCase() === String(rhs.str || '').trim().toLowerCase();
+      }
+      var bare = evalFilterOperandForRow(s, r, rIdx, ctx);
+      if (!isNaN(bare.num)) return bare.num !== 0;
+      return !bare.isBlank && !/^(false|no|0)$/i.test(bare.str);
+    }
+
+    function extractReferencedColsInExpr(expr, bot, curCol) {
+      var found = [];
+      var seen = {};
+      if (!bot || !Array.isArray(bot.columns)) return found;
+      var refDirect = resolveFormulaRangeOrCol(expr, bot, curCol);
+      if (refDirect.valid) return refDirect.cols;
+      var entries = getFormulaCompiledCols(null, bot);
+      for (var i = 0; i < entries.length; i++) {
+        var en = entries[i];
+        en.braceRe.lastIndex = 0;
+        en.bareRe.lastIndex = 0;
+        var hitB = en.braceRe.test(expr) || en.bareRe.test(expr);
+        en.braceRe.lastIndex = 0;
+        en.bareRe.lastIndex = 0;
+        if (hitB) {
+          en.cols.forEach(function (c) {
+            if (c && !seen[c.id]) { seen[c.id] = true; found.push(c); }
+          });
+        }
+      }
+      return found;
+    }
+
+    function evalFilterToValues(rawArgsStr, ctx) {
+      var out = { values: [], nums: [], texts: [], valid: false };
+      if (!ctx || !ctx.bot || !Array.isArray(ctx.bot.rows)) return out;
+      var args = splitTopLevelFormulaArgs(rawArgsStr);
+      if (args.length < 2) return out;
+      var targetExpr = args[0];
+      var targetRef = resolveFormulaRangeOrCol(targetExpr, ctx.bot, null);
+      var targetCols = targetRef.valid ? targetRef.cols : extractReferencedColsInExpr(targetExpr, ctx.bot, null);
+      var totalRows = ctx.bot.rows.length;
+      if (totalRows === 0) { out.valid = true; return out; }
+
+      var startIdx = (targetRef.valid && targetRef.startRowIdx !== null) ? targetRef.startRowIdx : 0;
+      var endIdx = (targetRef.valid && targetRef.endRowIdx !== null) ? targetRef.endRowIdx : (totalRows - 1);
+
+      var condSpecs = [];
+      var ai = 1;
+      while (ai < args.length) {
+        var argA = args[ai];
+        var hasTopCmp = Boolean(splitTopLevelBinaryOp(stripOuterMatchingParens(argA), ['==', '>=', '<=', '<>', '!=', '=', '>', '<']));
+        var refA = !hasTopCmp ? resolveFormulaRangeOrCol(argA, ctx.bot, null) : null;
+        if (!hasTopCmp && refA && refA.valid && (ai + 1) < args.length) {
+          if (refA.startRowIdx !== null) startIdx = Math.max(startIdx, refA.startRowIdx);
+          if (refA.endRowIdx !== null) endIdx = Math.min(endIdx, refA.endRowIdx);
+          condSpecs.push({ kind: 'pair', col: refA.cols[0], allCols: refA.cols, critVal: resolveCriteriaStringValue(args[ai + 1], ctx) });
+          ai += 2;
+        } else {
+          var condRefs = extractReferencedColsInExpr(argA, ctx.bot, null);
+          condSpecs.push({ kind: 'expr', expr: argA, cols: condRefs });
+          ai += 1;
+        }
+      }
+
+      startIdx = Math.max(0, startIdx);
+      endIdx = Math.min(totalRows - 1, endIdx);
+      out.valid = true;
+
+      var allCondCols = [];
+      condSpecs.forEach(function (cs) {
+        if (cs.kind === 'pair') allCondCols = allCondCols.concat(cs.allCols);
+        else allCondCols = allCondCols.concat(cs.cols);
+      });
+
+      for (var ri = startIdx; ri <= endIdx; ri++) {
+        var r = ctx.bot.rows[ri];
+        if (shouldSkipSummarySelfRow(r, ri, ctx, targetCols) || shouldSkipSummarySelfRow(r, ri, ctx, allCondCols)) {
+          continue;
+        }
+        var ok = true;
+        for (var ci = 0; ci < condSpecs.length; ci++) {
+          var cs = condSpecs[ci];
+          if (cs.kind === 'pair') {
+            var cObj = getFormulaRowColValue(r, cs.col, ctx.bot, (ctx.depth || 0) + 1);
+            if (!matchesFormulaCriteria(cObj, cs.critVal)) { ok = false; break; }
+          } else {
+            if (!evalFilterConditionOnRow(cs.expr, r, ri, ctx)) { ok = false; break; }
+          }
+        }
+        if (!ok) continue;
+
+        if (targetRef.valid && targetRef.cols.length > 0) {
+          var vObj = getFormulaRowColValue(r, targetRef.cols[0], ctx.bot, (ctx.depth || 0) + 1);
+          out.values.push(isNaN(vObj.num) ? vObj.str : vObj.num);
+          if (!isNaN(vObj.num) && isFinite(vObj.num)) out.nums.push(vObj.num);
+          else if (vObj.str !== '') out.texts.push(vObj.str);
+        } else {
+          var rowCtx = { bot: ctx.bot, row: r, rowIdx: ri, col: ctx.col, depth: (ctx.depth || 0) + 1 };
+          var sv = evalFormulaScalar(targetExpr, rowCtx);
+          if (!isNaN(sv) && isFinite(sv)) {
+            out.values.push(sv);
+            out.nums.push(sv);
+          }
+        }
+      }
+      return out;
+    }
+
+    function evalFormulaArgAsNumericList(argExpr, ctx) {
+      var trimmed = String(argExpr || '').trim();
+      var mAbsWrap = trimmed.match(/^ABS\s*\(([\s\S]+)\)$/i);
+      if (mAbsWrap && findClosingParen(trimmed, trimmed.indexOf('(')) === trimmed.length - 1) {
+        var innerList = evalFormulaArgAsNumericList(mAbsWrap[1], ctx);
+        if (innerList !== null) {
+          return innerList.map(function (v) { return Math.abs(v); });
+        }
+      }
+      var mFilt = trimmed.match(/^FILTER\s*\(([\s\S]+)\)$/i);
+      if (mFilt && findClosingParen(trimmed, trimmed.indexOf('(')) === trimmed.length - 1) {
+        var fRes = evalFilterToValues(mFilt[1], ctx);
+        return fRes.nums;
+      }
+      if (ctx && ctx.bot) {
+        var ref = resolveFormulaRangeOrCol(trimmed, ctx.bot, null);
+        if (ref.valid && ref.cols.length > 0 && (ref.hasExplicitRange || !ctx.row) && !ref.isSingleCell) {
+          var rows = Array.isArray(ctx.bot.rows) ? ctx.bot.rows : [];
+          var sIdx = ref.startRowIdx !== null ? Math.max(0, ref.startRowIdx) : 0;
+          var eIdx = ref.endRowIdx !== null ? Math.min(rows.length - 1, ref.endRowIdx) : (rows.length - 1);
+          var list = [];
+          for (var ri = sIdx; ri <= eIdx; ri++) {
+            var rr = rows[ri];
+            if (shouldSkipSummarySelfRow(rr, ri, ctx, ref.cols)) continue;
+            var vo = getFormulaRowColValue(rr, ref.cols[0], ctx.bot, (ctx.depth || 0) + 1);
+            if (!isNaN(vo.num) && isFinite(vo.num)) list.push(vo.num);
+          }
+          return list;
+        }
+      }
+      return null;
+    }
+
+    function evalBuiltinFormulaFn(fnName, rawArgsStr, ctx) {
+      var fn = String(fnName || '').toUpperCase();
+      var bot = ctx && ctx.bot;
+      var rows = (bot && Array.isArray(bot.rows)) ? bot.rows : [];
+
+      if (fn === 'SUMIF') {
+        var args = splitTopLevelFormulaArgs(rawArgsStr);
+        if (args.length < 2 || args.length > 3 || !bot) return NaN;
+        var critRef = resolveFormulaRangeOrCol(args[0], bot, null);
+        if (!critRef.valid || critRef.cols.length === 0) return NaN;
+        var critVal = resolveCriteriaStringValue(args[1], ctx);
+        var sumExpr = args.length === 3 ? args[2] : args[0];
+        var sumRef = resolveFormulaRangeOrCol(sumExpr, bot, null);
+        var sumCols = sumRef.valid ? sumRef.cols : extractReferencedColsInExpr(sumExpr, bot, null);
+        if (rows.length === 0) return 0;
+
+        var sIdx = 0, eIdx = rows.length - 1;
+        if (critRef.startRowIdx !== null) sIdx = Math.max(sIdx, critRef.startRowIdx);
+        if (critRef.endRowIdx !== null) eIdx = Math.min(eIdx, critRef.endRowIdx);
+        if (sumRef.valid && sumRef.startRowIdx !== null) sIdx = Math.max(sIdx, sumRef.startRowIdx);
+        if (sumRef.valid && sumRef.endRowIdx !== null) eIdx = Math.min(eIdx, sumRef.endRowIdx);
+
+        var total = 0;
+        for (var ri = sIdx; ri <= eIdx; ri++) {
+          var r = rows[ri];
+          if (shouldSkipSummarySelfRow(r, ri, ctx, critRef.cols) || shouldSkipSummarySelfRow(r, ri, ctx, sumCols)) {
+            continue;
+          }
+          var cand = getFormulaRowColValue(r, critRef.cols[0], bot, (ctx.depth || 0) + 1);
+          if (!matchesFormulaCriteria(cand, critVal)) continue;
+
+          var addVal = NaN;
+          if (sumRef.valid && sumRef.cols.length > 0) {
+            addVal = getFormulaRowColValue(r, sumRef.cols[0], bot, (ctx.depth || 0) + 1).num;
+          } else {
+            addVal = evalFormulaScalar(sumExpr, { bot: bot, row: r, rowIdx: ri, col: ctx.col, depth: (ctx.depth || 0) + 1 });
+          }
+          if (!isNaN(addVal) && isFinite(addVal)) total += addVal;
+        }
+        return total;
+      }
+
+      if (fn === 'SUMIFS') {
+        var argsS = splitTopLevelFormulaArgs(rawArgsStr);
+        if (argsS.length < 3 || argsS.length % 2 === 0 || !bot) return NaN;
+        var sumExprS = argsS[0];
+        var sumRefS = resolveFormulaRangeOrCol(sumExprS, bot, null);
+        var sumColsS = sumRefS.valid ? sumRefS.cols : extractReferencedColsInExpr(sumExprS, bot, null);
+        var sIdxS = (sumRefS.valid && sumRefS.startRowIdx !== null) ? sumRefS.startRowIdx : 0;
+        var eIdxS = (sumRefS.valid && sumRefS.endRowIdx !== null) ? sumRefS.endRowIdx : (rows.length - 1);
+        var pairs = [];
+        var allCritCols = [];
+        for (var pi = 1; pi < argsS.length; pi += 2) {
+          var crRef = resolveFormulaRangeOrCol(argsS[pi], bot, null);
+          if (!crRef.valid || crRef.cols.length === 0) return NaN;
+          if (crRef.startRowIdx !== null) sIdxS = Math.max(sIdxS, crRef.startRowIdx);
+          if (crRef.endRowIdx !== null) eIdxS = Math.min(eIdxS, crRef.endRowIdx);
+          allCritCols = allCritCols.concat(crRef.cols);
+          pairs.push({ col: crRef.cols[0], critVal: resolveCriteriaStringValue(argsS[pi + 1], ctx) });
+        }
+        sIdxS = Math.max(0, sIdxS);
+        eIdxS = Math.min(rows.length - 1, eIdxS);
+        var sumOut = 0;
+        for (var rj = sIdxS; rj <= eIdxS; rj++) {
+          var rowS = rows[rj];
+          if (shouldSkipSummarySelfRow(rowS, rj, ctx, allCritCols) || shouldSkipSummarySelfRow(rowS, rj, ctx, sumColsS)) continue;
+          var matchAll = true;
+          for (var pj = 0; pj < pairs.length; pj++) {
+            var co = getFormulaRowColValue(rowS, pairs[pj].col, bot, (ctx.depth || 0) + 1);
+            if (!matchesFormulaCriteria(co, pairs[pj].critVal)) { matchAll = false; break; }
+          }
+          if (!matchAll) continue;
+          var vS = (sumRefS.valid && sumRefS.cols.length > 0)
+            ? getFormulaRowColValue(rowS, sumRefS.cols[0], bot, (ctx.depth || 0) + 1).num
+            : evalFormulaScalar(sumExprS, { bot: bot, row: rowS, rowIdx: rj, col: ctx.col, depth: (ctx.depth || 0) + 1 });
+          if (!isNaN(vS) && isFinite(vS)) sumOut += vS;
+        }
+        return sumOut;
+      }
+
+      if (fn === 'COUNTIF') {
+        var argsC = splitTopLevelFormulaArgs(rawArgsStr);
+        if (argsC.length !== 2 || !bot) return NaN;
+        var cRef = resolveFormulaRangeOrCol(argsC[0], bot, null);
+        if (!cRef.valid || cRef.cols.length === 0) return NaN;
+        var cVal = resolveCriteriaStringValue(argsC[1], ctx);
+        var csIdx = cRef.startRowIdx !== null ? Math.max(0, cRef.startRowIdx) : 0;
+        var ceIdx = cRef.endRowIdx !== null ? Math.min(rows.length - 1, cRef.endRowIdx) : (rows.length - 1);
+        var cnt = 0;
+        for (var rc = csIdx; rc <= ceIdx; rc++) {
+          var rrC = rows[rc];
+          if (shouldSkipSummarySelfRow(rrC, rc, ctx, cRef.cols)) continue;
+          var candC = getFormulaRowColValue(rrC, cRef.cols[0], bot, (ctx.depth || 0) + 1);
+          if (matchesFormulaCriteria(candC, cVal)) cnt++;
+        }
+        return cnt;
+      }
+
+      if (fn === 'FILTER') {
+        var filt = evalFilterToValues(rawArgsStr, ctx);
+        if (!filt.valid) return NaN;
+        if (filt.nums.length > 0) {
+          var fs = 0;
+          for (var fi = 0; fi < filt.nums.length; fi++) fs += filt.nums[fi];
+          return fs;
+        }
+        return filt.texts.length > 0 ? NaN : 0;
+      }
+
+      if (fn === 'ABS') {
+        var argsA = splitTopLevelFormulaArgs(rawArgsStr);
+        if (argsA.length !== 1) return NaN;
+        var vA = evalFormulaScalar(argsA[0], ctx);
+        return isNaN(vA) ? NaN : Math.abs(vA);
+      }
+
+      if (fn === 'ROUND') {
+        var argsR = splitTopLevelFormulaArgs(rawArgsStr);
+        if (argsR.length < 1 || argsR.length > 2) return NaN;
+        var nR = evalFormulaScalar(argsR[0], ctx);
+        if (isNaN(nR)) return NaN;
+        var decR = argsR.length === 2 ? Math.round(evalFormulaScalar(argsR[1], ctx)) : 0;
+        if (isNaN(decR)) return NaN;
+        var pwr = Math.pow(10, Math.max(-6, Math.min(8, decR)));
+        return Math.round(nR * pwr) / pwr;
+      }
+
+      if (fn === 'IF') {
+        var argsI = splitTopLevelFormulaArgs(rawArgsStr);
+        if (argsI.length < 2 || argsI.length > 3) return NaN;
+        var condOk = ctx && ctx.row
+          ? evalFilterConditionOnRow(argsI[0], ctx.row, ctx.rowIdx || 0, ctx)
+          : !isNaN(evalFormulaScalar(argsI[0], ctx)) && evalFormulaScalar(argsI[0], ctx) !== 0;
+        if (condOk) return evalFormulaScalar(argsI[1], ctx);
+        return argsI.length >= 3 ? evalFormulaScalar(argsI[2], ctx) : 0;
+      }
+
+      if (fn === 'SUM' || fn === 'AVG' || fn === 'AVERAGE' || fn === 'MIN' || fn === 'MAX' || fn === 'COUNT' || fn === 'COUNTA') {
+        var argsAgg = splitTopLevelFormulaArgs(rawArgsStr);
+        if (argsAgg.length === 0) return NaN;
+        var collected = [];
+        for (var gi = 0; gi < argsAgg.length; gi++) {
+          var listVal = evalFilterArgSafe(argsAgg[gi], ctx);
+          if (listVal !== null) {
+            for (var li = 0; li < listVal.length; li++) collected.push(listVal[li]);
+          } else {
+            var sv = evalFormulaScalar(argsAgg[gi], ctx);
+            if (!isNaN(sv) && isFinite(sv)) collected.push(sv);
+          }
+        }
+        if (fn === 'COUNT' || fn === 'COUNTA') return collected.length;
+        if (collected.length === 0) return 0;
+        if (fn === 'SUM') {
+          var sAgg = 0;
+          for (var si2 = 0; si2 < collected.length; si2++) sAgg += collected[si2];
+          return sAgg;
+        }
+        if (fn === 'AVG' || fn === 'AVERAGE') {
+          var sAvg = 0;
+          for (var ai2 = 0; ai2 < collected.length; ai2++) sAvg += collected[ai2];
+          return sAvg / collected.length;
+        }
+        if (fn === 'MIN') {
+          var mMin = collected[0];
+          for (var mi = 1; mi < collected.length; mi++) if (collected[mi] < mMin) mMin = collected[mi];
+          return mMin;
+        }
+        if (fn === 'MAX') {
+          var mMax = collected[0];
+          for (var xi = 1; xi < collected.length; xi++) if (collected[xi] > mMax) mMax = collected[xi];
+          return mMax;
+        }
+      }
+
+      return NaN;
+    }
+
+    function evalFilterArgSafe(argExpr, ctx) {
+      var trimmed = String(argExpr || '').trim();
+      var mCountFilt = trimmed.match(/^FILTER\s*\(([\s\S]+)\)$/i);
+      if (mCountFilt && findClosingParen(trimmed, trimmed.indexOf('(')) === trimmed.length - 1) {
+        var fRes = evalFilterToValues(mCountFilt[1], ctx);
+        return fRes.nums.length > 0 ? fRes.nums : fRes.values.map(function () { return 1; });
+      }
+      return evalFormulaArgAsNumericList(trimmed, ctx);
+    }
+
+    var _BUILTIN_FORMULA_FN_MAP = {
+      SUMIF: true, SUMIFS: true, COUNTIF: true, FILTER: true, ABS: true,
+      SUM: true, AVG: true, AVERAGE: true, MIN: true, MAX: true,
+      COUNT: true, COUNTA: true, ROUND: true, IF: true
+    };
+
+    function replaceTopLevelFormulaCalls(expr, ctx) {
+      var s = String(expr || '');
+      var out = '';
+      var i = 0;
+      var quote = '';
+      while (i < s.length) {
+        var ch = s.charAt(i);
+        if (quote) {
+          out += ch;
+          if (ch === '\\' && (i + 1) < s.length) { out += s.charAt(i + 1); i += 2; continue; }
+          if (ch === quote) quote = '';
+          i++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          out += ch;
+          i++;
+          continue;
+        }
+        if (/[A-Za-z_]/.test(ch) && (i === 0 || !/[A-Za-z0-9_\u00C0-\uFFFF.]/.test(s.charAt(i - 1)))) {
+          var rest = s.slice(i);
+          var mFn = rest.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+          if (mFn) {
+            var fnUpper = mFn[1].toUpperCase();
+            if (_BUILTIN_FORMULA_FN_MAP[fnUpper]) {
+              var openIdx = i + mFn[0].length - 1;
+              var closeIdx = findClosingParen(s, openIdx);
+              if (closeIdx !== -1) {
+                var innerArgs = s.slice(openIdx + 1, closeIdx);
+                var fnVal = evalBuiltinFormulaFn(fnUpper, innerArgs, ctx);
+                if (isNaN(fnVal) || !isFinite(fnVal)) {
+                  out += 'NaN';
+                } else {
+                  out += (fnVal < 0 ? ('(' + String(fnVal) + ')') : String(fnVal));
+                }
+                i = closeIdx + 1;
+                continue;
+              }
+            }
+          }
+        }
+        out += ch;
+        i++;
+      }
+      return out;
+    }
+
+    function resolveRowIndexedCellRefs(expr, col, bot, depth) {
+      var s = String(expr || '');
+      if (!bot || !Array.isArray(bot.rows)) return s;
+      s = s.replace(/(\{[^}]+\}|[A-Za-z0-9_\u00C0-\uFFFF ]+?)\[\s*(\d+)\s*\]/g, function (full, namePart, rowNumStr) {
+        var ref = resolveFormulaRangeOrCol(namePart.trim() + '[' + rowNumStr + ']', bot, null);
+        if (!ref.valid || ref.cols.length === 0) return full;
+        var targetR = bot.rows[ref.startRowIdx];
+        if (!targetR) return '0';
+        var v = getFormulaRefNumeric(targetR, ref.cols[0], bot, depth);
+        if (isNaN(v)) return '0';
+        return v < 0 ? ('(' + String(v) + ')') : String(v);
+      });
+      s = s.replace(/(^|[^A-Za-z0-9_\u00C0-\uFFFF{])([A-Za-z]{1,2})(\d+)(?=$|[^A-Za-z0-9_\u00C0-\uFFFF])/g, function (full, pre, letters, rowNumStr) {
+        var tok = letters + rowNumStr;
+        var byName = matchBotColumnsByName(tok, bot, null);
+        if (byName.length > 0) return full;
+        var ref = resolveFormulaRangeOrCol(tok, bot, null);
+        if (!ref.valid || ref.cols.length === 0) return full;
+        var targetR = bot.rows[ref.startRowIdx];
+        if (!targetR) return pre + '0';
+        var v = getFormulaRefNumeric(targetR, ref.cols[0], bot, depth);
+        if (isNaN(v)) return pre + '0';
+        return pre + (v < 0 ? ('(' + String(v) + ')') : String(v));
+      });
+      return s;
+    }
+
+    function evalFormulaScalar(rawExpr, ctx) {
+      var d = (ctx && ctx.depth) || 0;
+      if (d > 6) return NaN;
+      var expr = normalizeFormulaOperators(rawExpr).trim();
+      if (!expr) return NaN;
+      var upper = expr.toUpperCase();
+      if (upper === 'SUM_ALL' || upper === 'SUM(*)' || upper === 'SUM(ALL)') {
+        var rowTotal = 0, anyVal = false;
+        if (ctx && ctx.bot && ctx.bot.columns && ctx.row) {
+          for (var si = 0; si < ctx.bot.columns.length; si++) {
+            var oc = ctx.bot.columns[si];
+            if ((!ctx.col || oc.id !== ctx.col.id) && (oc.type === 'amount' || oc.type === 'number')) {
+              var v = parseNumSafe(ctx.row[oc.id]);
+              if (!isNaN(v)) { rowTotal += v; anyVal = true; }
+            }
+          }
+        }
+        return anyVal ? rowTotal : NaN;
+      }
+
+      var replacedFns = replaceTopLevelFormulaCalls(expr, ctx);
+      if (/\bNaN\b/.test(replacedFns)) return NaN;
+      var withIndexed = resolveRowIndexedCellRefs(replacedFns, ctx ? ctx.col : null, ctx ? ctx.bot : null, d + 1);
+      var resolved = resolveFormulaColumnRefs(withIndexed, ctx ? ctx.col : null, ctx ? ctx.bot : null, function (sameNameCols) {
+        if (!ctx || !ctx.row) return '0';
+        for (var i = 0; i < sameNameCols.length; i++) {
+          var vNum = getFormulaRefNumeric(ctx.row, sameNameCols[i], ctx.bot, d + 1);
+          if (!isNaN(vNum)) {
+            return vNum < 0 ? ('(' + String(vNum) + ')') : String(vNum);
+          }
+        }
+        return '0';
+      });
+      return evalSafeArithmetic(resolved);
+    }
+
     function validateCellFormulaSyntax(rawVal, col, bot) {
       var s = (rawVal !== undefined && rawVal !== null) ? String(rawVal).trim() : '';
       if (!s) return { valid: true, reason: '' };
-      var isFormulaCol = Boolean(col && col.type === 'formula');
+      var isFrmCol = isFormulaCol(col);
       var startsWithEq = s.charAt(0) === '=';
-      if (!startsWithEq && !isFormulaCol) {
+      if (!startsWithEq && !isFrmCol) {
         return { valid: true, reason: '' };
       }
-      if (!startsWithEq && isFormulaCol) {
+      if (!startsWithEq && isFrmCol) {
         if (!isNaN(parseNumSafe(s))) return { valid: true, reason: '' };
-        return { valid: false, reason: 'Formula cells must start with "=" (e.g. =Amount*2) or be a valid number.' };
+        return { valid: false, reason: 'Formula cells must start with "=" (e.g. =SUMIF(Customer,"Sisayi",Amount) or =ABS(Balance)) or be a valid number.' };
       }
       var expr = normalizeFormulaOperators(s.slice(1)).trim();
       if (!expr) {
@@ -10368,54 +11287,164 @@
       if (upper === 'SUM_ALL' || upper === 'SUM(*)' || upper === 'SUM(ALL)') {
         return { valid: true, reason: '' };
       }
-      var depth = 0;
+
+      var pDepth = 0, bDepth = 0, cDepth = 0, quote = '';
       for (var i = 0; i < expr.length; i++) {
         var ch = expr.charAt(i);
-        if (ch === '(') depth++;
+        if (quote) {
+          if (ch === '\\') { i++; continue; }
+          if (ch === quote) quote = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'") { quote = ch; continue; }
+        if (ch === '(') pDepth++;
         else if (ch === ')') {
-          depth--;
-          if (depth < 0) return { valid: false, reason: 'Unmatched closing parenthesis ")".' };
+          pDepth--;
+          if (pDepth < 0) return { valid: false, reason: 'Unmatched closing parenthesis ")".' };
+        } else if (ch === '[') bDepth++;
+        else if (ch === ']') {
+          bDepth--;
+          if (bDepth < 0) return { valid: false, reason: 'Unmatched closing bracket "]".' };
+        } else if (ch === '{') cDepth++;
+        else if (ch === '}') {
+          cDepth--;
+          if (cDepth < 0) return { valid: false, reason: 'Unmatched closing brace "}".' };
         }
       }
-      if (depth !== 0) {
-        return { valid: false, reason: 'Unclosed parenthesis "(".' };
+      if (quote) return { valid: false, reason: 'Unclosed quote ' + quote + '.' };
+      if (pDepth !== 0) return { valid: false, reason: 'Unclosed parenthesis "(". ' };
+      if (bDepth !== 0) return { valid: false, reason: 'Unclosed bracket "[".' };
+      if (cDepth !== 0) return { valid: false, reason: 'Unclosed brace "{".' };
+
+      // Check unknown {Column} references
+      var braceMatchRe = /\{([^}]+)\}/g;
+      var bm;
+      while ((bm = braceMatchRe.exec(expr)) !== null) {
+        if (bot && Array.isArray(bot.columns) && matchBotColumnsByName(bm[1], bot, null).length === 0) {
+          return { valid: false, reason: 'Unknown column reference "{' + bm[1].trim() + '}".' };
+        }
       }
-      var resolved = resolveFormulaColumnRefs(expr, col, bot, function () { return '1'; });
-      if (/[{}]/.test(resolved)) {
-        return { valid: false, reason: 'Unknown or unclosed column reference "{...}".' };
-      }
-      var sumError = '';
-      var prevResolved;
-      do {
-        prevResolved = resolved;
-        resolved = resolved.replace(/SUM\s*\(([^()]*)\)/gi, function (_, inner) {
-          var trimmedInner = String(inner || '').trim();
-          if (!trimmedInner) {
-            sumError = 'SUM() requires at least one argument.';
-            return 'NaN';
+
+      var validateFnNode = function (nodeExpr) {
+        var cur = String(nodeExpr || '').trim();
+        if (!cur) return 'Empty expression.';
+        var out = '';
+        var idx = 0;
+        var q = '';
+        while (idx < cur.length) {
+          var ch2 = cur.charAt(idx);
+          if (q) {
+            out += ch2;
+            if (ch2 === '\\' && (idx + 1) < cur.length) { out += cur.charAt(idx + 1); idx += 2; continue; }
+            if (ch2 === q) q = '';
+            idx++;
+            continue;
           }
-          var parts = trimmedInner.split(/[,;]/);
-          for (var pi = 0; pi < parts.length; pi++) {
-            var p = parts[pi].trim();
-            if (!p || isNaN(evalSafeArithmetic(p))) {
-              sumError = 'Invalid expression inside SUM(...).';
-              return 'NaN';
+          if (ch2 === '"' || ch2 === "'") { q = ch2; out += ch2; idx++; continue; }
+          if (/[A-Za-z_]/.test(ch2) && (idx === 0 || !/[A-Za-z0-9_\u00C0-\uFFFF.]/.test(cur.charAt(idx - 1)))) {
+            var rest = cur.slice(idx);
+            var mF = rest.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+            if (mF) {
+              var fnUp = mF[1].toUpperCase();
+              var opI = idx + mF[0].length - 1;
+              var clI = findClosingParen(cur, opI);
+              if (clI === -1) return 'Unclosed parenthesis in ' + mF[1] + '(...).';
+              var inner = cur.slice(opI + 1, clI);
+              if (!_BUILTIN_FORMULA_FN_MAP[fnUp]) {
+                return 'Unknown function "' + mF[1] + '()". Supported: SUMIF, ABS, FILTER, SUM, AVG, COUNT, MIN, MAX, ROUND, IF.';
+              }
+              var fArgs = splitTopLevelFormulaArgs(inner);
+              if (fnUp === 'SUMIF') {
+                if (fArgs.length < 2 || fArgs.length > 3) return 'SUMIF requires 2 or 3 arguments: SUMIF(criteria_col, criteria, [sum_col]).';
+                if (bot && !resolveFormulaRangeOrCol(fArgs[0], bot, null).valid) return 'SUMIF criteria column "' + fArgs[0] + '" not found.';
+                if (!fArgs[1]) return 'SUMIF criteria argument cannot be empty.';
+                if (fArgs.length === 3) {
+                  var sRefOk = bot && resolveFormulaRangeOrCol(fArgs[2], bot, null).valid;
+                  if (!sRefOk) {
+                    var errS3 = validateFnNode(fArgs[2]);
+                    if (errS3) return errS3;
+                  }
+                }
+              } else if (fnUp === 'SUMIFS') {
+                if (fArgs.length < 3 || fArgs.length % 2 === 0) return 'SUMIFS requires odd number of arguments >= 3.';
+              } else if (fnUp === 'COUNTIF') {
+                if (fArgs.length !== 2) return 'COUNTIF requires 2 arguments: COUNTIF(criteria_col, criteria).';
+                if (bot && !resolveFormulaRangeOrCol(fArgs[0], bot, null).valid) return 'COUNTIF column "' + fArgs[0] + '" not found.';
+              } else if (fnUp === 'FILTER') {
+                if (fArgs.length < 2) return 'FILTER requires at least 2 arguments: FILTER(target_col, condition).';
+              } else if (fnUp === 'ABS') {
+                if (fArgs.length !== 1) return 'ABS() requires 1 argument.';
+                if (!/^FILTER\s*\(/i.test(fArgs[0])) {
+                  var errAbs = validateFnNode(fArgs[0]);
+                  if (errAbs) return errAbs;
+                }
+              } else if (fnUp === 'SUM' || fnUp === 'AVG' || fnUp === 'AVERAGE' || fnUp === 'MIN' || fnUp === 'MAX' || fnUp === 'COUNT' || fnUp === 'COUNTA') {
+                if (fArgs.length === 0) return fnUp + '() requires at least one argument.';
+                for (var ai = 0; ai < fArgs.length; ai++) {
+                  if (!fArgs[ai]) return 'Empty argument inside ' + fnUp + '(...).';
+                  var isRangeOnly = bot && resolveFormulaRangeOrCol(fArgs[ai], bot, null).valid;
+                  if (!isRangeOnly) {
+                    var errA = validateFnNode(fArgs[ai]);
+                    if (errA) return errA;
+                  }
+                }
+              } else if (fnUp === 'ROUND') {
+                if (fArgs.length < 1 || fArgs.length > 2) return 'ROUND() requires 1 or 2 arguments.';
+              } else if (fnUp === 'IF') {
+                if (fArgs.length < 2 || fArgs.length > 3) return 'IF() requires 2 or 3 arguments.';
+              }
+              out += '1';
+              idx = clI + 1;
+              continue;
             }
           }
-          return '1';
-        });
-      } while (resolved !== prevResolved && !sumError);
-      if (sumError) {
-        return { valid: false, reason: sumError };
-      }
-      var val = evalSafeArithmetic(resolved);
-      if (isNaN(val)) {
-        return { valid: false, reason: 'Invalid formula syntax or unknown column name.' };
-      }
+          out += ch2;
+          idx++;
+        }
+        var outClean = out
+          .replace(/(\{[^}]+\}|[A-Za-z0-9_\u00C0-\uFFFF ]+?)\[\s*\d+(?:\s*(?::|-|\.\.)\s*\d+)?\s*\]/g, '1')
+          .replace(/(^|[^A-Za-z0-9_\u00C0-\uFFFF{])[A-Za-z]{1,2}\d+(?::[A-Za-z]{1,2}\d+)?(?=$|[^A-Za-z0-9_\u00C0-\uFFFF])/g, '$11');
+        var resCol = resolveFormulaColumnRefs(outClean, col, bot, function () { return '1'; });
+        if (/[{}]/.test(resCol)) return 'Unknown or unclosed column reference "{...}".';
+        if (isNaN(evalSafeArithmetic(resCol))) return 'Invalid formula syntax or unknown column name.';
+        return '';
+      };
+
+      var vErr = validateFnNode(expr);
+      if (vErr) return { valid: false, reason: vErr };
       return { valid: true, reason: '' };
     }
 
     var _activeFormulaEvalCache = null;
+
+    function evalFormulaTextResult(row, col, bot, depth) {
+      var d = depth || 0;
+      if (d > 4 || !row || !bot) return null;
+      var raw = col ? row[col.id] : undefined;
+      var rawStr = (raw !== undefined && raw !== null) ? String(raw).trim() : '';
+      var expr = '';
+      if (rawStr.charAt(0) === '=') expr = rawStr.slice(1).trim();
+      else if (col && col.formulaExpr && String(col.formulaExpr).trim()) expr = String(col.formulaExpr).trim().replace(/^=+/, '').trim();
+      if (!expr) return null;
+      expr = normalizeFormulaOperators(expr).trim();
+      var mFilt = expr.match(/^FILTER\s*\(([\s\S]+)\)$/i);
+      if (mFilt && findClosingParen(expr, expr.indexOf('(')) === expr.length - 1) {
+        var rIdx = getRow1BasedIndexFromList(row, bot.rows);
+        var fRes = evalFilterToValues(mFilt[1], { bot: bot, row: row, rowIdx: rIdx, col: col, depth: d });
+        if (fRes.valid && fRes.nums.length === 0 && fRes.texts.length > 0) {
+          return fRes.texts.join(', ');
+        }
+      }
+      return null;
+    }
+
+    function getRow1BasedIndexFromList(row, rowsList) {
+      if (!row || !Array.isArray(rowsList)) return -1;
+      for (var i = 0; i < rowsList.length; i++) {
+        if (rowsList[i] === row || (row.id && rowsList[i] && rowsList[i].id === row.id)) return i;
+      }
+      return -1;
+    }
 
     function evalFormulaCell(row, col, bot, depth) {
       var d = depth || 0;
@@ -10426,12 +11455,12 @@
       if (cacheKey && Object.prototype.hasOwnProperty.call(_activeFormulaEvalCache, cacheKey)) {
         return _activeFormulaEvalCache[cacheKey];
       }
-      var raw = row ? row[col.id] : undefined;
+      var raw = (row && col) ? row[col.id] : undefined;
       var rawStr = (raw !== undefined && raw !== null) ? String(raw).trim() : '';
       var expr = '';
       if (rawStr.charAt(0) === '=') {
         expr = rawStr.slice(1).trim();
-      } else if (col && col.formulaExpr && String(col.formulaExpr).trim()) {
+      } else if (col && isFormulaCol(col) && col.formulaExpr && String(col.formulaExpr).trim()) {
         expr = String(col.formulaExpr).trim().replace(/^=+/, '').trim();
       } else {
         var pRes = parseNumSafe(raw);
@@ -10440,85 +11469,75 @@
       }
       expr = normalizeFormulaOperators(expr);
       if (!expr) return NaN;
-      var upper = expr.toUpperCase();
-      if (upper === 'SUM_ALL' || upper === 'SUM(*)' || upper === 'SUM(ALL)') {
-        var rowTotal = 0, anyVal = false;
-        if (bot && bot.columns && row) {
-          for (var si = 0; si < bot.columns.length; si++) {
-            var oc = bot.columns[si];
-            if (oc.id !== col.id && (oc.type === 'amount' || oc.type === 'number')) {
-              var v = parseNumSafe(row[oc.id]);
-              if (!isNaN(v)) { rowTotal += v; anyVal = true; }
+
+      // Blank-row guard for column-level formulas (does not suppress cell-level '=' overrides like Row 40 =SUMIF(...))
+      if (rawStr.charAt(0) !== '=' && bot && bot.columns && row) {
+        var strippedNoFns = replaceTopLevelFormulaCalls(expr, { bot: bot, row: row, rowIdx: -1, col: col, depth: 99 });
+        // Check if expression has direct row-level column refs outside aggregate functions
+        var directEntries = getFormulaCompiledCols(col, bot);
+        var hasDirectRef = false;
+        var hasNonEmptyDirectRef = false;
+        for (var ei = 0; ei < directEntries.length; ei++) {
+          var en = directEntries[ei];
+          en.braceRe.lastIndex = 0;
+          en.bareRe.lastIndex = 0;
+          if (en.braceRe.test(strippedNoFns) || en.bareRe.test(strippedNoFns)) {
+            hasDirectRef = true;
+            for (var ci = 0; ci < en.cols.length; ci++) {
+              if (!isNaN(getFormulaRefNumeric(row, en.cols[ci], bot, d + 1))) {
+                hasNonEmptyDirectRef = true;
+                break;
+              }
             }
           }
+          en.braceRe.lastIndex = 0;
+          en.bareRe.lastIndex = 0;
         }
-        var sumAllOut = anyVal ? rowTotal : NaN;
-        if (cacheKey) _activeFormulaEvalCache[cacheKey] = sumAllOut;
-        return sumAllOut;
-      }
-      var matchedRefGroups = 0;
-      var nonEmptyRefGroups = 0;
-      var resolved = resolveFormulaColumnRefs(expr, col, bot, function (sameNameCols) {
-        matchedRefGroups++;
-        for (var i = 0; i < sameNameCols.length; i++) {
-          var vNum = getFormulaRefNumeric(row, sameNameCols[i], bot, d + 1);
-          if (!isNaN(vNum)) {
-            nonEmptyRefGroups++;
-            return vNum < 0 ? ('(' + String(vNum) + ')') : String(vNum);
-          }
+        if (hasDirectRef && !hasNonEmptyDirectRef && !/\b(?:SUMIF|SUMIFS|COUNTIF|FILTER)\s*\(/i.test(expr)) {
+          if (cacheKey) _activeFormulaEvalCache[cacheKey] = NaN;
+          return NaN;
         }
-        return '0';
-      });
-      if (rawStr.charAt(0) !== '=' && matchedRefGroups > 0 && nonEmptyRefGroups === 0) {
-        if (cacheKey) _activeFormulaEvalCache[cacheKey] = NaN;
-        return NaN;
-      }
-      if (rawStr.charAt(0) !== '=' && matchedRefGroups === 0 && bot && bot.columns && row) {
-        var hasAnyNumInput = false;
+        // Also if column formula uses current-row criteria inside SUMIF/SUMIFS/COUNTIF, keep completely blank trailing rows blank
+        var rowHasAnyUserVal = false;
         for (var hi = 0; hi < bot.columns.length; hi++) {
           var oc2 = bot.columns[hi];
-          if (oc2.id === col.id) continue;
-          if (oc2.type === 'amount' || oc2.type === 'number') {
-            if (!isNaN(parseNumSafe(row[oc2.id]))) { hasAnyNumInput = true; break; }
-          } else if (oc2.type === 'formula') {
-            var ov = row[oc2.id];
-            if (ov !== undefined && ov !== null && String(ov).trim() !== '') { hasAnyNumInput = true; break; }
-            if (!isNaN(evalFormulaCell(row, oc2, bot, d + 1))) { hasAnyNumInput = true; break; }
+          if (col && oc2.id === col.id) continue;
+          var ov = row[oc2.id];
+          if (oc2.type === 'checkbox') {
+            if (ov === true) { rowHasAnyUserVal = true; break; }
+          } else if (isFormulaCol(oc2)) {
+            if (ov !== undefined && ov !== null && String(ov).trim() !== '') { rowHasAnyUserVal = true; break; }
+          } else if (oc2.type === 'date') {
+            if ((oc2.autoInsertDate !== true || row._dateEdited === true) && ov !== undefined && ov !== null && String(ov).trim() !== '') { rowHasAnyUserVal = true; break; }
+          } else {
+            if (ov !== undefined && ov !== null && String(ov).trim() !== '') { rowHasAnyUserVal = true; break; }
           }
         }
-        if (!hasAnyNumInput) {
+        if (!rowHasAnyUserVal) {
           if (cacheKey) _activeFormulaEvalCache[cacheKey] = NaN;
           return NaN;
         }
       }
-      var prevResolved;
-      do {
-        prevResolved = resolved;
-        resolved = resolved.replace(/SUM\s*\(([^()]+)\)/gi, function (_, inner) {
-          var parts = inner.split(/[,;]/);
-          var s = 0;
-          parts.forEach(function (p) {
-            var v = evalSafeArithmetic(p);
-            if (!isNaN(v)) s += v;
-          });
-          return s < 0 ? ('(' + String(s) + ')') : String(s);
-        });
-      } while (resolved !== prevResolved);
-      var outNum = evalSafeArithmetic(resolved);
+
+      var curRIdx = (bot && Array.isArray(bot.rows)) ? getRow1BasedIndexFromList(row, bot.rows) : -1;
+      var outNum = evalFormulaScalar(expr, { bot: bot, row: row, rowIdx: curRIdx, col: col, depth: d });
       if (cacheKey) _activeFormulaEvalCache[cacheKey] = outNum;
       return outNum;
     }
 
     function getRowColNumeric(row, col, bot, depth) {
       if (!row || !col) return NaN;
-      if (col.type === 'formula') return evalFormulaCell(row, col, bot, depth || 0);
+      if (isFormulaCol(col) || isCellFormulaValue(row[col.id])) return evalFormulaCell(row, col, bot, depth || 0);
       if (col.type === 'amount' || col.type === 'number') return parseNumSafe(row[col.id]);
       return NaN;
     }
 
     function formatNumericValue(num, col) {
       var sym = col && col.currency && col.currency !== 'None' ? col.currency : '';
-      var dec = (col && col.decimals !== undefined) ? col.decimals : (col && (col.type === 'amount' || col.type === 'formula') ? 2 : 0);
+      var dec = (col && col.decimals !== undefined) ? col.decimals : (col && (col.type === 'amount' || isFormulaCol(col)) ? 2 : 0);
+      if (col && !isFormulaCol(col) && col.type !== 'amount' && col.type !== 'number' && !Number.isInteger(num) && dec === 0) {
+        dec = 2;
+      }
       var numStr = (col && col.thousandSeparator)
         ? num.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec })
         : num.toFixed(dec);
@@ -10526,10 +11545,12 @@
     }
 
     function formatCell(val, col, row, bot) {
-      if (col && col.type === 'formula') {
+      if (isFormulaCol(col) || (row && bot && isCellFormulaValue(val))) {
         if (row && bot) {
           var fnum = evalFormulaCell(row, col, bot, 0);
           if (!isNaN(fnum)) return formatNumericValue(fnum, col);
+          var ftxt = evalFormulaTextResult(row, col, bot, 0);
+          if (ftxt !== null && ftxt !== undefined) return String(ftxt);
         } else {
           var pnum = parseNumSafe(val);
           if (!isNaN(pnum)) return formatNumericValue(pnum, col);
@@ -10548,6 +11569,68 @@
         return formatNumericValue(num, col);
       }
       return String(val);
+    }
+
+    function buildFormulaBuilderExpression(opts) {
+      opts = opts || {};
+      var mode = String(opts.mode || 'SUMIF').toUpperCase();
+      var critColName = String(opts.critColName || '').trim();
+      var critOp = String(opts.critOp || '=');
+      var critValRaw = String(opts.critVal !== undefined && opts.critVal !== null ? opts.critVal : '').trim();
+      var sumColName = String(opts.sumColName || '').trim();
+      var useRange = Boolean(opts.useRowRange);
+      var rStart = parseInt(opts.rowStart, 10);
+      var rEnd = parseInt(opts.rowEnd, 10);
+      var wrapAbs = Boolean(opts.wrapAbs);
+
+      var fmtRef = function (cname) {
+        if (!cname) return '';
+        var base = '{' + cname + '}';
+        if (useRange && !isNaN(rStart) && !isNaN(rEnd) && rStart >= 1 && rEnd >= rStart) {
+          return base + '[' + rStart + ':' + rEnd + ']';
+        }
+        return base;
+      };
+
+      if (mode === 'ABS') {
+        var aTarget = sumColName ? fmtRef(sumColName) : (critColName ? fmtRef(critColName) : '0');
+        return 'ABS(' + aTarget + ')';
+      }
+
+      var critRefStr = fmtRef(critColName || sumColName);
+      var sumRefStr = fmtRef(sumColName || critColName);
+      var escLit = function (s) { return '"' + String(s || '').replace(/"/g, '\\"') + '"'; };
+
+      if (mode === 'FILTER' || mode === 'SUM_FILTER') {
+        var condStr = '';
+        if (critOp === 'CURRENT_ROW') {
+          condStr = fmtRef(critColName) + '={' + critColName + '}';
+        } else if (critOp === 'CONTAINS') {
+          condStr = fmtRef(critColName) + '=' + escLit('*' + critValRaw + '*');
+        } else {
+          var isNumC = /^-?\d+(?:\.\d+)?$/.test(critValRaw);
+          var rhs = (critOp === '=' && isNumC) ? critValRaw : ((critOp !== '=' && isNumC) ? critValRaw : escLit(critValRaw));
+          condStr = fmtRef(critColName) + critOp + rhs;
+        }
+        var targetInside = wrapAbs ? ('ABS(' + sumRefStr + ')') : sumRefStr;
+        var fCore = 'FILTER(' + targetInside + ', ' + condStr + ')';
+        return mode === 'SUM_FILTER' ? ('SUM(' + fCore + ')') : fCore;
+      }
+
+      var critExpr = '';
+      if (critOp === 'CURRENT_ROW') {
+        critExpr = '{' + critColName + '}';
+      } else if (critOp === 'CONTAINS') {
+        critExpr = escLit('*' + critValRaw + '*');
+      } else if (critOp === '=') {
+        critExpr = /^-?\d+(?:\.\d+)?$/.test(critValRaw) ? critValRaw : escLit(critValRaw);
+      } else {
+        critExpr = escLit(critOp + critValRaw);
+      }
+
+      var sumArg = wrapAbs ? ('ABS(' + sumRefStr + ')') : sumRefStr;
+      var exprOut = 'SUMIF(' + critRefStr + ', ' + critExpr + ', ' + sumArg + ')';
+      return exprOut;
     }
 
     function getActiveBot() {
