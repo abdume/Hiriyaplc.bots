@@ -3734,70 +3734,93 @@
         /\bname\b|customer|client|buyer|ስም|ደንበኛ/i.test(nm);
     }
 
+    var _predCandidatesCache = {};
     function getPredictiveTextCandidates(bot, col, queryText, maxItems) {
       var cap = typeof maxItems === 'number' && maxItems > 0 ? maxItems : 6;
       if (!bot || !col || !isPredictiveTextColumn(col)) return [];
-      var entryMap = {};
-      var wordMap = {};
-      var addSample = function (rawVal, recencyScore, weight) {
-        var txt = String(rawVal === undefined || rawVal === null ? '' : rawVal).replace(/[\r\n\t]+/g, ' ').trim();
-        if (!txt) return;
-        var key = txt.toLowerCase();
-        if (!entryMap[key]) {
-          entryMap[key] = { text: txt, freq: 0, lastIdx: recencyScore };
+      var cacheKeyP = String(bot.id || '') + '::' + String(col.id || '');
+      var perfRevNow = (typeof _appPerfRev === 'number' ? _appPerfRev : 0) + ':' + Number(bot._rev || 0) + ':' + (Array.isArray(bot.rows) ? bot.rows.length : 0);
+      var cachedPred = _predCandidatesCache[cacheKeyP];
+      var candidates, wordList;
+
+      if (cachedPred && cachedPred.sig === perfRevNow) {
+        candidates = cachedPred.candidates;
+        wordList = cachedPred.wordList;
+      } else {
+        var entryMap = {};
+        var wordMap = {};
+        var addSample = function (rawVal, recencyScore, weight) {
+          var txt = String(rawVal === undefined || rawVal === null ? '' : rawVal).replace(/[\r\n\t]+/g, ' ').trim();
+          if (!txt) return;
+          var key = txt.toLowerCase();
+          if (!entryMap[key]) {
+            entryMap[key] = { text: txt, freq: 0, lastIdx: recencyScore };
+          }
+          entryMap[key].freq += (weight || 1);
+          if (recencyScore >= entryMap[key].lastIdx) {
+            entryMap[key].lastIdx = recencyScore;
+            entryMap[key].text = txt;
+          }
+          var words = txt.split(/\s+/);
+          for (var wi = 0; wi < words.length; wi++) {
+            var w = words[wi].trim();
+            if (w.length < 2) continue;
+            var wk = w.toLowerCase();
+            if (!wordMap[wk]) wordMap[wk] = { word: w, freq: 0, lastIdx: recencyScore };
+            wordMap[wk].freq += (weight || 1);
+            if (recencyScore >= wordMap[wk].lastIdx) {
+              wordMap[wk].lastIdx = recencyScore;
+              wordMap[wk].word = w;
+            }
+          }
+        };
+
+        var rows = Array.isArray(bot.rows) ? bot.rows : [];
+        for (var ri = 0; ri < rows.length; ri++) {
+          if (!rows[ri]) continue;
+          addSample(rows[ri][col.id], ri, 2);
         }
-        entryMap[key].freq += (weight || 1);
-        if (recencyScore >= entryMap[key].lastIdx) {
-          entryMap[key].lastIdx = recencyScore;
-          entryMap[key].text = txt;
-        }
-        var words = txt.split(/\s+/);
-        for (var wi = 0; wi < words.length; wi++) {
-          var w = words[wi].trim();
-          if (w.length < 2) continue;
-          var wk = w.toLowerCase();
-          if (!wordMap[wk]) wordMap[wk] = { word: w, freq: 0, lastIdx: recencyScore };
-          wordMap[wk].freq += (weight || 1);
-          if (recencyScore >= wordMap[wk].lastIdx) {
-            wordMap[wk].lastIdx = recencyScore;
-            wordMap[wk].word = w;
+
+        if (isCustomerOrNameColumn(bot, col) && typeof state !== 'undefined' && state && Array.isArray(state.bots)) {
+          var curFolder = typeof normalizeFolderName === 'function' ? normalizeFolderName(bot.folder).toLowerCase() : String(bot.folder || 'General').trim().toLowerCase();
+          for (var bi = 0; bi < state.bots.length; bi++) {
+            var ob = state.bots[bi];
+            if (!ob || ob.id === bot.id) continue;
+            if (typeof isBotTombstoned === 'function' && isBotTombstoned(ob)) continue;
+            var obFolder = typeof normalizeFolderName === 'function' ? normalizeFolderName(ob.folder).toLowerCase() : String(ob.folder || 'General').trim().toLowerCase();
+            if (obFolder !== curFolder) continue;
+            var obCustCol = (typeof getTableCustomerCol === 'function') ? getTableCustomerCol(ob) : null;
+            if (!obCustCol) continue;
+            var obRows = Array.isArray(ob.rows) ? ob.rows : [];
+            for (var ori = 0; ori < obRows.length; ori++) {
+              if (!obRows[ori]) continue;
+              addSample(obRows[ori][obCustCol.id], -1000 + ori, 1);
+            }
           }
         }
-      };
 
-      var rows = Array.isArray(bot.rows) ? bot.rows : [];
-      for (var ri = 0; ri < rows.length; ri++) {
-        if (!rows[ri]) continue;
-        addSample(rows[ri][col.id], ri, 2);
-      }
-
-      if (isCustomerOrNameColumn(bot, col) && typeof state !== 'undefined' && state && Array.isArray(state.bots)) {
-        var curFolder = typeof normalizeFolderName === 'function' ? normalizeFolderName(bot.folder).toLowerCase() : String(bot.folder || 'General').trim().toLowerCase();
-        for (var bi = 0; bi < state.bots.length; bi++) {
-          var ob = state.bots[bi];
-          if (!ob || ob.id === bot.id) continue;
-          if (typeof isBotTombstoned === 'function' && isBotTombstoned(ob)) continue;
-          var obFolder = typeof normalizeFolderName === 'function' ? normalizeFolderName(ob.folder).toLowerCase() : String(ob.folder || 'General').trim().toLowerCase();
-          if (obFolder !== curFolder) continue;
-          var obCustCol = (typeof getTableCustomerCol === 'function') ? getTableCustomerCol(ob) : null;
-          if (!obCustCol) continue;
-          var obRows = Array.isArray(ob.rows) ? ob.rows : [];
-          for (var ori = 0; ori < obRows.length; ori++) {
-            if (!obRows[ori]) continue;
-            addSample(obRows[ori][obCustCol.id], -1000 + ori, 1);
-          }
-        }
+        candidates = Object.keys(entryMap).map(function (k) {
+          var it = entryMap[k];
+          it.low = it.text.toLowerCase();
+          it.wordsLow = it.low.split(/\s+/);
+          return it;
+        });
+        wordList = Object.keys(wordMap).map(function (wk) {
+          var wItem = wordMap[wk];
+          wItem.low = wItem.word.toLowerCase();
+          return wItem;
+        });
+        _predCandidatesCache[cacheKeyP] = { sig: perfRevNow, candidates: candidates, wordList: wordList };
       }
 
       var rawStr = String(queryText === undefined || queryText === null ? '' : queryText);
       var q = rawStr.trim().toLowerCase();
-      var candidates = Object.keys(entryMap).map(function (k) { return entryMap[k]; });
       if (candidates.length === 0) return [];
 
       var scored = [];
       for (var ci = 0; ci < candidates.length; ci++) {
         var item = candidates[ci];
-        var low = item.text.toLowerCase();
+        var low = item.low;
         if (q && low === q) continue;
         var tier = 0;
         if (!q) {
@@ -3805,7 +3828,7 @@
         } else if (low.indexOf(q) === 0) {
           tier = 3;
         } else {
-          var wordsSplit = low.split(/\s+/);
+          var wordsSplit = item.wordsLow;
           var wordHit = false;
           for (var wj = 0; wj < wordsSplit.length; wj++) {
             if (wordsSplit[wj].indexOf(q) === 0) { wordHit = true; break; }
@@ -3846,11 +3869,10 @@
         var hasTrailingSpace = /\s$/.test(rawStr);
         var prefixBase = hasTrailingSpace ? rawStr : (lastSpaceIdx >= 0 ? rawStr.slice(0, lastSpaceIdx) : '');
         var curToken = hasTrailingSpace ? '' : (lastSpaceIdx >= 0 ? rawStr.slice(lastSpaceIdx).toLowerCase() : '');
-        var wordList = Object.keys(wordMap).map(function (wk) { return wordMap[wk]; });
         var wMatches = [];
         for (var wi2 = 0; wi2 < wordList.length; wi2++) {
           var wm = wordList[wi2];
-          var wl = wm.word.toLowerCase();
+          var wl = wm.low;
           if (curToken && (wl === curToken || wl.indexOf(curToken) !== 0)) continue;
           var composed = prefixBase + wm.word;
           if (composed.toLowerCase() === q) continue;
@@ -8403,9 +8425,22 @@
       } catch (e) {}
     }
 
-    function saveBotsLocal() {
+    var _saveBotsTimer = null;
+    function flushBotsLocalNow() {
+      if (_saveBotsTimer) {
+        clearTimeout(_saveBotsTimer);
+        _saveBotsTimer = null;
+      }
       try { localStorage.setItem(STORAGE_BOTS, JSON.stringify(state.bots)); } catch (e) {}
       idbPutKv(STORAGE_BOTS, state.bots);
+    }
+    function saveBotsLocal(opts) {
+      if (opts && opts.defer) {
+        if (_saveBotsTimer) clearTimeout(_saveBotsTimer);
+        _saveBotsTimer = setTimeout(flushBotsLocalNow, 260);
+        return;
+      }
+      flushBotsLocalNow();
     }
 
     var _saveAdminTimer = null;
@@ -9363,7 +9398,34 @@
       return true;
     }
 
-    function saveVaultState() {
+    var _saveVaultTimer = null;
+    function trimHeavyFolderHistorySnapshots() {
+      if (!Array.isArray(state.folderHistory)) return;
+      var modFullCountByBot = {};
+      var totalSnapRows = 0;
+      for (var i = 0; i < state.folderHistory.length; i++) {
+        var h = state.folderHistory[i];
+        if (!h || !h.botSnapshot) continue;
+        var rc = Array.isArray(h.botSnapshot.rows) ? h.botSnapshot.rows.length : (Number(h.rowCount) || 0);
+        if (h.changeType === 'MODIFIED') {
+          var seenCnt = (modFullCountByBot[h.botId] || 0) + 1;
+          modFullCountByBot[h.botId] = seenCnt;
+          var maxKeepForBot = rc > 400 ? 3 : 8;
+          if (seenCnt > maxKeepForBot || (totalSnapRows + rc > 18000 && seenCnt > 1)) {
+            h.botSnapshot = null;
+            continue;
+          }
+        }
+        totalSnapRows += rc;
+      }
+    }
+
+    function flushVaultStateNow() {
+      if (_saveVaultTimer) {
+        clearTimeout(_saveVaultTimer);
+        _saveVaultTimer = null;
+      }
+      trimHeavyFolderHistorySnapshots();
       try {
         localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(state.folderHistory));
         localStorage.setItem(STORAGE_DELETED_VAULT, JSON.stringify(state.deletedVault));
@@ -9374,16 +9436,29 @@
           idbPutKv(STORAGE_FOLDER_MANIFEST, state.folderManifest);
         }
       } catch (e) {
-        // Trim oldest redundant MODIFIED snapshots first if localStorage quota is tight (keep DELETED/BACKUP/3m+)
         try {
           if (state.folderHistory.length > 60) {
             state.folderHistory = state.folderHistory.slice(0, 60);
-            localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(state.folderHistory));
           }
+          for (var ti = 0; ti < state.folderHistory.length; ti++) {
+            if (state.folderHistory[ti] && state.folderHistory[ti].changeType === 'MODIFIED' && ti > 10) {
+              state.folderHistory[ti].botSnapshot = null;
+            }
+          }
+          localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(state.folderHistory));
           localStorage.setItem(STORAGE_DELETED_VAULT, JSON.stringify(state.deletedVault.slice(0, 50)));
           localStorage.setItem(STORAGE_FOLDER_MANIFEST, JSON.stringify(state.folderManifest));
         } catch (e2) {}
       }
+    }
+
+    function saveVaultState(opts) {
+      if (opts && opts.defer) {
+        if (_saveVaultTimer) clearTimeout(_saveVaultTimer);
+        _saveVaultTimer = setTimeout(flushVaultStateNow, 380);
+        return;
+      }
+      flushVaultStateNow();
     }
 
     function computeBotSignature(bot) {
@@ -9392,12 +9467,13 @@
       return [bot.name || '', bot.folder || 'General', (bot.columns || []).length, (bot.rows || []).length, sample].join('::');
     }
 
-    function recordFolderSnapshot(bot, changeType, diffSummary, force) {
+    function recordFolderSnapshot(bot, changeType, diffSummary, force, opts) {
       if (!bot || !bot.id) return;
       var folder = bot.folder || 'General';
       var nowIso = new Date().toISOString();
       var sig = computeBotSignature(bot);
       var prevManifest = state.folderManifest[bot.id];
+      var deferSave = Boolean(!force && opts && opts.defer);
 
       // Auto-calculate human readable diff from manifest if not given
       if (!diffSummary) {
@@ -9418,20 +9494,24 @@
         }
       }
 
-      // Deduplicate rapid same-minute edits for the same bot unless forced (e.g. BACKUP / DELETED / IMPORT_EXCEL / RESTORED)
+      // Deduplicate rapid edits for the same bot unless forced (e.g. BACKUP / DELETED / IMPORT_EXCEL / RESTORED)
       var latestForBot = state.folderHistory.find(function (h) { return h.botId === bot.id; });
       if (!force && changeType === 'MODIFIED' && latestForBot && latestForBot.changeType === 'MODIFIED') {
         var ageSec = (Date.now() - new Date(latestForBot.timestamp).getTime()) / 1000;
-        if (ageSec < 20 && latestForBot.rowCount === (bot.rows || []).length && latestForBot.colCount === (bot.columns || []).length) {
+        var dedupWindowSec = ((bot.rows || []).length > 400) ? 120 : 30;
+        if (ageSec < dedupWindowSec) {
           latestForBot.timestamp = nowIso;
           latestForBot.diffSummary = diffSummary;
+          latestForBot.rowCount = (bot.rows || []).length;
+          latestForBot.colCount = (bot.columns || []).length;
+          latestForBot.hash = sig;
           latestForBot.botSnapshot = fastCloneBotObj(bot);
           state.folderManifest[bot.id] = {
             id: bot.id, name: bot.name, folder: folder,
             rowCount: (bot.rows || []).length, colCount: (bot.columns || []).length,
             hash: sig, updatedAt: nowIso
           };
-          saveVaultState();
+          saveVaultState({ defer: deferSave });
           return;
         }
       }
@@ -9452,7 +9532,6 @@
       };
       state.folderHistory.unshift(snap);
       if (state.folderHistory.length > 180) {
-        // Keep up to 180 snapshots; preserve DELETED, FOLDER_DELETED, BACKUP, RESTORED, IMPORT_EXCEL longest
         state.folderHistory = state.folderHistory.slice(0, 180);
       }
 
@@ -9463,7 +9542,7 @@
           hash: sig, updatedAt: nowIso
         };
       }
-      saveVaultState();
+      saveVaultState({ defer: deferSave });
     }
 
     function ensureInitialFolderManifest() {
@@ -9867,9 +9946,16 @@
       var entries = getFormulaCompiledCols(col, bot);
       for (var i = 0; i < entries.length; i++) {
         var entry = entries[i];
+        entry.braceRe.lastIndex = 0;
+        var hasBrace = entry.braceRe.test(resolved);
+        entry.braceRe.lastIndex = 0;
+        entry.bareRe.lastIndex = 0;
+        var hasBare = entry.bareRe.test(resolved);
+        entry.bareRe.lastIndex = 0;
+        if (!hasBrace && !hasBare) continue;
         var repVal = getColReplacementFn(entry.cols);
-        resolved = resolved.replace(entry.braceRe, repVal);
-        resolved = resolved.replace(entry.bareRe, '$1' + repVal);
+        if (hasBrace) resolved = resolved.replace(entry.braceRe, repVal);
+        if (hasBare) resolved = resolved.replace(entry.bareRe, '$1' + repVal);
       }
       return resolved;
     }
@@ -9982,7 +10068,24 @@
         if (cacheKey) _activeFormulaEvalCache[cacheKey] = sumAllOut;
         return sumAllOut;
       }
-      if (rawStr.charAt(0) !== '=' && bot && bot.columns && row) {
+      var matchedRefGroups = 0;
+      var nonEmptyRefGroups = 0;
+      var resolved = resolveFormulaColumnRefs(expr, col, bot, function (sameNameCols) {
+        matchedRefGroups++;
+        for (var i = 0; i < sameNameCols.length; i++) {
+          var vNum = getFormulaRefNumeric(row, sameNameCols[i], bot, d + 1);
+          if (!isNaN(vNum)) {
+            nonEmptyRefGroups++;
+            return vNum < 0 ? ('(' + String(vNum) + ')') : String(vNum);
+          }
+        }
+        return '0';
+      });
+      if (rawStr.charAt(0) !== '=' && matchedRefGroups > 0 && nonEmptyRefGroups === 0) {
+        if (cacheKey) _activeFormulaEvalCache[cacheKey] = NaN;
+        return NaN;
+      }
+      if (rawStr.charAt(0) !== '=' && matchedRefGroups === 0 && bot && bot.columns && row) {
         var hasAnyNumInput = false;
         for (var hi = 0; hi < bot.columns.length; hi++) {
           var oc2 = bot.columns[hi];
@@ -9993,8 +10096,6 @@
             var ov = row[oc2.id];
             if (ov !== undefined && ov !== null && String(ov).trim() !== '') { hasAnyNumInput = true; break; }
             if (!isNaN(evalFormulaCell(row, oc2, bot, d + 1))) { hasAnyNumInput = true; break; }
-          } else if (!isNaN(parseNumSafe(row[oc2.id]))) {
-            hasAnyNumInput = true; break;
           }
         }
         if (!hasAnyNumInput) {
@@ -10002,15 +10103,6 @@
           return NaN;
         }
       }
-      var resolved = resolveFormulaColumnRefs(expr, col, bot, function (sameNameCols) {
-        for (var i = 0; i < sameNameCols.length; i++) {
-          var vNum = getFormulaRefNumeric(row, sameNameCols[i], bot, d + 1);
-          if (!isNaN(vNum)) {
-            return vNum < 0 ? ('(' + String(vNum) + ')') : String(vNum);
-          }
-        }
-        return '0';
-      });
       var prevResolved;
       do {
         prevResolved = resolved;
@@ -10621,7 +10713,10 @@
 
     async function pushBotToSupabase(bot, opts) {
       if (!bot) return false;
-      sanitizeBotForSave(bot);
+      if (!bot._sanitizedRev || bot._sanitizedRev !== bot._rev) {
+        sanitizeBotForSave(bot);
+        bot._sanitizedRev = bot._rev || 0;
+      }
       broadcastLocalSync('bot_update');
       if (!state.supabaseConfig.isConnected) return false;
       if (!isAppOnline()) {
@@ -10958,7 +11053,7 @@
         '    const nr: Record<string, any> = { id: rid, _actor: tgActor };\n' +
         '    for (const c of (botData.columns || [])) {\n' +
         '      const cn = (c.name || "").toLowerCase();\n' +
-        '      if (c.type === "amount" || c.type === "number") nr[c.id] = amtM ? parseFloat(amtM[1]) : 0;\n' +
+        '      if (c.type === "amount" || c.type === "number") nr[c.id] = amtM ? parseFloat(amtM[1]) : "";\n' +
         '      else if (c.type === "date") nr[c.id] = new Date((msg.date || Date.now()/1000) * 1000).toISOString().slice(0,16).replace("T"," ");\n' +
         '      else if (cn.includes("user") || cn.includes("customer")) nr[c.id] = tgActor;\n' +
         '      else nr[c.id] = text;\n' +
@@ -11262,7 +11357,7 @@
           var nr = { id: rid, _msgId: msgObj.message_id || null, _actor: tgActor, _createdAt: new Date(msgTimeMs).toISOString(), _updatedAt: new Date().toISOString() };
           bot.columns.forEach(function (c) {
             var cname = c.name.toLowerCase();
-            if (c.type === 'amount' || c.type === 'number') nr[c.id] = amtM ? parseFloat(amtM[1]) : 0;
+            if (c.type === 'amount' || c.type === 'number') nr[c.id] = amtM ? parseFloat(amtM[1]) : '';
             else if (c.type === 'date') nr[c.id] = formatAutoDateStr(c, msgTimeMs);
             else if (cname.indexOf('user') !== -1 || cname.indexOf('customer') !== -1 || cname.indexOf('buyer') !== -1) nr[c.id] = tgActor;
             else nr[c.id] = txt;
@@ -11432,8 +11527,9 @@
       if (!state.redoStacks[bot.id]) state.redoStacks[bot.id] = [];
       var curSnap = cloneBotSnap(bot);
       curSnap.label = snap.label || 'Change';
+      var maxUndoCap = (bot.rows && bot.rows.length > 800) ? 15 : 50;
       state.redoStacks[bot.id].push(curSnap);
-      if (state.redoStacks[bot.id].length > 50) state.redoStacks[bot.id].shift();
+      if (state.redoStacks[bot.id].length > maxUndoCap) state.redoStacks[bot.id].shift();
 
       bot.name = snap.name;
       bot.columns = fastCloneCols(snap.columns || []);
@@ -11474,8 +11570,9 @@
       if (!state.undoStacks[bot.id]) state.undoStacks[bot.id] = [];
       var curSnap = cloneBotSnap(bot);
       curSnap.label = snap.label || 'Change';
+      var maxUndoCapR = (bot.rows && bot.rows.length > 800) ? 15 : 50;
       state.undoStacks[bot.id].push(curSnap);
-      if (state.undoStacks[bot.id].length > 50) state.undoStacks[bot.id].shift();
+      if (state.undoStacks[bot.id].length > maxUndoCapR) state.undoStacks[bot.id].shift();
 
       bot.name = snap.name;
       bot.columns = fastCloneCols(snap.columns || []);
@@ -11730,26 +11827,44 @@
       if (opts && opts.editedRow && act === 'EDIT' && prevRows.length === nextRows.length) {
         var matchPrev = prevRows.find(function (r) { return r && r.id === opts.editedRow.id; });
         if (matchPrev) diffRowPair(matchPrev, opts.editedRow, 'EDITED');
+      } else if (opts && opts.editedRow && act === 'ADD' && nextRows.length === prevRows.length + 1) {
+        diffRowPair(null, opts.editedRow, 'ADDED');
       } else if (prevSnap) {
-        var prevById = {};
-        for (var pi = 0; pi < prevRows.length; pi++) {
-          if (prevRows[pi] && prevRows[pi].id) prevById[prevRows[pi].id] = prevRows[pi];
-        }
-        var nextById = {};
-        for (var ni = 0; ni < nextRows.length; ni++) {
-          if (nextRows[ni] && nextRows[ni].id) nextById[nextRows[ni].id] = nextRows[ni];
-        }
-        for (var ai = 0; ai < nextRows.length && items.length < 22; ai++) {
-          var nrObj = nextRows[ai];
-          if (!nrObj || !nrObj.id) continue;
-          var prObj = prevById[nrObj.id];
-          if (!prObj) diffRowPair(null, nrObj, 'ADDED');
-          else diffRowPair(prObj, nrObj, 'EDITED');
-        }
-        for (var ri = 0; ri < prevRows.length && items.length < 22; ri++) {
-          var oldObj = prevRows[ri];
-          if (oldObj && oldObj.id && !nextById[oldObj.id]) {
-            diffRowPair(oldObj, null, 'DELETED');
+        if (Math.abs(nextRows.length - prevRows.length) > 120 && nextRows.length > 500) {
+          var prevQuickMap = {};
+          var sampleStart = Math.max(0, nextRows.length - 60);
+          for (var pqi = 0; pqi < prevRows.length; pqi++) {
+            if (prevRows[pqi] && prevRows[pqi].id) prevQuickMap[prevRows[pqi].id] = prevRows[pqi];
+          }
+          for (var nqi = sampleStart; nqi < nextRows.length && items.length < 22; nqi++) {
+            var nqObj = nextRows[nqi];
+            if (nqObj && nqObj.id && !prevQuickMap[nqObj.id]) diffRowPair(null, nqObj, 'ADDED');
+          }
+          for (var nqi2 = 0; nqi2 < nextRows.length && items.length < 22; nqi2++) {
+            var nqObj2 = nextRows[nqi2];
+            if (nqObj2 && nqObj2.id && !prevQuickMap[nqObj2.id]) diffRowPair(null, nqObj2, 'ADDED');
+          }
+        } else {
+          var prevById = {};
+          for (var pi = 0; pi < prevRows.length; pi++) {
+            if (prevRows[pi] && prevRows[pi].id) prevById[prevRows[pi].id] = prevRows[pi];
+          }
+          var nextById = {};
+          for (var ni = 0; ni < nextRows.length; ni++) {
+            if (nextRows[ni] && nextRows[ni].id) nextById[nextRows[ni].id] = nextRows[ni];
+          }
+          for (var ai = 0; ai < nextRows.length && items.length < 22; ai++) {
+            var nrObj = nextRows[ai];
+            if (!nrObj || !nrObj.id) continue;
+            var prObj = prevById[nrObj.id];
+            if (!prObj) diffRowPair(null, nrObj, 'ADDED');
+            else diffRowPair(prObj, nrObj, 'EDITED');
+          }
+          for (var ri = 0; ri < prevRows.length && items.length < 22; ri++) {
+            var oldObj = prevRows[ri];
+            if (oldObj && oldObj.id && !nextById[oldObj.id]) {
+              diffRowPair(oldObj, null, 'DELETED');
+            }
           }
         }
         if (items.length === 0 && prevSnap.name !== String((updated && updated.name) || '')) {
@@ -11808,7 +11923,7 @@
     var _pendingPersistQueue = [];
     var _pendingPersistTimer = null;
 
-    function flushPendingPersist() {
+    function flushPendingPersist(isUnloadFlush) {
       if (_pendingPersistTimer) {
         clearTimeout(_pendingPersistTimer);
         _pendingPersistTimer = null;
@@ -11823,10 +11938,10 @@
         if (!it || !it.bot) continue;
         latestBots[it.bot.id] = it.bot;
         if (!didBotsSave) {
-          saveBotsLocal();
+          saveBotsLocal({ defer: !isUnloadFlush });
           didBotsSave = true;
         }
-        recordFolderSnapshot(it.bot, 'MODIFIED', it.auditSummary || ('Updated ' + it.bot.name), false);
+        recordFolderSnapshot(it.bot, 'MODIFIED', it.auditSummary || ('Updated ' + it.bot.name), false, { defer: !isUnloadFlush });
         if (it.auditAction) {
           recordAudit(it.auditAction, it.bot, it.auditSummary || ('Updated ' + it.bot.name), it.changeReport ? { changeReport: it.changeReport } : undefined);
         }
@@ -11846,16 +11961,22 @@
       if (_pendingPersistTimer) return;
       _pendingPersistTimer = setTimeout(function () {
         _pendingPersistTimer = null;
-        flushPendingPersist();
-      }, 120);
+        flushPendingPersist(false);
+      }, 150);
     }
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('pagehide', function () { flushPendingPersist(); flushAdminStateNow(); });
-      window.addEventListener('beforeunload', function () { flushPendingPersist(); flushAdminStateNow(); });
+      var flushAllPendingStateOnLeave = function () {
+        flushPendingPersist(true);
+        flushBotsLocalNow();
+        flushVaultStateNow();
+        flushAdminStateNow();
+      };
+      window.addEventListener('pagehide', flushAllPendingStateOnLeave);
+      window.addEventListener('beforeunload', flushAllPendingStateOnLeave);
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', function () {
-          if (document.hidden) { flushPendingPersist(); flushAdminStateNow(); }
+          if (document.hidden) flushAllPendingStateOnLeave();
         });
       }
     }
@@ -11880,17 +12001,12 @@
         }
         if (prevSnap) {
           var changedSnap = Boolean(opts.forceSnap || prevSnap.rev !== updated._rev || prevSnap.name !== String(updated.name || ''));
-          if (!changedSnap) {
-            changedSnap = (
-              JSON.stringify(prevSnap.columns) !== JSON.stringify(updated.columns || []) ||
-              JSON.stringify(prevSnap.rows) !== JSON.stringify(updated.rows || [])
-            );
-          }
           if (changedSnap) {
             if (!state.undoStacks[updated.id]) state.undoStacks[updated.id] = [];
             prevSnap.label = auditSummary || auditAction || 'Change';
             state.undoStacks[updated.id].push(prevSnap);
-            if (state.undoStacks[updated.id].length > 50) state.undoStacks[updated.id].shift();
+            var maxUndoUpd = (updated.rows && updated.rows.length > 800) ? 15 : 50;
+            if (state.undoStacks[updated.id].length > maxUndoUpd) state.undoStacks[updated.id].shift();
             state.redoStacks[updated.id] = [];
           }
         }
@@ -11904,6 +12020,7 @@
       } else {
         sanitizeBotForSave(updated);
       }
+      updated._sanitizedRev = updated._rev;
       updated.lastEditedBy = getCurrentActor();
       updated.updatedAt = updated.updatedAt || new Date().toISOString();
       if (clearFolderTombstone(updated.folder || 'General', updated.id)) {
@@ -11914,7 +12031,9 @@
         schedulePostPaintPersist(updated, auditAction, auditSummary, computedChangeReport);
       } else {
         saveBotsLocal();
-        recordFolderSnapshot(updated, 'MODIFIED', auditSummary || ('Updated ' + updated.name), false);
+        if (!opts.skipSnapshot) {
+          recordFolderSnapshot(updated, 'MODIFIED', auditSummary || ('Updated ' + updated.name), false);
+        }
         if (auditAction) {
           recordAudit(auditAction, updated, auditSummary || ('Updated ' + updated.name), computedChangeReport ? { changeReport: computedChangeReport } : undefined);
         }
@@ -15080,7 +15199,7 @@
       if (!state.tableWindowByBot) state.tableWindowByBot = {};
       var tblWin = state.tableWindowByBot[bot.id];
       if (!tblWin) {
-        tblWin = { start: 0, size: DEFAULT_WIN_SIZE, showAll: true };
+        tblWin = { start: 0, size: DEFAULT_WIN_SIZE, showAll: false };
         state.tableWindowByBot[bot.id] = tblWin;
       }
       var totalVisRows = visibleRows.length;
@@ -15145,11 +15264,11 @@
       html += '<td></td></tr></tfoot></table>';
 
       html += '<div class="table-below-sticky">';
-      if (isTableWindowed) {
+      if (totalVisRows > DEFAULT_WIN_SIZE) {
         html += '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 14px;background:#EFF6FF;border-bottom:1px solid #BFDBFE;font-size:12px;">' +
           '<span class="num-tab" style="font-weight:700;color:#1E3A8A;">' +
             (isTableWindowed
-              ? ('Showing rows ' + (winStart + 1) + '–' + winEnd + ' of ' + totalVisRows + ' (fast PC view · Σ totals include all ' + totalVisRows + ' rows)')
+              ? ('Showing rows ' + (winStart + 1) + '–' + winEnd + ' of ' + totalVisRows + ' (fast view · Σ totals include all ' + totalVisRows + ' rows)')
               : ('Showing all ' + totalVisRows + ' rows')) +
           '</span>' +
           '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
@@ -15174,6 +15293,7 @@
         '<span id="tbl-bar-stats" style="font-size:12px;color:#64748B;font-weight:500;">' + visibleRows.length + ' rows &middot; ' + bot.columns.length + ' columns &middot; Tap cell to write &middot; Long-press &amp; drag down/across for Copy/Cut/Paste toolbar</span>' +
       '</div>';
 
+      var deferredTableReportJob = null;
       // Automatic Bottom (Underneath) Last-Row & Daily/Weekly Report — hidden completely while writing in a cell so table stays unobstructed
       if (!isWritingCell && canRepTbl) {
         var tblFolder = bot.folder || 'General';
@@ -15185,18 +15305,51 @@
         var tblMonthSub = formatReportMonthLabel(tblCtxInit, tblIsEth, state && state.lang);
         var tblClockStr = tblCtxInit.liveClockLabel;
         var tblDaily = null, tblWeekly = null, tblMonthly = null, tblDays = null;
+        var tblReportBodyHtml = '';
         if (!state.tableReportCollapsed) {
           var tblScopeBot = state.tableReportScope === 'folder' ? 'all' : bot.id;
           var tblScopeFld = tblFolder;
-          tblDaily = calculateLiveReportSummary('daily', tblScopeFld, 'all', '', tblScopeBot);
-          tblWeekly = calculateLiveReportSummary('weekly', tblScopeFld, 'all', '', tblScopeBot);
-          tblMonthly = calculateLiveReportSummary('monthly', tblScopeFld, 'all', '', tblScopeBot);
-          tblIsEth = Boolean(tblWeekly.isEthiopianCal || tblDaily.isEthiopianCal);
-          tblDays = groupReportItemsByDay(tblWeekly.filtered, tblIsEth);
-          tblTodayDmy = tblDaily.todayDisplayLabel || tblTodayDmy;
-          tblWeekSub = tblWeekly.weekDisplayLabel || tblWeekSub;
-          tblMonthSub = tblMonthly.monthDisplayLabel || tblMonthSub;
-          tblClockStr = tblDaily.liveClockLabel || tblClockStr;
+          var repFpCheck = getBotsPerfFingerprint() + '::' + (typeof getUserAccessCacheSig === 'function' ? getUserAccessCacheSig() : '');
+          var repIsWarm = (_liveReportSummaryMemo && _liveReportSummaryMemo.fp === repFpCheck);
+          if (visibleRows.length > 150 && !repIsWarm) {
+            deferredTableReportJob = {
+              scopeBot: tblScopeBot,
+              scopeFld: tblScopeFld,
+              folder: tblFolder,
+              botName: bot.name
+            };
+            tblReportBodyHtml = '<div id="tbl-report-body-slot" style="padding:14px 16px;text-align:center;color:#64748B;font-size:12px;">Updating daily/weekly report summary...</div>';
+          } else {
+            tblDaily = calculateLiveReportSummary('daily', tblScopeFld, 'all', '', tblScopeBot);
+            tblWeekly = calculateLiveReportSummary('weekly', tblScopeFld, 'all', '', tblScopeBot);
+            tblMonthly = calculateLiveReportSummary('monthly', tblScopeFld, 'all', '', tblScopeBot);
+            tblIsEth = Boolean(tblWeekly.isEthiopianCal || tblDaily.isEthiopianCal);
+            tblDays = groupReportItemsByDay(tblWeekly.filtered, tblIsEth);
+            tblTodayDmy = tblDaily.todayDisplayLabel || tblTodayDmy;
+            tblWeekSub = tblWeekly.weekDisplayLabel || tblWeekSub;
+            tblMonthSub = tblMonthly.monthDisplayLabel || tblMonthSub;
+            tblClockStr = tblDaily.liveClockLabel || tblClockStr;
+            var tblMatchRows = (tblDaily && tblDaily.filtered && tblDaily.filtered.length > 0) ? tblDaily.filtered : (tblWeekly.filtered || []);
+            var tblMatchTitle = (tblDaily && tblDaily.filtered && tblDaily.filtered.length > 0)
+              ? ('Today\'s Matching Rows (' + tblTodayDmy + ' · ' + tblDaily.filtered.length + ')')
+              : ('Last 7 Days Matching Rows (' + tblWeekSub + ' · ' + (tblWeekly.filtered || []).length + ')');
+            tblReportBodyHtml = '<div id="tbl-report-body-slot"><div class="dash-sum-cards">' +
+              renderColorfulSummaryCard('Daily Report', tblTodayDmy, tblDaily, 'daily', 'sum-card-daily tbl-sum-card', 'data-open-rper="daily"') +
+              renderColorfulSummaryCard('Weekly Sum', tblWeekSub, tblWeekly, 'weekly', 'sum-card-weekly tbl-sum-card', 'data-open-rper="weekly"') +
+              renderColorfulSummaryCard('Monthly Sum', tblMonthSub, tblMonthly, 'monthly', 'sum-card-monthly tbl-sum-card', 'data-open-rper="monthly"') +
+            '</div>' +
+            renderAllColumnsBar(tblWeekly, (state.tableReportScope === 'folder' ? 'Folder: ' + tblFolder : bot.name) + ' — Column Header Data Summary (' + (tblIsEth ? 'Ethiopian Calendar' : 'Gregorian') + ')') +
+            '<div class="dash-day-breakdown">' +
+              renderDynamicDayBreakdownTable(
+                tblDays.slice(0, 7),
+                tblWeekly,
+                'No filled dated rows in the last 7 days yet. Add data to any row above to calculate Daily & Weekly column summaries here automatically.',
+                'Σ Weekly Total (' + tblWeekSub + ')',
+                tblDaily.todayYmd || tblTodayDmy
+              ) +
+              renderMatchingRowsBreakdownTable(tblMatchRows, tblWeekly, tblMatchTitle) +
+            '</div></div>';
+          }
         }
 
         html += '<section class="dash-summary-wrap" style="margin:14px 16px 24px;">' +
@@ -15220,31 +15373,9 @@
               '<button type="button" id="tbl-sum-open-rep" class="btn" style="background:#F59E0B;color:#fff;padding:4px 10px;font-size:11px;">' + icon('chart', 12) + '<span>Full Report</span></button>' +
               '<button type="button" id="tbl-sum-toggle" class="btn" style="background:#fff;color:#0D47A1;padding:4px 9px;font-size:11px;">' + (state.tableReportCollapsed ? 'Show' : 'Hide') + '</button>' +
             '</div>' +
-          '</div>';
-
-        if (!state.tableReportCollapsed && tblWeekly) {
-          var tblMatchRows = (tblDaily && tblDaily.filtered && tblDaily.filtered.length > 0) ? tblDaily.filtered : (tblWeekly.filtered || []);
-          var tblMatchTitle = (tblDaily && tblDaily.filtered && tblDaily.filtered.length > 0)
-            ? ('Today\'s Matching Rows (' + tblTodayDmy + ' · ' + tblDaily.filtered.length + ')')
-            : ('Last 7 Days Matching Rows (' + tblWeekSub + ' · ' + (tblWeekly.filtered || []).length + ')');
-          html += '<div class="dash-sum-cards">' +
-            renderColorfulSummaryCard('Daily Report', tblTodayDmy, tblDaily, 'daily', 'sum-card-daily tbl-sum-card', 'data-open-rper="daily"') +
-            renderColorfulSummaryCard('Weekly Sum', tblWeekSub, tblWeekly, 'weekly', 'sum-card-weekly tbl-sum-card', 'data-open-rper="weekly"') +
-            renderColorfulSummaryCard('Monthly Sum', tblMonthSub, tblMonthly, 'monthly', 'sum-card-monthly tbl-sum-card', 'data-open-rper="monthly"') +
           '</div>' +
-          renderAllColumnsBar(tblWeekly, (state.tableReportScope === 'folder' ? 'Folder: ' + tblFolder : bot.name) + ' — Column Header Data Summary (' + (tblIsEth ? 'Ethiopian Calendar' : 'Gregorian') + ')') +
-          '<div class="dash-day-breakdown">' +
-            renderDynamicDayBreakdownTable(
-              tblDays.slice(0, 7),
-              tblWeekly,
-              'No filled dated rows in the last 7 days yet. Add data to any row above to calculate Daily & Weekly column summaries here automatically.',
-              'Σ Weekly Total (' + tblWeekSub + ')',
-              tblDaily.todayYmd || tblTodayDmy
-            ) +
-            renderMatchingRowsBreakdownTable(tblMatchRows, tblWeekly, tblMatchTitle) +
-          '</div>';
-        }
-        html += '</section>';
+          tblReportBodyHtml +
+        '</section>';
       }
       html += '</div></div>';
 
@@ -15846,7 +15977,7 @@
           includeInGraph: true
         });
         bot.updatedAt = new Date().toISOString();
-        updateBot(bot, 'ADD', 'Added column "' + colName + '"', { permission: 'addColumns' });
+        updateBot(bot, 'ADD', 'Added column "' + colName + '"', { permission: 'addColumns', skipSnapshot: true });
         recordFolderSnapshot(bot, 'COLUMN_ADDED', 'Added column "' + colName + '" (now ' + bot.columns.length + ' columns)', true);
         showToast('Added "' + colName + '" — tap header to rename or change type');
         renderTableView(bot);
@@ -18187,6 +18318,22 @@
             });
           };
 
+          var _liveEditTargetRow = state.editingCell ? visibleRows.find(function (vr) { return vr && vr.id === state.editingCell.rowId; }) : null;
+          var _liveHasFormulas = Boolean(bot.columns && bot.columns.some(function (c) { return c && c.type === 'formula'; }));
+          var _liveIsLedger = Boolean((typeof isLedgerBot === 'function' && isLedgerBot(bot)) || (typeof detectLedgerColumns === 'function' && isRunningBalanceLedgerBot(bot, detectLedgerColumns(bot))));
+          var _canO1SumUpdate = Boolean(
+            editColNorm &&
+            (editColNorm.type === 'amount' || editColNorm.type === 'number') &&
+            !_liveHasFormulas &&
+            !_liveIsLedger
+          );
+          var _liveO1BaseSum = null;
+          if (_canO1SumUpdate && _liveEditTargetRow) {
+            var origCellNum = getRowColNumeric(_liveEditTargetRow, editColNorm, bot, 0);
+            var curTotalCol = (colSums && Object.prototype.hasOwnProperty.call(colSums, editColNorm.id)) ? colSums[editColNorm.id] : 0;
+            _liveO1BaseSum = curTotalCol - (isNaN(origCellNum) ? 0 : origCellNum);
+          }
+
           var updateLiveFooterTotalsInPlace = function () {
             if (!state.editingCell || !editColNorm) return;
             var rawDraft = padInp ? padInp.value : activeInp.value;
@@ -18198,35 +18345,41 @@
                 draftParsed = isNaN(dn) ? '' : dn;
               }
             }
-            var draftVisibleRows = visibleRows.map(function (vr) {
-              if (vr.id === state.editingCell.rowId) {
-                var copyR = Object.assign({}, vr);
-                copyR[editColNorm.id] = draftParsed;
-                return copyR;
+            if (_canO1SumUpdate && _liveO1BaseSum !== null) {
+              var draftNum = (draftParsed === '' || typeof draftParsed !== 'number' || isNaN(draftParsed)) ? 0 : draftParsed;
+              var fastFormatted = formatNumericValue(_liveO1BaseSum + draftNum, editColNorm);
+              var fEl = document.querySelector('[data-sum-val-col="' + editColNorm.id + '"]');
+              if (fEl) fEl.textContent = fastFormatted;
+              var fSigEl = document.querySelector('[data-sigma-col="' + editColNorm.id + '"]');
+              if (fSigEl) fSigEl.textContent = fastFormatted;
+              return;
+            }
+            var liveColSums = null;
+            if (_liveEditTargetRow) {
+              var prevCellTmp = _liveEditTargetRow[editColNorm.id];
+              _liveEditTargetRow[editColNorm.id] = draftParsed;
+              try {
+                liveColSums = (typeof computeTableFooterColumnSums === 'function')
+                  ? computeTableFooterColumnSums(bot, visibleRows, Boolean(state.tableSearchQuery), true)
+                  : null;
+              } finally {
+                _liveEditTargetRow[editColNorm.id] = prevCellTmp;
               }
-              return vr;
-            });
-            var liveColSums = (typeof computeTableFooterColumnSums === 'function')
-              ? computeTableFooterColumnSums(bot, draftVisibleRows, Boolean(state.tableSearchQuery), true)
-              : null;
+            }
+            if (!liveColSums) return;
             bot.columns.forEach(function (sumCol) {
               if (sumCol.type !== 'amount' && sumCol.type !== 'number' && sumCol.type !== 'formula') return;
-              var total = 0;
-              if (liveColSums && Object.prototype.hasOwnProperty.call(liveColSums, sumCol.id)) {
-                total = liveColSums[sumCol.id];
-              } else {
-                draftVisibleRows.forEach(function (targetRow) {
-                  var n = getRowColNumeric(targetRow, sumCol, bot, 0);
-                  if (!isNaN(n)) total += n;
-                });
-              }
-              var formattedLive = formatNumericValue(total, sumCol);
+              if (!Object.prototype.hasOwnProperty.call(liveColSums, sumCol.id)) return;
+              var formattedLive = formatNumericValue(liveColSums[sumCol.id], sumCol);
               var el = document.querySelector('[data-sum-val-col="' + sumCol.id + '"]');
               if (el) el.textContent = formattedLive;
               var sigEl = document.querySelector('[data-sigma-col="' + sumCol.id + '"]');
               if (sigEl) sigEl.textContent = formattedLive;
             });
           };
+          var scheduleLiveFooterTotals = _canO1SumUpdate
+            ? updateLiveFooterTotalsInPlace
+            : debounce(updateLiveFooterTotalsInPlace, 90);
 
           var applyFormulaBorderValidation = function () {
             if (!padInp) return;
@@ -18265,7 +18418,7 @@
             padInp.oninput = function () {
               activeInp.value = padInp.value;
               applyFormulaBorderValidation();
-              updateLiveFooterTotalsInPlace();
+              scheduleLiveFooterTotals();
               refreshPredictiveBar();
             };
             padInp.onpaste = function (e) {
@@ -18524,34 +18677,82 @@
         try { localStorage.setItem(STORAGE_TABLE_REP_COLLAPSED, state.tableReportCollapsed ? '1' : '0'); } catch (e) {}
         renderTableView(bot);
       };
+      var bindTableReportSlotInteractive = function (rootContainer) {
+        var scopeRoot = rootContainer || document;
+        scopeRoot.querySelectorAll('.tbl-sum-card[data-open-rper]').forEach(function (card) {
+          card.onclick = function () { openModal('reports', { period: card.getAttribute('data-open-rper'), folder: bot.folder || 'General', botId: state.tableReportScope === 'table' ? bot.id : 'all' }); };
+        });
+        scopeRoot.querySelectorAll('.rep-jump-row[data-rid]').forEach(function (btn) {
+          btn.onclick = function (e) {
+            if (e && e.stopPropagation) e.stopPropagation();
+            var bid = btn.getAttribute('data-bid');
+            var rid = btn.getAttribute('data-rid');
+            if (bid && bid !== bot.id) {
+              state.activeBotId = bid;
+              state.tableSearchQuery = '';
+              state._pendingScrollToRowId = rid || null;
+              renderApp();
+              return;
+            }
+            var wrapEl = document.querySelector('.table-wrap');
+            var trEl = wrapEl && rid ? findTableRowElById(wrapEl, rid) : null;
+            if (trEl) {
+              scrollRowIntoTableView(wrapEl, trEl, true, true);
+            } else if (rid) {
+              state.tableSearchQuery = '';
+              state._pendingScrollToRowId = rid;
+              renderTableView(bot);
+            }
+          };
+        });
+      };
+
       var tblSumOpenRep = document.getElementById('tbl-sum-open-rep');
       if (tblSumOpenRep) tblSumOpenRep.onclick = function () { openModal('reports', { folder: bot.folder || 'General', botId: state.tableReportScope === 'table' ? bot.id : 'all' }); };
-      document.querySelectorAll('.tbl-sum-card[data-open-rper]').forEach(function (card) {
-        card.onclick = function () { openModal('reports', { period: card.getAttribute('data-open-rper'), folder: bot.folder || 'General', botId: state.tableReportScope === 'table' ? bot.id : 'all' }); };
-      });
-      document.querySelectorAll('.rep-jump-row[data-rid]').forEach(function (btn) {
-        btn.onclick = function (e) {
-          if (e && e.stopPropagation) e.stopPropagation();
-          var bid = btn.getAttribute('data-bid');
-          var rid = btn.getAttribute('data-rid');
-          if (bid && bid !== bot.id) {
-            state.activeBotId = bid;
-            state.tableSearchQuery = '';
-            state._pendingScrollToRowId = rid || null;
-            renderApp();
-            return;
-          }
-          var wrapEl = document.querySelector('.table-wrap');
-          var trEl = wrapEl && rid ? findTableRowElById(wrapEl, rid) : null;
-          if (trEl) {
-            scrollRowIntoTableView(wrapEl, trEl, true, true);
-          } else if (rid) {
-            state.tableSearchQuery = '';
-            state._pendingScrollToRowId = rid;
-            renderTableView(bot);
-          }
-        };
-      });
+      bindTableReportSlotInteractive(document);
+      if (deferredTableReportJob) {
+        var jobToken = (window._tblDefReportToken = (window._tblDefReportToken || 0) + 1);
+        var jobCfg = deferredTableReportJob;
+        setTimeout(function () {
+          if (window._tblDefReportToken !== jobToken) return;
+          if (state.activeBotId !== bot.id || state.editingCell || state.tableReportCollapsed) return;
+          var slotEl = document.getElementById('tbl-report-body-slot');
+          if (!slotEl) return;
+          var dRep = calculateLiveReportSummary('daily', jobCfg.scopeFld, 'all', '', jobCfg.scopeBot);
+          var wRep = calculateLiveReportSummary('weekly', jobCfg.scopeFld, 'all', '', jobCfg.scopeBot);
+          var mRep = calculateLiveReportSummary('monthly', jobCfg.scopeFld, 'all', '', jobCfg.scopeBot);
+          var isEthAsync = Boolean(wRep.isEthiopianCal || dRep.isEthiopianCal);
+          var daysAsync = groupReportItemsByDay(wRep.filtered, isEthAsync);
+          var tDmyA = dRep.todayDisplayLabel || '';
+          var wSubA = wRep.weekDisplayLabel || '';
+          var mSubA = mRep.monthDisplayLabel || '';
+          var matchRowsA = (dRep && dRep.filtered && dRep.filtered.length > 0) ? dRep.filtered : (wRep.filtered || []);
+          var matchTitleA = (dRep && dRep.filtered && dRep.filtered.length > 0)
+            ? ('Today\'s Matching Rows (' + tDmyA + ' · ' + dRep.filtered.length + ')')
+            : ('Last 7 Days Matching Rows (' + wSubA + ' · ' + (wRep.filtered || []).length + ')');
+          slotEl.style.padding = '';
+          slotEl.style.textAlign = '';
+          slotEl.style.color = '';
+          slotEl.style.fontSize = '';
+          slotEl.innerHTML = '<div class="dash-sum-cards">' +
+            renderColorfulSummaryCard('Daily Report', tDmyA, dRep, 'daily', 'sum-card-daily tbl-sum-card', 'data-open-rper="daily"') +
+            renderColorfulSummaryCard('Weekly Sum', wSubA, wRep, 'weekly', 'sum-card-weekly tbl-sum-card', 'data-open-rper="weekly"') +
+            renderColorfulSummaryCard('Monthly Sum', mSubA, mRep, 'monthly', 'sum-card-monthly tbl-sum-card', 'data-open-rper="monthly"') +
+          '</div>' +
+          renderAllColumnsBar(wRep, (state.tableReportScope === 'folder' ? 'Folder: ' + jobCfg.folder : jobCfg.botName) + ' — Column Header Data Summary (' + (isEthAsync ? 'Ethiopian Calendar' : 'Gregorian') + ')') +
+          '<div class="dash-day-breakdown">' +
+            renderDynamicDayBreakdownTable(
+              daysAsync.slice(0, 7),
+              wRep,
+              'No filled dated rows in the last 7 days yet. Add data to any row above to calculate Daily & Weekly column summaries here automatically.',
+              'Σ Weekly Total (' + wSubA + ')',
+              dRep.todayYmd || tDmyA
+            ) +
+            renderMatchingRowsBreakdownTable(matchRowsA, wRep, matchTitleA) +
+          '</div>';
+          bindTableReportSlotInteractive(slotEl);
+        }, 25);
+      }
     }
 
     // Navigation Drawer (Account, Import Excel, Backup & Restore, Admin & All App Tools)
@@ -27157,11 +27358,15 @@
         return (raw === true || /^(true|yes|1)$/i.test(String(raw === undefined || raw === null ? '' : raw).trim())) ? '1' : '0';
       }
       if (colType === 'amount' || colType === 'number') {
-        if (raw === undefined || raw === null) return '0';
+        if (raw === undefined || raw === null) return '';
         var sNum = String(raw).trim();
-        if (sNum === '') return '0';
-        var n = typeof raw === 'number' ? raw : parseFloat(sNum.replace(/[^0-9.-]/g, ''));
-        if (isNaN(n)) return sNum.toLowerCase();
+        if (sNum === '') return '';
+        var isParen = /^\(([^)]+)\)$/.test(sNum);
+        var cleanNum = sNum.replace(/^\(([^)]+)\)$/, '-$1').replace(/[^0-9.-]/g, '');
+        if (!cleanNum || cleanNum === '-' || cleanNum === '.') return sNum.toLowerCase();
+        var n = typeof raw === 'number' ? raw : parseFloat(cleanNum);
+        if (isNaN(n) || !isFinite(n)) return sNum.toLowerCase();
+        if (isParen && n > 0) n = -n;
         return String(Math.round(n * 100) / 100);
       }
       if (raw === undefined || raw === null) return '';
@@ -27185,8 +27390,16 @@
 
     function convertExcelRawToColValue(raw, colType) {
       if (colType === 'amount' || colType === 'number') {
-        var n = typeof raw === 'number' ? raw : parseFloat(String(raw).replace(/[^0-9.-]/g, ''));
-        return isNaN(n) ? 0 : n;
+        if (raw === undefined || raw === null) return '';
+        if (typeof raw === 'number') return (isNaN(raw) || !isFinite(raw)) ? '' : raw;
+        var s = String(raw).trim();
+        if (s === '') return '';
+        var isParenNeg = /^\(([^)]+)\)$/.test(s);
+        var cleaned = s.replace(/^\(([^)]+)\)$/, '-$1').replace(/[^0-9.-]/g, '');
+        if (!cleaned || cleaned === '-' || cleaned === '.') return '';
+        var n = parseFloat(cleaned);
+        if (isNaN(n) || !isFinite(n)) return '';
+        return isParenNeg && n > 0 ? -n : n;
       }
       if (colType === 'checkbox') {
         return raw === true || /^(true|yes|1)$/i.test(String(raw).trim());
@@ -27512,15 +27725,32 @@
         m.targetBotId = sortedBotsForPicker[0].id;
       }
 
-      var matchInfo = (m.sheets.length > 0 && m.fileName)
-        ? findSimilarExcelBots(m.fileName, m.sheets, m.targetFolder)
-        : { bestMatch: null, folderMatches: [], allMatches: [] };
+      var matchCacheKey = (m.sheets.length > 0 && m.fileName)
+        ? (_appPerfRev + '::' + (m.fileName || '') + '::' + (m.targetFolder || '') + '::' + m.sheets.map(function (s) { return s.name + ':' + (s.rows ? s.rows.length : 0); }).join('|'))
+        : '';
+      var matchInfo = { bestMatch: null, folderMatches: [], allMatches: [] };
+      if (matchCacheKey) {
+        if (m._matchCache && m._matchCache.key === matchCacheKey) {
+          matchInfo = m._matchCache.val;
+        } else {
+          matchInfo = findSimilarExcelBots(m.fileName, m.sheets, m.targetFolder);
+          m._matchCache = { key: matchCacheKey, val: matchInfo };
+        }
+      }
       var detectedMatch = (matchInfo.bestMatch && matchInfo.bestMatch.bot && canUserAccessBot(matchInfo.bestMatch.bot)) ? matchInfo.bestMatch : null;
       var activeTargetBot = sortedBotsForPicker.find(function (b) { return b.id === m.targetBotId; }) || (detectedMatch ? detectedMatch.bot : null);
       var isTargetMode = (m.mode === 'update_smart' || m.mode === 'new_only' || m.mode === 'replace_last' || m.mode === 'merge');
       var chosenPreviewSheets = m.sheets.filter(function (s) { return s.selected; });
+      var getCachedExcelDiffPlan = function (tBot, sheetsSubset) {
+        if (!tBot || !sheetsSubset || !sheetsSubset.length) return null;
+        var dKey = tBot.id + '::' + Number(tBot._rev || 0) + '::' + (m.fileName || '') + '::' + sheetsSubset.map(function (s) { return s.name + ':' + (s.rows ? s.rows.length : 0); }).join('|');
+        if (m._diffCache && m._diffCache.key === dKey) return m._diffCache.plan;
+        var computed = computeExcelDiffPlan(tBot, sheetsSubset);
+        m._diffCache = { key: dKey, plan: computed };
+        return computed;
+      };
       var diffPlan = (chosenPreviewSheets.length > 0 && activeTargetBot && (m.mode === 'update_smart' || m.mode === 'new_only'))
-        ? computeExcelDiffPlan(activeTargetBot, chosenPreviewSheets)
+        ? getCachedExcelDiffPlan(activeTargetBot, chosenPreviewSheets)
         : null;
 
       var msgNote = m.statusMsg ? '<div style="padding:10px 12px;border-radius:10px;font-size:12px;background:' + (m.statusType === 'error' ? '#FEF2F2;color:#991B1B;border:1px solid #FECACA;' : '#ECFDF5;color:#065F46;border:1px solid #A7F3D0;') + '">' + esc(m.statusMsg) + '</div>' : '';
@@ -27951,7 +28181,7 @@
 
         if (m.mode === 'update_smart' || m.mode === 'new_only') {
           if (!guardWriteAction('Update Excel Table', 'insertData', targetBot)) return;
-          var plan = computeExcelDiffPlan(targetBot, chosen);
+          var plan = getCachedExcelDiffPlan(targetBot, chosen) || computeExcelDiffPlan(targetBot, chosen);
           var allowUpdates = m.mode === 'update_smart' && hasUserPermission('editRow', targetBot);
           if (plan.newCount > 0 && !guardWriteAction('Add Excel Rows', 'addRows', targetBot)) return;
           if (plan.newCount === 0 && (!allowUpdates || plan.updateCount === 0)) {
@@ -27983,7 +28213,7 @@
               var nr = { id: 'xlr_' + baseStamp + '_' + idx, _actor: getCurrentActor() };
               targetBot.columns.forEach(function (c) {
                 if (item.values.hasOwnProperty(c.id)) nr[c.id] = item.values[c.id];
-                else if (c.type === 'amount' || c.type === 'number') nr[c.id] = 0;
+                else if (c.type === 'amount' || c.type === 'number') nr[c.id] = '';
                 else if (c.type === 'checkbox') nr[c.id] = false;
                 else nr[c.id] = '';
               });
@@ -28011,7 +28241,7 @@
 
           var summaryTxt = (allowUpdates ? 'Smart Excel update' : 'New-data-only Excel import') +
             ' from "' + m.fileName + '": +' + addedCnt + ' new, ' + updatedCnt + ' updated, ' + plan.unchangedCount + ' unchanged skipped';
-          updateBot(targetBot, 'ADD', summaryTxt, { permission: 'insertData' });
+          updateBot(targetBot, 'ADD', summaryTxt, { permission: 'insertData', skipSnapshot: true });
           recordFolderSnapshot(targetBot, 'IMPORT_EXCEL', summaryTxt, true);
           state.activeBotId = targetBot.id;
           if (firstAffectedRowId) state._pendingScrollToRowId = firstAffectedRowId;
@@ -28051,7 +28281,7 @@
           sh.rows.forEach(function (arr, rIdx) {
             var nr = { id: 'xlr_' + Date.now() + '_' + sIdx + '_' + rIdx, _actor: getCurrentActor() };
             targetBot.columns.forEach(function (c) {
-              if (c.type === 'amount' || c.type === 'number') nr[c.id] = 0;
+              if (c.type === 'amount' || c.type === 'number') nr[c.id] = '';
               else if (c.type === 'checkbox') nr[c.id] = false;
               else nr[c.id] = '';
             });
@@ -28067,7 +28297,7 @@
         targetBot.excelUpdatedAt = nowIso;
         targetBot.excelSourceFileName = m.fileName;
         targetBot.updatedAt = nowIso;
-        updateBot(targetBot, 'ADD', 'Imported +' + addedRowsTotal + ' Excel rows from "' + m.fileName + '"', { permission: 'insertData' });
+        updateBot(targetBot, 'ADD', 'Imported +' + addedRowsTotal + ' Excel rows from "' + m.fileName + '"', { permission: 'insertData', skipSnapshot: true });
         recordFolderSnapshot(targetBot, 'IMPORT_EXCEL', 'Appended +' + addedRowsTotal + ' rows from "' + m.fileName + '"', true);
         state.activeBotId = targetBot.id;
         closeModal();
@@ -29675,7 +29905,7 @@
           : roundEtb2((item.isPayment ? 0 : item.saleAmount) - (item.isPayment ? item.paidAmount : item.bothPaidAmt));
         var nextBal = roundEtb2(prev + netDelta);
         runningMap[item.custKey] = nextBal;
-        if (det.balCol.type !== 'formula') item.row[det.balCol.id] = nextBal;
+        if (det.balCol.type !== 'formula') item.row[det.balCol.id] = (item.bothSaleAmt === 0 && item.bothPaidAmt === 0 && prev === 0) ? '' : nextBal;
         if (det.typeCol && (item.bothSaleAmt > 0 || item.bothPaidAmt > 0)) {
           var curTypeStr = String(item.row[det.typeCol.id] || '').trim();
           if (!curTypeStr || item.row._typeManual !== true) {
@@ -33692,10 +33922,19 @@
       return false;
     }
 
+    var _tableFooterSumCache = {};
     function computeTableFooterColumnSums(bot, rows, hasSearchFilter, isDraftRows) {
       var colSums = {};
       if (!bot || !Array.isArray(bot.columns)) return colSums;
       var targetRows = Array.isArray(rows) ? rows : [];
+      var calMode = state && state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
+      var qKey = hasSearchFilter ? String(state && state.tableSearchQuery || '') : '';
+      var sumCacheKey = (!isDraftRows && bot.id)
+        ? (bot.id + '::' + (typeof _appPerfRev === 'number' ? _appPerfRev : 0) + '::' + Number(bot._rev || 0) + '::' + calMode + '::' + (hasSearchFilter ? ('q:' + qKey) : 'all') + '::' + targetRows.length)
+        : '';
+      if (sumCacheKey && _tableFooterSumCache[sumCacheKey]) {
+        return Object.assign({}, _tableFooterSumCache[sumCacheKey]);
+      }
       bot.columns.forEach(function (c) {
         if (c && (c.type === 'amount' || c.type === 'number' || c.type === 'formula')) {
           var s = 0;
@@ -33709,7 +33948,6 @@
       var det = detectLedgerColumns(bot);
       if (det && det.balCol && isRunningBalanceLedgerBot(bot, det) && Object.prototype.hasOwnProperty.call(colSums, det.balCol.id)) {
         if (!hasSearchFilter && !isDraftRows) {
-          var calMode = state && state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
           colSums[det.balCol.id] = computeBotRominbalceSummary(bot, calMode, true).remaining;
         } else {
           var activeSaleCol = det.saleAmtCol || det.genericTotalCol;
@@ -33733,6 +33971,11 @@
           }
           colSums[det.balCol.id] = netBal;
         }
+      }
+      if (sumCacheKey) {
+        var keysCache = Object.keys(_tableFooterSumCache);
+        if (keysCache.length > 24) delete _tableFooterSumCache[keysCache[0]];
+        _tableFooterSumCache[sumCacheKey] = Object.assign({}, colSums);
       }
       return colSums;
     }
