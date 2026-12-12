@@ -9926,7 +9926,11 @@
       return fallbackIso || new Date().toISOString();
     }
 
-    // Detailed History Age Formatter: Minutes, Days, up to 3 Months & 3+ Months
+    // Detailed History Age Formatter & 300-Day Maximum Window
+    var MAX_HISTORY_DAYS = 300;
+    var MAX_HISTORY_MS = MAX_HISTORY_DAYS * 86400000;
+    var _fhSeqCounter = 0;
+
     function formatHistoryAge(dateStr) {
       try {
         var diffMs = Math.max(0, Date.now() - new Date(dateStr).getTime());
@@ -9939,22 +9943,26 @@
         if (days < 30) return days + ' day' + (days === 1 ? '' : 's') + ' ' + (hrs % 24) + 'h ago';
         var mos = Math.floor(days / 30);
         var remDays = days % 30;
-        if (days <= 90) return mos + ' mo' + (remDays ? (' ' + remDays + 'd') : '') + ' (' + days + ' days ago)';
-        return '3+ mo (' + days + ' days ago)';
+        if (days <= MAX_HISTORY_DAYS) return mos + ' mo' + (remDays ? (' ' + remDays + 'd') : '') + ' (' + days + ' days ago)';
+        return MAX_HISTORY_DAYS + 'd max (' + days + ' days ago)';
       } catch (e) { return 'Unknown time'; }
     }
 
     function matchesHistoryWindow(dateStr, win) {
-      if (!win || win === 'all') return true;
-      var diffMs = Math.max(0, Date.now() - new Date(dateStr).getTime());
+      var tsMs = new Date(dateStr).getTime();
+      if (isNaN(tsMs)) return false;
+      var diffMs = Math.max(0, Date.now() - tsMs);
+      if (diffMs > MAX_HISTORY_MS) return false;
+      if (!win || win === 'all' || win === 'days300') return true;
       var mins = diffMs / 60000;
       var days = mins / 1440;
       if (win === 'minutes') return mins <= 60;
       if (win === 'hours24') return days <= 1;
       if (win === 'days7') return days <= 7;
       if (win === 'days30') return days <= 30;
-      if (win === 'months3') return days <= 92;
-      if (win === 'above3m') return days > 92;
+      if (win === 'days90' || win === 'months3') return days <= 90;
+      if (win === 'days180') return days <= 180;
+      if (win === 'above3m') return days > 90;
       return true;
     }
 
@@ -10065,24 +10073,40 @@
     }
 
     function enforceMultiDayHistoryRetention() {
-      if (!Array.isArray(state.folderHistory)) { state.folderHistory = []; return; }
+      var cutoffMs = Date.now() - MAX_HISTORY_MS;
+      if (!Array.isArray(state.folderHistory)) { state.folderHistory = []; }
       state.folderHistory.sort(function (a, b) {
         return (Date.parse((b && b.timestamp) || '') || 0) - (Date.parse((a && a.timestamp) || '') || 0);
       });
       var perBotCounts = {};
       var kept = [];
-      var maxPerBot = 240;
-      var maxGlobal = 2000;
+      var maxPerBot = 3000;
+      var maxGlobal = 6000;
       for (var i = 0; i < state.folderHistory.length; i++) {
         var h = state.folderHistory[i];
         if (!h || !h.id || !h.botId) continue;
+        var tsMs = Date.parse(h.timestamp || '') || 0;
+        if (tsMs > 0 && tsMs < cutoffMs) {
+          if (_fhSnapCache[h.id]) delete _fhSnapCache[h.id];
+          continue;
+        }
         var cnt = (perBotCounts[h.botId] || 0) + 1;
         if (cnt <= maxPerBot && kept.length < maxGlobal) {
           perBotCounts[h.botId] = cnt;
           kept.push(h);
+        } else if (_fhSnapCache[h.id]) {
+          delete _fhSnapCache[h.id];
         }
       }
       state.folderHistory = kept;
+
+      if (Array.isArray(state.deletedVault)) {
+        state.deletedVault = state.deletedVault.filter(function (d) {
+          if (!d) return false;
+          var dTs = Date.parse(d.deletedAt || '') || 0;
+          return dTs <= 0 || dTs >= cutoffMs;
+        }).slice(0, 300);
+      }
     }
 
     function mergeExternalHistoryRecords(incomingList, opts) {
@@ -10131,7 +10155,7 @@
 
     function pullServerFileHistory(botId) {
       if (typeof hasBackendApiServer !== 'function' || !hasBackendApiServer()) return Promise.resolve(false);
-      var url = '/api/file-history?limit=2500' + (botId ? ('&botId=' + encodeURIComponent(botId)) : '');
+      var url = '/api/file-history?limit=15000' + (botId ? ('&botId=' + encodeURIComponent(botId)) : '');
       return fetch(url, { cache: 'no-store' }).then(function (res) {
         if (!res || !res.ok) return null;
         return res.json();
@@ -10230,7 +10254,7 @@
       var out = [];
       var keptInline = 0;
       var limitInline = typeof maxInlineSmall === 'number' ? maxInlineSmall : 6;
-      for (var i = 0; i < list.length && out.length < 1500; i++) {
+      for (var i = 0; i < list.length && out.length < 2500; i++) {
         var h = list[i];
         if (!h || !h.id) continue;
         var sb = getHistorySnapshotObj(h);
@@ -10291,21 +10315,32 @@
     }
 
     function extractHistoryDiffDetails(changeReport, bot, prevManifest, fallbackSummary) {
-      var details = { addedCount: 0, deletedCount: 0, editedCount: 0, items: [] };
+      var details = { addedCount: 0, deletedCount: 0, missingCount: 0, editedCount: 0, items: [] };
       if (changeReport && Array.isArray(changeReport.items) && changeReport.items.length > 0) {
-        for (var i = 0; i < changeReport.items.length && details.items.length < 36; i++) {
+        for (var i = 0; i < changeReport.items.length && details.items.length < 50; i++) {
           var it = changeReport.items[i];
           if (!it) continue;
           var ct = String(it.changeType || 'EDITED').toUpperCase();
-          if (ct === 'ADDED') details.addedCount++;
-          else if (ct === 'DELETED' || ct === 'MISSING') details.deletedCount++;
-          else details.editedCount++;
+          var beforeStr = String(it.before !== undefined && it.before !== null ? it.before : '');
+          var afterStr = String(it.after !== undefined && it.after !== null ? it.after : '');
+          var becameBlank = (beforeStr !== '' && beforeStr !== '-' && beforeStr !== '(blank)' && (afterStr === '' || afterStr === '-' || afterStr === '(blank)' || afterStr === '(missing/blank)'));
+          if (ct === 'ADDED') {
+            details.addedCount++;
+          } else if (ct === 'DELETED') {
+            details.deletedCount++;
+          } else if (ct === 'MISSING' || becameBlank) {
+            ct = 'MISSING';
+            details.missingCount++;
+            details.deletedCount++;
+          } else {
+            details.editedCount++;
+          }
           details.items.push({
             kind: ct,
             rowLabel: String(it.rowLabel || ''),
             field: String(it.field || ''),
-            before: String(it.before !== undefined && it.before !== null ? it.before : ''),
-            after: String(it.after !== undefined && it.after !== null ? it.after : '')
+            before: beforeStr,
+            after: afterStr
           });
         }
         return details;
@@ -10315,10 +10350,13 @@
         if (dr > 0) details.addedCount = dr;
         else if (dr < 0) details.deletedCount = Math.abs(dr);
       }
-      if (fallbackSummary && /delet|clear|miss|remov/i.test(fallbackSummary) && details.deletedCount === 0) {
+      if (fallbackSummary && /miss|blank|clear|empt/i.test(fallbackSummary) && details.missingCount === 0) {
+        details.missingCount = 1;
+        if (details.deletedCount === 0) details.deletedCount = 1;
+      } else if (fallbackSummary && /delet|remov/i.test(fallbackSummary) && details.deletedCount === 0) {
         details.deletedCount = 1;
       }
-      return details.items.length > 0 || details.addedCount > 0 || details.deletedCount > 0 ? details : undefined;
+      return details.items.length > 0 || details.addedCount > 0 || details.deletedCount > 0 || details.missingCount > 0 ? details : undefined;
     }
 
     function computeSnapshotPairDiff(olderBot, newerBot) {
@@ -10356,13 +10394,15 @@
             var vOld = (typeof formatCell === 'function') ? formatCell(pr[c.id], c, pr, olderBot) : String(pr[c.id] || '');
             var vNew = (typeof formatCell === 'function') ? formatCell(nr[c.id], c, nr, newerBot) : String(nr[c.id] || '');
             if (vOld !== vNew) {
+              var becameMissing = vOld !== '' && vNew === '';
               editedCells.push({
                 rowNum: ni + 1,
                 rowId: nr.id,
                 rowLabel: labelNew,
                 colName: c.name || c.id,
+                isMissing: becameMissing,
                 before: vOld === '' ? '(blank)' : vOld,
-                after: vNew === '' ? '(blank)' : vNew
+                after: vNew === '' ? '(missing/blank)' : vNew
               });
             }
           }
@@ -10383,7 +10423,7 @@
       if (!bot || !bot.id) return;
       opts = opts || {};
       var folder = bot.folder || 'General';
-      var nowIso = new Date().toISOString();
+      var nowIso = (typeof opts.timestamp === 'string' && opts.timestamp) ? opts.timestamp : new Date().toISOString();
       var sig = computeBotSignature(bot);
       var prevManifest = state.folderManifest[bot.id];
       var deferSave = Boolean(!force && opts && opts.defer);
@@ -10392,13 +10432,19 @@
       var effForce = Boolean(force);
       var rowDelta = prevManifest ? ((bot.rows || []).length - (prevManifest.rowCount || 0)) : 0;
 
-      if (effChangeType === 'MODIFIED' && (
-        String(opts.auditAction || '').toUpperCase() === 'DELETE' ||
-        rowDelta < 0 ||
-        (diffDetails && diffDetails.deletedCount > 0)
-      )) {
-        effChangeType = 'DELETED_DATA';
-        effForce = true;
+      if (effChangeType === 'MODIFIED') {
+        if (String(opts.auditAction || '').toUpperCase() === 'DELETE' || rowDelta < 0) {
+          effChangeType = 'DELETED_DATA';
+          effForce = true;
+        } else if (diffDetails && diffDetails.missingCount > 0 && diffDetails.deletedCount === diffDetails.missingCount) {
+          effChangeType = 'MISSING_DATA';
+          effForce = true;
+        } else if (diffDetails && diffDetails.deletedCount > 0) {
+          effChangeType = 'DELETED_DATA';
+          effForce = true;
+        } else if (rowDelta > 0 && String(opts.auditAction || '').toUpperCase() === 'ADD') {
+          effChangeType = 'ROW_ADDED';
+        }
       }
 
       // Auto-calculate human readable diff from manifest or diffDetails if not given
@@ -10409,49 +10455,27 @@
           var dr = (bot.rows || []).length - (prevManifest.rowCount || 0);
           var dc = (bot.columns || []).length - (prevManifest.colCount || 0);
           var parts = [];
-          if (dr > 0) parts.push('+' + dr + ' row(s)');
-          else if (dr < 0) parts.push(dr + ' deleted row(s)');
+          if (dr > 0) parts.push('+' + dr + ' added row(s)');
+          else if (dr < 0) parts.push(Math.abs(dr) + ' deleted row(s)');
           if (dc > 0) parts.push('+' + dc + ' col(s)');
-          else if (dc < 0) parts.push(dc + ' col(s)');
+          else if (dc < 0) parts.push(Math.abs(dc) + ' deleted col(s)');
           if (prevManifest.folder !== folder) parts.push('Moved: ' + prevManifest.folder + ' -> ' + folder);
           if (prevManifest.name !== bot.name) parts.push('Renamed: ' + prevManifest.name + ' -> ' + bot.name);
           if (!parts.length && diffDetails && diffDetails.items && diffDetails.items.length > 0) {
             var firstItem = diffDetails.items[0];
-            parts.push(firstItem.field + ': ' + firstItem.before + ' -> ' + firstItem.after);
+            var tagPrefix = firstItem.kind === 'MISSING' ? 'Missing data · ' : (firstItem.kind === 'DELETED' ? 'Deleted · ' : '');
+            parts.push(tagPrefix + firstItem.field + ': ' + firstItem.before + ' -> ' + firstItem.after);
           }
           if (!parts.length) parts.push('Updated cells (' + (bot.rows || []).length + ' rows)');
           diffSummary = parts.join(' · ');
         }
       }
 
-      // Only collapse ultra-rapid keystrokes within the SAME minute (HH:MM) and < 10 seconds when row/col count is unchanged
-      var latestForBot = state.folderHistory.find(function (h) { return h.botId === bot.id; });
-      if (!effForce && effChangeType === 'MODIFIED' && latestForBot && latestForBot.changeType === 'MODIFIED') {
-        var ageSec = (Date.now() - new Date(latestForBot.timestamp).getTime()) / 1000;
-        var sameMinuteBucket = nowIso.slice(0, 16) === String(latestForBot.timestamp || '').slice(0, 16);
-        var sameShape = (bot.rows || []).length === Number(latestForBot.rowCount || 0) && (bot.columns || []).length === Number(latestForBot.colCount || 0);
-        if (ageSec < 10 && sameMinuteBucket && sameShape) {
-          var updatedFull = fastCloneBotObj(bot);
-          latestForBot.timestamp = nowIso;
-          latestForBot.diffSummary = diffSummary;
-          if (diffDetails) latestForBot.diffDetails = diffDetails;
-          latestForBot.rowCount = (bot.rows || []).length;
-          latestForBot.colCount = (bot.columns || []).length;
-          latestForBot.hash = sig;
-          saveHistorySnapshotToStores(latestForBot, updatedFull, false);
-          state.folderManifest[bot.id] = {
-            id: bot.id, name: bot.name, folder: folder,
-            rowCount: (bot.rows || []).length, colCount: (bot.columns || []).length,
-            hash: sig, updatedAt: nowIso
-          };
-          saveVaultState({ defer: deferSave });
-          return;
-        }
-      }
-
+      // Never collapse edits, row additions, deletions, or missing-data changes: record every change as its own distinct timestamped version
+      _fhSeqCounter = (_fhSeqCounter + 1) % 100000;
       var fullClone = fastCloneBotObj(bot);
       var snap = {
-        id: 'fh_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        id: 'fh_' + Date.now() + '_' + _fhSeqCounter + '_' + Math.random().toString(36).slice(2, 6),
         folder: folder,
         botId: bot.id,
         botName: bot.name,
@@ -10762,7 +10786,7 @@
       if (targets.length === 0) {
         recordAudit('DELETE', null, 'Deleted empty folder "' + cleanTarget + '"');
       }
-      state.deletedVault = state.deletedVault.slice(0, 120);
+      state.deletedVault = state.deletedVault.slice(0, 300);
       var idSet = {};
       targets.forEach(function (t) { idSet[t.id] = true; });
       state.bots = state.bots.filter(function (b) { return !idSet[b.id]; });
@@ -13816,12 +13840,13 @@
             var vNew = resolveReportCellDisplayValue(nr, c, updated);
             if (vOld !== vNew) {
               rowChanged = true;
+              var isMissingCell = (vOld !== '' && vNew === '');
               items.push({
-                changeType: changeTypeOverride || 'EDITED',
+                changeType: changeTypeOverride || (isMissingCell ? 'MISSING' : 'EDITED'),
                 rowLabel: rLbl,
                 field: c.name || c.id,
                 before: vOld === '' ? '-' : vOld,
-                after: vNew === '' ? '-' : vNew
+                after: vNew === '' ? '(missing/blank)' : vNew
               });
             }
           }
@@ -13964,6 +13989,7 @@
         }
         recordFolderSnapshot(it.bot, 'MODIFIED', it.auditSummary || ('Updated ' + it.bot.name), String(it.auditAction || '').toUpperCase() === 'DELETE', {
           defer: !isUnloadFlush,
+          timestamp: it.timestamp,
           auditAction: it.auditAction,
           changeReport: it.changeReport
         });
@@ -13979,6 +14005,7 @@
     function schedulePostPaintPersist(updated, auditAction, auditSummary, changeReport) {
       _pendingPersistQueue.push({
         bot: updated,
+        timestamp: new Date().toISOString(),
         auditAction: auditAction,
         auditSummary: auditSummary,
         changeReport: changeReport
@@ -30610,7 +30637,7 @@
         reason: 'Replaced with Updated Excel "' + String(replacementFileName || '') + '"',
         botSnapshot: JSON.parse(JSON.stringify(targetBot))
       });
-      if (state.deletedVault.length > 120) state.deletedVault = state.deletedVault.slice(0, 120);
+      if (state.deletedVault.length > 300) state.deletedVault = state.deletedVault.slice(0, 300);
       recordFolderSnapshot(targetBot, 'REPLACED_EXCEL', 'Replaced "' + targetBot.name + '" with updated Excel "' + String(replacementFileName || '') + '"', true);
 
       if (!state.deletedTombstones || typeof state.deletedTombstones !== 'object') {
@@ -31282,11 +31309,12 @@
       };
     }
 
-    // Backup, Folder Delete, Missing/Changed Scanner & 3-Month+ History Restore Modal
+    // Backup, Folder Delete, Missing/Changed Scanner & Max 300-Day History Restore Modal
     function renderBackupModal(m) {
+      enforceMultiDayHistoryRetention();
       if (!m.tab) m.tab = 'vault';
       if (!m.folderFilter) m.folderFilter = 'all';
-      if (!m.timeWindow) m.timeWindow = 'all'; // 'all' | 'minutes' | 'hours24' | 'days7' | 'days30' | 'months3' | 'above3m'
+      if (!m.timeWindow) m.timeWindow = 'all'; // 'all' | 'minutes' | 'hours24' | 'days7' | 'days30' | 'days90' | 'days180' | 'days300'
       if (!m.changeFilter) m.changeFilter = 'ALL';
 
       var health = analyzeFolderHealth();
@@ -31318,13 +31346,14 @@
               allFoldersList.map(function (fn) { return '<option value="' + esc(fn) + '"' + (m.folderFilter === fn ? ' selected' : '') + '>' + esc(fn) + '</option>'; }).join('') +
             '</select>' +
             '<select id="bk-time-win" class="form-select" style="flex:1;min-width:180px;">' +
-              '<option value="all"' + (m.timeWindow === 'all' ? ' selected' : '') + '>All Time (Min / Days / 3+ Months)</option>' +
+              '<option value="all"' + (m.timeWindow === 'all' ? ' selected' : '') + '>All History (Max 300 Days)</option>' +
               '<option value="minutes"' + (m.timeWindow === 'minutes' ? ' selected' : '') + '>Minutes (Last 60 mins)</option>' +
               '<option value="hours24"' + (m.timeWindow === 'hours24' ? ' selected' : '') + '>Today (Last 24 hours)</option>' +
               '<option value="days7"' + (m.timeWindow === 'days7' ? ' selected' : '') + '>Last 7 Days</option>' +
               '<option value="days30"' + (m.timeWindow === 'days30' ? ' selected' : '') + '>Last 30 Days (1 Month)</option>' +
-              '<option value="months3"' + (m.timeWindow === 'months3' ? ' selected' : '') + '>Up to 3 Months (<= 90 Days)</option>' +
-              '<option value="above3m"' + (m.timeWindow === 'above3m' ? ' selected' : '') + '>3 Months &amp; Above (90+ Days)</option>' +
+              '<option value="days90"' + (m.timeWindow === 'days90' ? ' selected' : '') + '>Last 90 Days (3 Months)</option>' +
+              '<option value="days180"' + (m.timeWindow === 'days180' ? ' selected' : '') + '>Last 180 Days (6 Months)</option>' +
+              '<option value="days300"' + (m.timeWindow === 'days300' ? ' selected' : '') + '>Up to 300 Days (Max)</option>' +
             '</select>' +
           '</div>';
 
@@ -31400,6 +31429,9 @@
         var histRows = state.folderHistory.filter(function (h) {
           if (m.folderFilter !== 'all' && (h.folder || 'General') !== m.folderFilter) return false;
           if (!matchesHistoryWindow(h.timestamp, m.timeWindow)) return false;
+          if (m.changeFilter === 'DELETED_ANY') {
+            return h.changeType === 'DELETED_DATA' || h.changeType === 'MISSING_DATA' || h.changeType === 'DELETED' || h.changeType === 'FOLDER_DELETED';
+          }
           if (m.changeFilter !== 'ALL' && h.changeType !== m.changeFilter) return false;
           return true;
         });
@@ -31410,18 +31442,22 @@
               allFoldersList.map(function (fn) { return '<option value="' + esc(fn) + '"' + (m.folderFilter === fn ? ' selected' : '') + '>' + esc(fn) + '</option>'; }).join('') +
             '</select>' +
             '<select id="fh-win" class="form-select" style="flex:1;min-width:165px;">' +
-              '<option value="all"' + (m.timeWindow === 'all' ? ' selected' : '') + '>All Time (Up to 3+ Months)</option>' +
+              '<option value="all"' + (m.timeWindow === 'all' ? ' selected' : '') + '>All History (Max 300 Days)</option>' +
               '<option value="minutes"' + (m.timeWindow === 'minutes' ? ' selected' : '') + '>Minutes (<= 60 mins)</option>' +
               '<option value="hours24"' + (m.timeWindow === 'hours24' ? ' selected' : '') + '>Hours / Today (<= 24h)</option>' +
               '<option value="days7"' + (m.timeWindow === 'days7' ? ' selected' : '') + '>Last 7 Days</option>' +
               '<option value="days30"' + (m.timeWindow === 'days30' ? ' selected' : '') + '>Last 30 Days (1 Month)</option>' +
-              '<option value="months3"' + (m.timeWindow === 'months3' ? ' selected' : '') + '>Up to 3 Months (<= 90 Days)</option>' +
-              '<option value="above3m"' + (m.timeWindow === 'above3m' ? ' selected' : '') + '>3 Months &amp; Above (90+ Days)</option>' +
+              '<option value="days90"' + (m.timeWindow === 'days90' ? ' selected' : '') + '>Last 90 Days (3 Months)</option>' +
+              '<option value="days180"' + (m.timeWindow === 'days180' ? ' selected' : '') + '>Last 180 Days (6 Months)</option>' +
+              '<option value="days300"' + (m.timeWindow === 'days300' ? ' selected' : '') + '>Up to 300 Days (Max)</option>' +
             '</select>' +
             '<select id="fh-type" class="form-select" style="flex:1;min-width:130px;">' +
               '<option value="ALL"' + (m.changeFilter === 'ALL' ? ' selected' : '') + '>All Changes</option>' +
-              '<option value="MODIFIED"' + (m.changeFilter === 'MODIFIED' ? ' selected' : '') + '>Changed / Edited</option>' +
-              '<option value="DELETED_DATA"' + (m.changeFilter === 'DELETED_DATA' ? ' selected' : '') + '>Deleted / Missing Rows &amp; Cells</option>' +
+              '<option value="MODIFIED"' + (m.changeFilter === 'MODIFIED' ? ' selected' : '') + '>Edited Cells</option>' +
+              '<option value="ROW_ADDED"' + (m.changeFilter === 'ROW_ADDED' ? ' selected' : '') + '>Row Additions</option>' +
+              '<option value="MISSING_DATA"' + (m.changeFilter === 'MISSING_DATA' ? ' selected' : '') + '>Missing / Cleared Data</option>' +
+              '<option value="DELETED_DATA"' + (m.changeFilter === 'DELETED_DATA' ? ' selected' : '') + '>Deleted Rows &amp; Cells</option>' +
+              '<option value="DELETED_ANY"' + (m.changeFilter === 'DELETED_ANY' ? ' selected' : '') + '>All Deleted &amp; Missing</option>' +
               '<option value="COLUMN_ADDED"' + (m.changeFilter === 'COLUMN_ADDED' ? ' selected' : '') + '>Column Added</option>' +
               '<option value="DELETED"' + (m.changeFilter === 'DELETED' ? ' selected' : '') + '>Deleted Files</option>' +
               '<option value="FOLDER_DELETED"' + (m.changeFilter === 'FOLDER_DELETED' ? ' selected' : '') + '>Deleted Folders</option>' +
@@ -31430,12 +31466,12 @@
               '<option value="RESTORED"' + (m.changeFilter === 'RESTORED' ? ' selected' : '') + '>Restored</option>' +
             '</select>' +
           '</div>' +
-          '<div style="font-size:11px;color:#64748B;">Showing <strong>' + histRows.length + '</strong> history checkpoint(s). Full multi-day, hour &amp; minute snapshots stored across days and months.</div>' +
+          '<div style="font-size:11px;color:#64748B;">Showing <strong>' + histRows.length + '</strong> version checkpoint(s) across exact minutes, hours &amp; calendar days (Max 300 days).</div>' +
           '<div style="display:flex;flex-direction:column;gap:8px;max-height:420px;overflow-y:auto;">' +
             (histRows.length === 0
               ? '<div style="text-align:center;padding:24px;color:#94A3B8;font-size:12.5px;">No folder history records match these filters.</div>'
               : histRows.map(function (h) {
-                  var acCls = (h.changeType === 'DELETED' || h.changeType === 'FOLDER_DELETED' || h.changeType === 'DELETED_DATA') ? 'act-delete'
+                  var acCls = (h.changeType === 'DELETED' || h.changeType === 'FOLDER_DELETED' || h.changeType === 'DELETED_DATA' || h.changeType === 'MISSING_DATA') ? 'act-delete'
                     : (h.changeType === 'MODIFIED' || h.changeType === 'COLUMN_ADDED') ? 'act-edit'
                     : (h.changeType === 'RESTORED' || h.changeType === 'BACKUP') ? 'act-transmit'
                     : 'act-add';
@@ -31480,11 +31516,13 @@
               allFoldersList.map(function (fn) { return '<option value="' + esc(fn) + '"' + (m.folderFilter === fn ? ' selected' : '') + '>' + esc(fn) + '</option>'; }).join('') +
             '</select>' +
             '<select id="trv-win" class="form-select" style="flex:1;">' +
-              '<option value="all"' + (m.timeWindow === 'all' ? ' selected' : '') + '>All Deleted (Up to 3+ Months)</option>' +
+              '<option value="all"' + (m.timeWindow === 'all' ? ' selected' : '') + '>All Deleted (Max 300 Days)</option>' +
               '<option value="minutes"' + (m.timeWindow === 'minutes' ? ' selected' : '') + '>Deleted in Minutes (<= 60m)</option>' +
+              '<option value="hours24"' + (m.timeWindow === 'hours24' ? ' selected' : '') + '>Deleted Today (<= 24h)</option>' +
               '<option value="days30"' + (m.timeWindow === 'days30' ? ' selected' : '') + '>Deleted in Days (<= 30d)</option>' +
-              '<option value="months3"' + (m.timeWindow === 'months3' ? ' selected' : '') + '>Up to 3 Months (<= 90d)</option>' +
-              '<option value="above3m"' + (m.timeWindow === 'above3m' ? ' selected' : '') + '>3 Months &amp; Above (90+d)</option>' +
+              '<option value="days90"' + (m.timeWindow === 'days90' ? ' selected' : '') + '>Last 90 Days</option>' +
+              '<option value="days180"' + (m.timeWindow === 'days180' ? ' selected' : '') + '>Last 180 Days</option>' +
+              '<option value="days300"' + (m.timeWindow === 'days300' ? ' selected' : '') + '>Up to 300 Days (Max)</option>' +
             '</select>' +
           '</div>' +
           '<div style="display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto;">' +
@@ -31511,11 +31549,11 @@
       }
 
       var html = '<div class="modal-backdrop" id="m-bg"><div class="modal-card wide" id="m-card">' +
-        '<header class="modal-header"><div style="display:flex;align-items:center;gap:10px;">' + icon('history', 21) + '<div><h2 style="font-size:16px;font-weight:700;">Folder Backup, History &amp; Restore Vault</h2><div style="font-size:11px;color:#BFDBFE;">Missing Folders/Files &middot; Changed File Diffs &middot; Minutes, Days &amp; 3+ Months Restore</div></div></div>' +
+        '<header class="modal-header"><div style="display:flex;align-items:center;gap:10px;">' + icon('history', 21) + '<div><h2 style="font-size:16px;font-weight:700;">Folder Backup, History &amp; Restore Vault</h2><div style="font-size:11px;color:#BFDBFE;">Missing Folders/Files &middot; Every Edit, Add, Delete &amp; Missing Data &middot; Max 300 Days</div></div></div>' +
           '<button class="icon-btn" id="bk-close">' + icon('close', 18) + '</button></header>' +
         '<div class="admin-tabs">' +
           '<button class="admin-tab-btn ' + (m.tab === 'vault' ? 'active' : '') + '" data-bktab="vault">Folders, Missing &amp; Backup (' + health.summary.totalFolders + ')</button>' +
-          '<button class="admin-tab-btn ' + (m.tab === 'history' ? 'active' : '') + '" data-bktab="history">Folder History 3m+ (' + state.folderHistory.length + ')</button>' +
+          '<button class="admin-tab-btn ' + (m.tab === 'history' ? 'active' : '') + '" data-bktab="history">Folder History 300d (' + state.folderHistory.length + ')</button>' +
           '<button class="admin-tab-btn ' + (m.tab === 'trash' ? 'active' : '') + '" data-bktab="trash">Deleted / Missing Bin (' + state.deletedVault.length + ')</button>' +
         '</div>' +
         '<div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">' + msgNote + tabHtml + '</div></div></div>';
@@ -31893,8 +31931,9 @@
       return d.getDate() + ' ' + monthsShort[d.getMonth()] + ' ' + d.getFullYear() + ', ' + timeStr;
     }
 
-    // Excel-Style Per-File History & Version Timeline (Minutes, Hours, Every Day + Full Table Data + Restore + Copy)
+    // Excel-Style Per-File History & Version Timeline (Minutes, Hours, Every Day across Max 300 Days + Full Table Data + Restore + Copy)
     function renderFileHistoryModal(m) {
+      enforceMultiDayHistoryRetention();
       ensureInitialFolderManifest();
       var fileChoices = {};
       state.bots.forEach(function (b) {
@@ -31903,12 +31942,14 @@
       });
       state.folderHistory.forEach(function (h) {
         if (!h || !h.botId || fileChoices[h.botId]) return;
+        if (!matchesHistoryWindow(h.timestamp, 'all')) return;
         var canFld = (typeof isFullWorkspaceAdmin === 'function' && isFullWorkspaceAdmin()) || (typeof canUserAccessFolder === 'function' && canUserAccessFolder(h.folder || 'General'));
         if (!canFld) return;
         fileChoices[h.botId] = { id: h.botId, name: h.botName || h.botId, folder: h.folder || 'General', deleted: true };
       });
       state.deletedVault.forEach(function (d) {
         if (!d || !d.botId || fileChoices[d.botId]) return;
+        if (!matchesHistoryWindow(d.deletedAt, 'all')) return;
         var canFldD = (typeof isFullWorkspaceAdmin === 'function' && isFullWorkspaceAdmin()) || (typeof canUserAccessFolder === 'function' && canUserAccessFolder(d.folder || 'General'));
         if (!canFldD) return;
         fileChoices[d.botId] = { id: d.botId, name: d.botName || d.botId, folder: d.folder || 'General', deleted: true };
@@ -31923,11 +31964,13 @@
       var activeLiveBot = state.bots.find(function (b) { return b.id === m.botId; }) || null;
       var meta = fileChoices[m.botId] || { id: m.botId || '', name: 'Selected File', folder: 'General', deleted: !activeLiveBot };
 
-      var allVersionsForFile = state.folderHistory.filter(function (h) { return h && h.botId === m.botId; });
+      var allVersionsForFile = state.folderHistory.filter(function (h) {
+        return h && h.botId === m.botId && matchesHistoryWindow(h.timestamp, 'all');
+      });
       var versions = allVersionsForFile.filter(function (h) {
         if (!matchesHistoryWindow(h.timestamp, m.timeWindow)) return false;
         if (m.changeFilter === 'DELETED_ANY') {
-          return h.changeType === 'DELETED_DATA' || h.changeType === 'DELETED' || h.changeType === 'FOLDER_DELETED';
+          return h.changeType === 'DELETED_DATA' || h.changeType === 'MISSING_DATA' || h.changeType === 'DELETED' || h.changeType === 'FOLDER_DELETED';
         }
         if (m.changeFilter !== 'ALL' && h.changeType !== m.changeFilter) return false;
         return true;
@@ -31989,12 +32032,13 @@
           timelineHtml += '<div class="fh-day-heading">' + esc(grp.label) + '</div>';
           grp.items.forEach(function (h) {
             var isSel = !isLiveSelected && m.selectedSnapId === h.id;
-            var isDel = h.changeType === 'DELETED_DATA' || h.changeType === 'DELETED' || h.changeType === 'FOLDER_DELETED';
+            var isDel = h.changeType === 'DELETED_DATA' || h.changeType === 'MISSING_DATA' || h.changeType === 'DELETED' || h.changeType === 'FOLDER_DELETED';
+            var isAdd = h.changeType === 'ROW_ADDED' || h.changeType === 'IMPORT_EXCEL';
             var isRest = h.changeType === 'RESTORED';
             var hmKey = grp.ymd + '_' + formatExcelVersionTime(h.timestamp, false);
             var showSec = (hmCountMap[hmKey] || 0) > 1;
             var timeStr = formatExcelVersionTime(h.timestamp, showSec);
-            var verIcon = isDel ? icon('trash', 17) : (isRest ? icon('restore', 17) : icon('pencil', 17));
+            var verIcon = isDel ? icon('trash', 17) : (isAdd ? icon('plus', 17) : (isRest ? icon('restore', 17) : icon('pencil', 17)));
             timelineHtml += '<button type="button" class="fh-ver-row ' + (isSel ? 'active' : '') + (isDel ? ' is-deleted-row' : '') + '" data-select-snap="' + esc(h.id) + '">' +
               '<span class="fh-ver-icon">' + verIcon + '</span>' +
               '<div style="min-width:0;flex:1;">' +
@@ -32044,7 +32088,7 @@
 
       var inspectorHeaderTitle = isLiveSelected
         ? ('Current version (' + formatExcelCurrentLabel(liveTs) + ')')
-        : (selectedSnap ? (formatExcelDayHeading(selectedSnap.timestamp) + ' at ' + formatExcelVersionTime(selectedSnap.timestamp, false)) : 'Select a version');
+        : (selectedSnap ? (formatExcelDayHeading(selectedSnap.timestamp) + ' at ' + formatExcelVersionTime(selectedSnap.timestamp, true)) : 'Select a version');
       var inspectorActor = isLiveSelected ? liveActor : (selectedSnap ? (selectedSnap.actor || 'User') : '');
 
       var copyFormHtml = '';
@@ -32137,7 +32181,7 @@
             '<div style="font-size:12px;font-weight:800;color:#0F172A;margin-bottom:6px;">Recorded Change Details (' + recordedDiffItems.length + ')</div>' +
             '<table style="width:100%;border-collapse:collapse;font-size:11.5px;"><thead><tr style="background:#F8FAFC;"><th style="padding:5px 7px;text-align:left;">Type</th><th style="padding:5px 7px;text-align:left;">Row / Item</th><th style="padding:5px 7px;text-align:left;">Column</th><th style="padding:5px 7px;text-align:left;">Before</th><th style="padding:5px 7px;text-align:left;">After</th></tr></thead><tbody>' +
             recordedDiffItems.map(function (it) {
-              return '<tr style="border-top:1px solid #E2E8F0;"><td style="padding:5px 7px;font-weight:700;color:' + (it.kind === 'DELETED' ? '#B91C1C' : (it.kind === 'ADDED' ? '#15803D' : '#1D4ED8')) + ';">' + esc(it.kind) + '</td><td style="padding:5px 7px;">' + esc(it.rowLabel) + '</td><td style="padding:5px 7px;">' + esc(it.field) + '</td><td class="mono" style="padding:5px 7px;color:#B91C1C;">' + esc(it.before) + '</td><td class="mono" style="padding:5px 7px;color:#15803D;">' + esc(it.after) + '</td></tr>';
+              return '<tr style="border-top:1px solid #E2E8F0;"><td style="padding:5px 7px;font-weight:700;color:' + ((it.kind === 'DELETED' || it.kind === 'MISSING') ? '#B91C1C' : (it.kind === 'ADDED' ? '#15803D' : '#1D4ED8')) + ';">' + esc(it.kind) + '</td><td style="padding:5px 7px;">' + esc(it.rowLabel) + '</td><td style="padding:5px 7px;">' + esc(it.field) + '</td><td class="mono" style="padding:5px 7px;color:#B91C1C;">' + esc(it.before) + '</td><td class="mono" style="padding:5px 7px;color:#15803D;">' + esc(it.after) + '</td></tr>';
             }).join('') +
           '</tbody></table></div>';
         } else {
@@ -32159,7 +32203,7 @@
             icon('history', 20) +
             '<div style="min-width:0;">' +
               '<h2 style="font-size:15.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">History &middot; ' + esc(meta.name) + '</h2>' +
-              '<div style="font-size:11px;color:#BFDBFE;">Folder: ' + esc(meta.folder) + ' &middot; ' + allVersionsForFile.length + ' saved version(s) across minutes, hours &amp; days</div>' +
+              '<div style="font-size:11px;color:#BFDBFE;">Folder: ' + esc(meta.folder) + ' &middot; ' + allVersionsForFile.length + ' version(s) by minute, hour &amp; day (Max 300 days)</div>' +
             '</div>' +
           '</div>' +
           '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
@@ -32174,19 +32218,22 @@
               return '<option value="' + esc(fc.id) + '"' + (fc.id === m.botId ? ' selected' : '') + '>' + esc(fc.name) + ' (' + esc(fc.folder) + (fc.deleted ? ' - DELETED' : '') + ')</option>';
             }).join('') +
           '</select>' +
-          '<select id="fvh-win" class="form-select" style="flex:1;min-width:150px;padding:6px 9px;font-size:12px;">' +
-            '<option value="all"' + (m.timeWindow === 'all' ? ' selected' : '') + '>All Days &amp; Hours (' + allVersionsForFile.length + ')</option>' +
+          '<select id="fvh-win" class="form-select" style="flex:1;min-width:155px;padding:6px 9px;font-size:12px;">' +
+            '<option value="all"' + (m.timeWindow === 'all' ? ' selected' : '') + '>All History (Max 300 Days &middot; ' + allVersionsForFile.length + ')</option>' +
             '<option value="minutes"' + (m.timeWindow === 'minutes' ? ' selected' : '') + '>Last 60 Minutes</option>' +
             '<option value="hours24"' + (m.timeWindow === 'hours24' ? ' selected' : '') + '>Today / Last 24 Hours</option>' +
             '<option value="days7"' + (m.timeWindow === 'days7' ? ' selected' : '') + '>Last 7 Days</option>' +
             '<option value="days30"' + (m.timeWindow === 'days30' ? ' selected' : '') + '>Last 30 Days</option>' +
-            '<option value="months3"' + (m.timeWindow === 'months3' ? ' selected' : '') + '>Up to 3 Months</option>' +
-            '<option value="above3m"' + (m.timeWindow === 'above3m' ? ' selected' : '') + '>3 Months &amp; Above</option>' +
+            '<option value="days90"' + (m.timeWindow === 'days90' ? ' selected' : '') + '>Last 90 Days (3 Months)</option>' +
+            '<option value="days180"' + (m.timeWindow === 'days180' ? ' selected' : '') + '>Last 180 Days (6 Months)</option>' +
+            '<option value="days300"' + (m.timeWindow === 'days300' ? ' selected' : '') + '>Up to 300 Days (Max)</option>' +
           '</select>' +
-          '<select id="fvh-type" class="form-select" style="flex:0.9;min-width:140px;padding:6px 9px;font-size:12px;">' +
+          '<select id="fvh-type" class="form-select" style="flex:0.95;min-width:145px;padding:6px 9px;font-size:12px;">' +
             '<option value="ALL"' + (m.changeFilter === 'ALL' ? ' selected' : '') + '>All Changes</option>' +
-            '<option value="MODIFIED"' + (m.changeFilter === 'MODIFIED' ? ' selected' : '') + '>Edited Cells &amp; Rows</option>' +
-            '<option value="DELETED_ANY"' + (m.changeFilter === 'DELETED_ANY' ? ' selected' : '') + '>Deleted / Missing Data</option>' +
+            '<option value="MODIFIED"' + (m.changeFilter === 'MODIFIED' ? ' selected' : '') + '>Edited Cells</option>' +
+            '<option value="ROW_ADDED"' + (m.changeFilter === 'ROW_ADDED' ? ' selected' : '') + '>Row Additions</option>' +
+            '<option value="MISSING_DATA"' + (m.changeFilter === 'MISSING_DATA' ? ' selected' : '') + '>Missing / Cleared Data</option>' +
+            '<option value="DELETED_ANY"' + (m.changeFilter === 'DELETED_ANY' ? ' selected' : '') + '>Deleted &amp; Missing Data</option>' +
             '<option value="IMPORT_EXCEL"' + (m.changeFilter === 'IMPORT_EXCEL' ? ' selected' : '') + '>Excel Imports</option>' +
             '<option value="BACKUP"' + (m.changeFilter === 'BACKUP' ? ' selected' : '') + '>Checkpoints / Backups</option>' +
             '<option value="RESTORED"' + (m.changeFilter === 'RESTORED' ? ' selected' : '') + '>Restored</option>' +

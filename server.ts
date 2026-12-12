@@ -931,6 +931,9 @@ function loadFileHistoryMeta(): FileHistoryMetaRecord[] {
   return [];
 }
 
+const MAX_HISTORY_AGE_DAYS = 300;
+const MAX_HISTORY_AGE_MS = MAX_HISTORY_AGE_DAYS * 86400000;
+
 let fileHistoryMetaStore: FileHistoryMetaRecord[] = loadFileHistoryMeta();
 
 function saveFileHistoryMetaToDisk(list: FileHistoryMetaRecord[]): void {
@@ -979,13 +982,19 @@ function readHistorySnapshotFile(snapId: string): unknown | null {
 }
 
 function pruneFileHistoryMetaAndDisk(): void {
-  const maxPerBot = 250;
-  const maxGlobal = 4000;
+  const maxPerBot = 3000;
+  const maxGlobal = 15000;
+  const cutoffMs = Date.now() - MAX_HISTORY_AGE_MS;
   fileHistoryMetaStore.sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
   const countsByBot = new Map<string, number>();
   const kept: FileHistoryMetaRecord[] = [];
   const removedIds: string[] = [];
   for (const rec of fileHistoryMetaStore) {
+    const tsMs = Date.parse(rec.timestamp) || 0;
+    if (tsMs > 0 && tsMs < cutoffMs) {
+      if (rec.id) removedIds.push(rec.id);
+      continue;
+    }
     const bid = String(rec.botId || '');
     const c = (countsByBot.get(bid) || 0) + 1;
     if (c <= maxPerBot && kept.length < maxGlobal) {
@@ -1005,6 +1014,8 @@ function pruneFileHistoryMetaAndDisk(): void {
     } catch {}
   }
 }
+
+pruneFileHistoryMetaAndDisk();
 
 function broadcastSecurityUpdate(payload: SharedSecurityState): void {
   const safePayload = sanitizeSecurityStateForClient(payload);
@@ -3576,13 +3587,17 @@ async function startServer(): Promise<void> {
   app.get('/api/file-history', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const botIdFilter = typeof req.query?.botId === 'string' ? req.query.botId.trim() : '';
-    const limitRaw = typeof req.query?.limit === 'string' ? parseInt(req.query.limit, 10) : 1500;
-    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 4000) : 1500;
-    const list = botIdFilter
-      ? fileHistoryMetaStore.filter((r) => r.botId === botIdFilter)
-      : fileHistoryMetaStore;
+    const limitRaw = typeof req.query?.limit === 'string' ? parseInt(req.query.limit, 10) : 5000;
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 15000) : 5000;
+    const cutoffMs = Date.now() - MAX_HISTORY_AGE_MS;
+    const list = fileHistoryMetaStore.filter((r) => {
+      if (botIdFilter && r.botId !== botIdFilter) return false;
+      const tsMs = Date.parse(r.timestamp) || 0;
+      return tsMs <= 0 || tsMs >= cutoffMs;
+    });
     res.json({
       ok: true,
+      maxDays: MAX_HISTORY_AGE_DAYS,
       versions: list.slice(0, limit),
       totalCount: list.length,
     });
