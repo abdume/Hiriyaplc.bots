@@ -3773,7 +3773,7 @@
 
     function isPredictiveTextColumn(col) {
       if (!col) return false;
-      return col.type !== 'date' && col.type !== 'checkbox' && col.type !== 'number' && col.type !== 'amount' && col.type !== 'formula';
+      return col.type !== 'date' && col.type !== 'checkbox' && col.type !== 'number' && col.type !== 'amount' && !isFormulaCol(col);
     }
 
     function isCustomerOrNameColumn(bot, col) {
@@ -12815,7 +12815,7 @@
                 var cname = c.name.toLowerCase();
                 if ((c.type === 'amount' || c.type === 'number') && editAmtM) targetRow[c.id] = parseFloat(editAmtM[1]);
                 else if (c.type === 'date') targetRow[c.id] = formatAutoDateStr(c, msgTimeMs);
-                else if (cname.indexOf('user') === -1 && cname.indexOf('customer') === -1 && cname.indexOf('buyer') === -1 && c.type !== 'formula' && c.type !== 'checkbox') targetRow[c.id] = editTxt;
+                else if (cname.indexOf('user') === -1 && cname.indexOf('customer') === -1 && cname.indexOf('buyer') === -1 && !isFormulaCol(c) && c.type !== 'checkbox') targetRow[c.id] = editTxt;
               });
               targetRow._actor = tgActor;
               targetRow._updatedAt = new Date().toISOString();
@@ -13143,10 +13143,14 @@
 
     function resolveReportCellDisplayValue(row, col, bot) {
       if (!row || !col) return '';
-      if (col.type === 'formula' && typeof evalFormulaCell === 'function') {
+      if ((isFormulaCol(col) || isCellFormulaValue(row[col.id])) && typeof evalFormulaCell === 'function') {
         var fVal = evalFormulaCell(row, col, bot, 0);
         if (typeof fVal === 'number' && !isNaN(fVal)) {
           return Number.isInteger(fVal) ? String(fVal) : fVal.toFixed(2).replace(/\.00$/, '');
+        }
+        if (typeof evalFormulaTextResult === 'function') {
+          var fTxt = evalFormulaTextResult(row, col, bot, 0);
+          if (fTxt !== null && fTxt !== undefined) return String(fTxt);
         }
       }
       var v = row[col.id];
@@ -13698,7 +13702,7 @@
         aoa.push((bot.columns || []).map(function (c) {
           var v = r[c.id];
           if (c.type === 'checkbox') return v ? 'Yes' : 'No';
-          if (c.type === 'formula') return formatCell(v, c, r, bot);
+          if (isFormulaCol(c) || isCellFormulaValue(v)) return formatCell(v, c, r, bot);
           if (c.type === 'amount' || c.type === 'number') {
             var n = parseNumSafe(v);
             return (v !== '' && v !== undefined && v !== null && !isNaN(n)) ? n : '';
@@ -13713,7 +13717,7 @@
     function exportBotPdf(bot) {
       if (!bot) return;
       var cols = (bot.columns || []).map(function (c) {
-        var isNum = (c.type === 'amount' || c.type === 'number' || c.type === 'formula');
+        var isNum = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
         return { label: c.name || 'Column', align: isNum ? 'right' : 'left', weight: isNum ? 1.0 : 1.35 };
       });
       var rows = (bot.rows || []).map(function (r, idx) {
@@ -15727,7 +15731,7 @@
       var nr = { id: 'row_' + Date.now() + '_' + Math.floor(Math.random() * 10000), _actor: getCurrentActor(), _createdAt: nowIso, _updatedAt: nowIso };
       (bot.columns || []).forEach(function (c) {
         if (c.type === 'amount' || c.type === 'number') nr[c.id] = '';
-        else if (c.type === 'formula') nr[c.id] = '';
+        else if (isFormulaCol(c)) nr[c.id] = '';
         else if (c.type === 'checkbox') nr[c.id] = false;
         else if (c.type === 'date') nr[c.id] = c.autoInsertDate === true ? formatAutoDateStr(c, nowIso) : '';
         else nr[c.id] = '';
@@ -15743,6 +15747,7 @@
       if (col.type === 'amount' || col.type === 'number') {
         var sNum = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim();
         if (sNum === '') return '';
+        if (sNum.charAt(0) === '=') return sNum;
         var isParenNeg = /^\(([^)]+)\)$/.test(sNum);
         var cleanedNum = sNum.replace(/^\(([^)]+)\)$/, '-$1').replace(/[^0-9.-]/g, '');
         if (!cleanedNum || cleanedNum === '-' || cleanedNum === '.') return '';
@@ -15753,9 +15758,10 @@
       if (col.type === 'date') {
         var sDate = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim();
         if (sDate === '') return '';
+        if (sDate.charAt(0) === '=') return sDate;
         return formatAutoDateStr(col, parseFlexibleDate(sDate, undefined, col, isEthiopianCol(col) ? true : undefined));
       }
-      if (col.type === 'formula') {
+      if (isFormulaCol(col)) {
         return rawVal !== undefined && rawVal !== null ? String(rawVal) : '';
       }
       return rawVal !== undefined && rawVal !== null ? String(rawVal) : '';
@@ -16143,7 +16149,7 @@
 
     function getDefaultColumnTextColor(colType) {
       if (colType === 'amount') return '#E65100';
-      if (colType === 'formula') return '#6D28D9';
+      if (colType === 'formula' || colType === 'sumif') return '#6D28D9';
       if (colType === 'number') return '#0D47A1';
       return '#1E293B';
     }
@@ -16154,7 +16160,7 @@
       if (!cNorm) return false;
       if (col.style.customColor === true) return true;
       if (col.type === 'amount') return cNorm !== '#E65100' && cNorm !== '#1E293B' && cNorm !== '#0F172A';
-      if (col.type === 'formula') return cNorm !== '#6D28D9' && cNorm !== '#1E293B' && cNorm !== '#0F172A';
+      if (col.type === 'formula' || col.type === 'sumif') return cNorm !== '#6D28D9' && cNorm !== '#1E293B' && cNorm !== '#0F172A';
       if (col.type === 'number') return cNorm !== '#0D47A1' && cNorm !== '#1E293B' && cNorm !== '#0F172A';
       return cNorm !== '#1E293B' && cNorm !== '#0F172A';
     }
@@ -16209,8 +16215,9 @@
           (isHandleCell ? '<span class="cell-sel-handle" id="cell-sel-handle" title="Drag down or across to select range"></span>' : '');
 
         var st = col.style || {};
+        var isCellFrmVal = isCellFormulaValue(val);
         var bg = !isEd && st.bgColor && st.bgColor !== '#FFFFFF' ? 'background:' + st.bgColor + ';' : '';
-        var align = 'text-align:' + (st.align || (col.type === 'formula' || col.type === 'number' || col.type === 'amount' ? 'right' : 'left')) + ';';
+        var align = 'text-align:' + (st.align || ((isFormulaCol(col) || col.type === 'number' || col.type === 'amount' || isCellFrmVal) ? 'right' : 'left')) + ';';
 
         if (col.type === 'checkbox') {
           rowHtml += '<td class="cell-menu-target cell-selectable' + cellSelClass + '" data-row-id="' + esc(row.id) + '" data-col-id="' + esc(col.id) + '" data-r-idx="' + idx + '" data-c-idx="' + cIdx + '" style="text-align:center;' + bg + '">' +
@@ -16236,17 +16243,18 @@
           }
         } else {
           var isAmt = col.type === 'amount';
-          var isFrm = col.type === 'formula';
+          var isFrm = isFormulaCol(col);
           var isNum = col.type === 'number';
-          var color = resolveEffectiveColumnTextColor(col, false);
-          var fw = (st.bold || isAmt || isFrm) ? '700' : '400';
+          var fw = (st.bold || isAmt || isFrm || isCellFrmVal) ? '700' : '400';
           var fs = st.italic ? 'italic' : 'normal';
           var cellFontSize = (st.fontSize && Number(st.fontSize) >= 10) ? Math.min(32, Number(st.fontSize)) : 13;
           var dispCellTxt = formatCell(val, col, row, bot);
           var custColMatch = custColMatchPre;
           var cleanCustCell = (typeof normalizeCustomerLabel === 'function') ? normalizeCustomerLabel(dispCellTxt) : String(dispCellTxt || '').trim();
           var isCustNameCell = Boolean(custColMatch && custColMatch.id === col.id && cleanCustCell !== '');
-          var effectiveCellColor = resolveEffectiveColumnTextColor(col, isCustNameCell);
+          var effectiveCellColor = (isCellFrmVal && !hasCustomColumnTextColor(col) && !isCustNameCell && !isAmt && !isNum && !isFrm)
+            ? '#6D28D9'
+            : resolveEffectiveColumnTextColor(col, isCustNameCell);
           var canStmtInCell = !preCtx || preCtx.canStmtShow !== false;
           var isPayCellTarget = Boolean(
             rowDet &&
@@ -16268,16 +16276,18 @@
                 : ('<button type="button" class="cell-pay-hist-badge is-add" data-pay-hist-row="' + esc(row.id) + '" title="Add Paid Amount with Paid Date (updates Paid, Paid Date &amp; Rominbalce)">+ Pay Date</button>'))
             : '';
           var commentTip = commentObj && commentObj.text ? ' | Comment: ' + commentObj.text : '';
-          var titleTip = isFrm && col.formulaExpr
-            ? ' title="Formula: =' + esc(col.formulaExpr) + ' (click to edit; drag or right-click for toolbar)' + esc(commentTip) + '"'
-            : (isCustNameCell
-              ? ' title="Click cell or Statement button to view ' + esc(cleanCustCell) + ' account transactions, all columns & balance' + esc(commentTip) + '"'
-              : ' title="Click to write/edit · Drag, long-press, or right-click for toolbar' + esc(commentTip) + '"');
-          var innerSpanHtml = '<span class="' + ((isAmt || isFrm || isNum) ? 'mono' : '') + (isAmt ? ' cell-amount' : '') + '" style="color:' + esc(effectiveCellColor) + ';font-weight:' + (isCustNameCell ? '700' : fw) + ';font-style:' + fs + ';font-size:' + cellFontSize + 'px;line-height:1.35;">' + esc(dispCellTxt) + '</span>' + payHistBadgeHtml;
+          var titleTip = isCellFrmVal
+            ? ' title="Cell Formula: ' + esc(String(val).trim()) + ' (click to edit)' + esc(commentTip) + '"'
+            : (isFrm && col.formulaExpr
+              ? ' title="Formula: =' + esc(col.formulaExpr) + ' (click to edit; drag or right-click for toolbar)' + esc(commentTip) + '"'
+              : (isCustNameCell
+                ? ' title="Click cell or Statement button to view ' + esc(cleanCustCell) + ' account transactions, all columns & balance' + esc(commentTip) + '"'
+                : ' title="Click to write/edit · Drag, long-press, or right-click for toolbar' + esc(commentTip) + '"'));
+          var innerSpanHtml = '<span class="' + ((isAmt || isFrm || isNum || isCellFrmVal) ? 'mono' : '') + (isAmt ? ' cell-amount' : '') + '" style="color:' + esc(effectiveCellColor) + ';font-weight:' + (isCustNameCell ? '700' : fw) + ';font-style:' + fs + ';font-size:' + cellFontSize + 'px;line-height:1.35;">' + esc(dispCellTxt) + '</span>' + payHistBadgeHtml;
           var cellContentHtml = (isCustNameCell && canStmtInCell)
             ? ('<div class="cell-cust-wrap">' + innerSpanHtml + '<button type="button" class="cell-cust-stmt-btn" data-cust-stmt-name="' + esc(cleanCustCell) + '" title="Open ' + esc(cleanCustCell) + ' Statement">' + icon('ledger', 11) + '<span>Statement</span></button></div>')
             : innerSpanHtml;
-          var isNowrapType = isAmt || isFrm || isNum || col.type === 'date';
+          var isNowrapType = isAmt || isFrm || isNum || isCellFrmVal || col.type === 'date';
           rowHtml += '<td class="cell-clickable cell-menu-target cell-selectable' + (isNowrapType ? ' col-nowrap' : '') + cellSelClass + '" data-row-id="' + esc(row.id) + '" data-col-id="' + esc(col.id) + '" data-r-idx="' + idx + '" data-c-idx="' + cIdx + '"' + titleTip + ' style="cursor:' + (isCustNameCell ? 'pointer' : 'text') + ';' + align + bg + '">' +
             commentMarkHtml +
             cellContentHtml +
@@ -16427,6 +16437,57 @@
       }
     }
 
+    function rowMatchesTableSearchQuery(bot, row, rowIdx, rawQuery) {
+      var qClean = String(rawQuery || '').trim().toLowerCase();
+      if (!qClean) return true;
+      var tokens = qClean.split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) return true;
+      var cols = (bot && Array.isArray(bot.columns)) ? bot.columns : [];
+      var rowNumStr = typeof rowIdx === 'number' && rowIdx >= 0 ? String(rowIdx + 1) : '';
+      var combinedParts = [];
+      if (rowNumStr) {
+        combinedParts.push('#' + rowNumStr);
+        combinedParts.push(rowNumStr);
+      }
+      if (row && row._actor) combinedParts.push(String(row._actor).toLowerCase());
+      for (var ci = 0; ci < cols.length; ci++) {
+        var c = cols[ci];
+        var rawV = row ? row[c.id] : '';
+        if (rawV !== undefined && rawV !== null && rawV !== '') {
+          var rawStr = String(rawV).toLowerCase();
+          combinedParts.push(rawStr);
+          if (rawStr.indexOf(',') !== -1) combinedParts.push(rawStr.replace(/,/g, ''));
+        }
+        var dispV = formatCell(rawV, c, row, bot);
+        if (dispV !== undefined && dispV !== null && dispV !== '') {
+          var dispStr = String(dispV).toLowerCase();
+          combinedParts.push(dispStr);
+          if (dispStr.indexOf(',') !== -1) combinedParts.push(dispStr.replace(/,/g, ''));
+        }
+      }
+      var hay = combinedParts.join(' ');
+      for (var ti = 0; ti < tokens.length; ti++) {
+        var tok = tokens[ti];
+        if (hay.indexOf(tok) === -1) {
+          var tokNoComma = tok.indexOf(',') !== -1 ? tok.replace(/,/g, '') : tok;
+          if (tokNoComma === tok || hay.indexOf(tokNoComma) === -1) return false;
+        }
+      }
+      return true;
+    }
+
+    function filterTableRowsByQuery(bot, rawQuery) {
+      if (!bot || !Array.isArray(bot.rows)) return [];
+      var qClean = String(rawQuery || '').trim();
+      if (!qClean) return bot.rows.slice();
+      var out = [];
+      for (var ri = 0; ri < bot.rows.length; ri++) {
+        var r = bot.rows[ri];
+        if (rowMatchesTableSearchQuery(bot, r, ri, qClean)) out.push(r);
+      }
+      return out;
+    }
+
     // Spreadsheet Table View
     function renderTableView(bot) {
       if (!bot || !canUserAccessBot(bot)) {
@@ -16505,23 +16566,17 @@
       ensureBotUndoBase(bot);
       var undoCount = getUndoCount(bot.id);
       var redoCount = getRedoCount(bot.id);
-      var q = state.tableSearchQuery.toLowerCase();
-      var visibleRows = bot.rows.filter(function (r) {
-        if (!q) return true;
-        return bot.columns.some(function (c) {
-          return r[c.id] !== undefined && r[c.id] !== null && String(r[c.id]).toLowerCase().indexOf(q) !== -1;
-        });
-      });
-
+      var q = String(state.tableSearchQuery || '').trim();
       var prevFormulaCache = _activeFormulaEvalCache;
       _activeFormulaEvalCache = {};
       try {
+      var visibleRows = filterTableRowsByQuery(bot, q);
       var colSums = (typeof computeTableFooterColumnSums === 'function')
         ? computeTableFooterColumnSums(bot, visibleRows, Boolean(q), false)
         : {};
       if (typeof computeTableFooterColumnSums !== 'function') {
         bot.columns.forEach(function (c) {
-          if (c.type === 'amount' || c.type === 'number' || c.type === 'formula') {
+          if (c.type === 'amount' || c.type === 'number' || isFormulaCol(c)) {
             var s = 0;
             for (var riSum = 0; riSum < visibleRows.length; riSum++) {
               var n = getRowColNumeric(visibleRows[riSum], c, bot, 0);
@@ -16582,7 +16637,7 @@
           '<div class="dash-subbar"><div class="dash-subbar-inner">' +
             '<div class="dash-subbar-group">' +
               ((canEditTbl || isAdmTbl) ? '<button type="button" class="header-action-btn" id="btn-table-history" title="Open File Version History (3m+ &amp; Restore)"><span style="color:#6EE7B7">' + icon('history', 14) + '</span><span>' + esc(t('versions')) + '</span></button>' : '') +
-              '<button type="button" class="header-action-btn" id="btn-table-search" title="Search rows" style="' + (state.tableSearchOpen ? 'background:rgba(59,130,246,0.38);border-color:#93C5FD;' : '') + '">' + icon('search', 14) + '<span>Search</span></button>' +
+              '<button type="button" class="header-action-btn" id="btn-table-search" title="Search all rows" style="' + ((state.tableSearchOpen || q) ? 'background:rgba(59,130,246,0.38);border-color:#93C5FD;' : '') + '">' + icon('search', 14) + '<span>Search</span></button>' +
               (canRepTbl ? '<button type="button" class="header-action-btn" id="btn-table-reports" title="Daily, Weekly &amp; Monthly Reports"><span style="color:#FCD34D">' + icon('chart', 14) + '</span><span>' + esc(t('reports')) + '</span></button>' : '') +
               (canStmtTbl ? '<button type="button" class="header-action-btn" id="btn-table-ledger" style="background:rgba(16,185,129,0.34);border-color:rgba(167,243,208,0.6);" title="Open Customer Account Ledger &amp; Statements"><span style="color:#A7F3D0">' + icon('ledger', 14) + '</span><span>Ledger</span></button>' : '') +
               ((canAddFileTbl || canInsertTbl) ? '<button type="button" class="header-action-btn" id="btn-table-update-excel" style="background:rgba(245,158,11,0.34);border-color:rgba(253,230,138,0.68);" title="Update Excel: Insert New Data Only, Update Changes, or Replace Current Excel"><span style="color:#FDE68A">' + icon('excel', 14) + '</span><span>Update Excel</span></button>' : '') +
@@ -16608,11 +16663,12 @@
             '</div>' +
           '</div></div>';
 
-      if (state.tableSearchOpen) {
+      if (state.tableSearchOpen || q) {
         html += '<div class="search-bar-wrap"><div class="search-input-box">' +
           '<span style="color:#94A3B8">' + icon('search', 16) + '</span>' +
-          '<input id="inp-table-search" type="text" placeholder="Filter row values..." value="' + esc(state.tableSearchQuery) + '" />' +
-          (state.tableSearchQuery ? '<button id="btn-clear-table-search" style="font-weight:700;color:#64748B;">✕</button>' : '') +
+          '<input id="inp-table-search" type="search" placeholder="Search all rows (name, amount, date, #row)..." value="' + esc(state.tableSearchQuery || '') + '" />' +
+          '<span id="tbl-search-count" class="num-tab" style="font-size:11px;font-weight:700;color:#1E3A8A;white-space:nowrap;">' + (q ? (visibleRows.length + ' / ' + bot.rows.length + ' matches') : (bot.rows.length + ' rows')) + '</span>' +
+          '<button type="button" id="btn-clear-table-search" style="font-weight:700;color:#64748B;display:' + (state.tableSearchQuery ? 'inline-flex' : 'none') + ';align-items:center;justify-content:center;padding:2px 6px;">✕</button>' +
         '</div></div>';
       }
       html += '</header>';
@@ -16639,7 +16695,7 @@
           ? 64
           : (col.type === 'date'
             ? 100
-            : ((col.type === 'amount' || col.type === 'number' || col.type === 'formula') ? 104 : 132));
+            : ((col.type === 'amount' || col.type === 'number' || isFormulaCol(col)) ? 104 : 132));
         var minW = isFitDesktop
           ? Math.max(baseFitW, Math.round(baseFitW * Math.min(1.45, mult)))
           : Math.round(135 * mult);
@@ -16725,24 +16781,28 @@
       if (!state.tableWindowByBot) state.tableWindowByBot = {};
       var tblWin = state.tableWindowByBot[bot.id];
       if (!tblWin) {
-        tblWin = { start: 0, size: DEFAULT_WIN_SIZE, showAll: false };
+        tblWin = { start: 0, size: DEFAULT_WIN_SIZE, showAll: true, userPaged: false };
         state.tableWindowByBot[bot.id] = tblWin;
+      } else if (tblWin.userPaged !== true && tblWin.showAll !== true) {
+        tblWin.showAll = true;
       }
       var totalVisRows = visibleRows.length;
+      var focusTargetRowId = pendingScrollRowId || preferAnchorRowId || (state.editingCell && state.editingCell.rowId) || null;
+      var focusTargetIdx = -1;
+      if (focusTargetRowId) {
+        for (var fti = 0; fti < totalVisRows; fti++) {
+          if (visibleRows[fti].id === focusTargetRowId) { focusTargetIdx = fti; break; }
+        }
+      } else if (selBounds && selBounds.anchorR >= 0 && selBounds.anchorR < totalVisRows) {
+        focusTargetIdx = selBounds.anchorR;
+      }
+      var isTableWindowed = Boolean(tblWin.userPaged === true && tblWin.showAll === false && totalVisRows > DEFAULT_WIN_SIZE);
       var winStart = 0;
       var winEnd = totalVisRows;
-      if (!tblWin.showAll && totalVisRows > DEFAULT_WIN_SIZE) {
+      var progressiveRowsJob = null;
+      if (isTableWindowed) {
         var winSize = Math.max(DEFAULT_WIN_SIZE, tblWin.size || DEFAULT_WIN_SIZE);
         winStart = Math.max(0, Math.min(tblWin.start || 0, Math.max(0, totalVisRows - winSize)));
-        var focusTargetRowId = pendingScrollRowId || preferAnchorRowId || (state.editingCell && state.editingCell.rowId) || null;
-        var focusTargetIdx = -1;
-        if (focusTargetRowId) {
-          for (var fti = 0; fti < totalVisRows; fti++) {
-            if (visibleRows[fti].id === focusTargetRowId) { focusTargetIdx = fti; break; }
-          }
-        } else if (selBounds && selBounds.anchorR >= 0 && selBounds.anchorR < totalVisRows) {
-          focusTargetIdx = selBounds.anchorR;
-        }
         if (focusTargetIdx !== -1 && (focusTargetIdx < winStart || focusTargetIdx >= winStart + winSize)) {
           winStart = Math.max(0, Math.min(Math.max(0, totalVisRows - winSize), Math.floor(focusTargetIdx / winSize) * winSize));
         }
@@ -16751,8 +16811,14 @@
         winEnd = Math.min(totalVisRows, winStart + winSize);
       } else {
         tblWin.start = 0;
+        if (totalVisRows > DEFAULT_WIN_SIZE) {
+          var syncEnd = Math.min(totalVisRows, Math.max(DEFAULT_WIN_SIZE, focusTargetIdx >= 0 ? Math.min(totalVisRows, focusTargetIdx + 60) : DEFAULT_WIN_SIZE));
+          winEnd = syncEnd;
+          if (syncEnd < totalVisRows) {
+            progressiveRowsJob = { startIdx: syncEnd, total: totalVisRows };
+          }
+        }
       }
-      var isTableWindowed = !tblWin.showAll && totalVisRows > DEFAULT_WIN_SIZE;
       var preRowDet = (typeof detectLedgerColumns === 'function') ? detectLedgerColumns(bot) : null;
       var preCustCol = preRowDet ? preRowDet.custCol : ((typeof getTableCustomerCol === 'function') ? getTableCustomerCol(bot) : null);
       var preRowCtx = { rowDet: preRowDet, custColMatch: preCustCol, canEditRow: canEditTbl, canStmtShow: canStmtTbl };
@@ -16762,18 +16828,25 @@
       for (var rIdxHtml = winStart; rIdxHtml < winEnd; rIdxHtml++) {
         rowHtmlParts[rIdxHtml - winStart] = renderTableRowHtml(bot, visibleRows[rIdxHtml], rIdxHtml, selBounds, preRowCtx);
       }
-      html += rowHtmlParts.join('') + '</tbody>';
+      var emptySearchRowHtml = '';
+      if (totalVisRows === 0 && q) {
+        emptySearchRowHtml = '<tr class="tbl-empty-search-row"><td colspan="' + (bot.columns.length + 2) + '" style="text-align:center;padding:22px 16px;color:#64748B;background:#F8FAFC;font-size:13px;">' +
+          'No rows matching <strong>"' + esc(q) + '"</strong> across ' + bot.rows.length + ' row(s). ' +
+          '<button type="button" id="btn-empty-clear-search" class="btn btn-outline" style="margin-left:8px;padding:4px 10px;font-size:11.5px;background:#fff;">Clear Search</button>' +
+        '</td></tr>';
+      }
+      html += (rowHtmlParts.join('') || emptySearchRowHtml) + '</tbody>';
 
       // Last Row Down Sum Row (Number, Formula & Amount column totals directly under the rows)
       var labelPlaced = false;
       html += '<tfoot><tr class="table-sum-row"><td class="frozen-col" title="Last Row Sum (Σ)">Σ</td>';
       bot.columns.forEach(function (col) {
-        if (col.type === 'amount' || col.type === 'number' || col.type === 'formula') {
+        if (col.type === 'amount' || col.type === 'number' || isFormulaCol(col)) {
           var sumVal = colSums[col.id] || 0;
           var formattedSum = formatNumericValue(sumVal, col);
           var badgeCol = hasCustomColumnTextColor(col)
             ? String(col.style.color).trim()
-            : (col.type === 'amount' ? '#E65100' : col.type === 'formula' ? '#6D28D9' : '#0D47A1');
+            : (col.type === 'amount' ? '#E65100' : isFormulaCol(col) ? '#6D28D9' : '#0D47A1');
           var colSt = col.style || {};
           var colFs = (colSt.fontSize && Number(colSt.fontSize) >= 10) ? Math.min(32, Number(colSt.fontSize)) : 13;
           var sumFs = (col.sumFontSize && Number(col.sumFontSize) >= 12) ? Math.min(34, Number(col.sumFontSize)) : Math.max(17, colFs + 4);
@@ -16792,22 +16865,26 @@
       html += '<td></td></tr></tfoot></table>';
 
       html += '<div class="table-below-sticky">';
+      html += '<div id="tbl-bot-win-banner" style="' + (totalVisRows > DEFAULT_WIN_SIZE ? 'display:flex;' : 'display:none;') + 'align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 14px;background:#EFF6FF;border-bottom:1px solid #BFDBFE;font-size:12px;">';
       if (totalVisRows > DEFAULT_WIN_SIZE) {
-        html += '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 14px;background:#EFF6FF;border-bottom:1px solid #BFDBFE;font-size:12px;">' +
-          '<span class="num-tab" style="font-weight:700;color:#1E3A8A;">' +
+        html += '<span class="num-tab" style="font-weight:700;color:#1E3A8A;">' +
             (isTableWindowed
-              ? ('Showing rows ' + (winStart + 1) + '–' + winEnd + ' of ' + totalVisRows + ' (fast view · Σ totals include all ' + totalVisRows + ' rows)')
-              : ('Showing all ' + totalVisRows + ' rows')) +
+              ? ('Paged view: rows ' + (winStart + 1) + '–' + winEnd + ' of ' + totalVisRows + ' (Σ totals include all ' + totalVisRows + ' rows)')
+              : (progressiveRowsJob
+                  ? ('All-rows view: showing ' + winEnd + ' of ' + totalVisRows + ' rows (loading remaining rows...)')
+                  : ('Showing all ' + totalVisRows + ' rows'))) +
           '</span>' +
           '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
             (isTableWindowed ? ('<button type="button" id="tbl-win-prev" class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;background:#fff;"' + (winStart <= 0 ? ' disabled' : '') + '>Prev</button>') : '') +
             (isTableWindowed ? ('<button type="button" id="tbl-win-next" class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;background:#fff;"' + (winEnd >= totalVisRows ? ' disabled' : '') + '>Next</button>') : '') +
             (isTableWindowed ? ('<button type="button" id="tbl-win-last" class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;background:#fff;"' + (winEnd >= totalVisRows ? ' disabled' : '') + '>Latest Rows</button>') : '') +
             (isTableWindowed ? ('<button type="button" id="tbl-win-more" class="btn btn-primary" style="padding:4px 10px;font-size:11.5px;">+150 More</button>') : '') +
-            '<button type="button" id="tbl-win-all" class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;background:#fff;border-color:#93C5FD;color:#0D47A1;">' + (isTableWindowed ? ('Show All (' + totalVisRows + ')') : ('Fast View (' + DEFAULT_WIN_SIZE + ' rows)')) + '</button>' +
-          '</div>' +
-        '</div>';
+            (!isTableWindowed ? '<button type="button" id="tbl-win-jump-top" class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;background:#fff;">Top</button>' : '') +
+            (!isTableWindowed ? '<button type="button" id="tbl-win-jump-bot" class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;background:#fff;">Bottom</button>' : '') +
+            '<button type="button" id="tbl-win-all" class="btn ' + (isTableWindowed ? 'btn-primary' : 'btn-outline') + '" style="padding:4px 10px;font-size:11.5px;' + (isTableWindowed ? '' : 'background:#fff;border-color:#93C5FD;color:#0D47A1;') + '">' + (isTableWindowed ? ('Show All (' + totalVisRows + ')') : ('150-Row Page')) + '</button>' +
+          '</div>';
       }
+      html += '</div>';
       html += '<div class="add-row-bar" style="flex-wrap:wrap;gap:10px;">' +
         '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
           (canAddRowsTbl ? '<button class="btn btn-primary" id="btn-add-row" style="padding:7px 14px;font-size:12px;" title="Append Row">' + icon('plus', 15) + '<span>Add Row</span></button>' : '') +
@@ -16911,7 +16988,7 @@
 
       // Sticky Sigma Summary Footer (always visible except while actively writing)
       if (!isWritingCell && !state.sigmaFooterHidden) {
-        var numCols = bot.columns.filter(function (c) { return c.type === 'amount' || c.type === 'number' || c.type === 'formula'; });
+        var numCols = bot.columns.filter(function (c) { return c.type === 'amount' || c.type === 'number' || isFormulaCol(c); });
         html += '<footer class="sigma-footer">' +
           '<span style="color:#FCD34D;font-weight:800;white-space:nowrap;">Σ Live Totals (Num / Formula / Amt):</span>' +
           '<div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;flex:1;min-width:0;">';
@@ -17122,7 +17199,7 @@
       document.getElementById('app').innerHTML = html;
       var newTableWrapEl = document.querySelector('.table-wrap');
       restoreTableScrollAnchor(newTableWrapEl, capturedScroll, pendingScrollRowId);
-      bindTableEvents(bot, visibleRows, selBounds, selectedCellsMeta);
+      bindTableEvents(bot, visibleRows, selBounds, selectedCellsMeta, deferredTableReportJob, progressiveRowsJob, preRowCtx);
     }
 
     function cleanupTableGlobalListeners() {
@@ -17204,9 +17281,24 @@
       }
       window._tbHScrollWrap = null;
       window._tbRefreshHScroll = null;
+      if (window._tbProgRowTimer) {
+        if (window._tbProgRowIsRaf && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(window._tbProgRowTimer);
+        } else {
+          clearTimeout(window._tbProgRowTimer);
+        }
+        window._tbProgRowTimer = null;
+        window._tbProgRowIsRaf = false;
+      }
+      if (window._tbProgScrollWrap && window._tbProgScrollHandler) {
+        window._tbProgScrollWrap.removeEventListener('scroll', window._tbProgScrollHandler);
+      }
+      window._tbProgScrollWrap = null;
+      window._tbProgScrollHandler = null;
+      window._tbFlushAllTableRows = null;
     }
 
-    function bindTableEvents(bot, visibleRows, selBounds, selectedCellsMeta) {
+    function bindTableEvents(bot, visibleRows, selBounds, selectedCellsMeta, deferredTableReportJob, progressiveRowsJob, preRowCtx) {
       cleanupTableGlobalListeners();
       var fitColsBtn = document.getElementById('btn-table-col-fit');
       if (fitColsBtn) fitColsBtn.onclick = function () {
@@ -17406,69 +17498,337 @@
         state._pendingScrollToRowId = null;
         state._resetTableScroll = true;
       };
-      var tblWinPrevBtn = document.getElementById('tbl-win-prev');
-      if (tblWinPrevBtn) tblWinPrevBtn.onclick = function () {
-        var tw = state.tableWindowByBot && state.tableWindowByBot[bot.id];
-        if (!tw) return;
-        tw.start = Math.max(0, (tw.start || 0) - (tw.size || 150));
-        clearWinNavSelection();
-        renderTableView(bot);
+      var progCursor = progressiveRowsJob ? progressiveRowsJob.startIdx : visibleRows.length;
+      var cancelProgressiveRows = function () {
+        if (window._tbProgRowTimer) {
+          if (window._tbProgRowIsRaf && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(window._tbProgRowTimer);
+          } else {
+            clearTimeout(window._tbProgRowTimer);
+          }
+          window._tbProgRowTimer = null;
+          window._tbProgRowIsRaf = false;
+        }
       };
-      var tblWinNextBtn = document.getElementById('tbl-win-next');
-      if (tblWinNextBtn) tblWinNextBtn.onclick = function () {
-        var tw = state.tableWindowByBot && state.tableWindowByBot[bot.id];
-        if (!tw) return;
-        tw.start = (tw.start || 0) + (tw.size || 150);
-        clearWinNavSelection();
-        renderTableView(bot);
+      var renderWinBannerHtml = function (shownCnt, totalCnt, isLoading) {
+        if (totalCnt <= 150) return '';
+        var twNow = state.tableWindowByBot && state.tableWindowByBot[bot.id];
+        var isPaged = Boolean(twNow && twNow.userPaged === true && twNow.showAll === false);
+        if (isPaged) {
+          var ws = Math.max(0, Math.min(twNow.start || 0, Math.max(0, totalCnt - (twNow.size || 150))));
+          var we = Math.min(totalCnt, ws + (twNow.size || 150));
+          return '<span class="num-tab" style="font-weight:700;color:#1E3A8A;">Paged view: rows ' + (ws + 1) + '–' + we + ' of ' + totalCnt + ' (Σ totals include all ' + totalCnt + ' rows)</span>' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+              '<button type="button" id="tbl-win-prev" class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;background:#fff;"' + (ws <= 0 ? ' disabled' : '') + '>Prev</button>' +
+              '<button type="button" id="tbl-win-next" class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;background:#fff;"' + (we >= totalCnt ? ' disabled' : '') + '>Next</button>' +
+              '<button type="button" id="tbl-win-last" class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;background:#fff;"' + (we >= totalCnt ? ' disabled' : '') + '>Latest Rows</button>' +
+              '<button type="button" id="tbl-win-more" class="btn btn-primary" style="padding:4px 10px;font-size:11.5px;">+150 More</button>' +
+              '<button type="button" id="tbl-win-all" class="btn btn-primary" style="padding:4px 10px;font-size:11.5px;">Show All (' + totalCnt + ')</button>' +
+            '</div>';
+        }
+        return '<span class="num-tab" style="font-weight:700;color:#1E3A8A;">' +
+            (isLoading ? ('All-rows view: showing ' + shownCnt + ' of ' + totalCnt + ' rows (loading remaining rows...)') : ('Showing all ' + totalCnt + ' rows')) +
+          '</span>' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+            '<button type="button" id="tbl-win-jump-top" class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;background:#fff;">Top</button>' +
+            '<button type="button" id="tbl-win-jump-bot" class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;background:#fff;">Bottom</button>' +
+            '<button type="button" id="tbl-win-all" class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;background:#fff;border-color:#93C5FD;color:#0D47A1;">150-Row Page</button>' +
+          '</div>';
       };
-      var tblWinLastBtn = document.getElementById('tbl-win-last');
-      if (tblWinLastBtn) tblWinLastBtn.onclick = function () {
-        var tw = state.tableWindowByBot && state.tableWindowByBot[bot.id];
-        if (!tw) return;
-        tw.start = Math.max(0, visibleRows.length - (tw.size || 150));
-        clearWinNavSelection();
-        renderTableView(bot);
+      var bindWinBannerButtons = function () {
+        var tblWinPrevBtn = document.getElementById('tbl-win-prev');
+        if (tblWinPrevBtn) tblWinPrevBtn.onclick = function () {
+          var tw = state.tableWindowByBot && state.tableWindowByBot[bot.id];
+          if (!tw) return;
+          tw.start = Math.max(0, (tw.start || 0) - (tw.size || 150));
+          clearWinNavSelection();
+          renderTableView(bot);
+        };
+        var tblWinNextBtn = document.getElementById('tbl-win-next');
+        if (tblWinNextBtn) tblWinNextBtn.onclick = function () {
+          var tw = state.tableWindowByBot && state.tableWindowByBot[bot.id];
+          if (!tw) return;
+          tw.start = (tw.start || 0) + (tw.size || 150);
+          clearWinNavSelection();
+          renderTableView(bot);
+        };
+        var tblWinLastBtn = document.getElementById('tbl-win-last');
+        if (tblWinLastBtn) tblWinLastBtn.onclick = function () {
+          var tw = state.tableWindowByBot && state.tableWindowByBot[bot.id];
+          if (!tw) return;
+          tw.start = Math.max(0, visibleRows.length - (tw.size || 150));
+          clearWinNavSelection();
+          renderTableView(bot);
+        };
+        var tblWinMoreBtn = document.getElementById('tbl-win-more');
+        if (tblWinMoreBtn) tblWinMoreBtn.onclick = function () {
+          var tw = state.tableWindowByBot && state.tableWindowByBot[bot.id];
+          if (!tw) return;
+          tw.size = (tw.size || 150) + 150;
+          renderTableView(bot);
+        };
+        var tblWinTopBtn = document.getElementById('tbl-win-jump-top');
+        if (tblWinTopBtn) tblWinTopBtn.onclick = function () {
+          var wrapTop = document.querySelector('.table-wrap');
+          if (wrapTop) wrapTop.scrollTop = 0;
+        };
+        var tblWinBotBtn = document.getElementById('tbl-win-jump-bot');
+        if (tblWinBotBtn) tblWinBotBtn.onclick = function () {
+          if (typeof window._tbFlushAllTableRows === 'function') window._tbFlushAllTableRows();
+          var wrapBot = document.querySelector('.table-wrap');
+          if (wrapBot) wrapBot.scrollTop = wrapBot.scrollHeight;
+        };
+        var tblWinAllBtn = document.getElementById('tbl-win-all');
+        if (tblWinAllBtn) tblWinAllBtn.onclick = function () {
+          if (!state.tableWindowByBot) state.tableWindowByBot = {};
+          var tw = state.tableWindowByBot[bot.id] || { start: 0, size: 150, showAll: true, userPaged: false };
+          var nextPaged = !(tw.userPaged === true && tw.showAll === false);
+          tw.userPaged = nextPaged;
+          tw.showAll = !nextPaged;
+          if (nextPaged) { tw.start = 0; tw.size = 150; }
+          state.tableWindowByBot[bot.id] = tw;
+          clearWinNavSelection();
+          renderTableView(bot);
+        };
       };
-      var tblWinMoreBtn = document.getElementById('tbl-win-more');
-      if (tblWinMoreBtn) tblWinMoreBtn.onclick = function () {
-        var tw = state.tableWindowByBot && state.tableWindowByBot[bot.id];
-        if (!tw) return;
-        tw.size = (tw.size || 150) + 150;
-        renderTableView(bot);
+      var refreshWinBannerDom = function (shownCnt, totalCnt, isLoading) {
+        var bEl = document.getElementById('tbl-bot-win-banner');
+        if (!bEl) return;
+        if (totalCnt <= 150) {
+          bEl.style.display = 'none';
+          bEl.innerHTML = '';
+          return;
+        }
+        bEl.style.display = 'flex';
+        bEl.innerHTML = renderWinBannerHtml(shownCnt, totalCnt, isLoading);
+        bindWinBannerButtons();
       };
-      var tblWinAllBtn = document.getElementById('tbl-win-all');
-      if (tblWinAllBtn) tblWinAllBtn.onclick = function () {
-        if (!state.tableWindowByBot) state.tableWindowByBot = {};
-        var tw = state.tableWindowByBot[bot.id] || { start: 0, size: 150, showAll: true };
-        tw.showAll = !tw.showAll;
-        if (!tw.showAll) { tw.start = 0; tw.size = 150; }
-        state.tableWindowByBot[bot.id] = tw;
-        renderTableView(bot);
+      var progGeneration = 0;
+      var flushRemainingRows = function () {
+        cancelProgressiveRows();
+        var tbodyFlush = document.querySelector('.sheet-table tbody');
+        if (!tbodyFlush || progCursor >= visibleRows.length) return;
+        var chunkArr = new Array(visibleRows.length - progCursor);
+        for (var fi = progCursor; fi < visibleRows.length; fi++) {
+          chunkArr[fi - progCursor] = renderTableRowHtml(bot, visibleRows[fi], fi, null, preRowCtx);
+        }
+        tbodyFlush.insertAdjacentHTML('beforeend', chunkArr.join(''));
+        progCursor = visibleRows.length;
+        refreshWinBannerDom(visibleRows.length, visibleRows.length, false);
+        if (typeof window._tbRefreshHScroll === 'function') window._tbRefreshHScroll();
       };
+      window._tbFlushAllTableRows = flushRemainingRows;
+      var scheduleProgressiveRows = function (startIdx) {
+        cancelProgressiveRows();
+        progCursor = startIdx;
+        if (progCursor >= visibleRows.length) {
+          refreshWinBannerDom(visibleRows.length, visibleRows.length, false);
+          return;
+        }
+        var myGen = ++progGeneration;
+        var runFrame = function () {
+          window._tbProgRowTimer = null;
+          window._tbProgRowIsRaf = false;
+          if (myGen !== progGeneration || state.activeBotId !== bot.id) return;
+          var tbodyNow = document.querySelector('.sheet-table tbody');
+          if (!tbodyNow || progCursor >= visibleRows.length) {
+            refreshWinBannerDom(visibleRows.length, visibleRows.length, false);
+            return;
+          }
+          var endStep = Math.min(visibleRows.length, progCursor + 250);
+          var parts = new Array(endStep - progCursor);
+          for (var pi = progCursor; pi < endStep; pi++) {
+            parts[pi - progCursor] = renderTableRowHtml(bot, visibleRows[pi], pi, null, preRowCtx);
+          }
+          tbodyNow.insertAdjacentHTML('beforeend', parts.join(''));
+          progCursor = endStep;
+          if (progCursor < visibleRows.length) {
+            refreshWinBannerDom(progCursor, visibleRows.length, true);
+            if (typeof requestAnimationFrame === 'function') {
+              window._tbProgRowIsRaf = true;
+              window._tbProgRowTimer = requestAnimationFrame(runFrame);
+            } else {
+              window._tbProgRowTimer = setTimeout(runFrame, 16);
+            }
+          } else {
+            refreshWinBannerDom(visibleRows.length, visibleRows.length, false);
+            if (typeof window._tbRefreshHScroll === 'function') window._tbRefreshHScroll();
+          }
+        };
+        if (typeof requestAnimationFrame === 'function') {
+          window._tbProgRowIsRaf = true;
+          window._tbProgRowTimer = requestAnimationFrame(runFrame);
+        } else {
+          window._tbProgRowTimer = setTimeout(runFrame, 16);
+        }
+      };
+      bindWinBannerButtons();
+      if (progressiveRowsJob && progressiveRowsJob.startIdx < visibleRows.length) {
+        scheduleProgressiveRows(progressiveRowsJob.startIdx);
+      }
+      var progScrollWrap = document.querySelector('.table-wrap');
+      if (progScrollWrap) {
+        var onProgScroll = function () {
+          if (progCursor < visibleRows.length && progScrollWrap.scrollTop + progScrollWrap.clientHeight >= progScrollWrap.scrollHeight - 420) {
+            flushRemainingRows();
+          }
+        };
+        window._tbProgScrollWrap = progScrollWrap;
+        window._tbProgScrollHandler = onProgScroll;
+        progScrollWrap.addEventListener('scroll', onProgScroll, { passive: true });
+      }
 
       document.getElementById('btn-table-search').onclick = function () {
-        state.tableSearchOpen = !state.tableSearchOpen; renderTableView(bot);
-        var i = document.getElementById('inp-table-search'); if (i) i.focus();
+        if (state.tableSearchOpen) {
+          state.tableSearchOpen = false;
+          state.tableSearchQuery = '';
+        } else {
+          state.tableSearchOpen = true;
+        }
+        renderTableView(bot);
+        if (state.tableSearchOpen) {
+          var i = document.getElementById('inp-table-search');
+          if (i) { i.focus(); try { i.select(); } catch (eS) {} }
+        }
       };
-      var debouncedTableSearch = debounce(function (nextQ, pos) {
+      var applyTableSearchInPlace = function (rawQ) {
+        var nextQ = String(rawQ || '');
         state.tableSearchQuery = nextQ;
+        var trimQ = nextQ.trim();
         if (state.tableWindowByBot && state.tableWindowByBot[bot.id]) {
           state.tableWindowByBot[bot.id].start = 0;
         }
-        renderTableView(bot);
-        var el = document.getElementById('inp-table-search');
-        if (el) {
-          el.focus();
-          try { el.setSelectionRange(pos, pos); } catch (eRng) {}
+        if (state.selectedRange || (state.extraCells && Object.keys(state.extraCells).length > 0)) {
+          state.selectedRange = null;
+          state.extraCells = {};
+          state.toolbarSubMode = null;
+          var ftbElNow = document.getElementById('floating-cell-toolbar');
+          if (ftbElNow) ftbElNow.remove();
         }
-      }, 180);
-      var tInp = document.getElementById('inp-table-search');
-      if (tInp) tInp.oninput = function (e) {
-        debouncedTableSearch(e.target.value, e.target.selectionStart);
+        cancelProgressiveRows();
+        var prevFrmCache = _activeFormulaEvalCache;
+        _activeFormulaEvalCache = {};
+        try {
+          var matched = filterTableRowsByQuery(bot, trimQ);
+          visibleRows.length = 0;
+          for (var mi = 0; mi < matched.length; mi++) visibleRows.push(matched[mi]);
+
+          var tbodyEl = document.querySelector('.sheet-table tbody');
+          if (tbodyEl) {
+            var twSearch = state.tableWindowByBot && state.tableWindowByBot[bot.id];
+            var isPagedS = Boolean(twSearch && twSearch.userPaged === true && twSearch.showAll === false && visibleRows.length > 150 && !trimQ);
+            var initialCap = isPagedS ? Math.min(visibleRows.length, twSearch.size || 150) : Math.min(visibleRows.length, 150);
+            if (visibleRows.length === 0 && trimQ) {
+              tbodyEl.innerHTML = '<tr class="tbl-empty-search-row"><td colspan="' + (bot.columns.length + 2) + '" style="text-align:center;padding:22px 16px;color:#64748B;background:#F8FAFC;font-size:13px;">' +
+                'No rows matching <strong>"' + esc(trimQ) + '"</strong> across ' + bot.rows.length + ' row(s). ' +
+                '<button type="button" id="btn-empty-clear-search" class="btn btn-outline" style="margin-left:8px;padding:4px 10px;font-size:11.5px;background:#fff;">Clear Search</button>' +
+              '</td></tr>';
+              var emptyClrBtn = document.getElementById('btn-empty-clear-search');
+              if (emptyClrBtn) emptyClrBtn.onclick = function () {
+                var sInp = document.getElementById('inp-table-search');
+                if (sInp) { sInp.value = ''; sInp.focus(); }
+                applyTableSearchInPlace('');
+              };
+            } else {
+              var sParts = new Array(initialCap);
+              for (var si = 0; si < initialCap; si++) {
+                sParts[si] = renderTableRowHtml(bot, visibleRows[si], si, null, preRowCtx);
+              }
+              tbodyEl.innerHTML = sParts.join('');
+            }
+            if (!isPagedS && initialCap < visibleRows.length) {
+              scheduleProgressiveRows(initialCap);
+            } else {
+              progCursor = initialCap;
+              refreshWinBannerDom(initialCap, visibleRows.length, false);
+            }
+          }
+
+          var wrapS = document.querySelector('.table-wrap');
+          if (wrapS) wrapS.scrollTop = 0;
+
+          var sCntEl = document.getElementById('tbl-search-count');
+          if (sCntEl) sCntEl.textContent = trimQ ? (visibleRows.length + ' / ' + bot.rows.length + ' matches') : (bot.rows.length + ' rows');
+          var sClrBtn = document.getElementById('btn-clear-table-search');
+          if (sClrBtn) sClrBtn.style.display = nextQ ? 'inline-flex' : 'none';
+          var hdrSearchBtn = document.getElementById('btn-table-search');
+          if (hdrSearchBtn) {
+            hdrSearchBtn.style.background = (state.tableSearchOpen || trimQ) ? 'rgba(59,130,246,0.38)' : '';
+            hdrSearchBtn.style.borderColor = (state.tableSearchOpen || trimQ) ? '#93C5FD' : '';
+          }
+
+          var liveSumsS = (typeof computeTableFooterColumnSums === 'function')
+            ? computeTableFooterColumnSums(bot, visibleRows, Boolean(trimQ), false)
+            : null;
+          bot.columns.forEach(function (sumCol) {
+            if (sumCol.type !== 'amount' && sumCol.type !== 'number' && !isFormulaCol(sumCol)) return;
+            var sTotal = 0;
+            if (liveSumsS && Object.prototype.hasOwnProperty.call(liveSumsS, sumCol.id)) {
+              sTotal = liveSumsS[sumCol.id];
+            } else {
+              for (var ri = 0; ri < visibleRows.length; ri++) {
+                var nv = getRowColNumeric(visibleRows[ri], sumCol, bot, 0);
+                if (!isNaN(nv)) sTotal += nv;
+              }
+            }
+            var fmtTot = formatNumericValue(sTotal, sumCol);
+            var fTd = document.querySelector('[data-sum-val-col="' + sumCol.id + '"]');
+            if (fTd) fTd.textContent = fmtTot;
+            var sBadge = document.querySelector('[data-sigma-col="' + sumCol.id + '"]');
+            if (sBadge) sBadge.textContent = fmtTot;
+          });
+          var footLblS = document.getElementById('tbl-foot-sum-lbl');
+          if (footLblS) footLblS.textContent = 'Σ Last Row Sum (' + visibleRows.length + ' rows)';
+          var barStatsS = document.getElementById('tbl-bar-stats');
+          if (barStatsS) barStatsS.innerHTML = visibleRows.length + ' rows &middot; ' + bot.columns.length + ' columns &middot; Tap cell to write &middot; Long-press &amp; drag down/across for Copy/Cut/Paste toolbar';
+          var selAllS = document.getElementById('chk-select-all');
+          if (selAllS) {
+            var sCntNow = Object.keys(state.selectedRowIds || {}).filter(function (k) { return state.selectedRowIds[k]; }).length;
+            selAllS.checked = visibleRows.length > 0 && sCntNow === visibleRows.length;
+          }
+          if (typeof window._tbRefreshHScroll === 'function') window._tbRefreshHScroll();
+        } finally {
+          _activeFormulaEvalCache = prevFrmCache;
+        }
       };
+      var debouncedTableSearch = debounce(function (nextQ) {
+        applyTableSearchInPlace(nextQ);
+      }, 90);
+      var tInp = document.getElementById('inp-table-search');
+      if (tInp) {
+        tInp.oninput = function (e) {
+          var vNow = e.target.value;
+          var sClrNow = document.getElementById('btn-clear-table-search');
+          if (sClrNow) sClrNow.style.display = vNow ? 'inline-flex' : 'none';
+          if (bot.rows.length <= 400) {
+            applyTableSearchInPlace(vNow);
+          } else {
+            debouncedTableSearch(vNow);
+          }
+        };
+        tInp.onkeydown = function (e) {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            tInp.value = '';
+            applyTableSearchInPlace('');
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            applyTableSearchInPlace(tInp.value);
+          }
+        };
+      }
       var tClr = document.getElementById('btn-clear-table-search');
-      if (tClr) tClr.onclick = function () { state.tableSearchQuery = ''; renderTableView(bot); };
+      if (tClr) tClr.onclick = function () {
+        var inpS = document.getElementById('inp-table-search');
+        if (inpS) { inpS.value = ''; inpS.focus(); }
+        applyTableSearchInPlace('');
+      };
+      var emptyClrInit = document.getElementById('btn-empty-clear-search');
+      if (emptyClrInit) emptyClrInit.onclick = function () {
+        var inpS = document.getElementById('inp-table-search');
+        if (inpS) { inpS.value = ''; inpS.focus(); }
+        applyTableSearchInPlace('');
+      };
 
       var editTitleBtn = document.getElementById('btn-edit-title');
       if (editTitleBtn) editTitleBtn.onclick = function () {
@@ -17568,21 +17928,26 @@
         var tableElNow = document.querySelector('.sheet-table');
         var tbodyElNow = tableElNow && tableElNow.tBodies && tableElNow.tBodies[0] ? tableElNow.tBodies[0] : null;
         var wrapElNow = document.querySelector('.table-wrap');
-        if (!state.tableSearchQuery && tbodyElNow && wrapElNow && !(hasPresetValues && typeof isLedgerBot === 'function' && isLedgerBot(bot))) {
+        if (!String(state.tableSearchQuery || '').trim() && tbodyElNow && wrapElNow && !(hasPresetValues && typeof isLedgerBot === 'function' && isLedgerBot(bot))) {
           visibleRows.push(nr);
           var newIdx = visibleRows.length - 1;
           var twAppend = state.tableWindowByBot && state.tableWindowByBot[bot.id];
-          var isWindowTailVisible = !twAppend || twAppend.showAll || (visibleRows.length <= 150) || ((twAppend.start || 0) + (twAppend.size || 150) >= newIdx);
-          if (isWindowTailVisible) {
-            var rowHtml = renderTableRowHtml(bot, nr, newIdx, null, { canEditRow: hasUserPermission('editRow', bot), canStmtShow: hasUserPermission('statementShow', bot) });
+          var isPagedAppend = Boolean(twAppend && twAppend.userPaged === true && twAppend.showAll === false && visibleRows.length > 150);
+          if (!isPagedAppend) {
+            if (typeof window._tbFlushAllTableRows === 'function' && progCursor < newIdx) {
+              window._tbFlushAllTableRows();
+            }
+            var rowHtml = renderTableRowHtml(bot, nr, newIdx, null, preRowCtx || { canEditRow: hasUserPermission('editRow', bot), canStmtShow: hasUserPermission('statementShow', bot) });
             tbodyElNow.insertAdjacentHTML('beforeend', rowHtml);
+            progCursor = visibleRows.length;
+            refreshWinBannerDom(visibleRows.length, visibleRows.length, false);
             refreshTableHeaderStats(visibleRows);
             if (hasPresetValues) {
               var fastColSums = (typeof computeTableFooterColumnSums === 'function')
                 ? computeTableFooterColumnSums(bot, visibleRows, Boolean(state.tableSearchQuery), false)
                 : null;
               bot.columns.forEach(function (sumCol) {
-                if (sumCol.type !== 'amount' && sumCol.type !== 'number' && sumCol.type !== 'formula') return;
+                if (sumCol.type !== 'amount' && sumCol.type !== 'number' && !isFormulaCol(sumCol)) return;
                 var total = 0;
                 if (fastColSums && Object.prototype.hasOwnProperty.call(fastColSums, sumCol.id)) {
                   total = fastColSums[sumCol.id];
@@ -17647,6 +18012,7 @@
 
       var selAllChk = document.getElementById('chk-select-all');
       if (selAllChk) selAllChk.onchange = function (e) {
+        if (typeof window._tbFlushAllTableRows === 'function') window._tbFlushAllTableRows();
         state.selectedRowIds = {};
         if (e.target.checked) visibleRows.forEach(function (r) { state.selectedRowIds[r.id] = true; });
         renderTableView(bot);
@@ -17710,7 +18076,9 @@
         var col = bot.columns.find(function (c) { return c.id === ed.colId; });
         var raw = overrideVal !== undefined ? String(overrideVal) : activeInp.value;
         var parsed = raw;
-        if (col && (col.type === 'amount' || col.type === 'number')) {
+        if (isCellFormulaValue(raw)) {
+          parsed = String(raw).trim();
+        } else if (col && (col.type === 'amount' || col.type === 'number')) {
           if (String(raw || '').trim() === '') {
             parsed = '';
           } else {
@@ -17849,7 +18217,7 @@
           '</div>';
         }
         var payHistCardHtml = '';
-        var canManagePayHist = Boolean(canStmtSheet && sheetDet && sheetDet.payAmtCol && sheetDet.payAmtCol.type !== 'formula' && rowObj._ledgerKind !== 'payment');
+        var canManagePayHist = Boolean(canStmtSheet && sheetDet && sheetDet.payAmtCol && !isFormulaCol(sheetDet.payAmtCol) && rowObj._ledgerKind !== 'payment');
         if (canManagePayHist && (
           colObj.id === sheetDet.payAmtCol.id ||
           (sheetDet.payDateCol && colObj.id === sheetDet.payDateCol.id) ||
@@ -19763,21 +20131,59 @@
           padCard.className = 'tb-pad-card';
 
           var colTitleTxt = editColNorm ? editColNorm.name : 'Edit Value';
+          var curPadRowIdx = state.editingCell ? bot.rows.findIndex(function (r) { return r.id === state.editingCell.rowId; }) : -1;
+          var curPadRowNum = curPadRowIdx >= 0 ? (curPadRowIdx + 1) : 1;
           var isNumCol = Boolean(editColNorm && (editColNorm.type === 'amount' || editColNorm.type === 'number'));
           var isPredTextCol = isPredictiveTextColumn(editColNorm);
           var isNameEditCol = isCustomerOrNameColumn(bot, editColNorm);
-          var padInputMode = isNumCol ? ' inputmode="decimal"' : '';
-          var padPlaceholder = (editColNorm && editColNorm.type === 'formula') ? '=Amount*2 or number' : '';
+          var initPadHasFrm = isCellFormulaValue(activeInp.value || '');
+          var padInputMode = (isNumCol && !initPadHasFrm) ? ' inputmode="decimal"' : '';
+          var padPlaceholder = (editColNorm && isFormulaCol(editColNorm)) ? '=SUMIF(...) or =ABS(...) or number' : 'Value or =SUMIF(...) / =ABS(...) / =FILTER(...)';
           var padPredictAttrs = isPredTextCol
             ? (' autocomplete="on" autocorrect="on" spellcheck="true" autocapitalize="' + (isNameEditCol ? 'words' : 'sentences') + '"')
             : ' autocomplete="off"';
+          var fxDefRange = curPadRowNum > 1 ? ('1:' + (curPadRowNum - 1)) : '';
+          var fxTextCols = (bot.columns || []).filter(function (c) { return !isFormulaCol(c); });
+          var fxNumCols = (bot.columns || []).filter(function (c) { return c.type === 'amount' || c.type === 'number' || isFormulaCol(c); });
+          var fxCritColDef = (fxTextCols[0] || bot.columns[0] || editColNorm || { name: 'Customer' });
+          var fxSumColDef = (editColNorm && (editColNorm.type === 'amount' || editColNorm.type === 'number')) ? editColNorm : (fxNumCols[0] || editColNorm || bot.columns[0] || { name: 'Amount' });
 
           padCard.innerHTML =
             '<div class="tb-pad-head">' +
-              '<div class="tb-pad-title" id="tb-pad-title">' + esc(colTitleTxt) + '</div>' +
-              '<button type="button" class="tb-pad-mic" id="tb-pad-mic" title="Voice input">' + icon('mic', 18) + '</button>' +
+              '<div class="tb-pad-title" id="tb-pad-title">' + esc(colTitleTxt) + ' <span style="font-size:11.5px;font-weight:700;color:#64748B;">&middot; Row #' + curPadRowNum + '</span></div>' +
+              '<div class="tb-pad-head-acts">' +
+                '<button type="button" class="tb-pad-fx' + (initPadHasFrm ? ' is-open' : '') + '" id="tb-pad-fx" title="Insert SUMIF / ABS / FILTER Formula in this cell">fx</button>' +
+                '<button type="button" class="tb-pad-mic" id="tb-pad-mic" title="Voice input">' + icon('mic', 18) + '</button>' +
+              '</div>' +
             '</div>' +
             '<input id="tb-pad-input" class="tb-pad-input" type="text"' + padInputMode + ' value="' + esc(activeInp.value || '') + '" placeholder="' + esc(padPlaceholder) + '"' + padPredictAttrs + ' />' +
+            '<div id="tb-pad-fx-drawer" class="tb-pad-fx-drawer" style="display:' + (initPadHasFrm ? 'flex' : 'none') + ';">' +
+              '<div class="tb-pad-fx-chips">' +
+                '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="sumif">=SUMIF(...)</button>' +
+                '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="abs">=ABS(...)</button>' +
+                '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="sumfilter">=SUM(FILTER(...))</button>' +
+                '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="filter">=FILTER(...)</button>' +
+                '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="sum">=SUM(...)</button>' +
+              '</div>' +
+              '<div class="tb-fb-grid">' +
+                '<div><label class="tb-fb-lbl">Function</label><select id="pad-fx-mode" class="tb-fb-inp"><option value="sumif">SUMIF</option><option value="abs">ABS</option><option value="sumfilter">SUM(FILTER)</option><option value="filter">FILTER</option><option value="countif">COUNTIF</option><option value="sum">SUM</option></select></div>' +
+                '<div><label class="tb-fb-lbl">Row Range</label><input id="pad-fx-range" class="tb-fb-inp mono" value="' + esc(fxDefRange) + '" placeholder="e.g. 1:39 or blank = all" /></div>' +
+                '<div><label class="tb-fb-lbl">Criteria Column</label><select id="pad-fx-crit-col" class="tb-fb-inp">' +
+                  (bot.columns || []).map(function (c) { return '<option value="' + esc(c.name) + '"' + (c.id === fxCritColDef.id ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
+                '</select></div>' +
+                '<div><label class="tb-fb-lbl">Match Operator &amp; Value</label><div style="display:flex;gap:4px;">' +
+                  '<select id="pad-fx-op" class="tb-fb-inp" style="width:74px;flex-shrink:0;"><option value="=">=</option><option value="contains">~</option><option value=">">&gt;</option><option value=">=">&gt;=</option><option value="<">&lt;</option><option value="<=">&lt;=</option><option value="<>">&lt;&gt;</option><option value="row_col">Row</option></select>' +
+                  '<input id="pad-fx-crit-val" class="tb-fb-inp" placeholder="e.g. Sisayi or >0" />' +
+                '</div></div>' +
+                '<div><label class="tb-fb-lbl">Sum / Value Column</label><select id="pad-fx-sum-col" class="tb-fb-inp">' +
+                  (bot.columns || []).map(function (c) { return '<option value="' + esc(c.name) + '"' + (c.id === fxSumColDef.id ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
+                '</select></div>' +
+                '<div style="display:flex;align-items:flex-end;gap:6px;">' +
+                  '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700;color:#4C1D95;cursor:pointer;white-space:nowrap;"><input type="checkbox" id="pad-fx-wrap-abs" /> ABS()</label>' +
+                  '<button type="button" id="pad-fx-apply" class="btn btn-primary" style="flex:1;padding:6px 8px;font-size:11px;">Insert Formula</button>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
             '<div id="tb-pad-predict-bar" class="tb-pad-predict-bar" style="display:none;"></div>' +
             '<div id="tb-pad-hint" class="tb-pad-hint" style="display:none;"></div>' +
             '<div class="tb-pad-foot">' +
@@ -19792,6 +20198,8 @@
           var padInp = document.getElementById('tb-pad-input');
           var padHintEl = document.getElementById('tb-pad-hint');
           var padPredictBarEl = document.getElementById('tb-pad-predict-bar');
+          var padFxBtn = document.getElementById('tb-pad-fx');
+          var padFxDrawer = document.getElementById('tb-pad-fx-drawer');
           var padMicBtn = document.getElementById('tb-pad-mic');
           var padCancelBtn = document.getElementById('tb-pad-cancel');
           var padSaveBtn = document.getElementById('tb-pad-save');
@@ -19812,7 +20220,7 @@
           };
 
           var refreshPredictiveBar = function () {
-            if (!padPredictBarEl || !isPredTextCol) {
+            if (!padPredictBarEl || !isPredTextCol || (padInp && isCellFormulaValue(padInp.value))) {
               topPredictiveSuggestion = '';
               if (padPredictBarEl) padPredictBarEl.style.display = 'none';
               return;
@@ -19847,7 +20255,7 @@
           };
 
           var _liveEditTargetRow = state.editingCell ? visibleRows.find(function (vr) { return vr && vr.id === state.editingCell.rowId; }) : null;
-          var _liveHasFormulas = Boolean(bot.columns && bot.columns.some(function (c) { return c && c.type === 'formula'; }));
+          var _liveHasFormulas = Boolean(bot.columns && bot.columns.some(function (c) { return c && isFormulaCol(c); }));
           var _liveIsLedger = Boolean((typeof isLedgerBot === 'function' && isLedgerBot(bot)) || (typeof detectLedgerColumns === 'function' && isRunningBalanceLedgerBot(bot, detectLedgerColumns(bot))));
           var _canO1SumUpdate = Boolean(
             editColNorm &&
@@ -19865,15 +20273,18 @@
           var updateLiveFooterTotalsInPlace = function () {
             if (!state.editingCell || !editColNorm) return;
             var rawDraft = padInp ? padInp.value : activeInp.value;
+            var isFrmDraft = isCellFormulaValue(rawDraft);
             var draftParsed = rawDraft;
-            if (editColNorm.type === 'amount' || editColNorm.type === 'number') {
+            if (isFrmDraft) {
+              draftParsed = String(rawDraft).trim();
+            } else if (editColNorm.type === 'amount' || editColNorm.type === 'number') {
               if (String(rawDraft || '').trim() === '') draftParsed = '';
               else {
                 var dn = parseFloat(String(rawDraft).replace(/[^0-9.-]/g, ''));
                 draftParsed = isNaN(dn) ? '' : dn;
               }
             }
-            if (_canO1SumUpdate && _liveO1BaseSum !== null) {
+            if (!isFrmDraft && _canO1SumUpdate && _liveO1BaseSum !== null) {
               var draftNum = (draftParsed === '' || typeof draftParsed !== 'number' || isNaN(draftParsed)) ? 0 : draftParsed;
               var fastFormatted = formatNumericValue(_liveO1BaseSum + draftNum, editColNorm);
               var fEl = document.querySelector('[data-sum-val-col="' + editColNorm.id + '"]');
@@ -19896,7 +20307,7 @@
             }
             if (!liveColSums) return;
             bot.columns.forEach(function (sumCol) {
-              if (sumCol.type !== 'amount' && sumCol.type !== 'number' && sumCol.type !== 'formula') return;
+              if (sumCol.type !== 'amount' && sumCol.type !== 'number' && !isFormulaCol(sumCol)) return;
               if (!Object.prototype.hasOwnProperty.call(liveColSums, sumCol.id)) return;
               var formattedLive = formatNumericValue(liveColSums[sumCol.id], sumCol);
               var el = document.querySelector('[data-sum-val-col="' + sumCol.id + '"]');
@@ -19925,13 +20336,24 @@
               var vStr = String(padInp.value || '').trim();
               if (padHintEl) {
                 if (vStr.charAt(0) === '=' && state.editingCell) {
-                  var previewRow = visibleRows.find(function (vr) { return vr.id === state.editingCell.rowId; });
+                  var previewRow = visibleRows.find(function (vr) { return vr.id === state.editingCell.rowId; }) || bot.rows.find(function (vr) { return vr.id === state.editingCell.rowId; });
                   var mockRow = previewRow ? Object.assign({}, previewRow) : {};
                   mockRow[editColNorm.id] = padInp.value;
-                  var calcVal = getRowColNumeric(mockRow, editColNorm, bot, 0);
+                  var prevFC = _activeFormulaEvalCache;
+                  _activeFormulaEvalCache = {};
+                  var txtRes = null;
+                  var calcVal = NaN;
+                  try {
+                    txtRes = (typeof evalFormulaTextResult === 'function') ? evalFormulaTextResult(vStr.slice(1).trim(), mockRow, editColNorm, bot, 0) : null;
+                    if (txtRes === null) calcVal = getRowColNumeric(mockRow, editColNorm, bot, 0);
+                  } finally {
+                    _activeFormulaEvalCache = prevFC;
+                  }
                   padHintEl.style.display = 'block';
                   padHintEl.className = 'tb-pad-hint';
-                  padHintEl.textContent = 'Preview: ' + formatNumericValue(isNaN(calcVal) ? 0 : calcVal, editColNorm);
+                  padHintEl.textContent = txtRes !== null
+                    ? ('Preview: ' + (txtRes || '(empty)'))
+                    : ('Preview: ' + formatNumericValue(isNaN(calcVal) ? 0 : calcVal, editColNorm));
                 } else {
                   padHintEl.style.display = 'none';
                   padHintEl.textContent = '';
@@ -19940,10 +20362,94 @@
             }
           };
 
+          if (padFxBtn && padFxDrawer) {
+            padFxBtn.onclick = function (e) {
+              e.stopPropagation();
+              var willOpen = padFxDrawer.style.display === 'none';
+              padFxDrawer.style.display = willOpen ? 'flex' : 'none';
+              padFxBtn.classList.toggle('is-open', willOpen);
+              if (padInp) {
+                if (willOpen) padInp.setAttribute('inputmode', 'text');
+                if (willOpen && String(padInp.value || '').trim() === '') {
+                  padInp.value = '=';
+                  activeInp.value = '=';
+                  applyFormulaBorderValidation();
+                }
+                try { padInp.focus(); } catch (eF) {}
+              }
+            };
+            padFxDrawer.querySelectorAll('[data-fx-tmpl]').forEach(function (ch) {
+              ch.onclick = function (e) {
+                e.stopPropagation();
+                var tmplKey = ch.getAttribute('data-fx-tmpl');
+                var modeSel = document.getElementById('pad-fx-mode');
+                var rangeInp = document.getElementById('pad-fx-range');
+                var critColSel = document.getElementById('pad-fx-crit-col');
+                var sumColSel = document.getElementById('pad-fx-sum-col');
+                var rStr = rangeInp && rangeInp.value.trim() ? rangeInp.value.trim() : '';
+                var cName = critColSel ? critColSel.value : fxCritColDef.name;
+                var sName = sumColSel ? sumColSel.value : fxSumColDef.name;
+                var exprTxt = '=' + buildFormulaBuilderExpression({
+                  mode: tmplKey === 'sumfilter' ? 'sumfilter' : tmplKey,
+                  critColName: cName,
+                  op: '=',
+                  critVal: '',
+                  sumColName: sName,
+                  rangeSpec: rStr,
+                  wrapAbs: false
+                });
+                if (modeSel) modeSel.value = tmplKey === 'sumfilter' ? 'sumfilter' : (tmplKey === 'sum' ? 'sum' : tmplKey);
+                if (padInp) {
+                  padInp.setAttribute('inputmode', 'text');
+                  padInp.value = exprTxt;
+                  activeInp.value = exprTxt;
+                  applyFormulaBorderValidation();
+                  updateLiveFooterTotalsInPlace();
+                  try { padInp.focus(); } catch (eF) {}
+                }
+              };
+            });
+            var padFxApply = document.getElementById('pad-fx-apply');
+            if (padFxApply) {
+              padFxApply.onclick = function (e) {
+                e.stopPropagation();
+                var modeEl = document.getElementById('pad-fx-mode');
+                var rangeEl = document.getElementById('pad-fx-range');
+                var critColEl = document.getElementById('pad-fx-crit-col');
+                var opEl = document.getElementById('pad-fx-op');
+                var critValEl = document.getElementById('pad-fx-crit-val');
+                var sumColEl = document.getElementById('pad-fx-sum-col');
+                var absChkEl = document.getElementById('pad-fx-wrap-abs');
+                var exprBuilt = buildFormulaBuilderExpression({
+                  mode: modeEl ? modeEl.value : 'sumif',
+                  critColName: critColEl ? critColEl.value : '',
+                  op: opEl ? opEl.value : '=',
+                  critVal: critValEl ? critValEl.value : '',
+                  sumColName: sumColEl ? sumColEl.value : '',
+                  rangeSpec: rangeEl ? rangeEl.value : '',
+                  wrapAbs: Boolean(absChkEl && absChkEl.checked)
+                });
+                if (padInp) {
+                  padInp.setAttribute('inputmode', 'text');
+                  padInp.value = '=' + exprBuilt;
+                  activeInp.value = padInp.value;
+                  applyFormulaBorderValidation();
+                  updateLiveFooterTotalsInPlace();
+                  try { padInp.focus(); } catch (eF) {}
+                }
+              };
+            }
+          }
+
           if (padInp) {
             applyFormulaBorderValidation();
             refreshPredictiveBar();
             padInp.oninput = function () {
+              if (isCellFormulaValue(padInp.value)) {
+                padInp.setAttribute('inputmode', 'text');
+              } else if (isNumCol) {
+                padInp.setAttribute('inputmode', 'decimal');
+              }
               activeInp.value = padInp.value;
               applyFormulaBorderValidation();
               scheduleLiveFooterTotals();
@@ -23308,30 +23814,49 @@
     function buildFormulaPreviewStatus(exprVal, colDraft, refBot) {
       var rawExpr = String(exprVal || '').trim().replace(/^=+/, '').trim();
       if (!rawExpr) {
-        return { valid: true, isError: false, text: 'Enter column formula above (e.g. Quantity * Amount or SUM_ALL).' };
+        return { valid: true, isError: false, text: 'Enter column formula above (e.g. SUMIF(...), ABS(...), FILTER(...), Quantity * Amount, or SUM_ALL).' };
       }
-      var checkCol = Object.assign({}, colDraft || { id: '__draft__', type: 'formula' }, { type: 'formula', formulaExpr: rawExpr });
+      var effType = (colDraft && colDraft.type && isFormulaColumnType(colDraft.type)) ? colDraft.type : 'formula';
+      var checkCol = Object.assign({}, colDraft || { id: '__draft__', type: effType }, { type: effType, formulaExpr: rawExpr });
       var vRes = validateCellFormulaSyntax('=' + rawExpr, checkCol, refBot);
       if (!vRes.valid) {
         return { valid: false, isError: true, text: '⚠ ' + (vRes.reason || 'Invalid formula syntax') };
       }
       if (!refBot || !refBot.rows || refBot.rows.length === 0) {
-        return { valid: true, isError: false, text: '✓ Valid formula — add a row with numbers to see live result.' };
+        return { valid: true, isError: false, text: '✓ Valid formula — add rows with data to see live result.' };
       }
-      var sampleIdx = -1;
-      var sampleNum = NaN;
-      for (var ri = 0; ri < refBot.rows.length; ri++) {
-        var cand = evalFormulaCell(refBot.rows[ri], checkCol, refBot, 0);
-        if (!isNaN(cand)) {
-          sampleIdx = ri;
-          sampleNum = cand;
-          break;
+      var prevFC = _activeFormulaEvalCache;
+      _activeFormulaEvalCache = {};
+      try {
+        var sampleIdx = -1;
+        var sampleText = null;
+        var sampleNum = NaN;
+        for (var ri = 0; ri < refBot.rows.length; ri++) {
+          var txtCand = (typeof evalFormulaTextResult === 'function')
+            ? evalFormulaTextResult(rawExpr, refBot.rows[ri], checkCol, refBot, 0)
+            : null;
+          if (txtCand !== null) {
+            sampleIdx = ri;
+            sampleText = txtCand;
+            break;
+          }
+          var cand = evalFormulaCell(refBot.rows[ri], checkCol, refBot, 0);
+          if (!isNaN(cand)) {
+            sampleIdx = ri;
+            sampleNum = cand;
+            break;
+          }
         }
+        if (sampleIdx >= 0 && sampleText !== null) {
+          return { valid: true, isError: false, text: '✓ Valid · Row #' + (sampleIdx + 1) + ' Preview: ' + (sampleText || '(no matches)') };
+        }
+        if (sampleIdx >= 0 && !isNaN(sampleNum)) {
+          return { valid: true, isError: false, text: '✓ Valid · Row #' + (sampleIdx + 1) + ' Preview: ' + formatNumericValue(sampleNum, checkCol) };
+        }
+      } finally {
+        _activeFormulaEvalCache = prevFC;
       }
-      if (sampleIdx >= 0 && !isNaN(sampleNum)) {
-        return { valid: true, isError: false, text: '✓ Valid · Row #' + (sampleIdx + 1) + ' Preview: ' + formatNumericValue(sampleNum, checkCol) };
-      }
-      return { valid: true, isError: false, text: '✓ Valid formula — fill numeric values in rows to compute.' };
+      return { valid: true, isError: false, text: '✓ Valid formula — fill values in rows to compute.' };
     }
 
     function renderFolderAddColumnModal(m) {
@@ -23368,9 +23893,12 @@
       if (availColNames.length === 0) {
         availColNames = ['Quantity', 'Amount'];
       }
-      var facFormulaPrev = defColType === 'formula'
-        ? buildFormulaPreviewStatus(m.formulaExpr || '', { id: '__new_formula__', type: 'formula', decimals: 2, thousandSeparator: true }, previewBot || { columns: availColNames.map(function (n, idx) { return { id: 'tmp_' + idx, name: n, type: 'number' }; }), rows: [] })
+      var isFacFormulaType = isFormulaColumnType(defColType);
+      var facFormulaPrev = isFacFormulaType
+        ? buildFormulaPreviewStatus(m.formulaExpr || '', { id: '__new_formula__', type: defColType, decimals: 2, thousandSeparator: true }, previewBot || { columns: availColNames.map(function (n, idx) { return { id: 'tmp_' + idx, name: n, type: 'number' }; }), rows: [] })
         : null;
+      var facCritDefName = availColNames[0] || 'Customer';
+      var facSumDefName = availColNames.length > 1 ? availColNames[availColNames.length - 1] : availColNames[0];
 
       var prevModalBody = document.querySelector('#m-card .modal-body');
       var savedModalScrollTop = prevModalBody ? prevModalBody.scrollTop : 0;
@@ -23380,7 +23908,7 @@
           '<button class="icon-btn" id="fac-close">' + icon('close', 18) + '</button></header>' +
         '<form id="fac-form" class="modal-body" style="display:flex;flex-direction:column;gap:14px;">' +
           '<div><label class="field-label">Column Name</label>' +
-            '<input id="fac-name" class="form-input" value="' + esc(defColName) + '" placeholder="e.g. Quantity, Amount, Date, Notes..." required autofocus />' +
+            '<input id="fac-name" class="form-input" value="' + esc(defColName) + '" placeholder="e.g. Quantity, Amount, SUMIF Total, Notes..." required autofocus />' +
           '</div>' +
           '<div><label class="field-label">Column Type</label>' +
             '<select id="fac-type" class="form-select">' +
@@ -23390,17 +23918,33 @@
               '<option value="date"' + (defColType === 'date' ? ' selected' : '') + '>Date</option>' +
               '<option value="checkbox"' + (defColType === 'checkbox' ? ' selected' : '') + '>Checkbox</option>' +
               '<option value="formula"' + (defColType === 'formula' ? ' selected' : '') + '>Formula (Σ)</option>' +
+              '<option value="sumif"' + (defColType === 'sumif' ? ' selected' : '') + '>SUMIF (Σ)</option>' +
             '</select>' +
           '</div>' +
-          (defColType === 'formula'
+          (isFacFormulaType
             ? '<div style="background:#F5F3FF;border:1px solid #DDD6FE;border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px;">' +
-                '<div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#5B21B6;">Formula Expression (Σ Row Calculation)</div>' +
-                '<textarea id="fac-formula-expr" class="form-textarea mono tb-formula-textarea" rows="2" wrap="soft" placeholder="e.g. Quantity * Amount or SUM_ALL">' + esc(m.formulaExpr || '') + '</textarea>' +
+                '<div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#5B21B6;">' + (defColType === 'sumif' ? 'SUMIF / ABS / FILTER Formula Expression' : 'Formula Expression (Σ Row Calculation)') + '</div>' +
+                '<textarea id="fac-formula-expr" class="form-textarea mono tb-formula-textarea" rows="2" wrap="soft" placeholder="e.g. SUMIF(' + esc(facCritDefName) + ', ' + esc(facCritDefName) + ', ' + esc(facSumDefName) + ') or ABS(Amount) or FILTER(...)">' + esc(m.formulaExpr || '') + '</textarea>' +
                 '<div class="tb-formula-ops">' +
                   ['+', '-', '*', '/', '(', ')'].map(function (op) {
                     return '<button type="button" class="tb-formula-op-btn fac-fop" data-fop="' + op + '">' + op + '</button>';
                   }).join('') +
                   '<button type="button" class="tb-formula-op-btn" id="fac-fclear" style="font-size:11px;color:#B91C1C;border-color:#FECACA;">Clear</button>' +
+                '</div>' +
+                '<div class="tb-fb-box">' +
+                  '<div style="font-size:10.5px;font-weight:800;color:#5B21B6;text-transform:uppercase;">Quick SUMIF / ABS / FILTER Builder</div>' +
+                  '<div class="tb-fb-grid">' +
+                    '<div><label class="tb-fb-lbl">Function</label><select id="fac-fb-mode" class="tb-fb-inp"><option value="sumif">SUMIF</option><option value="abs">ABS</option><option value="sumfilter">SUM(FILTER)</option><option value="filter">FILTER</option></select></div>' +
+                    '<div><label class="tb-fb-lbl">Row Range (Optional)</label><input id="fac-fb-range" class="tb-fb-inp mono" placeholder="All or 1:39" /></div>' +
+                    '<div><label class="tb-fb-lbl">Criteria Column</label><select id="fac-fb-crit-col" class="tb-fb-inp">' +
+                      availColNames.map(function (cn) { return '<option value="' + esc(cn) + '"' + (cn === facCritDefName ? ' selected' : '') + '>' + esc(cn) + '</option>'; }).join('') +
+                    '</select></div>' +
+                    '<div><label class="tb-fb-lbl">Operator &amp; Value</label><div style="display:flex;gap:4px;"><select id="fac-fb-op" class="tb-fb-inp" style="width:74px;flex-shrink:0;"><option value="row_col">Row</option><option value="=">=</option><option value="contains">~</option><option value=">">&gt;</option><option value=">=">&gt;=</option><option value="<">&lt;</option><option value="<>">&lt;&gt;</option></select><input id="fac-fb-val" class="tb-fb-inp" placeholder="Value" /></div></div>' +
+                    '<div><label class="tb-fb-lbl">Sum / Value Column</label><select id="fac-fb-sum-col" class="tb-fb-inp">' +
+                      availColNames.map(function (cn) { return '<option value="' + esc(cn) + '"' + (cn === facSumDefName ? ' selected' : '') + '>' + esc(cn) + '</option>'; }).join('') +
+                    '</select></div>' +
+                    '<div style="display:flex;align-items:flex-end;gap:6px;"><label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700;color:#4C1D95;cursor:pointer;white-space:nowrap;"><input type="checkbox" id="fac-fb-abs" /> ABS()</label><button type="button" id="fac-fb-build" class="btn btn-primary" style="flex:1;padding:6px 8px;font-size:11px;">Build Formula</button></div>' +
+                  '</div>' +
                 '</div>' +
                 '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
                   '<button type="button" class="btn btn-outline fac-fpreset" data-fexpr="SUM_ALL" style="padding:3px 8px;font-size:10.5px;">SUM_ALL (Number + Amount)</button>' +
@@ -23462,7 +24006,7 @@
         facFormulaEl.style.height = Math.min(148, Math.max(54, facFormulaEl.scrollHeight || 54)) + 'px';
         var prevEl = document.getElementById('fac-formula-preview');
         if (prevEl) {
-          var stPrev = buildFormulaPreviewStatus(m.formulaExpr, { id: '__new_formula__', type: 'formula', decimals: 2, thousandSeparator: true }, previewBot || { columns: availColNames.map(function (n, idx) { return { id: 'tmp_' + idx, name: n, type: 'number' }; }), rows: [] });
+          var stPrev = buildFormulaPreviewStatus(m.formulaExpr, { id: '__new_formula__', type: defColType, decimals: 2, thousandSeparator: true }, previewBot || { columns: availColNames.map(function (n, idx) { return { id: 'tmp_' + idx, name: n, type: 'number' }; }), rows: [] });
           prevEl.className = 'tb-formula-preview' + (stPrev.isError ? ' is-error' : '');
           prevEl.textContent = stPrev.text;
         }
@@ -23471,6 +24015,28 @@
         facFormulaEl.style.height = 'auto';
         facFormulaEl.style.height = Math.min(148, Math.max(54, facFormulaEl.scrollHeight || 54)) + 'px';
         facFormulaEl.oninput = updateFacPreview;
+      }
+      var facFbBuildBtn = document.getElementById('fac-fb-build');
+      if (facFbBuildBtn && facFormulaEl) {
+        facFbBuildBtn.onclick = function () {
+          var fmMode = document.getElementById('fac-fb-mode');
+          var fmRange = document.getElementById('fac-fb-range');
+          var fmCrit = document.getElementById('fac-fb-crit-col');
+          var fmOp = document.getElementById('fac-fb-op');
+          var fmVal = document.getElementById('fac-fb-val');
+          var fmSum = document.getElementById('fac-fb-sum-col');
+          var fmAbs = document.getElementById('fac-fb-abs');
+          facFormulaEl.value = buildFormulaBuilderExpression({
+            mode: fmMode ? fmMode.value : 'sumif',
+            critColName: fmCrit ? fmCrit.value : '',
+            op: fmOp ? fmOp.value : '=',
+            critVal: fmVal ? fmVal.value : '',
+            sumColName: fmSum ? fmSum.value : '',
+            rangeSpec: fmRange ? fmRange.value : '',
+            wrapAbs: Boolean(fmAbs && fmAbs.checked)
+          });
+          updateFacPreview();
+        };
       }
       document.querySelectorAll('.fac-fop').forEach(function (b) {
         b.onclick = function () {
@@ -23505,7 +24071,8 @@
         if (!guardWriteAction('Add Column', 'addColumns', folder)) return;
         var cname = sanitizeUserText(document.getElementById('fac-name').value, 80) || ('Column ' + (maxCols + 1));
         var ctype = document.getElementById('fac-type').value || 'text';
-        var rawFormula = ctype === 'formula' && document.getElementById('fac-formula-expr')
+        var isSubFrm = isFormulaColumnType(ctype);
+        var rawFormula = isSubFrm && document.getElementById('fac-formula-expr')
           ? String(document.getElementById('fac-formula-expr').value || '').trim().replace(/^=+/, '').trim()
           : '';
         var chosenTarget = document.getElementById('fac-target') ? document.getElementById('fac-target').value : '__ALL__';
@@ -23529,12 +24096,12 @@
             id: 'col_' + Date.now() + '_' + idx,
             name: cname,
             type: ctype,
-            formulaExpr: ctype === 'formula' ? rawFormula : undefined,
-            widthMultiplier: ctype === 'formula' ? 1.2 : 1.0,
+            formulaExpr: isSubFrm ? rawFormula : undefined,
+            widthMultiplier: isSubFrm ? 1.2 : 1.0,
             currency: ctype === 'amount' ? 'ETB' : 'None',
-            thousandSeparator: ctype === 'amount' || ctype === 'number' || ctype === 'formula',
-            decimals: (ctype === 'amount' || ctype === 'formula') ? 2 : 0,
-            style: { bold: ctype === 'amount' || ctype === 'formula', italic: false, align: (ctype === 'amount' || ctype === 'number' || ctype === 'formula') ? 'right' : 'left', color: ctype === 'formula' ? '#6D28D9' : ctype === 'amount' ? '#E65100' : '#1E293B', bgColor: '#FFFFFF' },
+            thousandSeparator: ctype === 'amount' || ctype === 'number' || isSubFrm,
+            decimals: (ctype === 'amount' || isSubFrm) ? 2 : 0,
+            style: { bold: ctype === 'amount' || isSubFrm, italic: false, align: (ctype === 'amount' || ctype === 'number' || isSubFrm) ? 'right' : 'left', color: isSubFrm ? '#6D28D9' : ctype === 'amount' ? '#E65100' : '#1E293B', bgColor: '#FFFFFF' },
             includeInGraph: true
           });
           b.updatedAt = nowIso;
@@ -24157,11 +24724,7 @@
         if (!info.matrix || info.matrix.length === 0) {
           m.statusType = 'error'; m.statusMsg = 'Nothing to paste yet.'; renderSmartPasteModal(m); return;
         }
-        var q = (state.tableSearchQuery || '').toLowerCase();
-        var visRows = bot.rows.filter(function (r) {
-          if (!q) return true;
-          return bot.columns.some(function (c) { return r[c.id] !== undefined && r[c.id] !== null && String(r[c.id]).toLowerCase().indexOf(q) !== -1; });
-        });
+        var visRows = filterTableRowsByQuery(bot, state.tableSearchQuery);
         var res = applyMatrixPasteToTable(bot, visRows, info.matrix, {
           mode: m.targetMode,
           colId: m.colId,
@@ -24194,8 +24757,9 @@
       var types = [
         { t: 'text', l: 'Text (TT)' }, { t: 'amount', l: 'Amount ($)' },
         { t: 'date', l: 'Date' }, { t: 'image', l: 'Image' },
-        { t: 'formula', l: 'Formula (Σ)' }, { t: 'number', l: 'Number' },
-        { t: 'button', l: 'Button' }, { t: 'checkbox', l: 'Checkbox' }
+        { t: 'formula', l: 'Formula (Σ)' }, { t: 'sumif', l: 'SUMIF (Σ)' },
+        { t: 'number', l: 'Number' }, { t: 'button', l: 'Button' },
+        { t: 'checkbox', l: 'Checkbox' }
       ];
       var sym = d.currency && d.currency !== 'None' ? d.currency : '';
       var dec = d.decimals !== undefined ? d.decimals : 2;
@@ -24294,14 +24858,26 @@
         '</div>';
       }
 
-      if (d.type === 'formula') {
+      if (isFormulaCol(d)) {
         var colChips = bot.columns.filter(function (c) { return c.id !== origCol.id; }).map(function (c) {
           return '<button type="button" class="btn btn-outline col-fchip" data-cname="' + esc(c.name) + '" style="padding:3px 8px;font-size:10.5px;">+ ' + esc(c.name) + '</button>';
         }).join('');
         var fPrevStatus = buildFormulaPreviewStatus(d.formulaExpr || '', d, bot);
-        html += '<div id="col-formula-card" style="background:#F5F3FF;border:1px solid #DDD6FE;border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px;">' +
-          '<div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#5B21B6;">Formula Expression (Σ Row Calculation)</div>' +
-          '<textarea id="col-formula-expr" class="form-textarea mono tb-formula-textarea" rows="2" wrap="soft" placeholder="e.g. Total Amount - Paid Amount or SUM_ALL">' + esc(d.formulaExpr || '') + '</textarea>' +
+        var fbMode = m.fbMode || 'sumif';
+        var fbNonFrmCols = bot.columns.filter(function (c) { return c.id !== origCol.id && !isFormulaCol(c); });
+        var fbNumCols = bot.columns.filter(function (c) { return c.id !== origCol.id && (c.type === 'amount' || c.type === 'number' || isFormulaCol(c)); });
+        var fbCritDef = m.fbCritCol || (fbNonFrmCols[0] ? fbNonFrmCols[0].name : (bot.columns[0] ? bot.columns[0].name : ''));
+        var fbSumDef = m.fbSumCol || (fbNumCols[0] ? fbNumCols[0].name : (bot.columns[0] ? bot.columns[0].name : ''));
+        var fbOpDef = m.fbOp || '=';
+        var fbValDef = m.fbVal !== undefined ? m.fbVal : '';
+        var fbRangeDef = m.fbRange !== undefined ? m.fbRange : '';
+        var fbAbsDef = Boolean(m.fbWrapAbs);
+        var defRowTarget = m.targetRowNum || ((bot.rows && bot.rows.length >= 40) ? 40 : Math.max(1, (bot.rows ? bot.rows.length : 1)));
+        var defColTargetId = m.targetRowColId || origCol.id;
+
+        html += '<div id="col-formula-card" style="background:#F5F3FF;border:1px solid #DDD6FE;border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:10px;">' +
+          '<div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#5B21B6;">' + (d.type === 'sumif' ? 'SUMIF / ABS / FILTER Column &amp; Row Formula' : 'Formula Expression (Σ Row Calculation)') + '</div>' +
+          '<textarea id="col-formula-expr" class="form-textarea mono tb-formula-textarea" rows="2" wrap="soft" placeholder="e.g. SUMIF(Customer, &quot;Sisayi&quot;, Amount, 1:39) or ABS(Amount - Paid) or FILTER(...)">' + esc(d.formulaExpr || '') + '</textarea>' +
           '<div class="tb-formula-ops">' +
             ['+', '-', '*', '/', '(', ')'].map(function (op) {
               return '<button type="button" class="tb-formula-op-btn col-fop" data-fop="' + op + '">' + op + '</button>';
@@ -24313,14 +24889,66 @@
             '<button type="button" class="btn btn-outline col-fpreset" data-fexpr="SUM_ALL" style="padding:3px 8px;font-size:10.5px;">SUM_ALL (Number + Amount)</button>' +
             colChips +
           '</div>' +
+          '<div id="col-fb-box" class="tb-fb-box">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">' +
+              '<span style="font-size:11px;font-weight:800;color:#5B21B6;text-transform:uppercase;">SUMIF &middot; ABS &middot; FILTER Builder</span>' +
+              '<span style="font-size:10px;color:#6D28D9;font-weight:600;">Build formula for Column or Row #</span>' +
+            '</div>' +
+            '<div class="tb-fb-tabs">' +
+              [{ id: 'sumif', lbl: 'SUMIF' }, { id: 'abs', lbl: 'ABS' }, { id: 'filter', lbl: 'FILTER' }, { id: 'sumfilter', lbl: 'SUM(FILTER)' }].map(function (tb) {
+                return '<button type="button" class="tb-fb-tab' + (fbMode === tb.id ? ' active' : '') + '" data-fb-mode="' + tb.id + '">' + tb.lbl + '</button>';
+              }).join('') +
+            '</div>' +
+            '<div class="tb-fb-grid">' +
+              (fbMode !== 'abs'
+                ? '<div><label class="tb-fb-lbl">Criteria Column</label><select id="col-fb-crit-col" class="tb-fb-inp">' +
+                    bot.columns.map(function (c) { return '<option value="' + esc(c.name) + '"' + (c.name === fbCritDef ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
+                  '</select></div>' +
+                  '<div><label class="tb-fb-lbl">Condition Operator</label><select id="col-fb-op" class="tb-fb-inp">' +
+                    '<option value="="' + (fbOpDef === '=' ? ' selected' : '') + '>Equals (=)</option>' +
+                    '<option value="contains"' + (fbOpDef === 'contains' ? ' selected' : '') + '>Contains (~)</option>' +
+                    '<option value=">"' + (fbOpDef === '>' ? ' selected' : '') + '>Greater (&gt;)</option>' +
+                    '<option value=">="' + (fbOpDef === '>=' ? ' selected' : '') + '>Greater/Eq (&gt;=)</option>' +
+                    '<option value="<"' + (fbOpDef === '<' ? ' selected' : '') + '>Less (&lt;)</option>' +
+                    '<option value="<="' + (fbOpDef === '<=' ? ' selected' : '') + '>Less/Eq (&lt;=)</option>' +
+                    '<option value="<>"' + (fbOpDef === '<>' ? ' selected' : '') + '>Not Equal (&lt;&gt;)</option>' +
+                    '<option value="row_col"' + (fbOpDef === 'row_col' ? ' selected' : '') + '>Current Row Value</option>' +
+                  '</select></div>' +
+                  '<div><label class="tb-fb-lbl">Criteria Value</label><input id="col-fb-val" class="tb-fb-inp" value="' + esc(fbValDef) + '" placeholder="' + (fbOpDef === 'row_col' ? 'Uses current row cell' : 'e.g. Sisayi or 500') + '"' + (fbOpDef === 'row_col' ? ' disabled' : '') + ' /></div>'
+                : '') +
+              '<div><label class="tb-fb-lbl">' + (fbMode === 'abs' ? 'Target Column / Expr' : 'Sum / Output Column') + '</label><select id="col-fb-sum-col" class="tb-fb-inp">' +
+                bot.columns.map(function (c) { return '<option value="' + esc(c.name) + '"' + (c.name === fbSumDef ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
+              '</select></div>' +
+              (fbMode !== 'abs'
+                ? '<div><label class="tb-fb-lbl">Row Range (Blank = All)</label><input id="col-fb-range" class="tb-fb-inp mono" value="' + esc(fbRangeDef) + '" placeholder="e.g. 1:39 for Row 40" /></div>'
+                : '') +
+              '<div style="display:flex;align-items:flex-end;gap:8px;' + (fbMode === 'abs' ? '' : 'grid-column:span 2;') + '">' +
+                (fbMode !== 'filter' && fbMode !== 'abs'
+                  ? '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700;color:#4C1D95;cursor:pointer;white-space:nowrap;"><input type="checkbox" id="col-fb-abs"' + (fbAbsDef ? ' checked' : '') + ' /> Wrap ABS()</label>'
+                  : '') +
+                '<button type="button" id="col-fb-apply-col" class="btn btn-primary" style="flex:1;padding:6px 10px;font-size:11.5px;">Apply to Column Formula</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
           '<div id="col-formula-preview" class="tb-formula-preview' + (fPrevStatus.isError ? ' is-error' : '') + '">' + esc(fPrevStatus.text) + '</div>' +
-          '<div style="font-size:11px;color:#6D28D9;">Tip: Enter <code>ColumnA - ColumnB</code>, <code>Quantity * Amount</code>, or type <code>=100+50</code> directly inside any cell.</div>' +
+          '<div style="background:#EEF2FF;border:1px solid #C7D2FE;border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px;">' +
+            '<div style="font-size:10.5px;font-weight:800;text-transform:uppercase;color:#3730A3;">Set Formula in Specific Row Cell (e.g. Row 40)</div>' +
+            '<div style="display:grid;grid-template-columns:86px 1fr auto;gap:6px;align-items:end;">' +
+              '<div><label class="tb-fb-lbl" style="color:#3730A3;">Row #</label><input id="col-row-target-num" type="number" min="1" max="50000" class="tb-fb-inp mono" value="' + defRowTarget + '" /></div>' +
+              '<div><label class="tb-fb-lbl" style="color:#3730A3;">Target Column</label><select id="col-row-target-col" class="tb-fb-inp">' +
+                bot.columns.map(function (c) { return '<option value="' + esc(c.id) + '"' + (c.id === defColTargetId ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
+              '</select></div>' +
+              '<button type="button" id="col-row-apply-btn" class="btn btn-primary" style="padding:7px 12px;font-size:11.5px;white-space:nowrap;">Set in Row #</button>' +
+            '</div>' +
+            '<div style="font-size:10.5px;color:#4338CA;">Writes <code>=...</code> directly into that row cell (auto-creates blank rows up to Row # if needed) so you can put SUMIF / ABS / FILTER in Row 40 or any row cell.</div>' +
+          '</div>' +
+          '<div style="font-size:11px;color:#6D28D9;">Tip: Use <code>=SUMIF(Customer, "Sisayi", Amount, 1:39)</code>, <code>=ABS(Amount - Paid)</code>, or <code>=FILTER(Customer, Amount > 0)</code> in columns or any cell.</div>' +
         '</div>';
       }
 
       var fontSizeVal = (st.fontSize && Number(st.fontSize) >= 10) ? Math.min(28, Number(st.fontSize)) : 13;
       var sumFontSizeVal = (d.sumFontSize && Number(d.sumFontSize) >= 12) ? Math.min(32, Number(d.sumFontSize)) : Math.max(17, fontSizeVal + 4);
-      var isNumericLike = (d.type === 'amount' || d.type === 'number' || d.type === 'formula');
+      var isNumericLike = (d.type === 'amount' || d.type === 'number' || isFormulaCol(d));
       var previewLabel = isNumericLike ? prevStr : (d.type === 'date' ? formatAutoDateStr(d, new Date()) : 'Sample Text 123');
       var effectivePreviewColor = resolveEffectiveColumnTextColor(d, false);
       var effectivePreviewBg = st.bgColor || '#FFFFFF';
@@ -24550,7 +25178,7 @@
         b.onclick = function () {
           d.type = b.getAttribute('data-ctype');
           if (d.type === 'amount') { st.bold = true; if (!st.customColor) st.color = '#E65100'; st.align = 'right'; }
-          else if (d.type === 'formula') { st.bold = true; if (!st.customColor) st.color = '#6D28D9'; st.align = 'right'; if (d.decimals === undefined) d.decimals = 2; }
+          else if (isFormulaCol(d)) { st.bold = true; if (!st.customColor) st.color = '#6D28D9'; st.align = 'right'; if (d.decimals === undefined) d.decimals = 2; }
           else if (d.type === 'number') { if (!st.customColor) st.color = '#0D47A1'; st.align = 'right'; }
           else if (d.type === 'date') { d.autoInsertDate = false; if (!st.customColor) st.color = '#1E293B'; }
           else { if (!st.customColor) st.color = '#1E293B'; }
@@ -24581,6 +25209,98 @@
               try { card.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (eS) {}
             }
           }, 180);
+        };
+      }
+      var syncFbState = function () {
+        var cEl = document.getElementById('col-fb-crit-col');
+        if (cEl) m.fbCritCol = cEl.value;
+        var oEl = document.getElementById('col-fb-op');
+        if (oEl) m.fbOp = oEl.value;
+        var vEl = document.getElementById('col-fb-val');
+        if (vEl) m.fbVal = vEl.value;
+        var sEl = document.getElementById('col-fb-sum-col');
+        if (sEl) m.fbSumCol = sEl.value;
+        var rEl = document.getElementById('col-fb-range');
+        if (rEl) m.fbRange = rEl.value;
+        var aEl = document.getElementById('col-fb-abs');
+        if (aEl) m.fbWrapAbs = aEl.checked;
+        var rnEl = document.getElementById('col-row-target-num');
+        if (rnEl) m.targetRowNum = parseInt(rnEl.value, 10) || 1;
+        var rcEl = document.getElementById('col-row-target-col');
+        if (rcEl) m.targetRowColId = rcEl.value;
+      };
+      var buildCurrentColFbExpr = function () {
+        syncFbState();
+        return buildFormulaBuilderExpression({
+          mode: m.fbMode || 'sumif',
+          critColName: m.fbCritCol || '',
+          op: m.fbOp || '=',
+          critVal: m.fbVal || '',
+          sumColName: m.fbSumCol || '',
+          rangeSpec: m.fbRange || '',
+          wrapAbs: Boolean(m.fbWrapAbs)
+        });
+      };
+      document.querySelectorAll('[data-fb-mode]').forEach(function (tbBtn) {
+        tbBtn.onclick = function () {
+          syncFbState();
+          m.fbMode = tbBtn.getAttribute('data-fb-mode') || 'sumif';
+          renderColumnModal(m);
+        };
+      });
+      var fbOpSel = document.getElementById('col-fb-op');
+      if (fbOpSel) fbOpSel.onchange = function () {
+        syncFbState();
+        var vInp = document.getElementById('col-fb-val');
+        if (vInp) {
+          vInp.disabled = (fbOpSel.value === 'row_col');
+          vInp.placeholder = fbOpSel.value === 'row_col' ? 'Uses current row cell' : 'e.g. Sisayi or 500';
+        }
+      };
+      var fbApplyColBtn = document.getElementById('col-fb-apply-col');
+      if (fbApplyColBtn && fExprInp) {
+        fbApplyColBtn.onclick = function () {
+          fExprInp.value = buildCurrentColFbExpr();
+          syncColFormulaBoxUI();
+          showToast('Formula applied to "' + (d.name || origCol.name) + '" — tap Save to commit');
+        };
+      }
+      var colRowApplyBtn = document.getElementById('col-row-apply-btn');
+      if (colRowApplyBtn) {
+        colRowApplyBtn.onclick = function () {
+          syncFbState();
+          var targetRowNum = Math.max(1, Math.min(50000, parseInt((document.getElementById('col-row-target-num') || {}).value, 10) || 1));
+          var targetColId = (document.getElementById('col-row-target-col') || {}).value || origCol.id;
+          var needAddRows = targetRowNum > bot.rows.length;
+          if (!guardWriteAction('Set Formula in Row #' + targetRowNum, 'editRow', bot)) return;
+          if (needAddRows && !guardWriteAction('Add Rows up to #' + targetRowNum, 'addRows', bot)) return;
+          var rawExpr = fExprInp ? String(fExprInp.value || '').trim().replace(/^=+/, '').trim() : '';
+          if (!rawExpr) {
+            rawExpr = buildCurrentColFbExpr();
+            if (fExprInp) { fExprInp.value = rawExpr; syncColFormulaBoxUI(); }
+          }
+          if (!rawExpr) { showToast('Enter or build a formula first'); return; }
+          var tCol = bot.columns.find(function (c) { return c.id === targetColId; }) || d;
+          var vChk = validateCellFormulaSyntax('=' + rawExpr, tCol, bot);
+          if (!vChk.valid) { showToast(vChk.reason || 'Invalid formula syntax'); return; }
+          var nowIsoRow = new Date().toISOString();
+          while (bot.rows.length < targetRowNum) {
+            var padRow = buildBlankRowForBot(bot);
+            padRow._createdAt = nowIsoRow;
+            padRow._updatedAt = nowIsoRow;
+            bot.rows.push(padRow);
+          }
+          var destRow = bot.rows[targetRowNum - 1];
+          destRow[tCol.id] = '=' + rawExpr;
+          destRow._actor = getCurrentActor();
+          destRow._updatedAt = nowIsoRow;
+          bot.updatedAt = nowIsoRow;
+          updateBot(bot, 'EDIT', 'Set formula in Row #' + targetRowNum + ' (' + tCol.name + '): =' + rawExpr, { editedRow: destRow, permission: 'editRow' });
+          state._pendingScrollToRowId = destRow.id;
+          state._scrollAnchorRowId = destRow.id;
+          closeModal();
+          renderApp();
+          showToast('Formula set in Row #' + targetRowNum + ' · ' + tCol.name);
         };
       }
       document.querySelectorAll('.col-fop').forEach(function (b) {
@@ -24721,8 +25441,8 @@
         };
       });
       document.getElementById('st-reset').onclick = function () {
-        st.bold = d.type === 'amount' || d.type === 'formula'; st.italic = false; st.fontSize = 13; delete d.sumFontSize;
-        st.align = (d.type === 'amount' || d.type === 'number' || d.type === 'formula') ? 'right' : 'left';
+        st.bold = d.type === 'amount' || isFormulaCol(d); st.italic = false; st.fontSize = 13; delete d.sumFontSize;
+        st.align = (d.type === 'amount' || d.type === 'number' || isFormulaCol(d)) ? 'right' : 'left';
         delete st.customColor;
         st.color = getDefaultColumnTextColor(d.type); st.bgColor = '#FFFFFF';
         renderColumnModal(m);
@@ -24762,7 +25482,7 @@
         }
         var liveBgEl = document.getElementById('st-bg');
         if (liveBgEl && liveBgEl.value) st.bgColor = liveBgEl.value;
-        if (d.type === 'formula') {
+        if (isFormulaCol(d)) {
           var fBoxNow = document.getElementById('col-formula-expr');
           if (fBoxNow) d.formulaExpr = fBoxNow.value;
           d.formulaExpr = String(d.formulaExpr || '').trim().replace(/^=+/, '').trim();
@@ -25392,7 +26112,7 @@
     }
 
     function extractAmountFromMixedCell(rawVal, col, row, bot) {
-      if (col && (col.type === 'amount' || col.type === 'number' || col.type === 'formula')) {
+      if (col && (col.type === 'amount' || col.type === 'number' || isFormulaCol(col) || (row && isCellFormulaValue(rawVal)))) {
         var nDirect = getRowColNumeric(row, col, bot, 0);
         if (!isNaN(nDirect)) return nDirect;
       }
@@ -25761,7 +26481,7 @@
               if (v === '' || v === undefined || v === null) return false;
               return !isNaN(Number(String(v).replace(/,/g, '')));
             }
-            if (c.type === 'formula') {
+            if (isFormulaCol(c)) {
               var fv = getRowColNumeric(row, c, bot, 0);
               return (v !== undefined && v !== null && String(v).trim() !== '') || (!isNaN(fv) && fv !== 0);
             }
@@ -25860,7 +26580,7 @@
           };
           var qtyVal = 0;
           if (qtyCol) {
-            if (qtyCol.type === 'number' || qtyCol.type === 'formula' || qtyCol.type === 'amount') {
+            if (qtyCol.type === 'number' || isFormulaCol(qtyCol) || qtyCol.type === 'amount') {
               qtyVal = colNum(qtyCol);
             } else if (row[qtyCol.id] !== undefined && row[qtyCol.id] !== null) {
               var qm = String(row[qtyCol.id]).replace(/,/g, '').match(/-?\d+(?:\.\d+)?/);
@@ -25885,7 +26605,7 @@
           botColMetaList.forEach(function (metaC) {
             var c = metaC.col;
             var rawVal = row[c.id];
-            var isNumType = (c.type === 'amount' || c.type === 'number' || c.type === 'formula');
+            var isNumType = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
             var numVal = isNumType ? getRowColNumeric(row, c, bot, 0) : NaN;
             var mixedNum = NaN;
             if (!isNumType && isMoneyTextCol(c) && rawVal !== undefined && rawVal !== null && String(rawVal).trim() !== '') {
@@ -25900,7 +26620,7 @@
             var dispVal = (isNumType && typeof rawDisp === 'string') ? rawDisp.replace(/^\$\s*/, '') : rawDisp;
             var hasVal = c.type === 'checkbox'
               ? !!rawVal
-              : (c.type === 'formula'
+              : (isFormulaCol(c)
                   ? !isNaN(numVal)
                   : (isNumType ? (!isNaN(numVal) && (rawVal !== '' && rawVal !== undefined && rawVal !== null)) : (rawVal !== undefined && rawVal !== null && String(rawVal).trim() !== '')));
             var cleanCurr = (c.currency && c.currency !== 'None' && c.currency !== '$') ? c.currency : '';
@@ -25931,11 +26651,11 @@
             totVal = prodCalcRep.credit;
           }
           var paidVal = colNum(paidCol);
-          if (totVal <= 0 && totCol && totCol.type === 'formula' && row._ledgerKind !== 'payment' && !prodCalcRep.hasProductPrice && typeof readRowFallbackDirectAmount === 'function') {
+          if (totVal <= 0 && totCol && isFormulaCol(totCol) && row._ledgerKind !== 'payment' && !prodCalcRep.hasProductPrice && typeof readRowFallbackDirectAmount === 'function') {
             var fbTotRep = readRowFallbackDirectAmount(row, bot, detRep, totCol);
             if (fbTotRep > 0) totVal = fbTotRep;
           }
-          var hasBalCell = Boolean(balCol && (row[balCol.id] !== undefined && row[balCol.id] !== '' || balCol.type === 'formula'));
+          var hasBalCell = Boolean(balCol && (row[balCol.id] !== undefined && row[balCol.id] !== '' || isFormulaCol(balCol)));
           var isColOnlyRep = Boolean(typeof isCollectionOnlyBot === 'function' && isCollectionOnlyBot(bot, detRep));
           var balVal = hasBalCell
             ? colNum(balCol)
@@ -26379,7 +27099,7 @@
             key: key,
             name: label,
             type: c.type || 'text',
-            isNumeric: (c.type === 'amount' || c.type === 'number' || c.type === 'formula' || !!c.isNumeric),
+            isNumeric: (c.type === 'amount' || c.type === 'number' || isFormulaCol(c) || !!c.isNumeric),
             isCurrency: Boolean(cleanCurr),
             currency: cleanCurr,
             decimals: c.decimals !== undefined ? c.decimals : (c.type === 'amount' ? 2 : 0),
@@ -27406,7 +28126,7 @@
                 var cn = c.name.toLowerCase();
                 if ((c.type === 'amount' || c.type === 'number') && eAmtM) targetRow[c.id] = parseFloat(eAmtM[1]);
                 else if (c.type === 'date') targetRow[c.id] = formatAutoDateStr(c, new Date());
-                else if (cn.indexOf('user') === -1 && cn.indexOf('customer') === -1 && c.type !== 'formula' && c.type !== 'checkbox') targetRow[c.id] = editBody;
+                else if (cn.indexOf('user') === -1 && cn.indexOf('customer') === -1 && !isFormulaCol(c) && c.type !== 'checkbox') targetRow[c.id] = editBody;
               });
               targetRow._actor = uid;
               targetRow._updatedAt = new Date().toISOString();
@@ -29178,7 +29898,7 @@
         return c.type;
       };
 
-      var comparableCols = mappedExistingCols.filter(function (c) { return c.type !== 'formula'; });
+      var comparableCols = mappedExistingCols.filter(function (c) { return !isFormulaCol(c); });
       var buildFullSigFromMap = function (valsByColId) {
         return comparableCols.map(function (c) {
           return normExcelCompareVal(valsByColId[c.id], getCompareType(c));
@@ -29919,7 +30639,7 @@
               var exRow = targetBot.rows[item.existingIdx];
               Object.keys(item.values).forEach(function (cid) {
                 var targetCol = targetBot.columns.find(function (c) { return c && c.id === cid; });
-                if (targetCol && targetCol.type === 'formula') return;
+                if (targetCol && isFormulaCol(targetCol)) return;
                 exRow[cid] = item.values[cid];
               });
               exRow._actor = getCurrentActor();
@@ -30404,7 +31124,7 @@
       var summableCols = [];
       try {
         cols.forEach(function (c) {
-          if (c && (c.type === 'amount' || c.type === 'number' || c.type === 'formula')) {
+          if (c && (c.type === 'amount' || c.type === 'number' || isFormulaCol(c))) {
             colSums[c.id] = 0;
             summableCols.push(c);
           }
@@ -30427,9 +31147,9 @@
                 '<td class="mono" style="padding:4px 7px;color:#64748B;font-size:10px;font-weight:700;background:#F8FAFC;border-right:1px solid #E2E8F0;text-align:center;">' + (rIdx + 1) + '</td>' +
                 cols.map(function (c) {
                   var cellText = formatCell(r[c.id], c, r, sb);
-                  var isNumCol = c.type === 'amount' || c.type === 'number' || c.type === 'formula';
+                  var isNumCol = c.type === 'amount' || c.type === 'number' || isFormulaCol(c);
                   var colColor = resolveEffectiveColumnTextColor(c, false);
-                  return '<td class="' + (isNumCol ? 'mono' : '') + '" style="padding:4px 8px;white-space:nowrap;text-align:' + (isNumCol ? 'right' : 'left') + ';color:' + esc(colColor) + ';font-weight:' + ((c.style && c.style.bold) || c.type === 'formula' || c.type === 'amount' ? '700' : '500') + ';">' + esc(cellText) + '</td>';
+                  return '<td class="' + (isNumCol ? 'mono' : '') + '" style="padding:4px 8px;white-space:nowrap;text-align:' + (isNumCol ? 'right' : 'left') + ';color:' + esc(colColor) + ';font-weight:' + ((c.style && c.style.bold) || isFormulaCol(c) || c.type === 'amount' ? '700' : '500') + ';">' + esc(cellText) + '</td>';
                 }).join('') +
               '</tr>';
             }).join('')
@@ -30437,10 +31157,10 @@
 
         var labelPlaced = false;
         var sumRowCellsHtml = cols.map(function (c) {
-          if (c.type === 'amount' || c.type === 'number' || c.type === 'formula') {
+          if (c.type === 'amount' || c.type === 'number' || isFormulaCol(c)) {
             var sumVal = colSums[c.id] || 0;
             var formattedSum = formatNumericValue(sumVal, c);
-            var badgeCol = hasCustomColumnTextColor(c) ? String(c.style.color).trim() : (c.type === 'amount' ? '#E65100' : c.type === 'formula' ? '#6D28D9' : '#0D47A1');
+            var badgeCol = hasCustomColumnTextColor(c) ? String(c.style.color).trim() : (c.type === 'amount' ? '#E65100' : isFormulaCol(c) ? '#6D28D9' : '#0D47A1');
             return '<td style="padding:6px 8px;text-align:right;white-space:nowrap;background:linear-gradient(180deg,#EFF6FF 0%,#DBEAFE 100%);border-top:2px solid #1E3A8A;">' +
               '<div style="font-size:9.5px;text-transform:uppercase;color:#1E3A8A;font-weight:800;">Σ ' + esc(c.name) + '</div>' +
               '<div class="mono" style="font-size:12px;font-weight:900;color:' + esc(badgeCol) + ';">' + esc(formattedSum) + '</div>' +
@@ -30457,7 +31177,7 @@
               '<span style="font-weight:800;color:#1E3A8A;">Σ Last Row Sum (' + allRows.length + ' rows):</span>' +
               summableCols.map(function (sc) {
                 var fSum = formatNumericValue(colSums[sc.id] || 0, sc);
-                var pillCol = hasCustomColumnTextColor(sc) ? String(sc.style.color).trim() : (sc.type === 'formula' ? '#6D28D9' : sc.type === 'amount' ? '#E65100' : '#0D47A1');
+                var pillCol = hasCustomColumnTextColor(sc) ? String(sc.style.color).trim() : (isFormulaCol(sc) ? '#6D28D9' : sc.type === 'amount' ? '#E65100' : '#0D47A1');
                 return '<span style="background:#fff;border:1px solid #CBD5E1;border-radius:999px;padding:2px 8px;font-weight:800;color:' + esc(pillCol) + ';">' +
                   '<span style="color:#475569;font-weight:700;">' + esc(sc.name) + ':</span> <span class="mono">' + esc(fSum) + '</span>' +
                 '</span>';
@@ -30472,8 +31192,8 @@
               '<thead><tr style="background:#EFF6FF;">' +
                 '<th style="padding:5px 7px;text-align:center;border-bottom:1px solid #BFDBFE;color:#475569;">#</th>' +
                 cols.map(function (c) {
-                  var typeBadgeCol = c.type === 'formula' ? '#6D28D9' : c.type === 'amount' ? '#E65100' : '#475569';
-                  return '<th style="padding:5px 8px;text-align:' + (c.type === 'amount' || c.type === 'number' || c.type === 'formula' ? 'right' : 'left') + ';border-bottom:1px solid #BFDBFE;white-space:nowrap;">' +
+                  var typeBadgeCol = isFormulaCol(c) ? '#6D28D9' : c.type === 'amount' ? '#E65100' : '#475569';
+                  return '<th style="padding:5px 8px;text-align:' + (c.type === 'amount' || c.type === 'number' || isFormulaCol(c) ? 'right' : 'left') + ';border-bottom:1px solid #BFDBFE;white-space:nowrap;">' +
                     esc(c.name) + ' <span style="font-size:10px;color:' + typeBadgeCol + ';opacity:0.85;">(' + esc(c.type) + ')</span>' +
                   '</th>';
                 }).join('') +
@@ -31107,7 +31827,7 @@
         exclForNoteAndTotal,
         true
       ) || cols.find(function (c) {
-        return !exclForNoteAndTotal[c.id] && (c.type === 'formula' || c.type === 'amount');
+        return !exclForNoteAndTotal[c.id] && (isFormulaCol(c) || c.type === 'amount');
       }) || null;
 
       var hasProductPriceCols = Boolean(priceCol && productCols.length > 0);
@@ -31167,7 +31887,7 @@
 
     function readRowFallbackDirectAmount(row, bot, det, activeSaleCol) {
       if (!row || !bot || !Array.isArray(bot.columns)) return 0;
-      if (activeSaleCol && activeSaleCol.type !== 'formula') return 0;
+      if (activeSaleCol && !isFormulaCol(activeSaleCol)) return 0;
       var prodMap = {};
       if (det && Array.isArray(det.productCols)) {
         for (var pi = 0; pi < det.productCols.length; pi++) {
@@ -31180,7 +31900,7 @@
       }
       for (var ci = 0; ci < bot.columns.length; ci++) {
         var c = bot.columns[ci];
-        if (!c || c.type === 'date' || c.type === 'checkbox' || c.type === 'formula') continue;
+        if (!c || c.type === 'date' || c.type === 'checkbox' || isFormulaCol(c)) continue;
         if (activeSaleCol && c.id === activeSaleCol.id) continue;
         if (det) {
           if (det.balCol && c.id === det.balCol.id) continue;
@@ -31226,7 +31946,7 @@
         if (c.type === 'date') {
           return (c.autoInsertDate !== true || row._dateEdited === true) && v !== undefined && v !== null && String(v).trim() !== '';
         }
-        if (c.type === 'formula') {
+        if (isFormulaCol(c)) {
           var fv = getRowColNumeric(row, c, bot, 0);
           return (v !== undefined && v !== null && String(v).trim() !== '') || (!isNaN(fv) && fv !== 0);
         }
@@ -31296,9 +32016,10 @@
 
     function readLedgerNumericCell(row, col, bot) {
       if (!row || !col) return 0;
-      if (col.type === 'formula' || col.type === 'amount' || col.type === 'number') {
+      if (isFormulaCol(col) || col.type === 'amount' || col.type === 'number' || isCellFormulaValue(row[col.id])) {
         var n = getRowColNumeric(row, col, bot, 0);
         if (!isNaN(n) && isFinite(n)) return n;
+        if (isCellFormulaValue(row[col.id])) return 0;
       }
       var raw = row[col.id];
       if (raw === '' || raw === null || raw === undefined) return 0;
@@ -31596,7 +32317,7 @@
         }
         var meta = resolveLedgerRowMeta(r, det, bot, i, inheritedCust);
         if (!meta) {
-          if (det.balCol.type !== 'formula') r[det.balCol.id] = '';
+          if (!isFormulaCol(det.balCol)) r[det.balCol.id] = '';
           emptyRows.push(r);
           continue;
         }
@@ -31614,7 +32335,7 @@
           : roundEtb2((item.isPayment ? 0 : item.saleAmount) - (item.isPayment ? item.paidAmount : item.bothPaidAmt));
         var nextBal = roundEtb2(prev + netDelta);
         runningMap[item.custKey] = nextBal;
-        if (det.balCol.type !== 'formula') item.row[det.balCol.id] = (item.bothSaleAmt === 0 && item.bothPaidAmt === 0 && prev === 0) ? '' : nextBal;
+        if (!isFormulaCol(det.balCol)) item.row[det.balCol.id] = (item.bothSaleAmt === 0 && item.bothPaidAmt === 0 && prev === 0) ? '' : nextBal;
         if (det.typeCol && (item.bothSaleAmt > 0 || item.bothPaidAmt > 0)) {
           var curTypeStr = String(item.row[det.typeCol.id] || '').trim();
           if (!curTypeStr || item.row._typeManual !== true) {
@@ -31722,7 +32443,7 @@
 
         var targetSaleCol = det.saleAmtCol || det.genericTotalCol;
         if (targetSaleCol) {
-          if (targetSaleCol.type === 'formula') {
+          if (isFormulaCol(targetSaleCol)) {
             nr[targetSaleCol.id] = (computedProdCredit > 0 && Math.abs(computedProdCredit - amtNum) < 0.01) ? '' : ('=' + amtNum);
           } else {
             nr[targetSaleCol.id] = amtNum;
@@ -31747,10 +32468,10 @@
             if (det.noteCol) nrPay[det.noteCol.id] = noteVal ? (noteVal + ' (Initial Paid)') : 'Initial Paid';
             if (det.payDateCol) nrPay[det.payDateCol.id] = storedDateStr;
             else if (det.genericDateCol) nrPay[det.genericDateCol.id] = storedDateStr;
-            if (det.payAmtCol.type !== 'formula') nrPay[det.payAmtCol.id] = paidNowNum;
+            if (!isFormulaCol(det.payAmtCol)) nrPay[det.payAmtCol.id] = paidNowNum;
             bot.rows.push(nrPay);
           } else {
-            if (det.payAmtCol.type !== 'formula') nr[det.payAmtCol.id] = paidNowNum;
+            if (!isFormulaCol(det.payAmtCol)) nr[det.payAmtCol.id] = paidNowNum;
             if (det.payDateCol) nr[det.payDateCol.id] = storedDateStr;
           }
         }
@@ -31878,7 +32599,7 @@
 
       if (isProdOrPriceEdit || isSaleColEdit) {
         var computedCredit = prodCalcEdit.hasProductPrice ? prodCalcEdit.credit : 0;
-        if (isProdOrPriceEdit && det.saleAmtCol && det.saleAmtCol.type !== 'formula' && prodCalcEdit.hasProductPrice) {
+        if (isProdOrPriceEdit && det.saleAmtCol && !isFormulaCol(det.saleAmtCol) && prodCalcEdit.hasProductPrice) {
           var rawSC = row[det.saleAmtCol.id];
           var isEmptySC = (rawSC === undefined || rawSC === null || String(rawSC).trim() === '');
           if (isEmptySC || row._autoSyncedCredit) {
@@ -31890,7 +32611,7 @@
         if (effSaleAmt === 0 && row._ledgerKind !== 'payment' && computedCredit > 0) {
           effSaleAmt = computedCredit;
         }
-        if (det.balCol && det.balCol.type !== 'formula' && effSaleAmt >= 0 && (effSaleAmt > 0 || row._autoSyncedBal)) {
+        if (det.balCol && !isFormulaCol(det.balCol) && effSaleAmt >= 0 && (effSaleAmt > 0 || row._autoSyncedBal)) {
           var curPaidEdit = det.payAmtCol ? readLedgerNumericCell(row, det.payAmtCol, bot) : 0;
           var curBalRawE = row[det.balCol.id];
           var curBalStrE = (curBalRawE === undefined || curBalRawE === null) ? '' : String(curBalRawE).trim();
@@ -31990,7 +32711,7 @@
         }
 
         // Auto-sync manual Remaining Balance column when it tracks Total - Paid
-        if (det.balCol && det.balCol.type !== 'formula' && sAmt > 0) {
+        if (det.balCol && !isFormulaCol(det.balCol) && sAmt > 0) {
           var curBalRaw = row[det.balCol.id];
           var curBalStr = (curBalRaw === undefined || curBalRaw === null) ? '' : String(curBalRaw).trim();
           var curBalNum = curBalStr !== '' ? parseNumSafe(curBalRaw) : NaN;
@@ -32072,7 +32793,7 @@
       row._actor = getCurrentActor();
       row._updatedAt = nowIso;
 
-      if (det.payAmtCol && det.payAmtCol.type !== 'formula') {
+      if (det.payAmtCol && !isFormulaCol(det.payAmtCol)) {
         row[det.payAmtCol.id] = cleanHist.length > 0 ? totalPaidVal : '';
       }
       if (det.payDateCol) {
@@ -32082,7 +32803,7 @@
 
       var activeSaleCol = det.saleAmtCol || det.genericTotalCol;
       var sAmt = activeSaleCol ? readLedgerNumericCell(row, activeSaleCol, bot) : 0;
-      if (det.balCol && det.balCol.type !== 'formula' && sAmt > 0) {
+      if (det.balCol && !isFormulaCol(det.balCol) && sAmt > 0) {
         row[det.balCol.id] = roundEtb2(sAmt - totalPaidVal);
       }
 
@@ -32187,7 +32908,7 @@
       for (var ci = 0; ci < botCols.length; ci++) {
         var colObj = botCols[ci];
         var rawCell = row[colObj.id];
-        var isNumCol = (colObj.type === 'amount' || colObj.type === 'number' || colObj.type === 'formula');
+        var isNumCol = (colObj.type === 'amount' || colObj.type === 'number' || isFormulaCol(colObj));
         var numCellVal = isNumCol ? readLedgerNumericCell(row, colObj, bot) : NaN;
         var dispCell = colObj.type === 'checkbox'
           ? (rawCell ? 'Yes' : 'No')
@@ -32199,7 +32920,7 @@
         }
         var hasVal = colObj.type === 'checkbox'
           ? Boolean(rawCell)
-          : (colObj.type === 'formula'
+          : (isFormulaCol(colObj)
               ? (dispClean !== '' && (!isNaN(numCellVal) && (numCellVal !== 0 || (rawCell !== undefined && rawCell !== ''))))
               : (dispClean !== ''));
         if (hasVal) hasAnyRowData = true;
@@ -32212,7 +32933,7 @@
           numeric: (!isNaN(numCellVal) && isFinite(numCellVal)) ? numCellVal : 0,
           display: dispClean || '—',
           hasValue: hasVal,
-          _hasEvalFormulaNum: Boolean(colObj.type === 'formula' && dispClean !== '' && !isNaN(numCellVal) && isFinite(numCellVal)),
+          _hasEvalFormulaNum: Boolean(isFormulaCol(colObj) && dispClean !== '' && !isNaN(numCellVal) && isFinite(numCellVal)),
           isCustomerCol: Boolean(det.custCol && det.custCol.id === colObj.id)
         });
       }
@@ -32738,7 +33459,7 @@
         var fullTot = ['TOTALS'];
         if (data.isMultiBotScope) fullTot.push('');
         data.sourceColumns.forEach(function (col) {
-          var isNumC = (col.type === 'amount' || col.type === 'number' || col.type === 'formula');
+          var isNumC = (col.type === 'amount' || col.type === 'number' || isFormulaCol(col));
           var cKey = col._colKey || String(col.name || 'Column').trim().toLowerCase();
           var hasTot = isNumC && (Object.prototype.hasOwnProperty.call(data.allColsTotals, col.id) || Object.prototype.hasOwnProperty.call(data.allColsKeyTotals || {}, cKey));
           var totV = Object.prototype.hasOwnProperty.call(data.allColsTotals, col.id) ? data.allColsTotals[col.id] : ((data.allColsKeyTotals || {})[cKey]);
@@ -32748,7 +33469,7 @@
         fullAoa.push(fullTot);
 
         var fullColWidths = [{ wch: 8 }].concat(data.isMultiBotScope ? [{ wch: 20 }] : []).concat(data.sourceColumns.map(function (c) {
-          var isNumC = (c.type === 'amount' || c.type === 'number' || c.type === 'formula');
+          var isNumC = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
           return { wch: isNumC ? 15 : 20 };
         })).concat([{ wch: 13 }, { wch: 16 }, { wch: 16 }, { wch: 20 }]);
 
@@ -32828,7 +33549,7 @@
 
       if (useAllColsPdf) {
         var colThs = data.sourceColumns.map(function (c) {
-          var isNumC = (c.type === 'amount' || c.type === 'number' || c.type === 'formula');
+          var isNumC = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
           return '<th' + (isNumC ? ' style="text-align:right;"' : '') + '>' + esc(c.name || 'Column') + '</th>';
         }).join('');
         var fullRowsHtml = data.rows.length === 0
@@ -32843,7 +33564,7 @@
               var colTds = data.sourceColumns.map(function (c) {
                 var cKey = c._colKey || String(c.name || 'Column').trim().toLowerCase();
                 var cell = rcMap[c.id] || rcKeyMap[cKey];
-                var isNumC = (c.type === 'amount' || c.type === 'number' || c.type === 'formula');
+                var isNumC = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
                 return '<td style="' + (isNumC ? 'text-align:right;font-family:monospace;' : '') + '">' + esc(cell && cell.hasValue ? cell.display : '') + '</td>';
               }).join('');
               var isPayPdf = r.kind !== 'sale';
@@ -32859,7 +33580,7 @@
               '</tr>';
             }).join('');
         var fullFootTds = data.sourceColumns.map(function (c) {
-          var isNumC = (c.type === 'amount' || c.type === 'number' || c.type === 'formula');
+          var isNumC = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
           var cKey = c._colKey || String(c.name || 'Column').trim().toLowerCase();
           var hasTot = isNumC && (Object.prototype.hasOwnProperty.call(data.allColsTotals, c.id) || Object.prototype.hasOwnProperty.call(data.allColsKeyTotals || {}, cKey));
           var totV = Object.prototype.hasOwnProperty.call(data.allColsTotals, c.id) ? data.allColsTotals[c.id] : ((data.allColsKeyTotals || {})[cKey]);
@@ -32947,7 +33668,7 @@
         cols.push({ label: 'Row', align: 'center', weight: 0.55 });
         if (data.isMultiBotScope) cols.push({ label: 'File', align: 'left', weight: 1.0 });
         data.sourceColumns.forEach(function (c) {
-          var isNumC = (c.type === 'amount' || c.type === 'number' || c.type === 'formula');
+          var isNumC = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
           cols.push({ label: c.name || 'Column', align: isNumC ? 'right' : 'left', weight: isNumC ? 0.95 : 1.1 });
         });
         cols.push({ label: 'Type', align: 'left', weight: 0.8, isPayColor: true, bold: true });
@@ -32981,7 +33702,7 @@
         totalsRow = ['Σ'];
         if (data.isMultiBotScope) totalsRow.push('');
         data.sourceColumns.forEach(function (c) {
-          var isNumC = (c.type === 'amount' || c.type === 'number' || c.type === 'formula');
+          var isNumC = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
           var cKey = c._colKey || String(c.name || 'Column').trim().toLowerCase();
           var hasTot = isNumC && (Object.prototype.hasOwnProperty.call(data.allColsTotals, c.id) || Object.prototype.hasOwnProperty.call(data.allColsKeyTotals || {}, cKey));
           var totV = Object.prototype.hasOwnProperty.call(data.allColsTotals, c.id) ? data.allColsTotals[c.id] : ((data.allColsKeyTotals || {})[cKey]);
@@ -35645,7 +36366,7 @@
         return Object.assign({}, _tableFooterSumCache[sumCacheKey]);
       }
       bot.columns.forEach(function (c) {
-        if (c && (c.type === 'amount' || c.type === 'number' || c.type === 'formula')) {
+        if (c && (c.type === 'amount' || c.type === 'number' || isFormulaCol(c))) {
           var s = 0;
           for (var riSum = 0; riSum < targetRows.length; riSum++) {
             var n = getRowColNumeric(targetRows[riSum], c, bot, 0);
@@ -35701,7 +36422,7 @@
           var r = rows[i];
           if (!r) continue;
           var rawB = r[det.balCol.id];
-          var hasBalVal = det.balCol.type === 'formula'
+          var hasBalVal = isFormulaCol(det.balCol)
             ? !isNaN(getRowColNumeric(r, det.balCol, bot, 0))
             : (rawB !== undefined && rawB !== null && String(rawB).trim() !== '');
           if (hasBalVal) {
@@ -36383,8 +37104,8 @@
             (typeof hasUserPermission !== 'function' || (hasUserPermission('insertData', primaryLedger) && hasUserPermission('addRows', primaryLedger))) &&
             (isLedgerBot(primaryLedger) || (function () {
             var dCheck = detectLedgerColumns(primaryLedger);
-            var sWritable = !dCheck.saleAmtCol || dCheck.saleAmtCol.type !== 'formula' || dCheck.hasProductPriceCols;
-            var pWritable = !dCheck.payAmtCol || dCheck.payAmtCol.type !== 'formula';
+            var sWritable = !dCheck.saleAmtCol || !isFormulaCol(dCheck.saleAmtCol) || dCheck.hasProductPriceCols;
+            var pWritable = !dCheck.payAmtCol || !isFormulaCol(dCheck.payAmtCol);
             return Boolean(dCheck.custCol && dCheck.balCol && sWritable && pWritable);
           })()));
           allFoldersSummary = computeAllFoldersRominbalceList(calMode, false);
@@ -36915,8 +37636,8 @@
         hasUserPermission('addRows', activeTargetBot) &&
         (isLedgerBot(activeTargetBot) || (function () {
         var dCheck = detActiveTarget;
-        var sWritable = !dCheck.saleAmtCol || dCheck.saleAmtCol.type !== 'formula' || hasProdPriceCols;
-        var pWritable = !dCheck.payAmtCol || dCheck.payAmtCol.type !== 'formula';
+        var sWritable = !dCheck.saleAmtCol || !isFormulaCol(dCheck.saleAmtCol) || hasProdPriceCols;
+        var pWritable = !dCheck.payAmtCol || !isFormulaCol(dCheck.payAmtCol);
         return Boolean(dCheck.custCol && dCheck.balCol && sWritable && pWritable);
       })()));
       var activeCustLabel = (m.customerFilter && m.customerFilter !== 'all') ? m.customerFilter : '';
@@ -37146,7 +37867,7 @@
 
       // Prominent Customer Statement Summary Card (all numeric column totals + matching row summary)
       var summaryColPills = (data.sourceColumns || []).map(function (c) {
-        var isNumC = (c.type === 'amount' || c.type === 'number' || c.type === 'formula');
+        var isNumC = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
         var cKey = c._colKey || String(c.name || 'Column').trim().toLowerCase();
         var hasTot = isNumC && (Object.prototype.hasOwnProperty.call(data.allColsTotals, c.id) || Object.prototype.hasOwnProperty.call(data.allColsKeyTotals || {}, cKey));
         if (!hasTot) return '';
@@ -37196,7 +37917,7 @@
               '<th style="width:52px;text-align:center;">Row</th>' +
               extraMultiTh +
               data.sourceColumns.map(function (c) {
-                var isNumC = (c.type === 'amount' || c.type === 'number' || c.type === 'formula');
+                var isNumC = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
                 return '<th' + (isNumC ? ' class="num"' : '') + '>' + esc(c.name || 'Column') + '</th>';
               }).join('') +
               '<th>Type</th>' +
@@ -37220,7 +37941,7 @@
             var colCellsHtml = data.sourceColumns.map(function (c) {
               var cKey = c._colKey || String(c.name || 'Column').trim().toLowerCase();
               var cell = rcMap[c.id] || rcKeyMap[cKey];
-              var isNumC = (c.type === 'amount' || c.type === 'number' || c.type === 'formula');
+              var isNumC = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
               var isDateC = (c.type === 'date' || /date|ቀን/i.test(c.name || ''));
               if (cell && cell.isCustomerCol && cell.hasValue) {
                 return '<td style="white-space:nowrap;"><button type="button" class="ledger-cust-link" data-clg-pick-cust="' + esc(r.customerName) + '">' + esc(cell.display) + '</button></td>';
@@ -37250,7 +37971,7 @@
             '<td style="text-align:center;">Σ</td>' +
             (data.isMultiBotScope ? '<td>Totals</td>' : '') +
             data.sourceColumns.map(function (c, cIdx) {
-              var isNumC = (c.type === 'amount' || c.type === 'number' || c.type === 'formula');
+              var isNumC = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
               var cKey = c._colKey || String(c.name || 'Column').trim().toLowerCase();
               var hasTot = isNumC && (Object.prototype.hasOwnProperty.call(data.allColsTotals, c.id) || Object.prototype.hasOwnProperty.call(data.allColsKeyTotals || {}, cKey));
               var totV = Object.prototype.hasOwnProperty.call(data.allColsTotals, c.id) ? data.allColsTotals[c.id] : ((data.allColsKeyTotals || {})[cKey]);
