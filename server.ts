@@ -361,6 +361,24 @@ interface ActivityStore {
 
 const STATE_FILE = path.resolve(process.cwd(), '.tablebot-security.json');
 const ACTIVITY_FILE = path.resolve(process.cwd(), '.tablebot-activity.json');
+const HISTORY_META_FILE = path.resolve(process.cwd(), '.tablebot-history-meta.json');
+const HISTORY_SNAPS_DIR = path.resolve(process.cwd(), '.tablebot-history-snaps');
+
+interface FileHistoryMetaRecord {
+  id: string;
+  botId: string;
+  botName: string;
+  folder: string;
+  changeType: string;
+  timestamp: string;
+  actor: string;
+  rowCount: number;
+  colCount: number;
+  hash?: string;
+  diffSummary: string;
+  diffDetails?: unknown;
+  hasSnapshot?: boolean;
+}
 function resolveAppPort(): number {
   const idx = process.argv.indexOf('--port');
   if (idx !== -1 && process.argv[idx + 1]) {
@@ -888,6 +906,103 @@ function saveActivityStoreToDisk(next: ActivityStore): void {
     } catch (innerErr) {
       console.error('Failed to persist activity store:', innerErr);
     }
+  }
+}
+
+function sanitizeHistorySnapId(raw: unknown): string {
+  const s = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120);
+  return s;
+}
+
+function loadFileHistoryMeta(): FileHistoryMetaRecord[] {
+  try {
+    if (fs.existsSync(HISTORY_META_FILE)) {
+      const raw = fs.readFileSync(HISTORY_META_FILE, 'utf8');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((x) => x && typeof x.id === 'string' && typeof x.botId === 'string');
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load file history meta:', err);
+  }
+  return [];
+}
+
+let fileHistoryMetaStore: FileHistoryMetaRecord[] = loadFileHistoryMeta();
+
+function saveFileHistoryMetaToDisk(list: FileHistoryMetaRecord[]): void {
+  try {
+    const tmpFile = `${HISTORY_META_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(list), 'utf8');
+    fs.renameSync(tmpFile, HISTORY_META_FILE);
+  } catch {
+    try {
+      fs.writeFileSync(HISTORY_META_FILE, JSON.stringify(list), 'utf8');
+    } catch (innerErr) {
+      console.error('Failed to persist file history meta:', innerErr);
+    }
+  }
+}
+
+function writeHistorySnapshotFile(snapId: string, snapshot: unknown): boolean {
+  const safeId = sanitizeHistorySnapId(snapId);
+  if (!safeId || !snapshot || typeof snapshot !== 'object') return false;
+  try {
+    if (!fs.existsSync(HISTORY_SNAPS_DIR)) {
+      fs.mkdirSync(HISTORY_SNAPS_DIR, { recursive: true });
+    }
+    const targetPath = path.join(HISTORY_SNAPS_DIR, `${safeId}.json`);
+    const tmpPath = `${targetPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(snapshot), 'utf8');
+    fs.renameSync(tmpPath, targetPath);
+    return true;
+  } catch (err) {
+    console.error('Failed to write history snapshot file:', err);
+    return false;
+  }
+}
+
+function readHistorySnapshotFile(snapId: string): unknown | null {
+  const safeId = sanitizeHistorySnapId(snapId);
+  if (!safeId) return null;
+  try {
+    const targetPath = path.join(HISTORY_SNAPS_DIR, `${safeId}.json`);
+    if (!fs.existsSync(targetPath)) return null;
+    const raw = fs.readFileSync(targetPath, 'utf8');
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function pruneFileHistoryMetaAndDisk(): void {
+  const maxPerBot = 250;
+  const maxGlobal = 4000;
+  fileHistoryMetaStore.sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
+  const countsByBot = new Map<string, number>();
+  const kept: FileHistoryMetaRecord[] = [];
+  const removedIds: string[] = [];
+  for (const rec of fileHistoryMetaStore) {
+    const bid = String(rec.botId || '');
+    const c = (countsByBot.get(bid) || 0) + 1;
+    if (c <= maxPerBot && kept.length < maxGlobal) {
+      countsByBot.set(bid, c);
+      kept.push(rec);
+    } else if (rec.id) {
+      removedIds.push(rec.id);
+    }
+  }
+  fileHistoryMetaStore = kept;
+  for (const rid of removedIds) {
+    const safeId = sanitizeHistorySnapId(rid);
+    if (!safeId) continue;
+    try {
+      const p = path.join(HISTORY_SNAPS_DIR, `${safeId}.json`);
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    } catch {}
   }
 }
 
@@ -1916,7 +2031,7 @@ function upsertServerHomepageReceipt(receipt: UserHomepageReceipt, trackedUser?:
 
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/security-state', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -3456,6 +3571,96 @@ async function startServer(): Promise<void> {
       return;
     }
     res.json({ ok: true, audioBase64: result.audioBase64, mimeType: result.mimeType, cached: result.cached });
+  });
+
+  app.get('/api/file-history', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const botIdFilter = typeof req.query?.botId === 'string' ? req.query.botId.trim() : '';
+    const limitRaw = typeof req.query?.limit === 'string' ? parseInt(req.query.limit, 10) : 1500;
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 4000) : 1500;
+    const list = botIdFilter
+      ? fileHistoryMetaStore.filter((r) => r.botId === botIdFilter)
+      : fileHistoryMetaStore;
+    res.json({
+      ok: true,
+      versions: list.slice(0, limit),
+      totalCount: list.length,
+    });
+  });
+
+  app.post('/api/file-history', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const incomingList: Array<{ record?: Partial<FileHistoryMetaRecord>; botSnapshot?: unknown }> = Array.isArray(body.records)
+      ? body.records
+      : [{ record: body.record || body, botSnapshot: body.botSnapshot }];
+
+    let savedCount = 0;
+    for (const entry of incomingList) {
+      const r = entry?.record;
+      const safeId = sanitizeHistorySnapId(r?.id);
+      const botId = String(r?.botId || '').trim();
+      if (!safeId || !botId) continue;
+
+      let hasSnapshot = Boolean(r?.hasSnapshot);
+      if (entry?.botSnapshot && typeof entry.botSnapshot === 'object') {
+        if (writeHistorySnapshotFile(safeId, entry.botSnapshot)) {
+          hasSnapshot = true;
+        }
+      } else if (!hasSnapshot) {
+        const snapPath = path.join(HISTORY_SNAPS_DIR, `${safeId}.json`);
+        if (fs.existsSync(snapPath)) hasSnapshot = true;
+      }
+
+      const metaRec: FileHistoryMetaRecord = {
+        id: safeId,
+        botId,
+        botName: String(r?.botName || 'Table').slice(0, 140),
+        folder: String(r?.folder || 'General').slice(0, 100),
+        changeType: String(r?.changeType || 'MODIFIED').slice(0, 40),
+        timestamp: typeof r?.timestamp === 'string' && r.timestamp ? r.timestamp : new Date().toISOString(),
+        actor: String(r?.actor || 'User').slice(0, 140),
+        rowCount: Number(r?.rowCount) || 0,
+        colCount: Number(r?.colCount) || 0,
+        hash: typeof r?.hash === 'string' ? r.hash.slice(0, 400) : '',
+        diffSummary: String(r?.diffSummary || 'Updated table').slice(0, 400),
+        diffDetails: r?.diffDetails !== undefined ? r.diffDetails : undefined,
+        hasSnapshot,
+      };
+
+      const existingIdx = fileHistoryMetaStore.findIndex((item) => item.id === safeId);
+      if (existingIdx >= 0) {
+        fileHistoryMetaStore[existingIdx] = {
+          ...fileHistoryMetaStore[existingIdx],
+          ...metaRec,
+          hasSnapshot: metaRec.hasSnapshot || fileHistoryMetaStore[existingIdx].hasSnapshot,
+        };
+      } else {
+        fileHistoryMetaStore.unshift(metaRec);
+      }
+      savedCount++;
+    }
+
+    if (savedCount > 0) {
+      pruneFileHistoryMetaAndDisk();
+      saveFileHistoryMetaToDisk(fileHistoryMetaStore);
+    }
+    res.json({ ok: true, savedCount, totalCount: fileHistoryMetaStore.length });
+  });
+
+  app.get('/api/file-history/snapshot/:snapId', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const safeId = sanitizeHistorySnapId(req.params.snapId);
+    if (!safeId) {
+      res.status(400).json({ ok: false, error: 'Invalid snapshot id' });
+      return;
+    }
+    const botSnapshot = readHistorySnapshotFile(safeId);
+    if (!botSnapshot) {
+      res.status(404).json({ ok: false, error: 'Snapshot not found' });
+      return;
+    }
+    res.json({ ok: true, id: safeId, botSnapshot });
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
