@@ -58,8 +58,9 @@ export default defineConfig(() => {
           ],
         },
         injectManifest: {
-          maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,svg,png,jpg,jpeg,webp,woff2,json,webmanifest}'],
+          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+          globPatterns: ['**/*.{js,css,html,svg,webmanifest}', 'pwa-*.png', 'apple-touch-icon.png'],
+          globIgnores: ['**/Screenshot_*.jpg', '**/assets/aistudio/file_*.png', '**/assets/aistudio/20261202_*.jpg', '**/voice/*.mp3'],
         },
         devOptions: {
           enabled: true,

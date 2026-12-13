@@ -15,7 +15,7 @@ interface SyncEvent extends ExtendableEvent {
   readonly lastChance: boolean;
 }
 
-const SHELL_CACHE = 'tb-shell-v1';
+const SHELL_CACHE = 'tb-shell-v2';
 const API_CACHE = 'tb-api-v1';
 const ASSETS_CACHE = 'tb-assets-v1';
 const CDN_CACHE = 'tb-cdn-v1';
@@ -31,26 +31,9 @@ const CORE_PREWARM_URLS = [
   '/manifest.webmanifest',
   '/icon.svg',
   '/pwa-192x192.png',
-  '/pwa-512x512.png',
-  '/apple-touch-icon.png',
-  '/assets/aistudio/IMG_20261117_233433_326_78ae2938_78ae2938.jpg',
-  '/assets/aistudio/file_000000003a3c8210ac093d7bf55b2a9c_7f2565a5_7f2565a5.png',
-  '/assets/aistudio/file_000000002e1481f4b0a098ac50b472ae_e5f32c46_e5f32c46.png',
-  '/assets/aistudio/file_000000007c048210acefecd95c486656_e7fa0c87.png',
-  '/assets/aistudio/IMG_20261115_175858_499_9a85135f.jpg',
-  '/assets/aistudio/IMG_20261120_222229_545_78ae2938.jpg',
-  '/assets/aistudio/IMG_20261120_222226_034_accc22cd.jpg',
-  '/assets/aistudio/IMG_20261120_222307_077_7dda1326.jpg',
-  '/assets/aistudio/IMG_20261128_224814_263_e17a093c.jpg',
 ];
 
-const CDN_PREWARM_URLS = [
-  'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700;800&family=Noto+Sans+Ethiopic:wght@400;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap',
-  'https://cdn.tailwindcss.com',
-  'https://telegram.org/js/telegram-web-app.js',
-  'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2',
-  'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js',
-];
+const CDN_PREWARM_URLS: string[] = [];
 
 const CDN_HOSTS = new Set([
   'fonts.googleapis.com',
@@ -141,40 +124,60 @@ function normalizeApiCacheKey(requestUrl: URL): string {
   return clone.toString();
 }
 
-// Navigation requests: NetworkFirst with quick offline fallback to cached shell
+// Navigation requests: fast cached shell race (900ms) when cached, full network fetch on cold open
+async function findCachedNavigationShell(shellCache: Cache, request: Request): Promise<Response | undefined> {
+  const candidates: Array<Promise<Response | undefined>> = [
+    shellCache.match(request),
+    matchPrecache('index.html'),
+    matchPrecache('/Hiriyaplc.bots/index.html'),
+    shellCache.match('/'),
+    shellCache.match('/index.html'),
+    shellCache.match('/Hiriyaplc.bots/'),
+    shellCache.match('/Hiriyaplc.bots/index.html'),
+    caches.match(request),
+  ];
+  for (const cand of candidates) {
+    const match = await cand;
+    if (match) return match;
+  }
+  return undefined;
+}
+
 registerRoute(
   ({ request }) => request.mode === 'navigate',
-  async ({ request }) => {
+  async ({ request, event }) => {
     const shellCache = await caches.open(SHELL_CACHE);
-    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
-    try {
-      const networkRes = await fetch(request, ctrl ? { signal: ctrl.signal } : undefined);
-      if (timer) clearTimeout(timer);
-      if (networkRes && networkRes.ok) {
-        await shellCache.put(request, networkRes.clone());
-        await shellCache.put('/', networkRes.clone());
-        await shellCache.put('/index.html', networkRes.clone());
+    const cached = await findCachedNavigationShell(shellCache, request);
+
+    const networkPromise = fetch(request)
+      .then(async (networkRes) => {
+        if (networkRes && networkRes.ok) {
+          await Promise.allSettled([
+            shellCache.put(request, networkRes.clone()),
+            shellCache.put('/', networkRes.clone()),
+            shellCache.put('/index.html', networkRes.clone()),
+          ]);
+        }
         return networkRes;
+      })
+      .catch(() => null);
+
+    if (cached) {
+      // Keep background update alive even if we respond fast with cached shell
+      if (event && typeof event.waitUntil === 'function') {
+        event.waitUntil(networkPromise);
       }
-    } catch {
-      if (timer) clearTimeout(timer);
+      const fastNetwork = await Promise.race([
+        networkPromise,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 900)),
+      ]);
+      if (fastNetwork && fastNetwork.ok) return fastNetwork;
+      return cached;
     }
 
-    const candidates: Array<Promise<Response | undefined>> = [
-      shellCache.match(request),
-      matchPrecache('index.html'),
-      matchPrecache('/Hiriyaplc.bots/index.html'),
-      shellCache.match('/'),
-      shellCache.match('/index.html'),
-      shellCache.match('/Hiriyaplc.bots/'),
-      shellCache.match('/Hiriyaplc.bots/index.html'),
-      caches.match(request),
-    ];
-    for (const cand of candidates) {
-      const match = await cand;
-      if (match) return match;
-    }
+    // Cold open (nothing in cache yet): wait for network without premature abort
+    const coldRes = await networkPromise;
+    if (coldRes && coldRes.ok) return coldRes;
     return buildOfflineFallbackResponse();
   },
 );
