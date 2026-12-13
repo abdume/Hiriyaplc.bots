@@ -3005,6 +3005,7 @@
 
     var STORAGE_BOTS = 'tablebot_data_bots';
     var STORAGE_ONEDRIVE_CFG = 'tablebot_onedrive_cfg_v1';
+    var STORAGE_ONEDRIVE_QUEUE = 'tablebot_onedrive_queue_v1';
     var STORAGE_SB_URL = 'tablebot_supabase_url';
     var STORAGE_SB_KEY = 'tablebot_supabase_anon_key';
     var STORAGE_SB_EMAIL = 'tablebot_user_email';
@@ -29046,7 +29047,7 @@
 
     function isOneDriveConnected() {
       if (_odState.mode === 'server' && _odState.connected) return true;
-      if (_odState.mode === 'spa_pkce' && _odState.memAccessToken) return true;
+      if (_odState.mode === 'spa_pkce' && (_odState.memAccessToken || _odState.memRefreshToken)) return true;
       return false;
     }
 
@@ -29183,40 +29184,210 @@
       return { state: hex, codeVerifier: verifier, codeChallenge: challenge };
     }
 
+    var _odVaultDbPromise = null;
+
+    function openOneDriveVaultDb() {
+      if (_odVaultDbPromise) return _odVaultDbPromise;
+      if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+      _odVaultDbPromise = new Promise(function (resolve) {
+        try {
+          var req = indexedDB.open('tablebot_od_vault_v1', 1);
+          req.onupgradeneeded = function (ev) {
+            var db = ev.target.result;
+            if (!db.objectStoreNames.contains('keys')) db.createObjectStore('keys');
+            if (!db.objectStoreNames.contains('sessions')) db.createObjectStore('sessions');
+          };
+          req.onsuccess = function () { resolve(req.result); };
+          req.onerror = function () { resolve(null); };
+        } catch (eIdb) {
+          resolve(null);
+        }
+      });
+      return _odVaultDbPromise;
+    }
+
+    async function getOrCreateOdVaultKey(db) {
+      if (!db || !window.crypto || !window.crypto.subtle) return null;
+      var existing = await new Promise(function (resolve) {
+        try {
+          var tx = db.transaction('keys', 'readonly');
+          var r = tx.objectStore('keys').get('primary');
+          r.onsuccess = function () { resolve(r.result || null); };
+          r.onerror = function () { resolve(null); };
+        } catch (e) { resolve(null); }
+      });
+      if (existing) return existing;
+      try {
+        var key = await window.crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+        await new Promise(function (resolve) {
+          var tx = db.transaction('keys', 'readwrite');
+          tx.objectStore('keys').put(key, 'primary');
+          tx.oncomplete = function () { resolve(true); };
+          tx.onerror = function () { resolve(false); };
+        });
+        return key;
+      } catch (eGen) {
+        return null;
+      }
+    }
+
+    async function odSaveVaultSession(sessionPayload) {
+      try {
+        var db = await openOneDriveVaultDb();
+        if (!db) return false;
+        var key = await getOrCreateOdVaultKey(db);
+        if (!key) return false;
+        var iv = window.crypto.getRandomValues(new Uint8Array(12));
+        var encoded = new TextEncoder().encode(JSON.stringify(sessionPayload));
+        var cipher = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, encoded);
+        return await new Promise(function (resolve) {
+          var tx = db.transaction('sessions', 'readwrite');
+          tx.objectStore('sessions').put({ iv: Array.from(iv), data: Array.from(new Uint8Array(cipher)) }, 'primary');
+          tx.oncomplete = function () { resolve(true); };
+          tx.onerror = function () { resolve(false); };
+        });
+      } catch (eSv) {
+        return false;
+      }
+    }
+
+    async function odLoadVaultSession() {
+      try {
+        var db = await openOneDriveVaultDb();
+        if (!db) return null;
+        var key = await getOrCreateOdVaultKey(db);
+        if (!key) return null;
+        var rec = await new Promise(function (resolve) {
+          var tx = db.transaction('sessions', 'readonly');
+          var r = tx.objectStore('sessions').get('primary');
+          r.onsuccess = function () { resolve(r.result || null); };
+          r.onerror = function () { resolve(null); };
+        });
+        if (!rec || !rec.iv || !rec.data) return null;
+        var plain = await window.crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: new Uint8Array(rec.iv) },
+          key,
+          new Uint8Array(rec.data)
+        );
+        var parsed = JSON.parse(new TextDecoder().decode(plain));
+        return parsed && typeof parsed === 'object' ? parsed : null;
+      } catch (eLd) {
+        return null;
+      }
+    }
+
+    async function odClearVaultSession() {
+      try {
+        var db = await openOneDriveVaultDb();
+        if (!db) return;
+        await new Promise(function (resolve) {
+          var tx = db.transaction('sessions', 'readwrite');
+          tx.objectStore('sessions').delete('primary');
+          tx.oncomplete = function () { resolve(); };
+          tx.onerror = function () { resolve(); };
+        });
+      } catch (eClr) {}
+    }
+
+    function persistOneDriveQueueMeta() {
+      try {
+        var botIds = Object.keys(_odState.queuedBots || {});
+        var folders = Object.keys(_odState.queuedFolders || {});
+        var fullWs = Boolean(_odState.queuedFullWorkspace);
+        if (!botIds.length && !folders.length && !fullWs) {
+          localStorage.removeItem(STORAGE_ONEDRIVE_QUEUE);
+          return;
+        }
+        localStorage.setItem(STORAGE_ONEDRIVE_QUEUE, JSON.stringify({
+          botIds: botIds,
+          folders: folders,
+          fullWorkspace: fullWs
+        }));
+      } catch (eQSv) {}
+    }
+
+    function restoreOneDriveQueueMeta() {
+      try {
+        var raw = localStorage.getItem(STORAGE_ONEDRIVE_QUEUE);
+        if (!raw) return;
+        var parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return;
+        if (Array.isArray(parsed.botIds)) {
+          parsed.botIds.forEach(function (bid) {
+            var b = (state.bots || []).find(function (x) { return x && x.id === bid && !isBotTombstoned(x); });
+            if (b) _odState.queuedBots[bid] = b;
+          });
+        }
+        if (Array.isArray(parsed.folders)) {
+          parsed.folders.forEach(function (fn) {
+            var clean = normalizeFolderName(fn);
+            if (clean) _odState.queuedFolders[clean] = 'resumed';
+          });
+        }
+        if (parsed.fullWorkspace) _odState.queuedFullWorkspace = true;
+      } catch (eQLd) {}
+    }
+
     async function refreshOneDriveStatus(opts) {
       opts = opts || {};
-      if (!hasBackendApiServer() || !isAppOnline()) {
-        return { connected: isOneDriveConnected(), mode: _odState.mode };
-      }
-      try {
-        var resp = await fetch('/api/auth/status', { credentials: 'include', cache: 'no-store' });
-        if (!resp.ok) return { connected: isOneDriveConnected(), mode: _odState.mode };
-        var data = await resp.json();
-        _odState.hasServerSecret = Boolean(data && data.hasServerSecret);
-        _odState.serverInfo = data || null;
-        if (data && data.connected) {
-          _odState.connected = true;
-          _odState.mode = 'server';
-          _odState.account = data.account || null;
-          if (data.account) {
-            saveOneDriveConfig(Object.assign({}, _odCfg, {
-              lastAccountName: data.account.name || _odCfg.lastAccountName,
-              lastAccountEmail: data.account.email || _odCfg.lastAccountEmail
-            }));
+      restoreOneDriveQueueMeta();
+      if (hasBackendApiServer() && isAppOnline()) {
+        try {
+          var resp = await fetch('/api/auth/status', { credentials: 'include', cache: 'no-store' });
+          if (resp.ok) {
+            var data = await resp.json();
+            _odState.hasServerSecret = Boolean(data && data.hasServerSecret);
+            _odState.serverInfo = data || null;
+            if (data && data.connected) {
+              _odState.connected = true;
+              _odState.mode = 'server';
+              _odState.account = data.account || null;
+              if (data.account) {
+                saveOneDriveConfig(Object.assign({}, _odCfg, {
+                  lastAccountName: data.account.name || _odCfg.lastAccountName,
+                  lastAccountEmail: data.account.email || _odCfg.lastAccountEmail
+                }));
+              }
+              refreshOneDriveUiWidgets();
+              if (opts.reRenderModal && state.modal && state.modal.type === 'onedrive') renderOneDriveModal(state.modal);
+              flushOneDriveSyncOnOnline('startup_resume');
+              return data;
+            }
           }
-        } else if (_odState.mode === 'server') {
-          _odState.connected = false;
-          _odState.mode = _odState.memAccessToken ? 'spa_pkce' : 'none';
-          if (!_odState.memAccessToken) _odState.account = null;
-        }
-        refreshOneDriveUiWidgets();
-        if (opts.reRenderModal && state.modal && state.modal.type === 'onedrive') {
-          renderOneDriveModal(state.modal);
-        }
-        return data;
-      } catch (eStat) {
-        return { connected: isOneDriveConnected(), mode: _odState.mode };
+        } catch (eStat) {}
       }
+
+      // Restore persistent SPA session from WebCrypto-encrypted IndexedDB vault (GitHub Pages / fallback)
+      if (!_odState.memAccessToken) {
+        var vaulted = await odLoadVaultSession();
+        if (vaulted && (vaulted.refreshToken || (vaulted.accessToken && Date.now() < Number(vaulted.expiresAt || 0)))) {
+          _odState.memAccessToken = String(vaulted.accessToken || '');
+          _odState.memRefreshToken = String(vaulted.refreshToken || '');
+          _odState.memExpiresAt = Number(vaulted.expiresAt) || 0;
+          _odState.mode = 'spa_pkce';
+          _odState.account = vaulted.account || _odState.account;
+          _odState.connected = Boolean(_odState.memAccessToken || _odState.memRefreshToken);
+          if (isAppOnline()) {
+            var validTok = await getValidSpaOneDriveAccessToken();
+            _odState.connected = Boolean(validTok);
+          }
+          refreshOneDriveUiWidgets();
+          if (opts.reRenderModal && state.modal && state.modal.type === 'onedrive') renderOneDriveModal(state.modal);
+          if (_odState.connected) flushOneDriveSyncOnOnline('startup_resume');
+          return { connected: _odState.connected, mode: _odState.mode };
+        }
+      }
+
+      if (_odState.mode === 'server' && !_odState.memAccessToken) {
+        _odState.connected = false;
+        _odState.mode = 'none';
+        _odState.account = null;
+      }
+      refreshOneDriveUiWidgets();
+      if (opts.reRenderModal && state.modal && state.modal.type === 'onedrive') {
+        renderOneDriveModal(state.modal);
+      }
+      return { connected: isOneDriveConnected(), mode: _odState.mode };
     }
 
     function stopOneDrivePopupPolling() {
@@ -29249,9 +29420,10 @@
       if (!resp.ok || !data.access_token) {
         throw new Error(data.error_description || data.error || ('Microsoft sign-in failed (' + resp.status + ')'));
       }
+      var expiresInSec = Math.max(60, Number(data.expires_in) || 3600);
       _odState.memAccessToken = data.access_token;
       _odState.memRefreshToken = data.refresh_token || '';
-      _odState.memExpiresAt = Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000;
+      _odState.memExpiresAt = Date.now() + expiresInSec * 1000;
       _odState.mode = 'spa_pkce';
       _odState.connected = true;
       _odState.lastError = '';
@@ -29272,6 +29444,44 @@
           }));
         }
       } catch (eMe) {}
+
+      // Keep session permanently connected: promote to HttpOnly 90-day server cookie on Express,
+      // and store WebCrypto-encrypted vault in IndexedDB for static GitHub Pages / cookie fallback.
+      var promotedToServer = false;
+      if (hasBackendApiServer()) {
+        try {
+          var promResp = await fetch('/api/onedrive/session', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              accessToken: _odState.memAccessToken,
+              refreshToken: _odState.memRefreshToken,
+              expiresIn: expiresInSec,
+              clientId: pkceMeta.clientId,
+              tenant: pkceMeta.tenant || 'common'
+            })
+          });
+          if (promResp.ok) {
+            promotedToServer = true;
+            _odState.mode = 'server';
+            _odState.memAccessToken = '';
+            _odState.memRefreshToken = '';
+            _odState.memExpiresAt = 0;
+            await odClearVaultSession();
+          }
+        } catch (eProm) {}
+      }
+      if (!promotedToServer) {
+        await odSaveVaultSession({
+          accessToken: _odState.memAccessToken,
+          refreshToken: _odState.memRefreshToken,
+          expiresAt: _odState.memExpiresAt,
+          clientId: pkceMeta.clientId,
+          tenant: pkceMeta.tenant || 'common',
+          account: _odState.account
+        });
+      }
     }
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -29574,6 +29784,7 @@
       _odState.mode = 'none';
       _odState.account = null;
       _odState.browseItems = [];
+      await odClearVaultSession();
       if (hasBackendApiServer()) {
         try {
           await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
@@ -29589,14 +29800,15 @@
     }
 
     async function getValidSpaOneDriveAccessToken() {
-      if (_odState.mode !== 'spa_pkce' || !_odState.memAccessToken) return '';
-      if (Date.now() < _odState.memExpiresAt - 120000) {
+      if (_odState.mode !== 'spa_pkce' || (!_odState.memAccessToken && !_odState.memRefreshToken)) return '';
+      if (_odState.memAccessToken && Date.now() < _odState.memExpiresAt - 180000) {
         return _odState.memAccessToken;
       }
       if (!_odState.memRefreshToken) {
-        if (Date.now() < _odState.memExpiresAt) return _odState.memAccessToken;
+        if (_odState.memAccessToken && Date.now() < _odState.memExpiresAt) return _odState.memAccessToken;
         _odState.connected = false;
         _odState.memAccessToken = '';
+        await odClearVaultSession();
         return '';
       }
       try {
@@ -29616,16 +29828,30 @@
         });
         var data = await resp.json().catch(function () { return {}; });
         if (!resp.ok || !data.access_token) {
-          _odState.connected = false;
-          _odState.memAccessToken = '';
-          return '';
+          if (data && data.error === 'invalid_grant') {
+            _odState.connected = false;
+            _odState.memAccessToken = '';
+            _odState.memRefreshToken = '';
+            await odClearVaultSession();
+            return '';
+          }
+          return (_odState.memAccessToken && Date.now() < _odState.memExpiresAt) ? _odState.memAccessToken : '';
         }
         _odState.memAccessToken = data.access_token;
         if (data.refresh_token) _odState.memRefreshToken = data.refresh_token;
         _odState.memExpiresAt = Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000;
+        _odState.connected = true;
+        await odSaveVaultSession({
+          accessToken: _odState.memAccessToken,
+          refreshToken: _odState.memRefreshToken,
+          expiresAt: _odState.memExpiresAt,
+          clientId: _odCfg.clientId || DEFAULT_ONEDRIVE_CLIENT_ID,
+          tenant: _odCfg.tenant || 'common',
+          account: _odState.account
+        });
         return _odState.memAccessToken;
       } catch (eRef) {
-        return Date.now() < _odState.memExpiresAt ? _odState.memAccessToken : '';
+        return (_odState.memAccessToken && Date.now() < _odState.memExpiresAt) ? _odState.memAccessToken : '';
       }
     }
 
@@ -29864,6 +30090,7 @@
       _odState.queuedBots[bot.id] = bot;
       if (bot.folder) _odState.queuedFolders[normalizeFolderName(bot.folder)] = reason || 'bot_change';
       _odState.queuedFullWorkspace = true;
+      persistOneDriveQueueMeta();
       refreshOneDriveUiWidgets();
       if (!_odCfg.autoSync || !isAppOnline() || !isOneDriveConnected()) return;
       if (_odSyncDebounceTimer) clearTimeout(_odSyncDebounceTimer);
@@ -29878,6 +30105,7 @@
       if (!clean || clean.toLowerCase() === 'all') return;
       _odState.queuedFolders[clean] = reason || 'folder_change';
       _odState.queuedFullWorkspace = true;
+      persistOneDriveQueueMeta();
       refreshOneDriveUiWidgets();
       if (!_odCfg.autoSync || !isAppOnline() || !isOneDriveConnected()) return;
       if (_odSyncDebounceTimer) clearTimeout(_odSyncDebounceTimer);
@@ -29908,12 +30136,14 @@
             refreshOneDriveUiWidgets();
             await ensureOneDriveFolderReal(fn);
             delete _odState.queuedFolders[fn];
+            persistOneDriveQueueMeta();
             syncedItems++;
           }
           for (var bi = 0; bi < botIds.length; bi++) {
             var bid = botIds[bi];
             var latestBot = (state.bots || []).find(function (x) { return x && x.id === bid; }) || _odState.queuedBots[bid];
             delete _odState.queuedBots[bid];
+            persistOneDriveQueueMeta();
             if (latestBot && !isBotTombstoned(latestBot)) {
               await syncSingleBotToOneDriveReal(latestBot);
               syncedItems++;
@@ -29921,6 +30151,7 @@
           }
           if (_odState.queuedFullWorkspace) {
             _odState.queuedFullWorkspace = false;
+            persistOneDriveQueueMeta();
             await syncWorkspaceSnapshotToOneDriveReal();
           }
           var summary = 'Auto-synced ' + syncedItems + ' item(s) at ' + new Date().toLocaleTimeString();
@@ -29929,7 +30160,7 @@
             lastSyncSummary: summary,
             lastSyncError: ''
           }));
-          if (reason === 'post_connect' && syncedItems > 0) {
+          if ((reason === 'post_connect' || reason === 'startup_resume') && syncedItems > 0) {
             showToast('Synced ' + syncedItems + ' queued item(s) to OneDrive!');
           }
           return true;
@@ -41375,12 +41606,18 @@
     });
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('online', function () {
-        if (typeof flushOneDriveSyncOnOnline === 'function') flushOneDriveSyncOnOnline('online');
+        if (typeof refreshOneDriveStatus === 'function') {
+          refreshOneDriveStatus({ reRenderModal: Boolean(state.modal && state.modal.type === 'onedrive') }).then(function () {
+            if (typeof flushOneDriveSyncOnOnline === 'function') flushOneDriveSyncOnOnline('online');
+          });
+        } else if (typeof flushOneDriveSyncOnOnline === 'function') {
+          flushOneDriveSyncOnOnline('online');
+        }
       });
     }
     setTimeout(function () {
-      if (typeof refreshOneDriveStatus === 'function') refreshOneDriveStatus();
-    }, 900);
+      if (typeof refreshOneDriveStatus === 'function') refreshOneDriveStatus({ reRenderModal: Boolean(state.modal && state.modal.type === 'onedrive') });
+    }, 350);
     if (state.auditLogs.length > 0 && isAppOnline()) {
       pushActivityLogToServer(state.auditLogs.slice(0, 30).map(function (lg) {
         return Object.assign({}, lg, { skipNotify: true });

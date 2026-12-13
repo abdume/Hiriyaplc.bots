@@ -1,13 +1,18 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_PENDING_STATES = 1000;
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days sliding persistent session
 const MAX_SESSIONS = 5000;
 
 export const DEFAULT_MICROSOFT_CLIENT_ID = '3357ece6-1125-48d5-abf3-577f58cd3ca7';
 export const DEFAULT_MICROSOFT_TENANT = 'common';
 export const MICROSOFT_SCOPES = 'offline_access Files.ReadWrite User.Read';
+
+const SESSION_STORE_FILE = path.resolve(process.cwd(), '.tablebot-onedrive-sessions.enc');
+const SESSION_KEY_FILE = path.resolve(process.cwd(), '.tablebot-onedrive-session.key');
 
 export interface OAuthAccountProfile {
   name?: string;
@@ -31,6 +36,8 @@ export interface OAuthSessionEntry {
   clientId: string;
   tenant: string;
   account: OAuthAccountProfile | null;
+  source?: 'web' | 'device_code' | 'spa';
+  origin?: string;
   sessionExpiresAt: number;
 }
 
@@ -45,6 +52,8 @@ const globalStore = globalThis as typeof globalThis & {
   __oauthPendingStates?: Map<string, PendingOAuthState>;
   __oauthSessions?: Map<string, OAuthSessionEntry>;
   __oauthDeviceCodes?: Map<string, PendingDeviceCode>;
+  __oauthSessionsLoaded?: boolean;
+  __oauthEncKey?: Buffer;
 };
 
 const pendingStates = (globalStore.__oauthPendingStates ??= new Map<string, PendingOAuthState>());
@@ -53,6 +62,94 @@ const pendingDeviceCodes = (globalStore.__oauthDeviceCodes ??= new Map<string, P
 
 export const STATE_COOKIE_NAME = 'oauth_state_nonce';
 export const SESSION_COOKIE_NAME = 'oauth_session';
+
+function getSessionEncryptionKey(): Buffer {
+  if (globalStore.__oauthEncKey) return globalStore.__oauthEncKey;
+  const envSecret = String(process.env['SESSION_SECRET'] || process.env['ADMIN_PASSCODE'] || '').trim();
+  if (envSecret && envSecret.length >= 16) {
+    const derived = crypto.createHash('sha256').update(`tb-od-v1:${envSecret}`, 'utf8').digest();
+    globalStore.__oauthEncKey = derived;
+    return derived;
+  }
+  try {
+    if (fs.existsSync(SESSION_KEY_FILE)) {
+      const hex = fs.readFileSync(SESSION_KEY_FILE, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        const buf = Buffer.from(hex, 'hex');
+        globalStore.__oauthEncKey = buf;
+        return buf;
+      }
+    }
+    const fresh = crypto.randomBytes(32);
+    fs.writeFileSync(SESSION_KEY_FILE, fresh.toString('hex'), { mode: 0o600, encoding: 'utf8' });
+    globalStore.__oauthEncKey = fresh;
+    return fresh;
+  } catch {
+    const fallback = crypto.createHash('sha256').update(`tb-od-fb:${process.cwd()}`, 'utf8').digest();
+    globalStore.__oauthEncKey = fallback;
+    return fallback;
+  }
+}
+
+function loadSessionsFromDiskOnce(): void {
+  if (globalStore.__oauthSessionsLoaded) return;
+  globalStore.__oauthSessionsLoaded = true;
+  try {
+    if (!fs.existsSync(SESSION_STORE_FILE)) return;
+    const raw = fs.readFileSync(SESSION_STORE_FILE, 'utf8').trim();
+    if (!raw) return;
+    const parts = raw.split('.');
+    if (parts.length !== 3) return;
+    const iv = Buffer.from(parts[0], 'base64');
+    const tag = Buffer.from(parts[1], 'base64');
+    const ciphertext = Buffer.from(parts[2], 'base64');
+    const key = getSessionEncryptionKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    const parsed = JSON.parse(plaintext) as Record<string, OAuthSessionEntry>;
+    const now = Date.now();
+    if (parsed && typeof parsed === 'object') {
+      for (const [sid, entry] of Object.entries(parsed)) {
+        if (
+          sid &&
+          entry &&
+          typeof entry.accessToken === 'string' &&
+          typeof entry.sessionExpiresAt === 'number' &&
+          entry.sessionExpiresAt > now
+        ) {
+          sessions.set(sid, entry);
+        }
+      }
+    }
+  } catch {
+    // Ignore missing/unreadable session store on cold start
+  }
+}
+
+function persistSessionsToDisk(): void {
+  try {
+    const obj: Record<string, OAuthSessionEntry> = {};
+    const now = Date.now();
+    for (const [sid, entry] of sessions.entries()) {
+      if (entry.sessionExpiresAt > now) {
+        obj[sid] = entry;
+      }
+    }
+    const key = getSessionEncryptionKey();
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const plaintext = Buffer.from(JSON.stringify(obj), 'utf8');
+    const enc = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const payload = `${iv.toString('base64')}.${tag.toString('base64')}.${enc.toString('base64')}`;
+    const tmpFile = `${SESSION_STORE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, payload, { mode: 0o600, encoding: 'utf8' });
+    fs.renameSync(tmpFile, SESSION_STORE_FILE);
+  } catch {
+    // Ignore transient disk persistence errors
+  }
+}
 
 export function getAppUrl(): string {
   const raw = String(process.env['APP_URL'] || 'http://localhost:3000').trim();
@@ -203,6 +300,7 @@ export function consumeOAuthState(
 }
 
 export function saveOAuthSession(sessionId: string, data: Omit<OAuthSessionEntry, 'sessionExpiresAt'>): void {
+  loadSessionsFromDiskOnce();
   const now = Date.now();
   for (const [key, entry] of sessions.entries()) {
     if (entry.sessionExpiresAt <= now) sessions.delete(key);
@@ -216,21 +314,28 @@ export function saveOAuthSession(sessionId: string, data: Omit<OAuthSessionEntry
     ...data,
     sessionExpiresAt: now + SESSION_TTL_MS,
   });
+  persistSessionsToDisk();
 }
 
 export function getOAuthSession(sessionId: string | undefined): OAuthSessionEntry | null {
   if (!sessionId) return null;
+  loadSessionsFromDiskOnce();
   const entry = sessions.get(sessionId);
   if (!entry) return null;
   if (entry.sessionExpiresAt <= Date.now()) {
     sessions.delete(sessionId);
+    persistSessionsToDisk();
     return null;
   }
   return entry;
 }
 
 export function deleteOAuthSession(sessionId: string | undefined): void {
-  if (sessionId) sessions.delete(sessionId);
+  if (!sessionId) return;
+  loadSessionsFromDiskOnce();
+  if (sessions.delete(sessionId)) {
+    persistSessionsToDisk();
+  }
 }
 
 export function savePendingDeviceCode(flowId: string, entry: PendingDeviceCode): void {

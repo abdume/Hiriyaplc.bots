@@ -11,6 +11,7 @@ import {
   DEFAULT_MICROSOFT_TENANT,
   MICROSOFT_SCOPES,
   SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
   STATE_COOKIE_NAME,
   consumeOAuthState,
   createOAuthState,
@@ -19,6 +20,7 @@ import {
   deletePendingDeviceCode,
   encodeGraphPath,
   getAppUrl,
+  getExpectedOrigin,
   getOAuthSession,
   getPendingDeviceCode,
   getRedirectUri,
@@ -3747,7 +3749,7 @@ async function startServer(): Promise<void> {
   async function ensureValidOneDriveSession(sessionId: string | undefined): Promise<{ session: OAuthSessionEntry; accessToken: string } | null> {
     const session = getOAuthSession(sessionId);
     if (!session || !sessionId) return null;
-    if (Date.now() < session.expiresAt - 120_000) {
+    if (Date.now() < session.expiresAt - 300_000) {
       return { session, accessToken: session.accessToken };
     }
     if (!session.refreshToken) {
@@ -3761,28 +3763,38 @@ async function startServer(): Promise<void> {
         refresh_token: session.refreshToken,
         scope: MICROSOFT_SCOPES,
       });
+      const source = session.source || 'web';
       const secret = String(process.env['MICROSOFT_CLIENT_SECRET'] || '').trim();
       const envClientId = String(process.env['MICROSOFT_CLIENT_ID'] || '').trim().toLowerCase();
-      if (secret && (!envClientId || session.clientId.toLowerCase() === envClientId)) {
+      if (source === 'web' && secret && (!envClientId || session.clientId.toLowerCase() === envClientId)) {
         form.set('client_secret', secret);
+      }
+
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      };
+      if (source === 'spa') {
+        headers['Origin'] = session.origin || getExpectedOrigin();
       }
 
       const resp = await fetch(tokenUrl, {
         method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
+        headers,
         body: form,
       });
-      const data = (await resp.json()) as {
+      const data = (await resp.json().catch(() => ({}))) as {
         access_token?: string;
         refresh_token?: string;
         expires_in?: number;
         error?: string;
       };
       if (!resp.ok || !data.access_token) {
-        return null;
+        if (data.error === 'invalid_grant') {
+          deleteOAuthSession(sessionId);
+          return null;
+        }
+        return Date.now() < session.expiresAt ? { session, accessToken: session.accessToken } : null;
       }
       const nextExpires = Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000;
       const updated: Omit<OAuthSessionEntry, 'sessionExpiresAt'> = {
@@ -3792,14 +3804,16 @@ async function startServer(): Promise<void> {
         clientId: session.clientId,
         tenant: session.tenant,
         account: session.account,
+        source,
+        origin: session.origin,
       };
       saveOAuthSession(sessionId, updated);
       return {
-        session: { ...updated, sessionExpiresAt: session.sessionExpiresAt },
+        session: { ...updated, sessionExpiresAt: Date.now() + SESSION_TTL_MS },
         accessToken: data.access_token,
       };
     } catch {
-      return null;
+      return Date.now() < session.expiresAt ? { session, accessToken: session.accessToken } : null;
     }
   }
 
@@ -4065,11 +4079,12 @@ async function startServer(): Promise<void> {
           clientId: pending.clientId,
           tenant: pending.tenant,
           account,
+          source: 'web',
         });
 
         res.cookie(SESSION_COOKIE_NAME, sessionId, {
           ...BASE_COOKIE_OPTIONS,
-          maxAge: 7 * 24 * 60 * 60 * 1000,
+          maxAge: SESSION_TTL_MS,
         });
         res.type('html').send(renderOAuthCallbackHtml(true));
       } catch (err) {
@@ -4084,6 +4099,12 @@ async function startServer(): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
     const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
     const valid = await ensureValidOneDriveSession(sid);
+    if (valid && sid) {
+      res.cookie(SESSION_COOKIE_NAME, sid, {
+        ...BASE_COOKIE_OPTIONS,
+        maxAge: SESSION_TTL_MS,
+      });
+    }
     res.json({
       ok: true,
       connected: Boolean(valid),
@@ -4096,6 +4117,51 @@ async function startServer(): Promise<void> {
       spaRedirectUri: `${getAppUrl()}/auth-callback.html`,
       appUrl: getAppUrl(),
     });
+  });
+
+  app.post('/api/onedrive/session', async (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      accessToken?: unknown;
+      refreshToken?: unknown;
+      expiresIn?: unknown;
+      clientId?: unknown;
+      tenant?: unknown;
+    };
+    const accessToken = typeof body.accessToken === 'string' ? body.accessToken.trim() : '';
+    const refreshToken = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
+    if (!accessToken || accessToken.length < 20) {
+      res.status(400).json({ ok: false, error: 'Invalid access token' });
+      return;
+    }
+    const clientId = sanitizeMicrosoftClientId(body.clientId);
+    const tenant = sanitizeMicrosoftTenant(body.tenant);
+    const account = await fetchMicrosoftProfile(accessToken);
+    if (!account) {
+      res.status(401).json({ ok: false, error: 'Microsoft rejected token verification' });
+      return;
+    }
+    const prevSid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    if (prevSid) deleteOAuthSession(prevSid);
+    const sessionId = crypto.randomBytes(32).toString('hex');
+    saveOAuthSession(sessionId, {
+      accessToken,
+      refreshToken,
+      expiresAt: Date.now() + Math.max(60, Number(body.expiresIn) || 3600) * 1000,
+      clientId,
+      tenant,
+      account,
+      source: 'spa',
+      origin: getExpectedOrigin(),
+    });
+    res.cookie(SESSION_COOKIE_NAME, sessionId, {
+      ...BASE_COOKIE_OPTIONS,
+      maxAge: SESSION_TTL_MS,
+    });
+    res.json({ ok: true, connected: true, account });
   });
 
   app.post(['/api/auth/logout', '/api/onedrive/logout'], (req: Request, res: Response) => {
@@ -4228,10 +4294,11 @@ async function startServer(): Promise<void> {
         clientId: entry.clientId,
         tenant: entry.tenant,
         account,
+        source: 'device_code',
       });
       res.cookie(SESSION_COOKIE_NAME, sessionId, {
         ...BASE_COOKIE_OPTIONS,
-        maxAge: 7 * 24 * 60 * 60 * 1000,
+        maxAge: SESSION_TTL_MS,
       });
       res.json({ ok: true, status: 'connected', account });
     } catch (err) {
