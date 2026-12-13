@@ -1,9 +1,35 @@
 /// <reference types="node" />
+import crypto from 'node:crypto';
 import express from 'express';
+import cookieParser from 'cookie-parser';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
+import {
+  DEFAULT_MICROSOFT_CLIENT_ID,
+  DEFAULT_MICROSOFT_TENANT,
+  MICROSOFT_SCOPES,
+  SESSION_COOKIE_NAME,
+  STATE_COOKIE_NAME,
+  consumeOAuthState,
+  createOAuthState,
+  createPkcePair,
+  deleteOAuthSession,
+  encodeGraphPath,
+  getAppUrl,
+  getOAuthSession,
+  getRedirectUri,
+  isAllowedRequestOrigin,
+  renderOAuthCallbackHtml,
+  sanitizeMicrosoftClientId,
+  sanitizeMicrosoftTenant,
+  sanitizeOneDrivePath,
+  sanitizeOneDriveSegment,
+  saveOAuthSession,
+  type OAuthAccountProfile,
+  type OAuthSessionEntry,
+} from './server/oauthHelpers.ts';
 
 interface TtsCacheEntry {
   audioBase64: string;
@@ -2042,7 +2068,9 @@ function upsertServerHomepageReceipt(receipt: UserHomepageReceipt, trackedUser?:
 
 async function startServer(): Promise<void> {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
+  app.use(cookieParser());
 
   app.get('/api/security-state', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -3676,6 +3704,550 @@ async function startServer(): Promise<void> {
       return;
     }
     res.json({ ok: true, id: safeId, botSnapshot });
+  });
+
+  const BASE_COOKIE_OPTIONS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/',
+  };
+  const STATE_COOKIE_BASE = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/',
+  };
+
+  async function fetchMicrosoftProfile(accessToken: string): Promise<OAuthAccountProfile | null> {
+    try {
+      const resp = await fetch('https://graph.microsoft.com/v1.0/me?$select=id,displayName,mail,userPrincipalName', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!resp.ok) return null;
+      const data = (await resp.json()) as {
+        id?: string;
+        displayName?: string;
+        mail?: string;
+        userPrincipalName?: string;
+      };
+      return {
+        id: data.id || undefined,
+        name: data.displayName || data.userPrincipalName || 'OneDrive Account',
+        email: data.mail || data.userPrincipalName || '',
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function ensureValidOneDriveSession(sessionId: string | undefined): Promise<{ session: OAuthSessionEntry; accessToken: string } | null> {
+    const session = getOAuthSession(sessionId);
+    if (!session || !sessionId) return null;
+    if (Date.now() < session.expiresAt - 120_000) {
+      return { session, accessToken: session.accessToken };
+    }
+    if (!session.refreshToken) {
+      return Date.now() < session.expiresAt ? { session, accessToken: session.accessToken } : null;
+    }
+    try {
+      const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(session.tenant)}/oauth2/v2.0/token`;
+      const form = new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: session.clientId,
+        refresh_token: session.refreshToken,
+        scope: MICROSOFT_SCOPES,
+      });
+      const secret = String(process.env['MICROSOFT_CLIENT_SECRET'] || '').trim();
+      const envClientId = String(process.env['MICROSOFT_CLIENT_ID'] || '').trim().toLowerCase();
+      if (secret && (!envClientId || session.clientId.toLowerCase() === envClientId)) {
+        form.set('client_secret', secret);
+      }
+
+      const resp = await fetch(tokenUrl, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: form,
+      });
+      const data = (await resp.json()) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        error?: string;
+      };
+      if (!resp.ok || !data.access_token) {
+        return null;
+      }
+      const nextExpires = Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000;
+      const updated: Omit<OAuthSessionEntry, 'sessionExpiresAt'> = {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || session.refreshToken,
+        expiresAt: nextExpires,
+        clientId: session.clientId,
+        tenant: session.tenant,
+        account: session.account,
+      };
+      saveOAuthSession(sessionId, updated);
+      return {
+        session: { ...updated, sessionExpiresAt: session.sessionExpiresAt },
+        accessToken: data.access_token,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function ensureOneDriveFolderHierarchy(accessToken: string, folderPath: string): Promise<void> {
+    const cleanRel = sanitizeOneDrivePath(folderPath);
+    if (!cleanRel) return;
+    const segments = cleanRel.split('/').filter(Boolean);
+    let currentPath = '';
+    for (const seg of segments) {
+      const nextPath = currentPath ? `${currentPath}/${seg}` : seg;
+      const checkUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeGraphPath(nextPath)}?$select=id,name,folder`;
+      const checkResp = await fetch(checkUrl, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (checkResp.ok) {
+        currentPath = nextPath;
+        continue;
+      }
+      const parentUrl = currentPath
+        ? `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeGraphPath(currentPath)}:/children`
+        : 'https://graph.microsoft.com/v1.0/me/drive/root/children';
+      const createResp = await fetch(parentUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          name: seg,
+          folder: {},
+          '@microsoft.graph.conflictBehavior': 'fail',
+        }),
+      });
+      if (!createResp.ok && createResp.status !== 409) {
+        const errTxt = await createResp.text().catch(() => '');
+        throw new Error(`OneDrive folder error (${createResp.status}): ${errTxt.slice(0, 220)}`);
+      }
+      currentPath = nextPath;
+    }
+  }
+
+  async function uploadBufferToOneDrive(
+    accessToken: string,
+    folderPath: string,
+    fileName: string,
+    buf: Buffer,
+    contentType: string,
+  ): Promise<{ id?: string; name?: string; webUrl?: string; size?: number; path: string }> {
+    const cleanFolder = sanitizeOneDrivePath(folderPath);
+    const safeFile = sanitizeOneDriveSegment(fileName, 'TableBot_Data.xlsx');
+    if (cleanFolder) {
+      await ensureOneDriveFolderHierarchy(accessToken, cleanFolder);
+    }
+    const fullPath = cleanFolder ? `${cleanFolder}/${safeFile}` : safeFile;
+    const encodedFullPath = encodeGraphPath(fullPath);
+
+    if (buf.length <= 4 * 1024 * 1024) {
+      const uploadUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${encodedFullPath}:/content`;
+      let resp = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': contentType || 'application/octet-stream',
+        },
+        body: new Uint8Array(buf),
+      });
+      if (resp.status === 429) {
+        const retrySec = Number(resp.headers.get('retry-after')) || 2;
+        await new Promise((r) => setTimeout(r, Math.min(8000, Math.max(500, retrySec * 1000))));
+        resp = await fetch(uploadUrl, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': contentType || 'application/octet-stream',
+          },
+          body: new Uint8Array(buf),
+        });
+      }
+      const json = (await resp.json().catch(() => ({}))) as {
+        id?: string;
+        name?: string;
+        webUrl?: string;
+        size?: number;
+        error?: { message?: string };
+      };
+      if (!resp.ok) {
+        throw new Error(json?.error?.message || `OneDrive upload failed (${resp.status})`);
+      }
+      return {
+        id: json.id,
+        name: json.name || safeFile,
+        webUrl: json.webUrl,
+        size: json.size ?? buf.length,
+        path: `/${fullPath}`,
+      };
+    }
+
+    const sessionResp = await fetch(
+      `https://graph.microsoft.com/v1.0/me/drive/root:/${encodedFullPath}:/createUploadSession`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          item: {
+            '@microsoft.graph.conflictBehavior': 'replace',
+            name: safeFile,
+          },
+        }),
+      },
+    );
+    const sessionJson = (await sessionResp.json().catch(() => ({}))) as {
+      uploadUrl?: string;
+      error?: { message?: string };
+    };
+    if (!sessionResp.ok || !sessionJson.uploadUrl) {
+      throw new Error(sessionJson?.error?.message || `Could not open OneDrive upload session (${sessionResp.status})`);
+    }
+
+    const chunkSize = 327680 * 10; // 3.2 MiB (exact multiple of 320 KiB required by Microsoft Graph)
+    const total = buf.length;
+    let offset = 0;
+    let lastItem: { id?: string; name?: string; webUrl?: string; size?: number } = {};
+    while (offset < total) {
+      const end = Math.min(offset + chunkSize, total);
+      const slice = buf.subarray(offset, end);
+      const chunkResp = await fetch(sessionJson.uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Length': String(slice.length),
+          'Content-Range': `bytes ${offset}-${end - 1}/${total}`,
+        },
+        body: new Uint8Array(slice),
+      });
+      if (!chunkResp.ok) {
+        const chunkErr = await chunkResp.text().catch(() => '');
+        throw new Error(`OneDrive chunk upload failed (${chunkResp.status}): ${chunkErr.slice(0, 200)}`);
+      }
+      const chunkBody = (await chunkResp.json().catch(() => ({}))) as {
+        id?: string;
+        name?: string;
+        webUrl?: string;
+        size?: number;
+      };
+      if (chunkBody && chunkBody.id) {
+        lastItem = chunkBody;
+      }
+      offset = end;
+    }
+    return {
+      id: lastItem.id,
+      name: lastItem.name || safeFile,
+      webUrl: lastItem.webUrl,
+      size: lastItem.size ?? total,
+      path: `/${fullPath}`,
+    };
+  }
+
+  app.get(['/api/auth/url', '/api/onedrive/auth/url'], (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const clientSecret = String(process.env['MICROSOFT_CLIENT_SECRET'] || '').trim();
+    const envClientId = String(process.env['MICROSOFT_CLIENT_ID'] || '').trim().toLowerCase();
+    const clientId = sanitizeMicrosoftClientId(req.query['clientId']);
+    if (!clientSecret || (envClientId && clientId !== envClientId)) {
+      res.status(400).json({
+        ok: false,
+        needsSpaPkce: true,
+        error: 'No matching MICROSOFT_CLIENT_SECRET for this clientId; use SPA PKCE popup flow.',
+      });
+      return;
+    }
+    const tenant = sanitizeMicrosoftTenant(req.query['tenant']);
+    const redirectUri = getRedirectUri('/auth/callback');
+    const { codeVerifier, codeChallenge } = createPkcePair();
+    const { state, nonce } = createOAuthState({
+      codeVerifier,
+      clientId,
+      tenant,
+      redirectUri,
+    });
+
+    res.cookie(STATE_COOKIE_NAME, nonce, {
+      ...STATE_COOKIE_BASE,
+      maxAge: 10 * 60 * 1000,
+    });
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      response_type: 'code',
+      redirect_uri: redirectUri,
+      response_mode: 'query',
+      scope: MICROSOFT_SCOPES,
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
+      prompt: 'select_account',
+    });
+    const url = `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/authorize?${params.toString()}`;
+    res.json({ ok: true, url, redirectUri, clientId, tenant });
+  });
+
+  app.get(
+    ['/auth/callback', '/auth/callback/', '/Hiriyaplc.bots/auth/callback', '/Hiriyaplc.bots/auth/callback/'],
+    async (req: Request, res: Response) => {
+      const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+      const errorDescription = typeof req.query['error_description'] === 'string' ? req.query['error_description'] : undefined;
+      const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+      const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+      const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+
+      res.clearCookie(STATE_COOKIE_NAME, STATE_COOKIE_BASE);
+
+      const pending = !error && code ? consumeOAuthState(state, stateNonce) : null;
+      if (error || !code || !pending) {
+        const msg = errorDescription || error || 'Invalid or expired OAuth state. Please try connecting again.';
+        res.status(400).type('html').send(renderOAuthCallbackHtml(false, msg));
+        return;
+      }
+
+      try {
+        const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(pending.tenant)}/oauth2/v2.0/token`;
+        const form = new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: pending.clientId,
+          code,
+          redirect_uri: pending.redirectUri,
+          code_verifier: pending.codeVerifier,
+          scope: MICROSOFT_SCOPES,
+        });
+        const clientSecret = String(process.env['MICROSOFT_CLIENT_SECRET'] || '').trim();
+        const envClientId = String(process.env['MICROSOFT_CLIENT_ID'] || '').trim().toLowerCase();
+        if (clientSecret && (!envClientId || pending.clientId.toLowerCase() === envClientId)) {
+          form.set('client_secret', clientSecret);
+        }
+
+        const tokenResp = await fetch(tokenUrl, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: form,
+        });
+        const tokenData = (await tokenResp.json().catch(() => ({}))) as {
+          access_token?: string;
+          refresh_token?: string;
+          expires_in?: number;
+          error?: string;
+          error_description?: string;
+        };
+        if (!tokenResp.ok || !tokenData.access_token) {
+          throw new Error(tokenData.error_description || tokenData.error || 'Token exchange failed');
+        }
+
+        const account = await fetchMicrosoftProfile(tokenData.access_token);
+        const sessionId = crypto.randomBytes(32).toString('hex');
+        saveOAuthSession(sessionId, {
+          accessToken: tokenData.access_token,
+          refreshToken: tokenData.refresh_token || '',
+          expiresAt: Date.now() + Math.max(60, Number(tokenData.expires_in) || 3600) * 1000,
+          clientId: pending.clientId,
+          tenant: pending.tenant,
+          account,
+        });
+
+        res.cookie(SESSION_COOKIE_NAME, sessionId, {
+          ...BASE_COOKIE_OPTIONS,
+          maxAge: 7 * 24 * 60 * 60 * 1000,
+        });
+        res.type('html').send(renderOAuthCallbackHtml(true));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Token exchange failed';
+        console.error('Microsoft OAuth callback error:', message);
+        res.status(500).type('html').send(renderOAuthCallbackHtml(false, message));
+      }
+    },
+  );
+
+  app.get(['/api/auth/status', '/api/onedrive/status'], async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const valid = await ensureValidOneDriveSession(sid);
+    res.json({
+      ok: true,
+      connected: Boolean(valid),
+      account: valid ? valid.session.account : null,
+      expiresAt: valid ? valid.session.expiresAt : null,
+      hasServerSecret: Boolean(String(process.env['MICROSOFT_CLIENT_SECRET'] || '').trim()),
+      defaultClientId: sanitizeMicrosoftClientId(process.env['MICROSOFT_CLIENT_ID']),
+      defaultTenant: sanitizeMicrosoftTenant(process.env['MICROSOFT_TENANT_ID']),
+      backendRedirectUri: getRedirectUri('/auth/callback'),
+      spaRedirectUri: `${getAppUrl()}/auth-callback.html`,
+      appUrl: getAppUrl(),
+    });
+  });
+
+  app.post(['/api/auth/logout', '/api/onedrive/logout'], (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin' });
+      return;
+    }
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    deleteOAuthSession(sid);
+    res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/onedrive/folder', async (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin' });
+      return;
+    }
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const valid = await ensureValidOneDriveSession(sid);
+    if (!valid) {
+      res.status(401).json({ ok: false, error: 'Not connected to OneDrive' });
+      return;
+    }
+    const rawPath = req.body && typeof req.body === 'object' ? (req.body as { folderPath?: unknown }).folderPath : '';
+    const cleanPath = sanitizeOneDrivePath(rawPath);
+    if (!cleanPath) {
+      res.status(400).json({ ok: false, error: 'Invalid OneDrive folder path' });
+      return;
+    }
+    try {
+      await ensureOneDriveFolderHierarchy(valid.accessToken, cleanPath);
+      res.json({ ok: true, path: `/${cleanPath}` });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not create OneDrive folder';
+      res.status(400).json({ ok: false, error: message });
+    }
+  });
+
+  app.post('/api/onedrive/sync', async (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin' });
+      return;
+    }
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const valid = await ensureValidOneDriveSession(sid);
+    if (!valid) {
+      res.status(401).json({ ok: false, error: 'Not connected to OneDrive' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      folderPath?: unknown;
+      fileName?: unknown;
+      contentBase64?: unknown;
+      contentType?: unknown;
+    };
+    const folderPath = sanitizeOneDrivePath(body.folderPath);
+    const fileName = sanitizeOneDriveSegment(body.fileName, 'TableBot_Data.xlsx');
+    const b64 = typeof body.contentBase64 === 'string' ? body.contentBase64.trim() : '';
+    if (!b64) {
+      res.status(400).json({ ok: false, error: 'Missing file content' });
+      return;
+    }
+    const buf = Buffer.from(b64, 'base64');
+    if (buf.length === 0 || buf.length > 20 * 1024 * 1024) {
+      res.status(400).json({ ok: false, error: 'Invalid or oversized file payload (max 20 MB)' });
+      return;
+    }
+    const contentType =
+      typeof body.contentType === 'string' && /^[a-z0-9.+/-]{3,120}(?:;\s*charset=[a-z0-9-]+)?$/i.test(body.contentType.trim())
+        ? body.contentType.trim()
+        : 'application/octet-stream';
+    try {
+      const item = await uploadBufferToOneDrive(valid.accessToken, folderPath, fileName, buf, contentType);
+      res.json({ ok: true, item });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'OneDrive sync upload failed';
+      res.status(400).json({ ok: false, error: message });
+    }
+  });
+
+  app.get('/api/onedrive/files', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const valid = await ensureValidOneDriveSession(sid);
+    if (!valid) {
+      res.status(401).json({ ok: false, error: 'Not connected to OneDrive' });
+      return;
+    }
+    const cleanFolder = sanitizeOneDrivePath(req.query['folderPath']);
+    const listUrl = cleanFolder
+      ? `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeGraphPath(cleanFolder)}:/children?$top=200&$select=id,name,size,lastModifiedDateTime,webUrl,folder,file`
+      : 'https://graph.microsoft.com/v1.0/me/drive/root/children?$top=200&$select=id,name,size,lastModifiedDateTime,webUrl,folder,file';
+    try {
+      const resp = await fetch(listUrl, {
+        headers: { Authorization: `Bearer ${valid.accessToken}` },
+      });
+      if (resp.status === 404) {
+        res.json({ ok: true, items: [], path: cleanFolder ? `/${cleanFolder}` : '/' });
+        return;
+      }
+      const data = (await resp.json().catch(() => ({}))) as {
+        value?: Array<{
+          id?: string;
+          name?: string;
+          size?: number;
+          lastModifiedDateTime?: string;
+          webUrl?: string;
+          folder?: { childCount?: number };
+          file?: { mimeType?: string };
+        }>;
+        error?: { message?: string };
+      };
+      if (!resp.ok) {
+        res.status(400).json({ ok: false, error: data?.error?.message || `OneDrive browse error (${resp.status})` });
+        return;
+      }
+      res.json({ ok: true, items: Array.isArray(data.value) ? data.value : [], path: cleanFolder ? `/${cleanFolder}` : '/' });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to list OneDrive files';
+      res.status(400).json({ ok: false, error: message });
+    }
+  });
+
+  app.get('/api/onedrive/file-content', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const valid = await ensureValidOneDriveSession(sid);
+    if (!valid) {
+      res.status(401).json({ ok: false, error: 'Not connected to OneDrive' });
+      return;
+    }
+    const itemId = String(req.query['itemId'] || '').trim();
+    if (!/^[A-Za-z0-9!_.-]{6,180}$/.test(itemId)) {
+      res.status(400).json({ ok: false, error: 'Invalid OneDrive item id' });
+      return;
+    }
+    try {
+      const resp = await fetch(`https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(itemId)}/content`, {
+        headers: { Authorization: `Bearer ${valid.accessToken}` },
+      });
+      if (!resp.ok) {
+        res.status(400).json({ ok: false, error: `Could not download OneDrive item (${resp.status})` });
+        return;
+      }
+      const arr = new Uint8Array(await resp.arrayBuffer());
+      res.json({
+        ok: true,
+        contentType: resp.headers.get('content-type') || 'application/octet-stream',
+        contentBase64: Buffer.from(arr).toString('base64'),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not download OneDrive file';
+      res.status(400).json({ ok: false, error: message });
+    }
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {

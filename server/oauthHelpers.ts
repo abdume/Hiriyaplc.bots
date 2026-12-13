@@ -1,0 +1,254 @@
+import crypto from 'node:crypto';
+
+const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const MAX_PENDING_STATES = 1000;
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const MAX_SESSIONS = 5000;
+
+export const DEFAULT_MICROSOFT_CLIENT_ID = '3357ece6-1125-48d5-abf3-577f58cd3ca7';
+export const DEFAULT_MICROSOFT_TENANT = 'common';
+export const MICROSOFT_SCOPES = 'offline_access Files.ReadWrite User.Read';
+
+export interface OAuthAccountProfile {
+  name?: string;
+  email?: string;
+  id?: string;
+}
+
+export interface PendingOAuthState {
+  nonceHash: string;
+  codeVerifier: string;
+  clientId: string;
+  tenant: string;
+  redirectUri: string;
+  expiresAt: number;
+}
+
+export interface OAuthSessionEntry {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+  clientId: string;
+  tenant: string;
+  account: OAuthAccountProfile | null;
+  sessionExpiresAt: number;
+}
+
+const globalStore = globalThis as typeof globalThis & {
+  __oauthPendingStates?: Map<string, PendingOAuthState>;
+  __oauthSessions?: Map<string, OAuthSessionEntry>;
+};
+
+const pendingStates = (globalStore.__oauthPendingStates ??= new Map<string, PendingOAuthState>());
+const sessions = (globalStore.__oauthSessions ??= new Map<string, OAuthSessionEntry>());
+
+export const STATE_COOKIE_NAME = 'oauth_state_nonce';
+export const SESSION_COOKIE_NAME = 'oauth_session';
+
+export function getAppUrl(): string {
+  const raw = String(process.env['APP_URL'] || 'http://localhost:3000').trim();
+  return raw.replace(/\/+$/, '');
+}
+
+export function getExpectedOrigin(): string {
+  return new URL(getAppUrl()).origin;
+}
+
+export function isAllowedRequestOrigin(originHeader: string | undefined): boolean {
+  if (!originHeader) return false;
+  try {
+    return new URL(originHeader).origin === getExpectedOrigin();
+  } catch {
+    return false;
+  }
+}
+
+export function getRedirectUri(callbackPath = '/auth/callback'): string {
+  const configured = String(process.env['MICROSOFT_REDIRECT_URI'] || '').trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.toString();
+      }
+    } catch {
+      // fall through to APP_URL-derived URI
+    }
+  }
+  const normalizedPath = callbackPath.startsWith('/') ? callbackPath : `/${callbackPath}`;
+  return `${getAppUrl()}${normalizedPath}`;
+}
+
+export function sanitizeMicrosoftClientId(raw: unknown): string {
+  const val = String(raw || '').trim();
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val)) {
+    return val.toLowerCase();
+  }
+  const envId = String(process.env['MICROSOFT_CLIENT_ID'] || '').trim();
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(envId)) {
+    return envId.toLowerCase();
+  }
+  return DEFAULT_MICROSOFT_CLIENT_ID;
+}
+
+export function sanitizeMicrosoftTenant(raw: unknown): string {
+  const candidate = String(raw || process.env['MICROSOFT_TENANT_ID'] || DEFAULT_MICROSOFT_TENANT).trim();
+  if (/^(common|consumers|organizations|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(candidate)) {
+    return candidate.toLowerCase();
+  }
+  if (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(candidate)) {
+    return candidate.toLowerCase();
+  }
+  return DEFAULT_MICROSOFT_TENANT;
+}
+
+export function sanitizeOneDriveSegment(raw: unknown, fallback = 'Item'): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[\x00-\x1f\\/:*?"<>|#%]+/g, '_')
+    .replace(/^\.+|\.+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
+  return cleaned;
+}
+
+export function sanitizeOneDrivePath(rawPath: unknown): string {
+  const parts = String(rawPath || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && p !== '.' && p !== '..')
+    .map((p) => sanitizeOneDriveSegment(p, ''))
+    .filter((p) => p.length > 0);
+  return parts.join('/');
+}
+
+export function encodeGraphPath(relativePath: string): string {
+  return sanitizeOneDrivePath(relativePath)
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function toBase64Url(buf: Buffer): string {
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+export function createPkcePair(): { codeVerifier: string; codeChallenge: string } {
+  const codeVerifier = toBase64Url(crypto.randomBytes(48));
+  const codeChallenge = toBase64Url(crypto.createHash('sha256').update(codeVerifier, 'ascii').digest());
+  return { codeVerifier, codeChallenge };
+}
+
+export function createOAuthState(meta: {
+  codeVerifier: string;
+  clientId: string;
+  tenant: string;
+  redirectUri: string;
+}): { state: string; nonce: string } {
+  const now = Date.now();
+  for (const [key, entry] of pendingStates.entries()) {
+    if (entry.expiresAt <= now) pendingStates.delete(key);
+  }
+  while (pendingStates.size >= MAX_PENDING_STATES) {
+    const oldestKey = pendingStates.keys().next().value;
+    if (!oldestKey) break;
+    pendingStates.delete(oldestKey);
+  }
+  const state = crypto.randomBytes(32).toString('hex');
+  const nonce = crypto.randomBytes(32).toString('hex');
+  pendingStates.set(state, {
+    nonceHash: sha256Hex(nonce),
+    codeVerifier: meta.codeVerifier,
+    clientId: meta.clientId,
+    tenant: meta.tenant,
+    redirectUri: meta.redirectUri,
+    expiresAt: now + STATE_TTL_MS,
+  });
+  return { state, nonce };
+}
+
+export function consumeOAuthState(
+  incomingState: string | undefined,
+  cookieNonce: string | undefined,
+): PendingOAuthState | null {
+  if (!incomingState || !cookieNonce) return null;
+  const entry = pendingStates.get(incomingState);
+  if (!entry) return null;
+  pendingStates.delete(incomingState); // Single-use
+  if (entry.expiresAt <= Date.now()) return null;
+
+  const expectedBuf = Buffer.from(entry.nonceHash, 'utf8');
+  const actualBuf = Buffer.from(sha256Hex(cookieNonce), 'utf8');
+  if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+    return null;
+  }
+  return entry;
+}
+
+export function saveOAuthSession(sessionId: string, data: Omit<OAuthSessionEntry, 'sessionExpiresAt'>): void {
+  const now = Date.now();
+  for (const [key, entry] of sessions.entries()) {
+    if (entry.sessionExpiresAt <= now) sessions.delete(key);
+  }
+  while (sessions.size >= MAX_SESSIONS) {
+    const oldestKey = sessions.keys().next().value;
+    if (!oldestKey) break;
+    sessions.delete(oldestKey);
+  }
+  sessions.set(sessionId, {
+    ...data,
+    sessionExpiresAt: now + SESSION_TTL_MS,
+  });
+}
+
+export function getOAuthSession(sessionId: string | undefined): OAuthSessionEntry | null {
+  if (!sessionId) return null;
+  const entry = sessions.get(sessionId);
+  if (!entry) return null;
+  if (entry.sessionExpiresAt <= Date.now()) {
+    sessions.delete(sessionId);
+    return null;
+  }
+  return entry;
+}
+
+export function deleteOAuthSession(sessionId: string | undefined): void {
+  if (sessionId) sessions.delete(sessionId);
+}
+
+export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string): string {
+  const payload = success
+    ? { type: 'OAUTH_AUTH_SUCCESS' }
+    : { type: 'OAUTH_AUTH_ERROR', error: String(errorMessage || 'Authentication failed') };
+  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const statusText = success
+    ? 'OneDrive connected successfully. This window will close automatically.'
+    : 'OneDrive authentication failed. You can close this window and try again.';
+
+  return `<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>OneDrive Authentication</title></head>
+  <body style="font-family:system-ui,-apple-system,sans-serif;padding:24px;text-align:center;color:#0F172A;background:#F8FAFC;">
+    <script>
+      (function () {
+        var msg = ${safeJson};
+        if (window.opener && window.opener !== window) {
+          try { window.opener.postMessage(msg, window.location.origin); } catch (e) {}
+          try { window.close(); } catch (e2) {}
+        } else {
+          window.location.replace('/');
+        }
+      })();
+    </script>
+    <p style="font-size:14px;font-weight:600;">${statusText.replace(/</g, '&lt;')}</p>
+  </body>
+</html>`;
+}
