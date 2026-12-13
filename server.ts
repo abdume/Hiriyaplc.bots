@@ -3746,6 +3746,22 @@ async function startServer(): Promise<void> {
     }
   }
 
+  const odRefreshInFlight = new Map<string, Promise<{ session: OAuthSessionEntry; accessToken: string } | null>>();
+  const odVerifiedFolderCache = new Map<string, number>();
+  const OD_FOLDER_CACHE_TTL_MS = 10 * 60 * 1000;
+
+  function clearVerifiedOneDriveFolderCache(folderPath?: string): void {
+    if (!folderPath) {
+      odVerifiedFolderCache.clear();
+      return;
+    }
+    const cleanRel = sanitizeOneDrivePath(folderPath).toLowerCase();
+    if (!cleanRel) return;
+    for (const k of odVerifiedFolderCache.keys()) {
+      if (k === cleanRel || k.startsWith(`${cleanRel}/`)) odVerifiedFolderCache.delete(k);
+    }
+  }
+
   async function ensureValidOneDriveSession(sessionId: string | undefined): Promise<{ session: OAuthSessionEntry; accessToken: string } | null> {
     const session = getOAuthSession(sessionId);
     if (!session || !sessionId) return null;
@@ -3755,80 +3771,100 @@ async function startServer(): Promise<void> {
     if (!session.refreshToken) {
       return Date.now() < session.expiresAt ? { session, accessToken: session.accessToken } : null;
     }
-    try {
-      const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(session.tenant)}/oauth2/v2.0/token`;
-      const form = new URLSearchParams({
-        grant_type: 'refresh_token',
-        client_id: session.clientId,
-        refresh_token: session.refreshToken,
-        scope: MICROSOFT_SCOPES,
-      });
-      const source = session.source || 'web';
-      const secret = String(process.env['MICROSOFT_CLIENT_SECRET'] || '').trim();
-      const envClientId = String(process.env['MICROSOFT_CLIENT_ID'] || '').trim().toLowerCase();
-      if (source === 'web' && secret && (!envClientId || session.clientId.toLowerCase() === envClientId)) {
-        form.set('client_secret', secret);
-      }
+    const existingRefresh = odRefreshInFlight.get(sessionId);
+    if (existingRefresh) return existingRefresh;
 
-      const headers: Record<string, string> = {
-        Accept: 'application/json',
-        'Content-Type': 'application/x-www-form-urlencoded',
-      };
-      if (source === 'spa') {
-        headers['Origin'] = session.origin || getExpectedOrigin();
-      }
-
-      const resp = await fetch(tokenUrl, {
-        method: 'POST',
-        headers,
-        body: form,
-      });
-      const data = (await resp.json().catch(() => ({}))) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-        error?: string;
-      };
-      if (!resp.ok || !data.access_token) {
-        if (data.error === 'invalid_grant') {
-          deleteOAuthSession(sessionId);
-          return null;
+    const refreshPromise = (async (): Promise<{ session: OAuthSessionEntry; accessToken: string } | null> => {
+      try {
+        const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(session.tenant)}/oauth2/v2.0/token`;
+        const form = new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: session.clientId,
+          refresh_token: session.refreshToken,
+          scope: MICROSOFT_SCOPES,
+        });
+        const source = session.source || 'web';
+        const secret = String(process.env['MICROSOFT_CLIENT_SECRET'] || '').trim();
+        const envClientId = String(process.env['MICROSOFT_CLIENT_ID'] || '').trim().toLowerCase();
+        if (source === 'web' && secret && (!envClientId || session.clientId.toLowerCase() === envClientId)) {
+          form.set('client_secret', secret);
         }
+
+        const headers: Record<string, string> = {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        };
+        if (source === 'spa') {
+          headers['Origin'] = session.origin || getExpectedOrigin();
+        }
+
+        const resp = await fetch(tokenUrl, {
+          method: 'POST',
+          headers,
+          body: form,
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          access_token?: string;
+          refresh_token?: string;
+          expires_in?: number;
+          error?: string;
+        };
+        if (!resp.ok || !data.access_token) {
+          if (data.error === 'invalid_grant') {
+            deleteOAuthSession(sessionId);
+            return null;
+          }
+          return Date.now() < session.expiresAt ? { session, accessToken: session.accessToken } : null;
+        }
+        const nextExpires = Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000;
+        const updated: Omit<OAuthSessionEntry, 'sessionExpiresAt'> = {
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token || session.refreshToken,
+          expiresAt: nextExpires,
+          clientId: session.clientId,
+          tenant: session.tenant,
+          account: session.account,
+          source,
+          origin: session.origin,
+        };
+        saveOAuthSession(sessionId, updated);
+        return {
+          session: { ...updated, sessionExpiresAt: Date.now() + SESSION_TTL_MS },
+          accessToken: data.access_token,
+        };
+      } catch {
         return Date.now() < session.expiresAt ? { session, accessToken: session.accessToken } : null;
+      } finally {
+        odRefreshInFlight.delete(sessionId);
       }
-      const nextExpires = Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000;
-      const updated: Omit<OAuthSessionEntry, 'sessionExpiresAt'> = {
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token || session.refreshToken,
-        expiresAt: nextExpires,
-        clientId: session.clientId,
-        tenant: session.tenant,
-        account: session.account,
-        source,
-        origin: session.origin,
-      };
-      saveOAuthSession(sessionId, updated);
-      return {
-        session: { ...updated, sessionExpiresAt: Date.now() + SESSION_TTL_MS },
-        accessToken: data.access_token,
-      };
-    } catch {
-      return Date.now() < session.expiresAt ? { session, accessToken: session.accessToken } : null;
-    }
+    })();
+
+    odRefreshInFlight.set(sessionId, refreshPromise);
+    return refreshPromise;
   }
 
-  async function ensureOneDriveFolderHierarchy(accessToken: string, folderPath: string): Promise<void> {
+  async function ensureOneDriveFolderHierarchy(accessToken: string, folderPath: string, forceVerify = false): Promise<void> {
     const cleanRel = sanitizeOneDrivePath(folderPath);
     if (!cleanRel) return;
     const segments = cleanRel.split('/').filter(Boolean);
+    const nowMs = Date.now();
     let currentPath = '';
     for (const seg of segments) {
       const nextPath = currentPath ? `${currentPath}/${seg}` : seg;
+      const cacheKey = nextPath.toLowerCase();
+      if (!forceVerify) {
+        const cachedUntil = odVerifiedFolderCache.get(cacheKey);
+        if (cachedUntil && cachedUntil > nowMs) {
+          currentPath = nextPath;
+          continue;
+        }
+      }
       const checkUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeGraphPath(nextPath)}?$select=id,name,folder`;
       const checkResp = await fetch(checkUrl, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       if (checkResp.ok) {
+        odVerifiedFolderCache.set(cacheKey, Date.now() + OD_FOLDER_CACHE_TTL_MS);
         currentPath = nextPath;
         continue;
       }
@@ -3851,6 +3887,7 @@ async function startServer(): Promise<void> {
         const errTxt = await createResp.text().catch(() => '');
         throw new Error(`OneDrive folder error (${createResp.status}): ${errTxt.slice(0, 220)}`);
       }
+      odVerifiedFolderCache.set(cacheKey, Date.now() + OD_FOLDER_CACHE_TTL_MS);
       currentPath = nextPath;
     }
   }
@@ -3880,6 +3917,18 @@ async function startServer(): Promise<void> {
         },
         body: new Uint8Array(buf),
       });
+      if (resp.status === 404 && cleanFolder) {
+        clearVerifiedOneDriveFolderCache(cleanFolder);
+        await ensureOneDriveFolderHierarchy(accessToken, cleanFolder, true);
+        resp = await fetch(uploadUrl, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': contentType || 'application/octet-stream',
+          },
+          body: new Uint8Array(buf),
+        });
+      }
       if (resp.status === 429) {
         const retrySec = Number(resp.headers.get('retry-after')) || 2;
         await new Promise((r) => setTimeout(r, Math.min(8000, Math.max(500, retrySec * 1000))));
