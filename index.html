@@ -11062,6 +11062,31 @@
       return matches;
     }
 
+    function parseStandaloneRowRangeToken(rawTok, totalRowsLen) {
+      var tok = String(rawTok === undefined || rawTok === null ? '' : rawTok).trim();
+      if (!tok) return { valid: false, startRowIdx: null, endRowIdx: null, isSingle: false, isDynamicEnd: false };
+      var mR = tok.match(/^(?:row\s*)?(\d+)\s*(?::|-|\.\.|to)\s*(\d+|last|end|last_data|lastdata)$/i);
+      if (mR) {
+        var r1 = Math.max(1, parseInt(mR[1], 10));
+        var rawEnd = String(mR[2] || '').toUpperCase();
+        var isDyn = (rawEnd === 'LAST' || rawEnd === 'END' || rawEnd === 'LAST_DATA' || rawEnd === 'LASTDATA');
+        var r2 = isDyn ? Math.max(r1, Number(totalRowsLen) || r1) : Math.max(1, parseInt(rawEnd, 10));
+        return {
+          valid: true,
+          startRowIdx: Math.min(r1, r2) - 1,
+          endRowIdx: Math.max(r1, r2) - 1,
+          isSingle: false,
+          isDynamicEnd: isDyn
+        };
+      }
+      var mS = tok.match(/^row\s*(\d+)$/i);
+      if (mS) {
+        var rs = Math.max(1, parseInt(mS[1], 10));
+        return { valid: true, startRowIdx: rs - 1, endRowIdx: rs - 1, isSingle: true, isDynamicEnd: false };
+      }
+      return { valid: false, startRowIdx: null, endRowIdx: null, isSingle: false, isDynamicEnd: false };
+    }
+
     function resolveFormulaRangeOrCol(rawToken, bot, curCol) {
       var tok = String(rawToken === undefined || rawToken === null ? '' : rawToken).trim();
       if (!tok || !bot || !Array.isArray(bot.columns)) {
@@ -11072,21 +11097,26 @@
       var isSingleCell = false;
       var hasExplicitRange = false;
       var base = tok;
+      var rowsLen = Array.isArray(bot.rows) ? bot.rows.length : 0;
 
-      var mBracketRange = tok.match(/^(.+?)\[\s*(\d+)\s*(?::|-|\.\.)\s*(\d+)\s*\]$/);
-      var mBracketSingle = !mBracketRange ? tok.match(/^(.+?)\[\s*(\d+)\s*\]$/) : null;
-      var mColonRange = (!mBracketRange && !mBracketSingle) ? tok.match(/^(.+?)\s*:\s*(\d+)\s*:\s*(\d+)$/) : null;
+      var mBracketRange = tok.match(/^(.+?)\[\s*(\d+)\s*(?::|-|\.\.)\s*(\d+|last|end|last_data|lastdata)\s*\]$/i);
+      var mBracketSingle = !mBracketRange ? tok.match(/^(.+?)\[\s*(\d+|last|end)\s*\]$/i) : null;
+      var mColonRange = (!mBracketRange && !mBracketSingle) ? tok.match(/^(.+?)\s*:\s*(\d+)\s*:\s*(\d+|last|end)$/i) : null;
 
       if (mBracketRange) {
         base = mBracketRange[1].trim();
         var r1 = Math.max(1, parseInt(mBracketRange[2], 10));
-        var r2 = Math.max(1, parseInt(mBracketRange[3], 10));
+        var rawB2 = String(mBracketRange[3] || '').toUpperCase();
+        var r2 = (rawB2 === 'LAST' || rawB2 === 'END' || rawB2 === 'LAST_DATA' || rawB2 === 'LASTDATA')
+          ? Math.max(r1, rowsLen)
+          : Math.max(1, parseInt(rawB2, 10));
         startRowIdx = Math.min(r1, r2) - 1;
         endRowIdx = Math.max(r1, r2) - 1;
         hasExplicitRange = true;
       } else if (mBracketSingle) {
         base = mBracketSingle[1].trim();
-        var rs = Math.max(1, parseInt(mBracketSingle[2], 10));
+        var rawBs = String(mBracketSingle[2] || '').toUpperCase();
+        var rs = (rawBs === 'LAST' || rawBs === 'END') ? Math.max(1, rowsLen) : Math.max(1, parseInt(rawBs, 10));
         startRowIdx = rs - 1;
         endRowIdx = rs - 1;
         isSingleCell = true;
@@ -11094,7 +11124,8 @@
       } else if (mColonRange) {
         base = mColonRange[1].trim();
         var c1 = Math.max(1, parseInt(mColonRange[2], 10));
-        var c2 = Math.max(1, parseInt(mColonRange[3], 10));
+        var rawC2 = String(mColonRange[3] || '').toUpperCase();
+        var c2 = (rawC2 === 'LAST' || rawC2 === 'END') ? Math.max(c1, rowsLen) : Math.max(1, parseInt(rawC2, 10));
         startRowIdx = Math.min(c1, c2) - 1;
         endRowIdx = Math.max(c1, c2) - 1;
         hasExplicitRange = true;
@@ -11473,6 +11504,13 @@
       var ai = 1;
       while (ai < args.length) {
         var argA = args[ai];
+        var standaloneRng = parseStandaloneRowRangeToken(argA, totalRows);
+        if (standaloneRng.valid && ai === args.length - 1 && condSpecs.length >= 1) {
+          if (standaloneRng.startRowIdx !== null) startIdx = Math.max(startIdx, standaloneRng.startRowIdx);
+          if (standaloneRng.endRowIdx !== null) endIdx = Math.min(endIdx, standaloneRng.endRowIdx);
+          ai += 1;
+          continue;
+        }
         var hasTopCmp = Boolean(splitTopLevelBinaryOp(stripOuterMatchingParens(argA), ['==', '>=', '<=', '<>', '!=', '=', '>', '<']));
         var refA = !hasTopCmp ? resolveFormulaRangeOrCol(argA, ctx.bot, null) : null;
         if (!hasTopCmp && refA && refA.valid && (ai + 1) < args.length) {
@@ -11482,6 +11520,15 @@
           ai += 2;
         } else {
           var condRefs = extractReferencedColsInExpr(argA, ctx.bot, null);
+          var exprTrimmed = stripOuterMatchingParens(argA);
+          var mRngInCond = exprTrimmed.match(/\[(\d+)\s*(?::|-|\.\.)\s*(\d+|last|end)\]/i);
+          if (mRngInCond) {
+            var rS1 = Math.max(1, parseInt(mRngInCond[1], 10));
+            var rS2Raw = String(mRngInCond[2] || '').toUpperCase();
+            var rS2 = (rS2Raw === 'LAST' || rS2Raw === 'END') ? Math.max(rS1, totalRows) : Math.max(1, parseInt(rS2Raw, 10));
+            startIdx = Math.max(startIdx, Math.min(rS1, rS2) - 1);
+            endIdx = Math.min(endIdx, Math.max(rS1, rS2) - 1);
+          }
           condSpecs.push({ kind: 'expr', expr: argA, cols: condRefs });
           ai += 1;
         }
@@ -11531,11 +11578,11 @@
       return out;
     }
 
-    function evalFormulaArgAsNumericList(argExpr, ctx) {
+    function evalFormulaArgAsNumericList(argExpr, ctx, overrideRowRng) {
       var trimmed = String(argExpr || '').trim();
       var mAbsWrap = trimmed.match(/^ABS\s*\(([\s\S]+)\)$/i);
       if (mAbsWrap && findClosingParen(trimmed, trimmed.indexOf('(')) === trimmed.length - 1) {
-        var innerList = evalFormulaArgAsNumericList(mAbsWrap[1], ctx);
+        var innerList = evalFormulaArgAsNumericList(mAbsWrap[1], ctx, overrideRowRng);
         if (innerList !== null) {
           return innerList.map(function (v) { return Math.abs(v); });
         }
@@ -11547,10 +11594,15 @@
       }
       if (ctx && ctx.bot) {
         var ref = resolveFormulaRangeOrCol(trimmed, ctx.bot, null);
-        if (ref.valid && ref.cols.length > 0 && (ref.hasExplicitRange || !ctx.row) && !ref.isSingleCell) {
+        var hasRangeOverride = Boolean(overrideRowRng && overrideRowRng.valid);
+        if (ref.valid && ref.cols.length > 0 && (ref.hasExplicitRange || hasRangeOverride || !ctx.row) && !ref.isSingleCell) {
           var rows = Array.isArray(ctx.bot.rows) ? ctx.bot.rows : [];
           var sIdx = ref.startRowIdx !== null ? Math.max(0, ref.startRowIdx) : 0;
           var eIdx = ref.endRowIdx !== null ? Math.min(rows.length - 1, ref.endRowIdx) : (rows.length - 1);
+          if (hasRangeOverride) {
+            if (overrideRowRng.startRowIdx !== null) sIdx = Math.max(sIdx, overrideRowRng.startRowIdx);
+            if (overrideRowRng.endRowIdx !== null) eIdx = Math.min(eIdx, overrideRowRng.endRowIdx);
+          }
           var list = [];
           for (var ri = sIdx; ri <= eIdx; ri++) {
             var rr = rows[ri];
@@ -11571,11 +11623,25 @@
 
       if (fn === 'SUMIF') {
         var args = splitTopLevelFormulaArgs(rawArgsStr);
-        if (args.length < 2 || args.length > 3 || !bot) return NaN;
+        if (args.length < 2 || args.length > 4 || !bot) return NaN;
         var critRef = resolveFormulaRangeOrCol(args[0], bot, null);
         if (!critRef.valid || critRef.cols.length === 0) return NaN;
         var critVal = resolveCriteriaStringValue(args[1], ctx);
-        var sumExpr = args.length === 3 ? args[2] : args[0];
+        var explicitRowRng = null;
+        var sumExpr = args[0];
+        if (args.length === 4) {
+          sumExpr = args[2];
+          explicitRowRng = parseStandaloneRowRangeToken(args[3], rows.length);
+          if (!explicitRowRng.valid) return NaN;
+        } else if (args.length === 3) {
+          var maybeRng3 = parseStandaloneRowRangeToken(args[2], rows.length);
+          if (maybeRng3.valid && !resolveFormulaRangeOrCol(args[2], bot, null).valid) {
+            explicitRowRng = maybeRng3;
+            sumExpr = args[0];
+          } else {
+            sumExpr = args[2];
+          }
+        }
         var sumRef = resolveFormulaRangeOrCol(sumExpr, bot, null);
         var sumCols = sumRef.valid ? sumRef.cols : extractReferencedColsInExpr(sumExpr, bot, null);
         if (rows.length === 0) return 0;
@@ -11585,6 +11651,10 @@
         if (critRef.endRowIdx !== null) eIdx = Math.min(eIdx, critRef.endRowIdx);
         if (sumRef.valid && sumRef.startRowIdx !== null) sIdx = Math.max(sIdx, sumRef.startRowIdx);
         if (sumRef.valid && sumRef.endRowIdx !== null) eIdx = Math.min(eIdx, sumRef.endRowIdx);
+        if (explicitRowRng && explicitRowRng.valid) {
+          if (explicitRowRng.startRowIdx !== null) sIdx = Math.max(sIdx, explicitRowRng.startRowIdx);
+          if (explicitRowRng.endRowIdx !== null) eIdx = Math.min(eIdx, explicitRowRng.endRowIdx);
+        }
 
         var total = 0;
         for (var ri = sIdx; ri <= eIdx; ri++) {
@@ -11608,15 +11678,27 @@
 
       if (fn === 'SUMIFS') {
         var argsS = splitTopLevelFormulaArgs(rawArgsStr);
-        if (argsS.length < 3 || argsS.length % 2 === 0 || !bot) return NaN;
+        if (argsS.length < 3 || !bot) return NaN;
         var sumExprS = argsS[0];
         var sumRefS = resolveFormulaRangeOrCol(sumExprS, bot, null);
         var sumColsS = sumRefS.valid ? sumRefS.cols : extractReferencedColsInExpr(sumExprS, bot, null);
         var sIdxS = (sumRefS.valid && sumRefS.startRowIdx !== null) ? sumRefS.startRowIdx : 0;
         var eIdxS = (sumRefS.valid && sumRefS.endRowIdx !== null) ? sumRefS.endRowIdx : (rows.length - 1);
+        var pairEndIdx = argsS.length;
+        if (argsS.length >= 4 && argsS.length % 2 === 0) {
+          var trailingRngS = parseStandaloneRowRangeToken(argsS[argsS.length - 1], rows.length);
+          if (trailingRngS.valid) {
+            if (trailingRngS.startRowIdx !== null) sIdxS = Math.max(sIdxS, trailingRngS.startRowIdx);
+            if (trailingRngS.endRowIdx !== null) eIdxS = Math.min(eIdxS, trailingRngS.endRowIdx);
+            pairEndIdx = argsS.length - 1;
+          } else {
+            return NaN;
+          }
+        }
+        if (pairEndIdx % 2 === 0) return NaN;
         var pairs = [];
         var allCritCols = [];
-        for (var pi = 1; pi < argsS.length; pi += 2) {
+        for (var pi = 1; pi < pairEndIdx; pi += 2) {
           var crRef = resolveFormulaRangeOrCol(argsS[pi], bot, null);
           if (!crRef.valid || crRef.cols.length === 0) return NaN;
           if (crRef.startRowIdx !== null) sIdxS = Math.max(sIdxS, crRef.startRowIdx);
@@ -11646,12 +11728,18 @@
 
       if (fn === 'COUNTIF') {
         var argsC = splitTopLevelFormulaArgs(rawArgsStr);
-        if (argsC.length !== 2 || !bot) return NaN;
+        if ((argsC.length !== 2 && argsC.length !== 3) || !bot) return NaN;
         var cRef = resolveFormulaRangeOrCol(argsC[0], bot, null);
         if (!cRef.valid || cRef.cols.length === 0) return NaN;
         var cVal = resolveCriteriaStringValue(argsC[1], ctx);
         var csIdx = cRef.startRowIdx !== null ? Math.max(0, cRef.startRowIdx) : 0;
         var ceIdx = cRef.endRowIdx !== null ? Math.min(rows.length - 1, cRef.endRowIdx) : (rows.length - 1);
+        if (argsC.length === 3) {
+          var cRng = parseStandaloneRowRangeToken(argsC[2], rows.length);
+          if (!cRng.valid) return NaN;
+          if (cRng.startRowIdx !== null) csIdx = Math.max(csIdx, cRng.startRowIdx);
+          if (cRng.endRowIdx !== null) ceIdx = Math.min(ceIdx, cRng.endRowIdx);
+        }
         var cnt = 0;
         for (var rc = csIdx; rc <= ceIdx; rc++) {
           var rrC = rows[rc];
@@ -11673,7 +11761,15 @@
         return filt.texts.length > 0 ? NaN : 0;
       }
 
+      if (fn === 'TODAY') {
+        return NaN;
+      }
+
       if (fn === 'ABS') {
+        var absSmartRes = evalAbsSmart(rawArgsStr, ctx);
+        if (absSmartRes && absSmartRes.isDateCalc) {
+          return absSmartRes.numericVal;
+        }
         var argsA = splitTopLevelFormulaArgs(rawArgsStr);
         if (argsA.length !== 1) return NaN;
         var vA = evalFormulaScalar(argsA[0], ctx);
@@ -11704,9 +11800,17 @@
       if (fn === 'SUM' || fn === 'AVG' || fn === 'AVERAGE' || fn === 'MIN' || fn === 'MAX' || fn === 'COUNT' || fn === 'COUNTA') {
         var argsAgg = splitTopLevelFormulaArgs(rawArgsStr);
         if (argsAgg.length === 0) return NaN;
+        var trailingAggRng = null;
+        if (argsAgg.length >= 2) {
+          var candAggRng = parseStandaloneRowRangeToken(argsAgg[argsAgg.length - 1], rows.length);
+          if (candAggRng && candAggRng.valid && (!bot || !resolveFormulaRangeOrCol(argsAgg[argsAgg.length - 1], bot, null).valid)) {
+            trailingAggRng = candAggRng;
+            argsAgg = argsAgg.slice(0, -1);
+          }
+        }
         var collected = [];
         for (var gi = 0; gi < argsAgg.length; gi++) {
-          var listVal = evalFilterArgSafe(argsAgg[gi], ctx);
+          var listVal = evalFilterArgSafe(argsAgg[gi], ctx, trailingAggRng);
           if (listVal !== null) {
             for (var li = 0; li < listVal.length; li++) collected.push(listVal[li]);
           } else {
@@ -11741,18 +11845,209 @@
       return NaN;
     }
 
-    function evalFilterArgSafe(argExpr, ctx) {
+    function evalFilterArgSafe(argExpr, ctx, overrideRowRng) {
       var trimmed = String(argExpr || '').trim();
       var mCountFilt = trimmed.match(/^FILTER\s*\(([\s\S]+)\)$/i);
       if (mCountFilt && findClosingParen(trimmed, trimmed.indexOf('(')) === trimmed.length - 1) {
         var fRes = evalFilterToValues(mCountFilt[1], ctx);
         return fRes.nums.length > 0 ? fRes.nums : fRes.values.map(function () { return 1; });
       }
-      return evalFormulaArgAsNumericList(trimmed, ctx);
+      return evalFormulaArgAsNumericList(trimmed, ctx, overrideRowRng);
+    }
+
+    function formatDualCalendarDate(dateOrMeta, includeMonthName) {
+      var meta = null;
+      if (dateOrMeta && dateOrMeta.ec && dateOrMeta.gy !== undefined) {
+        meta = dateOrMeta;
+      } else if (dateOrMeta instanceof Date) {
+        meta = parseFlexibleDateMeta(dateOrMeta.toISOString(), undefined, { calendarType: 'ethiopian' }, true);
+      } else {
+        meta = parseFlexibleDateMeta(dateOrMeta, undefined, { calendarType: 'ethiopian' }, true);
+      }
+      var ec = meta.ec;
+      var ecDmy = String(ec.day).padStart(2, '0') + '/' + String(ec.month).padStart(2, '0') + '/' + String(ec.year);
+      var gcDmy = String(meta.gd).padStart(2, '0') + '/' + String(meta.gm).padStart(2, '0') + '/' + String(meta.gy);
+      if (includeMonthName) {
+        var mList = (typeof state !== 'undefined' && state && state.lang === 'am' && Array.isArray(ETHIOPIAN_MONTHS_AM))
+          ? ETHIOPIAN_MONTHS_AM
+          : ETHIOPIAN_MONTHS_EN;
+        var mName = mList[ec.month - 1] || String(ec.month);
+        return 'EC: ' + ecDmy + ' (' + mName + ' ' + ec.day + ', ' + ec.year + ') · GC: ' + gcDmy;
+      }
+      return 'EC: ' + ecDmy + ' · GC: ' + gcDmy;
+    }
+
+    function getTodayDualDateMeta() {
+      var now = new Date();
+      var eat = getEthiopiaInstantParts(now);
+      var ec = gregorianPartsToEthiopian(eat.gy, eat.gm, eat.gd);
+      return {
+        date: new Date(eat.gy, eat.gm - 1, eat.gd, 12, 0, 0),
+        gy: eat.gy,
+        gm: eat.gm,
+        gd: eat.gd,
+        hh: eat.hh,
+        mm: eat.mm,
+        ss: eat.ss,
+        ec: ec,
+        ymd: eat.ymd,
+        utcDayMs: Date.UTC(eat.gy, eat.gm - 1, eat.gd)
+      };
+    }
+
+    function getTodayDualCalendarText() {
+      return formatDualCalendarDate(getTodayDualDateMeta(), true);
+    }
+
+    function isStandaloneTodayExpr(expr, bot, col) {
+      var trimmed = String(expr || '').trim();
+      if (!trimmed) return false;
+      if (/^TODAY\s*\(\s*\)$/i.test(trimmed)) return true;
+      if (/^TODAY$/i.test(trimmed)) {
+        if (bot && matchBotColumnsByName('TODAY', bot, col).length > 0) return false;
+        return true;
+      }
+      return false;
+    }
+
+    function resolveFormulaDateOperand(tokExpr, ctx) {
+      var s = stripOuterMatchingParens(String(tokExpr === undefined || tokExpr === null ? '' : tokExpr).trim());
+      if (!s) return { isDate: false, isBlank: true, meta: null };
+      if (isStandaloneTodayExpr(s, ctx ? ctx.bot : null, ctx ? ctx.col : null)) {
+        var tm = getTodayDualDateMeta();
+        return { isDate: true, isBlank: false, meta: tm, utcDayMs: tm.utcDayMs };
+      }
+      if (ctx && ctx.bot) {
+        var ref = resolveFormulaRangeOrCol(s, ctx.bot, null);
+        if (ref.valid && ref.cols.length > 0) {
+          var targetR = ctx.row;
+          if (ref.isSingleCell && Array.isArray(ctx.bot.rows) && ref.startRowIdx !== null) {
+            targetR = ctx.bot.rows[ref.startRowIdx] || null;
+          }
+          if (!targetR) return { isDate: false, isBlank: true, meta: null, isDateColRef: ref.cols[0].type === 'date' };
+          var rawCell = targetR[ref.cols[0].id];
+          var rawStr = (rawCell !== undefined && rawCell !== null) ? String(rawCell).trim() : '';
+          if (!rawStr) {
+            return { isDate: false, isBlank: true, meta: null, isDateColRef: ref.cols[0].type === 'date' };
+          }
+          if (isCellFormulaValue(rawStr) || isFormulaCol(ref.cols[0])) {
+            if (isStandaloneTodayExpr(rawStr.replace(/^=+/, '').trim(), ctx.bot, ref.cols[0])) {
+              var tm2 = getTodayDualDateMeta();
+              return { isDate: true, isBlank: false, meta: tm2, utcDayMs: tm2.utcDayMs };
+            }
+          }
+          if (ref.cols[0].type === 'date' || hasExplicitDatePattern(rawStr)) {
+            var cMeta = parseFlexibleDateMeta(rawStr, undefined, ref.cols[0], isEthiopianCol(ref.cols[0]) ? true : undefined);
+            if (cMeta && cMeta.parsedFromString) {
+              return {
+                isDate: true,
+                isBlank: false,
+                meta: cMeta,
+                utcDayMs: Date.UTC(cMeta.gy, cMeta.gm - 1, cMeta.gd)
+              };
+            }
+          }
+          return { isDate: false, isBlank: false, meta: null };
+        }
+      }
+      var unq = isQuotedFormulaLiteral(s) ? unwrapFormulaOuterQuotes(s) : s;
+      if (hasExplicitDatePattern(unq)) {
+        var dMeta = parseFlexibleDateMeta(unq, undefined, null, undefined);
+        if (dMeta && dMeta.parsedFromString) {
+          return {
+            isDate: true,
+            isBlank: false,
+            meta: dMeta,
+            utcDayMs: Date.UTC(dMeta.gy, dMeta.gm - 1, dMeta.gd)
+          };
+        }
+      }
+      return { isDate: false, isBlank: false, meta: null };
+    }
+
+    function fmtAbsDualDatePair(m1, m2, daysDiff) {
+      var ec1 = String(m1.ec.day).padStart(2, '0') + '/' + String(m1.ec.month).padStart(2, '0') + '/' + String(m1.ec.year);
+      var ec2 = String(m2.ec.day).padStart(2, '0') + '/' + String(m2.ec.month).padStart(2, '0') + '/' + String(m2.ec.year);
+      var gc1 = String(m1.gd).padStart(2, '0') + '/' + String(m1.gm).padStart(2, '0') + '/' + String(m1.gy);
+      var gc2 = String(m2.gd).padStart(2, '0') + '/' + String(m2.gm).padStart(2, '0') + '/' + String(m2.gy);
+      var dayLabel = daysDiff + (daysDiff === 1 ? ' day' : ' days');
+      return dayLabel + ' · EC: ' + ec1 + ' → ' + ec2 + ' | GC: ' + gc1 + ' → ' + gc2;
+    }
+
+    function evalAbsSmart(rawArgsStr, ctx) {
+      var argsA = splitTopLevelFormulaArgs(rawArgsStr);
+      if (argsA.length === 2) {
+        var op1 = resolveFormulaDateOperand(argsA[0], ctx);
+        var op2 = resolveFormulaDateOperand(argsA[1], ctx);
+        if (op1.isDate && op2.isDate) {
+          var days2 = Math.abs(Math.round((op2.utcDayMs - op1.utcDayMs) / 86400000));
+          return { isDateCalc: true, numericVal: days2, textVal: fmtAbsDualDatePair(op1.meta, op2.meta, days2) };
+        }
+        if ((op1.isDate && op2.isBlank) || (op2.isDate && op1.isBlank) || (op1.isDateColRef && op2.isBlank) || (op2.isDateColRef && op1.isBlank)) {
+          return { isDateCalc: true, numericVal: NaN, textVal: '' };
+        }
+        return { isDateCalc: false, numericVal: NaN, textVal: null };
+      }
+      if (argsA.length !== 1) return { isDateCalc: false, numericVal: NaN, textVal: null };
+      var innerExpr = stripOuterMatchingParens(argsA[0]);
+      var binSplit = splitTopLevelBinaryOp(innerExpr, ['-', '+']);
+      if (binSplit && binSplit.left && binSplit.right) {
+        var lDate = resolveFormulaDateOperand(binSplit.left, ctx);
+        var rDate = resolveFormulaDateOperand(binSplit.right, ctx);
+        if (lDate.isDate && rDate.isDate) {
+          var daysD = Math.abs(Math.round((rDate.utcDayMs - lDate.utcDayMs) / 86400000));
+          return { isDateCalc: true, numericVal: daysD, textVal: fmtAbsDualDatePair(lDate.meta, rDate.meta, daysD) };
+        }
+        if (lDate.isDate && !rDate.isDate) {
+          if (rDate.isBlank || rDate.isDateColRef) {
+            return { isDateCalc: true, numericVal: NaN, textVal: '' };
+          }
+          var offsetDaysL = evalFormulaScalar(binSplit.right, ctx);
+          if (!isNaN(offsetDaysL) && isFinite(offsetDaysL)) {
+            var shiftMsL = Math.round(offsetDaysL) * 86400000 * (binSplit.op === '-' ? -1 : 1);
+            var targetDtL = new Date(lDate.utcDayMs + shiftMsL);
+            var targetMetaL = parseFlexibleDateMeta(
+              targetDtL.getUTCFullYear() + '-' + String(targetDtL.getUTCMonth() + 1).padStart(2, '0') + '-' + String(targetDtL.getUTCDate()).padStart(2, '0'),
+              undefined,
+              { calendarType: 'gregorian' },
+              false
+            );
+            return { isDateCalc: true, numericVal: NaN, textVal: formatDualCalendarDate(targetMetaL, true) };
+          }
+        }
+        if (!lDate.isDate && rDate.isDate) {
+          if (lDate.isBlank || lDate.isDateColRef) {
+            return { isDateCalc: true, numericVal: NaN, textVal: '' };
+          }
+          var offsetDaysR = evalFormulaScalar(binSplit.left, ctx);
+          if (!isNaN(offsetDaysR) && isFinite(offsetDaysR) && binSplit.op === '+') {
+            var shiftMsR = Math.round(offsetDaysR) * 86400000;
+            var targetDtR = new Date(rDate.utcDayMs + shiftMsR);
+            var targetMetaR = parseFlexibleDateMeta(
+              targetDtR.getUTCFullYear() + '-' + String(targetDtR.getUTCMonth() + 1).padStart(2, '0') + '-' + String(targetDtR.getUTCDate()).padStart(2, '0'),
+              undefined,
+              { calendarType: 'gregorian' },
+              false
+            );
+            return { isDateCalc: true, numericVal: NaN, textVal: formatDualCalendarDate(targetMetaR, true) };
+          }
+        }
+        if ((lDate.isDate && rDate.isBlank) || (rDate.isDate && lDate.isBlank) || lDate.isDateColRef || rDate.isDateColRef) {
+          return { isDateCalc: true, numericVal: NaN, textVal: '' };
+        }
+      }
+      var singleDate = resolveFormulaDateOperand(innerExpr, ctx);
+      if (singleDate.isDate) {
+        return { isDateCalc: true, numericVal: NaN, textVal: formatDualCalendarDate(singleDate.meta, true) };
+      }
+      if (singleDate.isDateColRef && singleDate.isBlank) {
+        return { isDateCalc: true, numericVal: NaN, textVal: '' };
+      }
+      return { isDateCalc: false, numericVal: NaN, textVal: null };
     }
 
     var _BUILTIN_FORMULA_FN_MAP = {
-      SUMIF: true, SUMIFS: true, COUNTIF: true, FILTER: true, ABS: true,
+      SUMIF: true, SUMIFS: true, COUNTIF: true, FILTER: true, ABS: true, TODAY: true,
       SUM: true, AVG: true, AVERAGE: true, MIN: true, MAX: true,
       COUNT: true, COUNTA: true, ROUND: true, IF: true
     };
@@ -11956,26 +12251,35 @@
               }
               var fArgs = splitTopLevelFormulaArgs(inner);
               if (fnUp === 'SUMIF') {
-                if (fArgs.length < 2 || fArgs.length > 3) return 'SUMIF requires 2 or 3 arguments: SUMIF(criteria_col, criteria, [sum_col]).';
+                if (fArgs.length < 2 || fArgs.length > 4) return 'SUMIF requires 2 to 4 arguments: SUMIF(criteria_col, criteria, [sum_col], [row_range]).';
                 if (bot && !resolveFormulaRangeOrCol(fArgs[0], bot, null).valid) return 'SUMIF criteria column "' + fArgs[0] + '" not found.';
                 if (!fArgs[1]) return 'SUMIF criteria argument cannot be empty.';
-                if (fArgs.length === 3) {
-                  var sRefOk = bot && resolveFormulaRangeOrCol(fArgs[2], bot, null).valid;
+                if (fArgs.length >= 3) {
+                  var isArg3Rng = parseStandaloneRowRangeToken(fArgs[2], bot && bot.rows ? bot.rows.length : 0).valid;
+                  var sRefOk = (bot && resolveFormulaRangeOrCol(fArgs[2], bot, null).valid) || (fArgs.length === 3 && isArg3Rng);
                   if (!sRefOk) {
                     var errS3 = validateFnNode(fArgs[2]);
                     if (errS3) return errS3;
                   }
                 }
+                if (fArgs.length === 4) {
+                  if (!parseStandaloneRowRangeToken(fArgs[3], bot && bot.rows ? bot.rows.length : 0).valid) {
+                    return 'SUMIF 4th argument must be a row range like 1:39 or 200:300.';
+                  }
+                }
               } else if (fnUp === 'SUMIFS') {
-                if (fArgs.length < 3 || fArgs.length % 2 === 0) return 'SUMIFS requires odd number of arguments >= 3.';
+                if (fArgs.length < 3) return 'SUMIFS requires at least 3 arguments.';
               } else if (fnUp === 'COUNTIF') {
-                if (fArgs.length !== 2) return 'COUNTIF requires 2 arguments: COUNTIF(criteria_col, criteria).';
+                if (fArgs.length < 2 || fArgs.length > 3) return 'COUNTIF requires 2 or 3 arguments: COUNTIF(criteria_col, criteria, [row_range]).';
                 if (bot && !resolveFormulaRangeOrCol(fArgs[0], bot, null).valid) return 'COUNTIF column "' + fArgs[0] + '" not found.';
               } else if (fnUp === 'FILTER') {
-                if (fArgs.length < 2) return 'FILTER requires at least 2 arguments: FILTER(target_col, condition).';
+                if (fArgs.length < 2) return 'FILTER requires at least 2 arguments: FILTER(target_col, condition, [row_range]).';
+              } else if (fnUp === 'TODAY') {
+                if (fArgs.length > 0) return 'TODAY() takes no arguments.';
               } else if (fnUp === 'ABS') {
-                if (fArgs.length !== 1) return 'ABS() requires 1 argument.';
-                if (!/^FILTER\s*\(/i.test(fArgs[0])) {
+                if (fArgs.length < 1 || fArgs.length > 2) return 'ABS() requires 1 expression or 2 dates: ABS(Amount - Paid) or ABS(20/02/2019 - 20/04/2019).';
+                var absChk = evalAbsSmart(inner, { bot: bot, row: (bot && bot.rows && bot.rows[0]) || null, rowIdx: 0, col: col, depth: 0 });
+                if (!absChk.isDateCalc && fArgs.length === 1 && !/^FILTER\s*\(/i.test(fArgs[0])) {
                   var errAbs = validateFnNode(fArgs[0]);
                   if (errAbs) return errAbs;
                 }
@@ -11983,7 +12287,7 @@
                 if (fArgs.length === 0) return fnUp + '() requires at least one argument.';
                 for (var ai = 0; ai < fArgs.length; ai++) {
                   if (!fArgs[ai]) return 'Empty argument inside ' + fnUp + '(...).';
-                  var isRangeOnly = bot && resolveFormulaRangeOrCol(fArgs[ai], bot, null).valid;
+                  var isRangeOnly = (bot && resolveFormulaRangeOrCol(fArgs[ai], bot, null).valid) || parseStandaloneRowRangeToken(fArgs[ai], bot && bot.rows ? bot.rows.length : 0).valid;
                   if (!isRangeOnly) {
                     var errA = validateFnNode(fArgs[ai]);
                     if (errA) return errA;
@@ -12003,7 +12307,10 @@
           idx++;
         }
         var outClean = out
-          .replace(/(\{[^}]+\}|[A-Za-z0-9_\u00C0-\uFFFF ]+?)\[\s*\d+(?:\s*(?::|-|\.\.)\s*\d+)?\s*\]/g, '1')
+          .replace(/\bTODAY\b/gi, function (tokT) {
+            return (bot && matchBotColumnsByName('TODAY', bot, col).length > 0) ? tokT : '1';
+          })
+          .replace(/(\{[^}]+\}|[A-Za-z0-9_\u00C0-\uFFFF ]+?)\[\s*\d+(?:\s*(?::|-|\.\.)\s*(?:\d+|last|end|last_data|lastdata))?\s*\]/gi, '1')
           .replace(/(^|[^A-Za-z0-9_\u00C0-\uFFFF{])[A-Za-z]{1,2}\d+(?::[A-Za-z]{1,2}\d+)?(?=$|[^A-Za-z0-9_\u00C0-\uFFFF])/g, '$11');
         var resCol = resolveFormulaColumnRefs(outClean, col, bot, function () { return '1'; });
         if (/[{}]/.test(resCol)) return 'Unknown or unclosed column reference "{...}".';
@@ -12028,10 +12335,24 @@
       else if (col && col.formulaExpr && String(col.formulaExpr).trim()) expr = String(col.formulaExpr).trim().replace(/^=+/, '').trim();
       if (!expr) return null;
       expr = normalizeFormulaOperators(expr).trim();
+      var rIdx = getRow1BasedIndexFromList(row, bot.rows);
+      var fCtx = { bot: bot, row: row, rowIdx: rIdx, col: col, depth: d };
+
+      if (isStandaloneTodayExpr(expr, bot, col)) {
+        return getTodayDualCalendarText();
+      }
+
+      var mAbs = expr.match(/^ABS\s*\(([\s\S]+)\)$/i);
+      if (mAbs && findClosingParen(expr, expr.indexOf('(')) === expr.length - 1) {
+        var absRes = evalAbsSmart(mAbs[1], fCtx);
+        if (absRes && absRes.isDateCalc) {
+          return absRes.textVal !== null && absRes.textVal !== undefined ? absRes.textVal : '';
+        }
+      }
+
       var mFilt = expr.match(/^FILTER\s*\(([\s\S]+)\)$/i);
       if (mFilt && findClosingParen(expr, expr.indexOf('(')) === expr.length - 1) {
-        var rIdx = getRow1BasedIndexFromList(row, bot.rows);
-        var fRes = evalFilterToValues(mFilt[1], { bot: bot, row: row, rowIdx: rIdx, col: col, depth: d });
+        var fRes = evalFilterToValues(mFilt[1], fCtx);
         if (fRes.valid && fRes.nums.length === 0 && fRes.texts.length > 0) {
           return fRes.texts.join(', ');
         }
@@ -12071,7 +12392,9 @@
       expr = normalizeFormulaOperators(expr);
       if (!expr) return NaN;
 
-      // Blank-row guard for column-level formulas (does not suppress cell-level '=' overrides like Row 40 =SUMIF(...))
+      // Blank-row guard for column-level formulas referencing row values (does not suppress cell-level '=' overrides or standalone summary/TODAY formulas)
+      var isAggregateOrConstColFormula = isStandaloneTodayExpr(expr, bot, col) ||
+        /^(?:TODAY|SUM|SUMIF|SUMIFS|COUNTIF|FILTER|AVG|AVERAGE|MIN|MAX|COUNT|COUNTA)\s*\(/i.test(expr);
       if (rawStr.charAt(0) !== '=' && bot && bot.columns && row) {
         var strippedNoFns = replaceTopLevelFormulaCalls(expr, { bot: bot, row: row, rowIdx: -1, col: col, depth: 99 });
         // Check if expression has direct row-level column refs outside aggregate functions
@@ -12098,7 +12421,7 @@
           if (cacheKey) _activeFormulaEvalCache[cacheKey] = NaN;
           return NaN;
         }
-        // Also if column formula uses current-row criteria inside SUMIF/SUMIFS/COUNTIF, keep completely blank trailing rows blank
+        // Keep trailing blank rows blank for row-level formulas unless standalone TODAY or no row-specific dependency
         var rowHasAnyUserVal = false;
         for (var hi = 0; hi < bot.columns.length; hi++) {
           var oc2 = bot.columns[hi];
@@ -12114,7 +12437,7 @@
             if (ov !== undefined && ov !== null && String(ov).trim() !== '') { rowHasAnyUserVal = true; break; }
           }
         }
-        if (!rowHasAnyUserVal) {
+        if (!rowHasAnyUserVal && !isAggregateOrConstColFormula) {
           if (cacheKey) _activeFormulaEvalCache[cacheKey] = NaN;
           return NaN;
         }
@@ -12148,10 +12471,10 @@
     function formatCell(val, col, row, bot) {
       if (isFormulaCol(col) || (row && bot && isCellFormulaValue(val))) {
         if (row && bot) {
-          var fnum = evalFormulaCell(row, col, bot, 0);
-          if (!isNaN(fnum)) return formatNumericValue(fnum, col);
           var ftxt = evalFormulaTextResult(row, col, bot, 0);
           if (ftxt !== null && ftxt !== undefined) return String(ftxt);
+          var fnum = evalFormulaCell(row, col, bot, 0);
+          if (!isNaN(fnum)) return formatNumericValue(fnum, col);
         } else {
           var pnum = parseNumSafe(val);
           if (!isNaN(pnum)) return formatNumericValue(pnum, col);
@@ -12176,33 +12499,76 @@
       opts = opts || {};
       var mode = String(opts.mode || 'SUMIF').toUpperCase();
       var critColName = String(opts.critColName || '').trim();
-      var critOp = String(opts.critOp || '=');
+      var rawOp = String(opts.critOp || opts.op || '=').trim();
+      var critOp = rawOp === 'row_col' ? 'CURRENT_ROW' : (rawOp.toLowerCase() === 'contains' ? 'CONTAINS' : rawOp);
       var critValRaw = String(opts.critVal !== undefined && opts.critVal !== null ? opts.critVal : '').trim();
       var sumColName = String(opts.sumColName || '').trim();
+      var absRightRaw = String(opts.absRight !== undefined && opts.absRight !== null ? opts.absRight : '').trim();
+      var rangeSpec = String(opts.rangeSpec !== undefined && opts.rangeSpec !== null ? opts.rangeSpec : '').trim();
       var useRange = Boolean(opts.useRowRange);
       var rStart = parseInt(opts.rowStart, 10);
       var rEnd = parseInt(opts.rowEnd, 10);
+      var rEndDyn = '';
+      if (!useRange && rangeSpec) {
+        var mSpec = rangeSpec.match(/^(?:row\s*)?(\d+)\s*(?::|-|\.\.|to)\s*(\d+|last|end)$/i);
+        if (mSpec) {
+          useRange = true;
+          rStart = Math.max(1, parseInt(mSpec[1], 10));
+          var endRaw = String(mSpec[2] || '').toUpperCase();
+          if (endRaw === 'LAST' || endRaw === 'END') {
+            rEndDyn = 'LAST';
+            rEnd = rStart;
+          } else {
+            rEnd = Math.max(rStart, parseInt(endRaw, 10));
+          }
+        } else {
+          var mSingle = rangeSpec.match(/^(?:row\s*)?(\d+)$/i);
+          if (mSingle) {
+            useRange = true;
+            rStart = Math.max(1, parseInt(mSingle[1], 10));
+            rEnd = rStart;
+          }
+        }
+      }
       var wrapAbs = Boolean(opts.wrapAbs);
 
       var fmtRef = function (cname) {
         if (!cname) return '';
         var base = '{' + cname + '}';
-        if (useRange && !isNaN(rStart) && !isNaN(rEnd) && rStart >= 1 && rEnd >= rStart) {
-          return base + '[' + rStart + ':' + rEnd + ']';
+        if (useRange && !isNaN(rStart) && rStart >= 1) {
+          if (rEndDyn) return base + '[' + rStart + ':' + rEndDyn + ']';
+          if (!isNaN(rEnd) && rEnd >= rStart) return base + '[' + rStart + ':' + rEnd + ']';
         }
         return base;
       };
 
+      if (mode === 'TODAY') {
+        return 'TODAY()';
+      }
+
       if (mode === 'ABS') {
-        var aTarget = sumColName ? fmtRef(sumColName) : (critColName ? fmtRef(critColName) : '0');
-        return 'ABS(' + aTarget + ')';
+        var customAbs = String(opts.absExpr || '').trim();
+        if (customAbs) return 'ABS(' + customAbs + ')';
+        var aLeft = sumColName ? fmtRef(sumColName) : (critColName ? fmtRef(critColName) : '0');
+        if (absRightRaw && absRightRaw !== '__NONE__') {
+          var aRight = absRightRaw === '__TODAY__'
+            ? 'TODAY()'
+            : (hasExplicitDatePattern(absRightRaw) ? absRightRaw : (/^[0-9.+-]+$/.test(absRightRaw) ? absRightRaw : fmtRef(absRightRaw)));
+          return 'ABS(' + aLeft + ' - ' + aRight + ')';
+        }
+        return 'ABS(' + aLeft + ')';
       }
 
       var critRefStr = fmtRef(critColName || sumColName);
       var sumRefStr = fmtRef(sumColName || critColName);
       var escLit = function (s) { return '"' + String(s || '').replace(/"/g, '\\"') + '"'; };
 
-      if (mode === 'FILTER' || mode === 'SUM_FILTER') {
+      if (mode === 'SUM') {
+        var sInner = wrapAbs ? ('ABS(' + sumRefStr + ')') : sumRefStr;
+        return 'SUM(' + sInner + ')';
+      }
+
+      if (mode === 'FILTER' || mode === 'SUM_FILTER' || mode === 'SUMFILTER') {
         var condStr = '';
         if (critOp === 'CURRENT_ROW') {
           condStr = fmtRef(critColName) + '={' + critColName + '}';
@@ -12215,7 +12581,7 @@
         }
         var targetInside = wrapAbs ? ('ABS(' + sumRefStr + ')') : sumRefStr;
         var fCore = 'FILTER(' + targetInside + ', ' + condStr + ')';
-        return mode === 'SUM_FILTER' ? ('SUM(' + fCore + ')') : fCore;
+        return (mode === 'SUM_FILTER' || mode === 'SUMFILTER') ? ('SUM(' + fCore + ')') : fCore;
       }
 
       var critExpr = '';
@@ -12229,9 +12595,348 @@
         critExpr = escLit(critOp + critValRaw);
       }
 
+      if (mode === 'COUNTIF') {
+        return 'COUNTIF(' + critRefStr + ', ' + critExpr + ')';
+      }
+
       var sumArg = wrapAbs ? ('ABS(' + sumRefStr + ')') : sumRefStr;
       var exprOut = 'SUMIF(' + critRefStr + ', ' + critExpr + ', ' + sumArg + ')';
       return exprOut;
+    }
+
+    function isRowMeaningfulDataRow(bot, row, ignoreColId) {
+      if (!bot || !row || !Array.isArray(bot.columns)) return false;
+      for (var i = 0; i < bot.columns.length; i++) {
+        var c = bot.columns[i];
+        if (!c || (ignoreColId && c.id === ignoreColId)) continue;
+        var v = row[c.id];
+        if (c.type === 'checkbox') {
+          if (v === true) return true;
+        } else if (c.type === 'date') {
+          if ((c.autoInsertDate !== true || row._dateEdited === true) && v !== undefined && v !== null && String(v).trim() !== '') {
+            return true;
+          }
+        } else if (!isFormulaCol(c)) {
+          if (v !== undefined && v !== null && String(v).trim() !== '') return true;
+        } else {
+          if (v !== undefined && v !== null && String(v).trim() !== '' && !(row._autoFormulaMeta && row._autoFormulaMeta[c.id])) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    function isPureAutoLastSummaryRow(bot, row) {
+      if (!bot || !row || !row._autoFormulaMeta || typeof row._autoFormulaMeta !== 'object') return false;
+      var hasLastMeta = false;
+      var metaKeys = Object.keys(row._autoFormulaMeta);
+      for (var k = 0; k < metaKeys.length; k++) {
+        var mm = row._autoFormulaMeta[metaKeys[k]];
+        if (mm && mm.targetMode === 'last_table_row') { hasLastMeta = true; break; }
+      }
+      if (!hasLastMeta) return false;
+      for (var i = 0; i < (bot.columns || []).length; i++) {
+        var c = bot.columns[i];
+        if (!c) continue;
+        if (row._autoFormulaMeta[c.id]) continue;
+        var v = row[c.id];
+        if (c.type === 'checkbox') {
+          if (v === true) return false;
+        } else if (c.type === 'date') {
+          if ((c.autoInsertDate !== true || row._dateEdited === true) && v !== undefined && v !== null && String(v).trim() !== '') return false;
+        } else if (v !== undefined && v !== null && String(v).trim() !== '') {
+          var txtV = String(v).trim();
+          var isSummaryLabelOnly = (c.type === 'text' || !c.type) && /^(?:grand\s*)?(?:total|sum|summary|subtotal|ድምር|ጠቅላላ)s?:?$/i.test(txtV);
+          if (!isSummaryLabelOnly) return false;
+        }
+      }
+      return true;
+    }
+
+    function getLastDataRowIndex(bot) {
+      if (!bot || !Array.isArray(bot.rows) || bot.rows.length === 0) return -1;
+      for (var i = bot.rows.length - 1; i >= 0; i--) {
+        if (isRowMeaningfulDataRow(bot, bot.rows[i], null)) return i;
+      }
+      return 0;
+    }
+
+    function getLastTableRowIndex(bot) {
+      if (!bot || !Array.isArray(bot.rows) || bot.rows.length === 0) return -1;
+      return bot.rows.length - 1;
+    }
+
+    function parseApplyRowTargetIndices(specStr, totalRows) {
+      var s = String(specStr || '').trim();
+      var out = [];
+      var seen = {};
+      if (!s) return out;
+      var parts = s.split(/[\s,;]+/);
+      for (var i = 0; i < parts.length; i++) {
+        var p = parts[i].trim();
+        if (!p) continue;
+        var mRng = p.match(/^(\d+)\s*(?::|-|\.\.)\s*(\d+)$/);
+        if (mRng) {
+          var a = Math.max(1, parseInt(mRng[1], 10));
+          var b = Math.max(1, parseInt(mRng[2], 10));
+          var lo = Math.min(a, b);
+          var hi = Math.min(50000, Math.max(a, b));
+          for (var r = lo; r <= hi; r++) {
+            var idx = r - 1;
+            if (!seen[idx]) { seen[idx] = true; out.push(idx); }
+          }
+          continue;
+        }
+        var mOne = p.match(/^(\d+)$/);
+        if (mOne) {
+          var rOne = Math.max(1, Math.min(50000, parseInt(mOne[1], 10)));
+          var idxOne = rOne - 1;
+          if (!seen[idxOne]) { seen[idxOne] = true; out.push(idxOne); }
+        }
+      }
+      out.sort(function (x, y) { return x - y; });
+      return out;
+    }
+
+    function getSelectedTableRowIndices1Based(bot, visibleRows) {
+      var out = [];
+      var seen = {};
+      if (!bot || !Array.isArray(bot.rows)) return out;
+      var rowIdxById = {};
+      for (var i = 0; i < bot.rows.length; i++) {
+        if (bot.rows[i] && bot.rows[i].id) rowIdxById[bot.rows[i].id] = i;
+      }
+      if (state && state.selectedRowIds) {
+        Object.keys(state.selectedRowIds).forEach(function (rid) {
+          if (state.selectedRowIds[rid] && Object.prototype.hasOwnProperty.call(rowIdxById, rid)) {
+            var idx = rowIdxById[rid];
+            if (!seen[idx]) { seen[idx] = true; out.push(idx + 1); }
+          }
+        });
+      }
+      if (state && state.selectedRange && state.selectedRange.botId === bot.id) {
+        var vList = Array.isArray(visibleRows) ? visibleRows : bot.rows;
+        var minR = Math.max(0, Math.min(state.selectedRange.anchorR, state.selectedRange.focusR));
+        var maxR = Math.min(vList.length - 1, Math.max(state.selectedRange.anchorR, state.selectedRange.focusR));
+        for (var vi = minR; vi <= maxR; vi++) {
+          var vr = vList[vi];
+          if (vr && vr.id && Object.prototype.hasOwnProperty.call(rowIdxById, vr.id)) {
+            var rIdx = rowIdxById[vr.id];
+            if (!seen[rIdx]) { seen[rIdx] = true; out.push(rIdx + 1); }
+          }
+        }
+      }
+      out.sort(function (a, b) { return a - b; });
+      return out;
+    }
+
+    function expandFormulaExprUpperRange(formulaStr, oldEnd1, newEnd1) {
+      var s = String(formulaStr || '');
+      if (!s || newEnd1 <= 0 || oldEnd1 === newEnd1) return s;
+      var oldStr = String(oldEnd1);
+      var newStr = String(newEnd1);
+      var escapedOld = oldStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      s = s.replace(new RegExp('(\\[\\s*\\d+\\s*(?::|-|\\.\\.)\\s*)' + escapedOld + '(\\s*\\])', 'g'), '$1' + newStr + '$2');
+      s = s.replace(new RegExp('([,\\(]\\s*(?:row\\s*)?\\d+\\s*(?::|-|\\.\\.)\\s*)' + escapedOld + '(\\s*[\\),])', 'gi'), '$1' + newStr + '$2');
+      s = s.replace(new RegExp('(\\b[A-Za-z]{1,2}\\d+\\s*:\\s*[A-Za-z]{1,2})' + escapedOld + '\\b', 'g'), '$1' + newStr);
+      return s;
+    }
+
+    function scopeFormulaExprForDataRange(rawExpr, rangeStart1, rangeEnd1) {
+      var expr = String(rawExpr || '').trim().replace(/^=+/, '').trim();
+      if (!expr || !rangeEnd1 || rangeEnd1 < 1) return expr;
+      var s1 = Math.max(1, Number(rangeStart1) || 1);
+      var e1 = Math.max(s1, Number(rangeEnd1));
+      if (/\[\s*\d+\s*(?::|-|\.\.)\s*(?:\d+|last|end)\s*\]/i.test(expr)) {
+        return expr;
+      }
+      var appendRangeToFnCall = function (fnStr) {
+        var openIdx = fnStr.indexOf('(');
+        var closeIdx = findClosingParen(fnStr, openIdx);
+        if (openIdx === -1 || closeIdx !== fnStr.length - 1) return fnStr;
+        var inner = fnStr.slice(openIdx + 1, closeIdx);
+        var args = splitTopLevelFormulaArgs(inner);
+        if (args.length > 0 && !parseStandaloneRowRangeToken(args[args.length - 1], e1).valid) {
+          return fnStr.slice(0, closeIdx) + ', ' + s1 + ':' + e1 + ')';
+        }
+        return fnStr;
+      };
+      if (/^SUMIF\s*\(/i.test(expr)) {
+        var openI = expr.indexOf('(');
+        var closeI = findClosingParen(expr, openI);
+        if (closeI === expr.length - 1) {
+          var inner = expr.slice(openI + 1, closeI);
+          var args = splitTopLevelFormulaArgs(inner);
+          if (args.length >= 2 && args.length <= 3 && !parseStandaloneRowRangeToken(args[args.length - 1], e1).valid) {
+            return expr.slice(0, closeI) + ', ' + s1 + ':' + e1 + ')';
+          }
+        }
+      } else if (/^(?:SUMIFS|COUNTIF|FILTER)\s*\(/i.test(expr)) {
+        return appendRangeToFnCall(expr);
+      } else if (/^SUM\s*\(\s*FILTER\s*\(/i.test(expr)) {
+        var outerOpen = expr.indexOf('(');
+        var outerClose = findClosingParen(expr, outerOpen);
+        if (outerClose === expr.length - 1) {
+          var innerFCall = expr.slice(outerOpen + 1, outerClose).trim();
+          return 'SUM(' + appendRangeToFnCall(innerFCall) + ')';
+        }
+      } else if (/^(?:SUM|AVG|AVERAGE|MIN|MAX|COUNT|COUNTA)\s*\(/i.test(expr)) {
+        var openS = expr.indexOf('(');
+        var closeS = findClosingParen(expr, openS);
+        if (closeS === expr.length - 1) {
+          var innerS = expr.slice(openS + 1, closeS).trim();
+          var argsS = splitTopLevelFormulaArgs(innerS);
+          if (argsS.length === 1 && !/^FILTER\s*\(/i.test(argsS[0]) && !/\[/.test(argsS[0])) {
+            var fnPrefix = expr.slice(0, openS).trim();
+            return fnPrefix + '(' + argsS[0] + '[' + s1 + ':' + e1 + '])';
+          }
+        }
+      }
+      return expr;
+    }
+
+    function appendRowWithAutoFormulaSync(bot, newRow, preferInsertBeforePureSummary) {
+      if (!bot || !Array.isArray(bot.rows) || !newRow) return { insertedAtIdx: -1, updatedFormulas: 0 };
+      var oldLen = bot.rows.length;
+      var oldLastRow = oldLen > 0 ? bot.rows[oldLen - 1] : null;
+      var doInsertBeforeSummary = Boolean(preferInsertBeforePureSummary !== false && oldLastRow && isPureAutoLastSummaryRow(bot, oldLastRow));
+      var insertedAtIdx = oldLen;
+
+      if (doInsertBeforeSummary) {
+        bot.rows.splice(oldLen - 1, 0, newRow);
+        insertedAtIdx = oldLen - 1;
+      } else {
+        bot.rows.push(newRow);
+        insertedAtIdx = bot.rows.length - 1;
+      }
+
+      var newLen = bot.rows.length;
+      var updatedCount = 0;
+      var movedDownKeys = {};
+
+      // If oldLastRow was a non-pure last_table_row summary and newRow was appended at bottom, move summary formula down to new last row first
+      if (!doInsertBeforeSummary && oldLastRow && oldLastRow._autoFormulaMeta) {
+        Object.keys(oldLastRow._autoFormulaMeta).forEach(function (cid) {
+          var meta = oldLastRow._autoFormulaMeta[cid];
+          if (!meta || meta.targetMode !== 'last_table_row') return;
+          var oldFormula = oldLastRow[cid];
+          if (!isCellFormulaValue(oldFormula)) return;
+          if (/^=\s*(?:SUMIF|SUMIFS|COUNTIF|FILTER|SUM|AVG|AVERAGE|MIN|MAX|COUNT|COUNTA|TODAY)\b/i.test(String(oldFormula))) {
+            var prevEndMove = Number(meta.trackedEnd) || oldLen;
+            var newHasData = isRowMeaningfulDataRow(bot, newRow, cid);
+            var targetEndMove = newHasData ? newLen : Math.max(1, newLen - 1);
+            var movedFormula = expandFormulaExprUpperRange(oldFormula, prevEndMove, targetEndMove);
+            newRow[cid] = movedFormula;
+            newRow._autoFormulaMeta = newRow._autoFormulaMeta || {};
+            newRow._autoFormulaMeta[cid] = Object.assign({}, meta, { trackedEnd: targetEndMove });
+            delete oldLastRow._autoFormulaMeta[cid];
+            oldLastRow[cid] = '';
+            movedDownKeys[newRow.id + '::' + cid] = true;
+            updatedCount++;
+          }
+        });
+      }
+
+      // Update any other cells tracked for auto-expanding ranges or last_table_row / last_data_row
+      for (var ri = 0; ri < bot.rows.length; ri++) {
+        var r = bot.rows[ri];
+        if (!r || !r._autoFormulaMeta || typeof r._autoFormulaMeta !== 'object') continue;
+        Object.keys(r._autoFormulaMeta).forEach(function (cid) {
+          if (movedDownKeys[r.id + '::' + cid]) return;
+          var meta = r._autoFormulaMeta[cid];
+          if (!meta || meta.autoExpand === false) return;
+          var curCell = r[cid];
+          if (!isCellFormulaValue(curCell)) return;
+          var oldEnd = Number(meta.trackedEnd) || (meta.targetMode === 'last_table_row' ? (doInsertBeforeSummary ? Math.max(1, oldLen - 1) : oldLen) : oldLen);
+          var nextEnd = meta.targetMode === 'last_table_row'
+            ? ((r === bot.rows[bot.rows.length - 1] && isPureAutoLastSummaryRow(bot, r)) ? Math.max(1, newLen - 1) : newLen)
+            : (oldEnd + 1);
+          if (nextEnd > oldEnd) {
+            var updatedExpr = expandFormulaExprUpperRange(curCell, oldEnd, nextEnd);
+            if (updatedExpr !== curCell) {
+              r[cid] = updatedExpr;
+              updatedCount++;
+            }
+            meta.trackedEnd = nextEnd;
+          }
+        });
+      }
+
+      return { insertedAtIdx: insertedAtIdx, updatedFormulas: updatedCount, insertedBeforeSummary: doInsertBeforeSummary };
+    }
+
+    function syncAutoFormulasOnRowInserted(bot, insertedAtIdx) {
+      if (!bot || !Array.isArray(bot.rows)) return 0;
+      var newLen = bot.rows.length;
+      var changed = 0;
+      for (var i = 0; i < bot.rows.length; i++) {
+        var r = bot.rows[i];
+        if (!r || !r._autoFormulaMeta || typeof r._autoFormulaMeta !== 'object') continue;
+        Object.keys(r._autoFormulaMeta).forEach(function (cid) {
+          var meta = r._autoFormulaMeta[cid];
+          if (!meta || meta.autoExpand === false) return;
+          var curCell = r[cid];
+          if (!isCellFormulaValue(curCell)) return;
+          var prevEnd = Number(meta.trackedEnd) || Math.max(1, newLen - 1);
+          if (insertedAtIdx <= prevEnd) {
+            var nextEnd = prevEnd + 1;
+            var updated = expandFormulaExprUpperRange(curCell, prevEnd, nextEnd);
+            if (updated !== curCell) {
+              r[cid] = updated;
+              changed++;
+            }
+            meta.trackedEnd = nextEnd;
+          }
+        });
+      }
+      return changed;
+    }
+
+    function syncAutoFormulasOnDataEdited(bot) {
+      if (!bot || !Array.isArray(bot.rows)) return 0;
+      var lastDataIdx1 = Math.max(1, getLastDataRowIndex(bot) + 1);
+      var changed = 0;
+      for (var i = 0; i < bot.rows.length; i++) {
+        var r = bot.rows[i];
+        if (!r || !r._autoFormulaMeta) continue;
+        Object.keys(r._autoFormulaMeta).forEach(function (cid) {
+          var meta = r._autoFormulaMeta[cid];
+          if (!meta || meta.autoExpand === false) return;
+          if (isCellFormulaValue(r[cid])) {
+            var prevEnd = Number(meta.trackedEnd) || lastDataIdx1;
+            var isSummarySelf = (i + 1 === lastDataIdx1 && /^=\s*(?:SUMIF|SUMIFS|COUNTIF|FILTER|SUM|AVG|AVERAGE|MIN|MAX|COUNT|COUNTA)\b/i.test(String(r[cid])));
+            var targetUpper = meta.targetMode === 'last_data_row'
+              ? (isSummarySelf ? Math.max(1, lastDataIdx1 - 1) : lastDataIdx1)
+              : (meta.targetMode === 'last_table_row' ? Math.max(prevEnd, lastDataIdx1) : prevEnd);
+            if (targetUpper > prevEnd) {
+              var nextExpr = expandFormulaExprUpperRange(r[cid], prevEnd, targetUpper);
+              if (nextExpr !== r[cid]) {
+                r[cid] = nextExpr;
+                changed++;
+              }
+              meta.trackedEnd = targetUpper;
+            }
+          }
+        });
+      }
+      return changed;
+    }
+
+    function botHasAnyFormulaCells(bot) {
+      if (!bot) return false;
+      if (Array.isArray(bot.columns) && bot.columns.some(function (c) { return isFormulaCol(c); })) return true;
+      if (Array.isArray(bot.rows)) {
+        for (var i = 0; i < bot.rows.length; i++) {
+          var r = bot.rows[i];
+          if (!r) continue;
+          if (r._autoFormulaMeta) return true;
+          for (var ci = 0; ci < (bot.columns || []).length; ci++) {
+            if (isCellFormulaValue(r[bot.columns[ci].id])) return true;
+          }
+        }
+      }
+      return false;
     }
 
     function getActiveBot() {
@@ -13749,14 +14454,16 @@
 
     function resolveReportCellDisplayValue(row, col, bot) {
       if (!row || !col) return '';
-      if ((isFormulaCol(col) || isCellFormulaValue(row[col.id])) && typeof evalFormulaCell === 'function') {
-        var fVal = evalFormulaCell(row, col, bot, 0);
-        if (typeof fVal === 'number' && !isNaN(fVal)) {
-          return Number.isInteger(fVal) ? String(fVal) : fVal.toFixed(2).replace(/\.00$/, '');
-        }
+      if (isFormulaCol(col) || isCellFormulaValue(row[col.id])) {
         if (typeof evalFormulaTextResult === 'function') {
           var fTxt = evalFormulaTextResult(row, col, bot, 0);
           if (fTxt !== null && fTxt !== undefined) return String(fTxt);
+        }
+        if (typeof evalFormulaCell === 'function') {
+          var fVal = evalFormulaCell(row, col, bot, 0);
+          if (typeof fVal === 'number' && !isNaN(fVal)) {
+            return Number.isInteger(fVal) ? String(fVal) : fVal.toFixed(2).replace(/\.00$/, '');
+          }
         }
       }
       var v = row[col.id];
@@ -16646,8 +17353,12 @@
           }
           vals.forEach(function (v) {
             var nr = buildBlankRowForBot(bot);
-            bot.rows.push(nr);
-            visibleRows.push(nr);
+            var appRes1 = (typeof appendRowWithAutoFormulaSync === 'function')
+              ? appendRowWithAutoFormulaSync(bot, nr, true)
+              : (bot.rows.push(nr), { insertedAtIdx: bot.rows.length - 1 });
+            if (visibleRows !== bot.rows) {
+              visibleRows.splice(appRes1.insertedAtIdx >= 0 ? Math.min(visibleRows.length, appRes1.insertedAtIdx) : visibleRows.length, 0, nr);
+            }
             addedRows++;
             writeRowCell(nr, v);
           });
@@ -16664,8 +17375,12 @@
           while (vCursor < vals.length) {
             if (!canAddRowsP) break;
             var nr2 = buildBlankRowForBot(bot);
-            bot.rows.push(nr2);
-            visibleRows.push(nr2);
+            var appRes2 = (typeof appendRowWithAutoFormulaSync === 'function')
+              ? appendRowWithAutoFormulaSync(bot, nr2, true)
+              : (bot.rows.push(nr2), { insertedAtIdx: bot.rows.length - 1 });
+            if (visibleRows !== bot.rows) {
+              visibleRows.splice(appRes2.insertedAtIdx >= 0 ? Math.min(visibleRows.length, appRes2.insertedAtIdx) : visibleRows.length, 0, nr2);
+            }
             addedRows++;
             writeRowCell(nr2, vals[vCursor++]);
           }
@@ -16676,13 +17391,18 @@
             if (!destR) {
               if (!canAddRowsP) break;
               destR = buildBlankRowForBot(bot);
-              bot.rows.push(destR);
-              visibleRows.push(destR);
+              var appRes3 = (typeof appendRowWithAutoFormulaSync === 'function')
+                ? appendRowWithAutoFormulaSync(bot, destR, true)
+                : (bot.rows.push(destR), { insertedAtIdx: bot.rows.length - 1 });
+              if (visibleRows !== bot.rows) {
+                visibleRows.splice(appRes3.insertedAtIdx >= 0 ? Math.min(visibleRows.length, appRes3.insertedAtIdx) : visibleRows.length, 0, destR);
+              }
               addedRows++;
             }
             writeRowCell(destR, vals[k]);
           }
         }
+        if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
         bot.updatedAt = nowIso;
         updateBot(bot, 'EDIT', 'Pasted ' + pastedCount + ' value(s) into column "' + targetCol.name + '"' + (addedRows ? ' (+' + addedRows + ' new rows)' : ''), { permission: 'insertData' });
         return { pastedCount: pastedCount, addedRows: addedRows, addedCols: 0, colName: targetCol.name };
@@ -16707,6 +17427,7 @@
           }
           pastedCount++;
         });
+        if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
         bot.updatedAt = nowIso;
         updateBot(bot, 'EDIT', 'Pasted ' + pastedCount + ' cell(s)', { permission: 'insertData' });
         return { pastedCount: pastedCount, addedRows: 0, addedCols: 0 };
@@ -16723,8 +17444,12 @@
         while (targetRowIdx >= visibleRows.length) {
           if (!canAddRowsP) break;
           var appendedRow = buildBlankRowForBot(bot);
-          bot.rows.push(appendedRow);
-          visibleRows.push(appendedRow);
+          var appRes4 = (typeof appendRowWithAutoFormulaSync === 'function')
+            ? appendRowWithAutoFormulaSync(bot, appendedRow, true)
+            : (bot.rows.push(appendedRow), { insertedAtIdx: bot.rows.length - 1 });
+          if (visibleRows !== bot.rows) {
+            visibleRows.splice(appRes4.insertedAtIdx >= 0 ? Math.min(visibleRows.length, appRes4.insertedAtIdx) : visibleRows.length, 0, appendedRow);
+          }
           addedRows++;
         }
         if (targetRowIdx >= visibleRows.length) break;
@@ -16777,6 +17502,7 @@
         focusC: Math.max(startC, Math.min(bot.columns.length - 1, startC + maxPasteCols - 1))
       };
       state.extraCells = {};
+      if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
       bot.updatedAt = nowIso;
       updateBot(bot, 'EDIT', 'Pasted ' + pastedCount + ' cell(s)' + (addedRows ? ' (+' + addedRows + ' new rows)' : '') + (addedCols ? ' (+' + addedCols + ' new cols)' : ''), { permission: 'insertData' });
       return { pastedCount: pastedCount, addedRows: addedRows, addedCols: addedCols };
@@ -16922,7 +17648,8 @@
           var cellContentHtml = (isCustNameCell && canStmtInCell)
             ? ('<div class="cell-cust-wrap">' + innerSpanHtml + '<button type="button" class="cell-cust-stmt-btn" data-cust-stmt-name="' + esc(cleanCustCell) + '" title="Open ' + esc(cleanCustCell) + ' Statement">' + icon('ledger', 11) + '<span>Statement</span></button></div>')
             : innerSpanHtml;
-          var isNowrapType = isAmt || isFrm || isNum || isCellFrmVal || col.type === 'date';
+          var isLongFormulaText = (isFrm || isCellFrmVal) && (String(dispCellTxt || '').length > 26 || /EC:|→|\|/.test(String(dispCellTxt || '')));
+          var isNowrapType = !isLongFormulaText && (isAmt || isFrm || isNum || isCellFrmVal || col.type === 'date');
           rowHtml += '<td class="cell-clickable cell-menu-target cell-selectable' + (isNowrapType ? ' col-nowrap' : '') + cellSelClass + '" data-row-id="' + esc(row.id) + '" data-col-id="' + esc(col.id) + '" data-r-idx="' + idx + '" data-c-idx="' + cIdx + '"' + titleTip + ' style="cursor:' + (isCustNameCell ? 'pointer' : 'text') + ';' + align + bg + '">' +
             commentMarkHtml +
             cellContentHtml +
@@ -18558,13 +19285,20 @@
       };
 
       var appendRowToTableFast = function (nr, auditAction, auditSummary, hasPresetValues, permKey) {
-        bot.rows.push(nr);
+        var syncAppendRes = (typeof appendRowWithAutoFormulaSync === 'function')
+          ? appendRowWithAutoFormulaSync(bot, nr, true)
+          : (bot.rows.push(nr), { insertedAtIdx: bot.rows.length - 1, updatedFormulas: 0, insertedBeforeSummary: false });
         bot.updatedAt = nr._updatedAt || new Date().toISOString();
         updateBot(bot, auditAction, auditSummary, { deferPersist: true, editedRow: nr, permission: permKey || 'addRows' });
+        var mustFullRefresh = Boolean(
+          (typeof botHasAnyFormulaCells === 'function' && botHasAnyFormulaCells(bot)) ||
+          syncAppendRes.updatedFormulas > 0 ||
+          syncAppendRes.insertedBeforeSummary
+        );
         var tableElNow = document.querySelector('.sheet-table');
         var tbodyElNow = tableElNow && tableElNow.tBodies && tableElNow.tBodies[0] ? tableElNow.tBodies[0] : null;
         var wrapElNow = document.querySelector('.table-wrap');
-        if (!String(state.tableSearchQuery || '').trim() && tbodyElNow && wrapElNow && !(hasPresetValues && typeof isLedgerBot === 'function' && isLedgerBot(bot))) {
+        if (!mustFullRefresh && !String(state.tableSearchQuery || '').trim() && tbodyElNow && wrapElNow && !(hasPresetValues && typeof isLedgerBot === 'function' && isLedgerBot(bot))) {
           visibleRows.push(nr);
           var newIdx = visibleRows.length - 1;
           var twAppend = state.tableWindowByBot && state.tableWindowByBot[bot.id];
@@ -18676,6 +19410,7 @@
               targetChkRow._updatedAt = nowIso;
               autoFillRowDates(bot, targetChkRow, nowIso, cid);
             }
+            if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
             bot.updatedAt = nowIso;
             state._scrollAnchorRowId = rid;
             updateBot(bot, 'EDIT', 'Toggled "' + (colObj ? colObj.name : cid) + '" -> ' + t.checked, { deferPersist: true, editedRow: targetChkRow, permission: 'editRow' });
@@ -18752,6 +19487,7 @@
             syncRowPaymentHistoryOnEdit(bot, editedRowObj, col, oldVal, parsed, nowIso);
           }
         }
+        if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
         bot.updatedAt = nowIso;
         if (String(oldVal === undefined || oldVal === null ? '' : oldVal) !== String(parsed)) {
           updateBot(bot, 'EDIT', 'Edited "' + (col ? col.name : ed.colId) + '": "' + oldVal + '" -> "' + parsed + '"', { deferPersist: true, editedRow: editedRowObj, permission: 'editRow' });
@@ -19370,6 +20106,7 @@
               var newRow = buildBlankRow();
               var insertAt = act === 'add_above' ? rIdx : rIdx + 1;
               bot.rows.splice(insertAt, 0, newRow);
+              if (typeof syncAutoFormulasOnRowInserted === 'function') syncAutoFormulasOnRowInserted(bot, insertAt);
               bot.updatedAt = nowIso;
               state.editingCell = null;
               state._pendingScrollToRowId = newRow.id;
@@ -19403,6 +20140,7 @@
               });
               targetRow._actor = getCurrentActor();
               targetRow._updatedAt = nowIso;
+              if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
               bot.updatedAt = nowIso;
               state.editingCell = null;
               state._scrollAnchorRowId = targetRow.id;
@@ -19421,6 +20159,7 @@
                 }
               });
               bot.rows.splice(rIdx + 1, 0, pastedRow);
+              if (typeof syncAutoFormulasOnRowInserted === 'function') syncAutoFormulasOnRowInserted(bot, rIdx + 1);
               bot.updatedAt = nowIso;
               state.editingCell = null;
               state._pendingScrollToRowId = pastedRow.id;
@@ -19668,6 +20407,7 @@
               syncRowPaymentHistoryOnEdit(bot, m.row, m.col, prevV, parsed, nowIso);
             }
           });
+          if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
           bot.updatedAt = nowIso;
           state.toolbarSubMode = null;
           updateBot(bot, 'EDIT', 'Filled ' + selectedCellsMeta.length + ' cell(s)', { permission: 'editRow' });
@@ -20797,13 +21537,14 @@
               '<div class="tb-pad-fx-chips">' +
                 '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="sumif">=SUMIF(...)</button>' +
                 '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="abs">=ABS(...)</button>' +
+                '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="today">=TODAY (EC/GC)</button>' +
                 '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="sumfilter">=SUM(FILTER(...))</button>' +
                 '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="filter">=FILTER(...)</button>' +
                 '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="sum">=SUM(...)</button>' +
               '</div>' +
               '<div class="tb-fb-grid">' +
-                '<div><label class="tb-fb-lbl">Function</label><select id="pad-fx-mode" class="tb-fb-inp"><option value="sumif">SUMIF</option><option value="abs">ABS</option><option value="sumfilter">SUM(FILTER)</option><option value="filter">FILTER</option><option value="countif">COUNTIF</option><option value="sum">SUM</option></select></div>' +
-                '<div><label class="tb-fb-lbl">Row Range</label><input id="pad-fx-range" class="tb-fb-inp mono" value="' + esc(fxDefRange) + '" placeholder="e.g. 1:39 or blank = all" /></div>' +
+                '<div><label class="tb-fb-lbl">Function</label><select id="pad-fx-mode" class="tb-fb-inp"><option value="sumif">SUMIF</option><option value="abs">ABS</option><option value="today">TODAY (EC &amp; GC)</option><option value="sumfilter">SUM(FILTER)</option><option value="filter">FILTER</option><option value="countif">COUNTIF</option><option value="sum">SUM</option></select></div>' +
+                '<div><label class="tb-fb-lbl">Row Range</label><input id="pad-fx-range" class="tb-fb-inp mono" value="' + esc(fxDefRange) + '" placeholder="e.g. 200:300 or blank = all" /></div>' +
                 '<div><label class="tb-fb-lbl">Criteria Column</label><select id="pad-fx-crit-col" class="tb-fb-inp">' +
                   (bot.columns || []).map(function (c) { return '<option value="' + esc(c.name) + '"' + (c.id === fxCritColDef.id ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
                 '</select></div>' +
@@ -20980,7 +21721,7 @@
                   var txtRes = null;
                   var calcVal = NaN;
                   try {
-                    txtRes = (typeof evalFormulaTextResult === 'function') ? evalFormulaTextResult(vStr.slice(1).trim(), mockRow, editColNorm, bot, 0) : null;
+                    txtRes = (typeof evalFormulaTextResult === 'function') ? evalFormulaTextResult(mockRow, editColNorm, bot, 0) : null;
                     if (txtRes === null) calcVal = getRowColNumeric(mockRow, editColNorm, bot, 0);
                   } finally {
                     _activeFormulaEvalCache = prevFC;
@@ -24478,7 +25219,7 @@
         var sampleNum = NaN;
         for (var ri = 0; ri < refBot.rows.length; ri++) {
           var txtCand = (typeof evalFormulaTextResult === 'function')
-            ? evalFormulaTextResult(rawExpr, refBot.rows[ri], checkCol, refBot, 0)
+            ? evalFormulaTextResult(refBot.rows[ri], checkCol, refBot, 0)
             : null;
           if (txtCand !== null) {
             sampleIdx = ri;
@@ -24579,8 +25320,8 @@
                 '<div class="tb-fb-box">' +
                   '<div style="font-size:10.5px;font-weight:800;color:#5B21B6;text-transform:uppercase;">Quick SUMIF / ABS / FILTER Builder</div>' +
                   '<div class="tb-fb-grid">' +
-                    '<div><label class="tb-fb-lbl">Function</label><select id="fac-fb-mode" class="tb-fb-inp"><option value="sumif">SUMIF</option><option value="abs">ABS</option><option value="sumfilter">SUM(FILTER)</option><option value="filter">FILTER</option></select></div>' +
-                    '<div><label class="tb-fb-lbl">Row Range (Optional)</label><input id="fac-fb-range" class="tb-fb-inp mono" placeholder="All or 1:39" /></div>' +
+                    '<div><label class="tb-fb-lbl">Function</label><select id="fac-fb-mode" class="tb-fb-inp"><option value="sumif">SUMIF</option><option value="abs">ABS</option><option value="today">TODAY (EC &amp; GC)</option><option value="sumfilter">SUM(FILTER)</option><option value="filter">FILTER</option></select></div>' +
+                    '<div><label class="tb-fb-lbl">Row Range (Optional)</label><input id="fac-fb-range" class="tb-fb-inp mono" placeholder="All or 200:300" /></div>' +
                     '<div><label class="tb-fb-lbl">Criteria Column</label><select id="fac-fb-crit-col" class="tb-fb-inp">' +
                       availColNames.map(function (cn) { return '<option value="' + esc(cn) + '"' + (cn === facCritDefName ? ' selected' : '') + '>' + esc(cn) + '</option>'; }).join('') +
                     '</select></div>' +
@@ -24592,6 +25333,7 @@
                   '</div>' +
                 '</div>' +
                 '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+                  '<button type="button" class="btn btn-outline fac-fpreset" data-fexpr="TODAY()" style="padding:3px 8px;font-size:10.5px;">=TODAY (EC &amp; GC)</button>' +
                   '<button type="button" class="btn btn-outline fac-fpreset" data-fexpr="SUM_ALL" style="padding:3px 8px;font-size:10.5px;">SUM_ALL (Number + Amount)</button>' +
                   availColNames.map(function (cn) {
                     return '<button type="button" class="btn btn-outline fac-fchip" data-cname="' + esc(cn) + '" style="padding:3px 8px;font-size:10.5px;">+ ' + esc(cn) + '</button>';
@@ -25522,12 +26264,23 @@
         var fbValDef = m.fbVal !== undefined ? m.fbVal : '';
         var fbRangeDef = m.fbRange !== undefined ? m.fbRange : '';
         var fbAbsDef = Boolean(m.fbWrapAbs);
-        var defRowTarget = m.targetRowNum || ((bot.rows && bot.rows.length >= 40) ? 40 : Math.max(1, (bot.rows ? bot.rows.length : 1)));
+        var fbAbsRightDef = m.fbAbsRight !== undefined ? m.fbAbsRight : '__NONE__';
+        var fbAbsCustomDef = m.fbAbsCustom !== undefined ? m.fbAbsCustom : '';
+        var selRowNums = (typeof getSelectedTableRowIndices1Based === 'function') ? getSelectedTableRowIndices1Based(bot) : [];
+        var lastDataIdx0 = (typeof getLastDataRowIndex === 'function') ? getLastDataRowIndex(bot) : -1;
+        var lastDataRow1 = lastDataIdx0 >= 0 ? (lastDataIdx0 + 1) : 1;
+        var lastTableRow1 = (bot.rows && bot.rows.length > 0) ? bot.rows.length : 1;
+        var defRowTargetSpec = m.targetRowSpec !== undefined
+          ? m.targetRowSpec
+          : (selRowNums.length > 0 ? selRowNums.join(',') : String((bot.rows && bot.rows.length >= 40) ? 40 : lastTableRow1));
         var defColTargetId = m.targetRowColId || origCol.id;
+        var autoExpandChecked = m.targetAutoExpand !== false;
+        var hasSavedColFormula = Boolean(origCol && origCol.formulaExpr && String(origCol.formulaExpr).trim() !== '');
+        var clearColFrmChecked = m.clearColFormulaOnRowSet !== undefined ? Boolean(m.clearColFormulaOnRowSet) : hasSavedColFormula;
 
         html += '<div id="col-formula-card" style="background:#F5F3FF;border:1px solid #DDD6FE;border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:10px;">' +
           '<div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#5B21B6;">' + (d.type === 'sumif' ? 'SUMIF / ABS / FILTER Column &amp; Row Formula' : 'Formula Expression (Σ Row Calculation)') + '</div>' +
-          '<textarea id="col-formula-expr" class="form-textarea mono tb-formula-textarea" rows="2" wrap="soft" placeholder="e.g. SUMIF(Customer, &quot;Sisayi&quot;, Amount, 1:39) or ABS(Amount - Paid) or FILTER(...)">' + esc(d.formulaExpr || '') + '</textarea>' +
+          '<textarea id="col-formula-expr" class="form-textarea mono tb-formula-textarea" rows="2" wrap="soft" placeholder="e.g. SUMIF(Customer, &quot;Sisayi&quot;, Amount, 200:300) or ABS(20/02/2019 - 20/04/2019) or TODAY()">' + esc(d.formulaExpr || '') + '</textarea>' +
           '<div class="tb-formula-ops">' +
             ['+', '-', '*', '/', '(', ')'].map(function (op) {
               return '<button type="button" class="tb-formula-op-btn col-fop" data-fop="' + op + '">' + op + '</button>';
@@ -25536,63 +26289,94 @@
             '<button type="button" class="tb-formula-op-btn" id="col-fclear" style="font-size:11px;color:#B91C1C;border-color:#FECACA;">Clear</button>' +
           '</div>' +
           '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+            '<button type="button" class="btn btn-outline col-fpreset" data-fexpr="TODAY()" style="padding:3px 8px;font-size:10.5px;">=TODAY (EC &amp; GC)</button>' +
             '<button type="button" class="btn btn-outline col-fpreset" data-fexpr="SUM_ALL" style="padding:3px 8px;font-size:10.5px;">SUM_ALL (Number + Amount)</button>' +
             colChips +
           '</div>' +
           '<div id="col-fb-box" class="tb-fb-box">' +
             '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">' +
-              '<span style="font-size:11px;font-weight:800;color:#5B21B6;text-transform:uppercase;">SUMIF &middot; ABS &middot; FILTER Builder</span>' +
-              '<span style="font-size:10px;color:#6D28D9;font-weight:600;">Build formula for Column or Row #</span>' +
+              '<span style="font-size:11px;font-weight:800;color:#5B21B6;text-transform:uppercase;">SUMIF &middot; ABS &middot; FILTER &middot; TODAY Builder</span>' +
+              '<span style="font-size:10px;color:#6D28D9;font-weight:600;">Apply to Column or Selected/Range Rows</span>' +
             '</div>' +
             '<div class="tb-fb-tabs">' +
-              [{ id: 'sumif', lbl: 'SUMIF' }, { id: 'abs', lbl: 'ABS' }, { id: 'filter', lbl: 'FILTER' }, { id: 'sumfilter', lbl: 'SUM(FILTER)' }].map(function (tb) {
+              [{ id: 'sumif', lbl: 'SUMIF' }, { id: 'abs', lbl: 'ABS' }, { id: 'filter', lbl: 'FILTER' }, { id: 'sumfilter', lbl: 'SUM(FILTER)' }, { id: 'today', lbl: 'TODAY' }].map(function (tb) {
                 return '<button type="button" class="tb-fb-tab' + (fbMode === tb.id ? ' active' : '') + '" data-fb-mode="' + tb.id + '">' + tb.lbl + '</button>';
               }).join('') +
             '</div>' +
             '<div class="tb-fb-grid">' +
-              (fbMode !== 'abs'
-                ? '<div><label class="tb-fb-lbl">Criteria Column</label><select id="col-fb-crit-col" class="tb-fb-inp">' +
-                    bot.columns.map(function (c) { return '<option value="' + esc(c.name) + '"' + (c.name === fbCritDef ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
-                  '</select></div>' +
-                  '<div><label class="tb-fb-lbl">Condition Operator</label><select id="col-fb-op" class="tb-fb-inp">' +
-                    '<option value="="' + (fbOpDef === '=' ? ' selected' : '') + '>Equals (=)</option>' +
-                    '<option value="contains"' + (fbOpDef === 'contains' ? ' selected' : '') + '>Contains (~)</option>' +
-                    '<option value=">"' + (fbOpDef === '>' ? ' selected' : '') + '>Greater (&gt;)</option>' +
-                    '<option value=">="' + (fbOpDef === '>=' ? ' selected' : '') + '>Greater/Eq (&gt;=)</option>' +
-                    '<option value="<"' + (fbOpDef === '<' ? ' selected' : '') + '>Less (&lt;)</option>' +
-                    '<option value="<="' + (fbOpDef === '<=' ? ' selected' : '') + '>Less/Eq (&lt;=)</option>' +
-                    '<option value="<>"' + (fbOpDef === '<>' ? ' selected' : '') + '>Not Equal (&lt;&gt;)</option>' +
-                    '<option value="row_col"' + (fbOpDef === 'row_col' ? ' selected' : '') + '>Current Row Value</option>' +
-                  '</select></div>' +
-                  '<div><label class="tb-fb-lbl">Criteria Value</label><input id="col-fb-val" class="tb-fb-inp" value="' + esc(fbValDef) + '" placeholder="' + (fbOpDef === 'row_col' ? 'Uses current row cell' : 'e.g. Sisayi or 500') + '"' + (fbOpDef === 'row_col' ? ' disabled' : '') + ' /></div>'
+              (fbMode === 'today'
+                ? '<div style="grid-column:span 2;font-size:11.5px;color:#4C1D95;background:#EDE9FE;border-radius:8px;padding:8px 10px;">Outputs today&rsquo;s Ethiopian Calendar (EC) and Gregorian Calendar (GC) date side-by-side: <strong class="mono">' + esc(typeof getTodayDualCalendarText === 'function' ? getTodayDualCalendarText() : '') + '</strong></div>'
+                : (fbMode !== 'abs'
+                  ? '<div><label class="tb-fb-lbl">Criteria Column</label><select id="col-fb-crit-col" class="tb-fb-inp">' +
+                      bot.columns.map(function (c) { return '<option value="' + esc(c.name) + '"' + (c.name === fbCritDef ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
+                    '</select></div>' +
+                    '<div><label class="tb-fb-lbl">Condition Operator</label><select id="col-fb-op" class="tb-fb-inp">' +
+                      '<option value="="' + (fbOpDef === '=' ? ' selected' : '') + '>Equals (=)</option>' +
+                      '<option value="contains"' + (fbOpDef === 'contains' ? ' selected' : '') + '>Contains (~)</option>' +
+                      '<option value=">"' + (fbOpDef === '>' ? ' selected' : '') + '>Greater (&gt;)</option>' +
+                      '<option value=">="' + (fbOpDef === '>=' ? ' selected' : '') + '>Greater/Eq (&gt;=)</option>' +
+                      '<option value="<"' + (fbOpDef === '<' ? ' selected' : '') + '>Less (&lt;)</option>' +
+                      '<option value="<="' + (fbOpDef === '<=' ? ' selected' : '') + '>Less/Eq (&lt;=)</option>' +
+                      '<option value="<>"' + (fbOpDef === '<>' ? ' selected' : '') + '>Not Equal (&lt;&gt;)</option>' +
+                      '<option value="row_col"' + (fbOpDef === 'row_col' ? ' selected' : '') + '>Current Row Value</option>' +
+                    '</select></div>' +
+                    '<div><label class="tb-fb-lbl">Criteria Value</label><input id="col-fb-val" class="tb-fb-inp" value="' + esc(fbValDef) + '" placeholder="' + (fbOpDef === 'row_col' ? 'Uses current row cell' : 'e.g. Sisayi or 500') + '"' + (fbOpDef === 'row_col' ? ' disabled' : '') + ' /></div>'
+                  : '')) +
+              (fbMode !== 'today'
+                ? '<div><label class="tb-fb-lbl">' + (fbMode === 'abs' ? 'Column / First Date' : 'Sum / Output Column') + '</label><select id="col-fb-sum-col" class="tb-fb-inp">' +
+                    bot.columns.map(function (c) { return '<option value="' + esc(c.name) + '"' + (c.name === fbSumDef ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
+                  '</select></div>'
                 : '') +
-              '<div><label class="tb-fb-lbl">' + (fbMode === 'abs' ? 'Target Column / Expr' : 'Sum / Output Column') + '</label><select id="col-fb-sum-col" class="tb-fb-inp">' +
-                bot.columns.map(function (c) { return '<option value="' + esc(c.name) + '"' + (c.name === fbSumDef ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
-              '</select></div>' +
-              (fbMode !== 'abs'
-                ? '<div><label class="tb-fb-lbl">Row Range (Blank = All)</label><input id="col-fb-range" class="tb-fb-inp mono" value="' + esc(fbRangeDef) + '" placeholder="e.g. 1:39 for Row 40" /></div>'
+              (fbMode === 'abs'
+                ? '<div><label class="tb-fb-lbl">Minus / Compare With (Optional)</label><select id="col-fb-abs-right" class="tb-fb-inp">' +
+                    '<option value="__NONE__"' + (fbAbsRightDef === '__NONE__' ? ' selected' : '') + '>None (Single Value / Date)</option>' +
+                    '<option value="__TODAY__"' + (fbAbsRightDef === '__TODAY__' ? ' selected' : '') + '>TODAY() (EC &amp; GC)</option>' +
+                    bot.columns.map(function (c) { return '<option value="' + esc(c.name) + '"' + (fbAbsRightDef === c.name ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
+                    '<option value="__CUSTOM__"' + (fbAbsRightDef === '__CUSTOM__' ? ' selected' : '') + '>Custom Date / Number...</option>' +
+                  '</select></div>' +
+                  (fbAbsRightDef === '__CUSTOM__'
+                    ? '<div style="grid-column:span 2;"><label class="tb-fb-lbl">Custom Date or Number (e.g. 20/04/2019)</label><input id="col-fb-abs-custom" class="tb-fb-inp mono" value="' + esc(fbAbsCustomDef) + '" placeholder="e.g. 20/04/2019 or 100" /></div>'
+                    : '')
                 : '') +
-              '<div style="display:flex;align-items:flex-end;gap:8px;' + (fbMode === 'abs' ? '' : 'grid-column:span 2;') + '">' +
-                (fbMode !== 'filter' && fbMode !== 'abs'
+              (fbMode !== 'today'
+                ? '<div><label class="tb-fb-lbl">Row Range (Optional)</label><input id="col-fb-range" class="tb-fb-inp mono" value="' + esc(fbRangeDef) + '" placeholder="All or e.g. 200:300" /></div>'
+                : '') +
+              '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;grid-column:span 2;">' +
+                (fbMode !== 'filter' && fbMode !== 'abs' && fbMode !== 'today'
                   ? '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700;color:#4C1D95;cursor:pointer;white-space:nowrap;"><input type="checkbox" id="col-fb-abs"' + (fbAbsDef ? ' checked' : '') + ' /> Wrap ABS()</label>'
                   : '') +
-                '<button type="button" id="col-fb-apply-col" class="btn btn-primary" style="flex:1;padding:6px 10px;font-size:11.5px;">Apply to Column Formula</button>' +
+                '<button type="button" id="col-fb-apply-col" class="btn btn-primary" style="flex:1;min-width:120px;padding:6px 10px;font-size:11px;">Apply to Column (All)</button>' +
+                '<button type="button" id="col-fb-apply-selected" class="btn btn-outline" style="flex:1;min-width:130px;padding:6px 10px;font-size:11px;border-color:#7C3AED;color:#5B21B6;background:#F5F3FF;">' + (selRowNums.length > 0 ? ('Selected Only (' + selRowNums.length + ')') : 'Range Rows Only') + '</button>' +
               '</div>' +
             '</div>' +
           '</div>' +
           '<div id="col-formula-preview" class="tb-formula-preview' + (fPrevStatus.isError ? ' is-error' : '') + '">' + esc(fPrevStatus.text) + '</div>' +
           '<div style="background:#EEF2FF;border:1px solid #C7D2FE;border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px;">' +
-            '<div style="font-size:10.5px;font-weight:800;text-transform:uppercase;color:#3730A3;">Set Formula in Specific Row Cell (e.g. Row 40)</div>' +
-            '<div style="display:grid;grid-template-columns:86px 1fr auto;gap:6px;align-items:end;">' +
-              '<div><label class="tb-fb-lbl" style="color:#3730A3;">Row #</label><input id="col-row-target-num" type="number" min="1" max="50000" class="tb-fb-inp mono" value="' + defRowTarget + '" /></div>' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">' +
+              '<span style="font-size:10.5px;font-weight:800;text-transform:uppercase;color:#3730A3;">Set Formula in Row(s) / Last Row Only</span>' +
+              '<span class="mono" style="font-size:10px;font-weight:700;color:#4338CA;">Selected: ' + selRowNums.length + ' &middot; Last Data: #' + lastDataRow1 + ' &middot; Last Row: #' + lastTableRow1 + '</span>' +
+            '</div>' +
+            '<div style="display:grid;grid-template-columns:110px 1fr;gap:6px;align-items:end;">' +
+              '<div><label class="tb-fb-lbl" style="color:#3730A3;">Row # or Range</label><input id="col-row-target-num" type="text" class="tb-fb-inp mono" value="' + esc(defRowTargetSpec) + '" placeholder="40 or 200:300" /></div>' +
               '<div><label class="tb-fb-lbl" style="color:#3730A3;">Target Column</label><select id="col-row-target-col" class="tb-fb-inp">' +
                 bot.columns.map(function (c) { return '<option value="' + esc(c.id) + '"' + (c.id === defColTargetId ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
               '</select></div>' +
-              '<button type="button" id="col-row-apply-btn" class="btn btn-primary" style="padding:7px 12px;font-size:11.5px;white-space:nowrap;">Set in Row #</button>' +
             '</div>' +
-            '<div style="font-size:10.5px;color:#4338CA;">Writes <code>=...</code> directly into that row cell (auto-creates blank rows up to Row # if needed) so you can put SUMIF / ABS / FILTER in Row 40 or any row cell.</div>' +
+            '<label style="display:flex;align-items:center;gap:6px;font-size:11px;font-weight:700;color:#3730A3;cursor:pointer;">' +
+              '<input type="checkbox" id="col-row-auto-expand"' + (autoExpandChecked ? ' checked' : '') + ' /> Auto-expand range &amp; recalculate when adding new rows' +
+            '</label>' +
+            (hasSavedColFormula
+              ? '<label style="display:flex;align-items:center;gap:6px;font-size:11px;font-weight:700;color:#7C2D12;cursor:pointer;"><input type="checkbox" id="col-row-clear-col-expr"' + (clearColFrmChecked ? ' checked' : '') + ' /> Clear column-wide formula so ONLY target row(s) calculate</label>'
+              : '') +
+            '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;">' +
+              '<button type="button" id="col-row-apply-btn" class="btn btn-primary" style="padding:7px 8px;font-size:11px;">Set in Row / Range</button>' +
+              '<button type="button" id="col-row-sel-btn" class="btn btn-outline" style="padding:7px 8px;font-size:11px;border-color:#4F46E5;color:#3730A3;background:#fff;"' + (selRowNums.length === 0 ? ' title="Check row boxes or select cells first"' : '') + '>Selected Row(s) Only (' + selRowNums.length + ')</button>' +
+              '<button type="button" id="col-row-last-data-btn" class="btn btn-outline" style="padding:7px 8px;font-size:11px;border-color:#0284C7;color:#0369A1;background:#F0F9FF;">Set Last Data Row (#' + lastDataRow1 + ')</button>' +
+              '<button type="button" id="col-row-last-table-btn" class="btn btn-outline" style="padding:7px 8px;font-size:11px;border-color:#059669;color:#047857;background:#ECFDF5;">Set Last Table Row (#' + lastTableRow1 + ')</button>' +
+            '</div>' +
+            '<div style="font-size:10.5px;color:#4338CA;">Use <strong>Row / Range</strong> (e.g. <code>40</code> or <code>200:300</code>), <strong>Selected Row(s)</strong>, <strong>Last Data Row</strong>, or <strong>Last Table Row</strong> without calculating unwanted rows.</div>' +
           '</div>' +
-          '<div style="font-size:11px;color:#6D28D9;">Tip: Use <code>=SUMIF(Customer, "Sisayi", Amount, 1:39)</code>, <code>=ABS(Amount - Paid)</code>, or <code>=FILTER(Customer, Amount > 0)</code> in columns or any cell.</div>' +
+          '<div style="font-size:11px;color:#6D28D9;">Tips: <code>=TODAY</code>, <code>=ABS(20/02/2019 - 20/04/2019)</code> (EC &amp; GC), <code>=SUMIF(Customer, "Sisayi", Amount, 200:300)</code>, <code>=FILTER(Amount, Customer="Sisayi", 200:300)</code>.</div>' +
         '</div>';
       }
 
@@ -25870,23 +26654,36 @@
         if (vEl) m.fbVal = vEl.value;
         var sEl = document.getElementById('col-fb-sum-col');
         if (sEl) m.fbSumCol = sEl.value;
+        var arEl = document.getElementById('col-fb-abs-right');
+        if (arEl) m.fbAbsRight = arEl.value;
+        var acEl = document.getElementById('col-fb-abs-custom');
+        if (acEl) m.fbAbsCustom = acEl.value;
         var rEl = document.getElementById('col-fb-range');
         if (rEl) m.fbRange = rEl.value;
         var aEl = document.getElementById('col-fb-abs');
         if (aEl) m.fbWrapAbs = aEl.checked;
         var rnEl = document.getElementById('col-row-target-num');
-        if (rnEl) m.targetRowNum = parseInt(rnEl.value, 10) || 1;
+        if (rnEl) m.targetRowSpec = rnEl.value;
         var rcEl = document.getElementById('col-row-target-col');
         if (rcEl) m.targetRowColId = rcEl.value;
+        var aeEl = document.getElementById('col-row-auto-expand');
+        if (aeEl) m.targetAutoExpand = aeEl.checked;
+        var ccEl = document.getElementById('col-row-clear-col-expr');
+        if (ccEl) m.clearColFormulaOnRowSet = ccEl.checked;
       };
       var buildCurrentColFbExpr = function () {
         syncFbState();
+        var effAbsRight = '';
+        if ((m.fbMode || 'sumif') === 'abs') {
+          effAbsRight = m.fbAbsRight === '__CUSTOM__' ? (m.fbAbsCustom || '') : (m.fbAbsRight || '');
+        }
         return buildFormulaBuilderExpression({
           mode: m.fbMode || 'sumif',
           critColName: m.fbCritCol || '',
           op: m.fbOp || '=',
           critVal: m.fbVal || '',
           sumColName: m.fbSumCol || '',
+          absRight: effAbsRight,
           rangeSpec: m.fbRange || '',
           wrapAbs: Boolean(m.fbWrapAbs)
         });
@@ -25898,6 +26695,11 @@
           renderColumnModal(m);
         };
       });
+      var fbAbsRightSel = document.getElementById('col-fb-abs-right');
+      if (fbAbsRightSel) fbAbsRightSel.onchange = function () {
+        syncFbState();
+        renderColumnModal(m);
+      };
       var fbOpSel = document.getElementById('col-fb-op');
       if (fbOpSel) fbOpSel.onchange = function () {
         syncFbState();
@@ -25907,50 +26709,160 @@
           vInp.placeholder = fbOpSel.value === 'row_col' ? 'Uses current row cell' : 'e.g. Sisayi or 500';
         }
       };
+
+      var applyFormulaToSpecificRows = function (modeKind, rowIndices0, opts) {
+        opts = opts || {};
+        syncFbState();
+        var targetColId = (document.getElementById('col-row-target-col') || {}).value || origCol.id;
+        var tCol = bot.columns.find(function (c) { return c.id === targetColId; }) || d;
+        var rawExpr = fExprInp ? String(fExprInp.value || '').trim().replace(/^=+/, '').trim() : '';
+        if (opts.forceBuilderExpr || !rawExpr) {
+          rawExpr = buildCurrentColFbExpr();
+          if (fExprInp) { fExprInp.value = rawExpr; syncColFormulaBoxUI(); }
+        }
+        if (!rawExpr) { showToast('Enter or build a formula first'); return; }
+        var vChk = validateCellFormulaSyntax('=' + rawExpr, tCol, bot);
+        if (!vChk.valid) { showToast(vChk.reason || 'Invalid formula syntax'); return; }
+
+        if (!guardWriteAction('Set Formula in ' + (opts.label || 'Row(s)'), 'editRow', bot)) return;
+        var maxIdx0 = rowIndices0.length > 0 ? Math.max.apply(null, rowIndices0) : 0;
+        var needAddRows = (maxIdx0 + 1) > bot.rows.length;
+        if (needAddRows && !guardWriteAction('Add Rows up to #' + (maxIdx0 + 1), 'addRows', bot)) return;
+
+        var nowIsoRow = new Date().toISOString();
+        while (bot.rows.length <= maxIdx0) {
+          var padRow = buildBlankRowForBot(bot);
+          padRow._createdAt = nowIsoRow;
+          padRow._updatedAt = nowIsoRow;
+          bot.rows.push(padRow);
+        }
+
+        var autoExpandOn = Boolean(document.getElementById('col-row-auto-expand') ? document.getElementById('col-row-auto-expand').checked : m.targetAutoExpand !== false);
+        var clearColChkEl = document.getElementById('col-row-clear-col-expr');
+        if (clearColChkEl && clearColChkEl.checked && tCol && tCol.formulaExpr) {
+          tCol.formulaExpr = '';
+          if (origCol && origCol.id === tCol.id) origCol.formulaExpr = '';
+          if (d && d.id === tCol.id) d.formulaExpr = '';
+        }
+
+        var finalExpr = rawExpr;
+        var trackedEnd = null;
+        if (modeKind === 'last_table_row' || modeKind === 'last_data_row') {
+          var lastIdx0 = rowIndices0[0];
+          var destRowCheck = bot.rows[lastIdx0];
+          var rowHasData = (typeof isRowMeaningfulDataRow === 'function') ? isRowMeaningfulDataRow(bot, destRowCheck, tCol.id) : false;
+          var dataRangeEnd1 = modeKind === 'last_table_row'
+            ? (rowHasData ? (lastIdx0 + 1) : Math.max(1, lastIdx0))
+            : Math.max(1, lastIdx0 + 1);
+          if (autoExpandOn && typeof scopeFormulaExprForDataRange === 'function') {
+            var scoped = scopeFormulaExprForDataRange(rawExpr, 1, dataRangeEnd1);
+            if (scoped !== rawExpr) finalExpr = scoped;
+          }
+          var parsedRangeM = finalExpr.match(/(\d+)\s*(?::|-|\.\.)\s*(\d+)/);
+          trackedEnd = parsedRangeM ? parseInt(parsedRangeM[2], 10) : dataRangeEnd1;
+        }
+
+        var actorNow = getCurrentActor();
+        var lastTouchedRow = null;
+        rowIndices0.forEach(function (ri0) {
+          var destRow = bot.rows[ri0];
+          if (!destRow) return;
+          destRow[tCol.id] = '=' + finalExpr;
+          destRow._actor = actorNow;
+          destRow._updatedAt = nowIsoRow;
+          if (modeKind === 'last_table_row' || modeKind === 'last_data_row') {
+            destRow._autoFormulaMeta = destRow._autoFormulaMeta || {};
+            destRow._autoFormulaMeta[tCol.id] = {
+              targetMode: modeKind,
+              autoExpand: autoExpandOn,
+              trackedEnd: trackedEnd
+            };
+          }
+          lastTouchedRow = destRow;
+        });
+
+        bot.updatedAt = nowIsoRow;
+        var descLabel = opts.label || (rowIndices0.length === 1 ? ('Row #' + (rowIndices0[0] + 1)) : (rowIndices0.length + ' row(s)'));
+        updateBot(bot, 'EDIT', 'Set formula in ' + descLabel + ' (' + tCol.name + '): =' + finalExpr, { editedRow: lastTouchedRow, permission: 'editRow' });
+        if (lastTouchedRow) {
+          state._pendingScrollToRowId = lastTouchedRow.id;
+          state._scrollAnchorRowId = lastTouchedRow.id;
+        }
+        closeModal();
+        renderApp();
+        showToast('Formula set in ' + descLabel + ' · ' + tCol.name);
+      };
+
       var fbApplyColBtn = document.getElementById('col-fb-apply-col');
       if (fbApplyColBtn && fExprInp) {
         fbApplyColBtn.onclick = function () {
           fExprInp.value = buildCurrentColFbExpr();
           syncColFormulaBoxUI();
-          showToast('Formula applied to "' + (d.name || origCol.name) + '" — tap Save to commit');
+          showToast('Formula applied to "' + (d.name || origCol.name) + '" — tap Save to apply to all rows');
+        };
+      }
+      var fbApplySelBtn = document.getElementById('col-fb-apply-selected');
+      if (fbApplySelBtn) {
+        fbApplySelBtn.onclick = function () {
+          syncFbState();
+          var selNums = (typeof getSelectedTableRowIndices1Based === 'function') ? getSelectedTableRowIndices1Based(bot) : [];
+          var targetIndices0 = [];
+          var lbl = '';
+          if (selNums.length > 0) {
+            targetIndices0 = selNums.map(function (n) { return n - 1; });
+            lbl = selNums.length + ' selected row(s)';
+          } else if (m.fbRange && String(m.fbRange).trim()) {
+            targetIndices0 = (typeof parseApplyRowTargetIndices === 'function') ? parseApplyRowTargetIndices(m.fbRange, bot.rows.length) : [];
+            lbl = 'rows ' + String(m.fbRange).trim();
+          }
+          if (targetIndices0.length === 0) {
+            showToast('Select row(s) or enter a Row Range like 200:300 first');
+            return;
+          }
+          var builtNow = buildCurrentColFbExpr();
+          if (fExprInp) { fExprInp.value = builtNow; syncColFormulaBoxUI(); }
+          applyFormulaToSpecificRows('selected_or_range', targetIndices0, { forceBuilderExpr: true, label: lbl });
         };
       }
       var colRowApplyBtn = document.getElementById('col-row-apply-btn');
       if (colRowApplyBtn) {
         colRowApplyBtn.onclick = function () {
           syncFbState();
-          var targetRowNum = Math.max(1, Math.min(50000, parseInt((document.getElementById('col-row-target-num') || {}).value, 10) || 1));
-          var targetColId = (document.getElementById('col-row-target-col') || {}).value || origCol.id;
-          var needAddRows = targetRowNum > bot.rows.length;
-          if (!guardWriteAction('Set Formula in Row #' + targetRowNum, 'editRow', bot)) return;
-          if (needAddRows && !guardWriteAction('Add Rows up to #' + targetRowNum, 'addRows', bot)) return;
-          var rawExpr = fExprInp ? String(fExprInp.value || '').trim().replace(/^=+/, '').trim() : '';
-          if (!rawExpr) {
-            rawExpr = buildCurrentColFbExpr();
-            if (fExprInp) { fExprInp.value = rawExpr; syncColFormulaBoxUI(); }
+          var spec = (document.getElementById('col-row-target-num') || {}).value || '';
+          var indices0 = (typeof parseApplyRowTargetIndices === 'function') ? parseApplyRowTargetIndices(spec, bot.rows.length) : [];
+          if (indices0.length === 0) {
+            showToast('Enter a valid Row # or range like 40 or 200:300');
+            return;
           }
-          if (!rawExpr) { showToast('Enter or build a formula first'); return; }
-          var tCol = bot.columns.find(function (c) { return c.id === targetColId; }) || d;
-          var vChk = validateCellFormulaSyntax('=' + rawExpr, tCol, bot);
-          if (!vChk.valid) { showToast(vChk.reason || 'Invalid formula syntax'); return; }
-          var nowIsoRow = new Date().toISOString();
-          while (bot.rows.length < targetRowNum) {
-            var padRow = buildBlankRowForBot(bot);
-            padRow._createdAt = nowIsoRow;
-            padRow._updatedAt = nowIsoRow;
-            bot.rows.push(padRow);
+          var lbl = indices0.length === 1 ? ('Row #' + (indices0[0] + 1)) : (indices0.length + ' rows (' + spec.trim() + ')');
+          applyFormulaToSpecificRows('explicit_rows', indices0, { label: lbl });
+        };
+      }
+      var colRowSelBtn = document.getElementById('col-row-sel-btn');
+      if (colRowSelBtn) {
+        colRowSelBtn.onclick = function () {
+          var selNums = (typeof getSelectedTableRowIndices1Based === 'function') ? getSelectedTableRowIndices1Based(bot) : [];
+          if (selNums.length === 0) {
+            showToast('Select row checkbox(es) or cell rows in the table first');
+            return;
           }
-          var destRow = bot.rows[targetRowNum - 1];
-          destRow[tCol.id] = '=' + rawExpr;
-          destRow._actor = getCurrentActor();
-          destRow._updatedAt = nowIsoRow;
-          bot.updatedAt = nowIsoRow;
-          updateBot(bot, 'EDIT', 'Set formula in Row #' + targetRowNum + ' (' + tCol.name + '): =' + rawExpr, { editedRow: destRow, permission: 'editRow' });
-          state._pendingScrollToRowId = destRow.id;
-          state._scrollAnchorRowId = destRow.id;
-          closeModal();
-          renderApp();
-          showToast('Formula set in Row #' + targetRowNum + ' · ' + tCol.name);
+          applyFormulaToSpecificRows('selected_rows', selNums.map(function (n) { return n - 1; }), { label: selNums.length + ' selected row(s)' });
+        };
+      }
+      var colRowLastDataBtn = document.getElementById('col-row-last-data-btn');
+      if (colRowLastDataBtn) {
+        colRowLastDataBtn.onclick = function () {
+          var ldIdx0 = (typeof getLastDataRowIndex === 'function') ? getLastDataRowIndex(bot) : -1;
+          if (ldIdx0 < 0) ldIdx0 = 0;
+          applyFormulaToSpecificRows('last_data_row', [ldIdx0], { label: 'Last Data Row #' + (ldIdx0 + 1) });
+        };
+      }
+      var colRowLastTableBtn = document.getElementById('col-row-last-table-btn');
+      if (colRowLastTableBtn) {
+        colRowLastTableBtn.onclick = function () {
+          var ltIdx0 = (typeof getLastTableRowIndex === 'function') ? getLastTableRowIndex(bot) : -1;
+          if (ltIdx0 < 0) ltIdx0 = 0;
+          applyFormulaToSpecificRows('last_table_row', [ltIdx0], { label: 'Last Table Row #' + (ltIdx0 + 1) });
         };
       }
       document.querySelectorAll('.col-fop').forEach(function (b) {
@@ -26578,7 +27490,8 @@
     function parseFlexibleDateMeta(raw, fallbackIso, col, preferEthiopian) {
       var sRaw = String(raw === undefined || raw === null ? '' : raw).trim();
       var hasEthTag = /\b(?:EC|E\.C\.)\b/i.test(sRaw) || /ዓ\.?ም|ዓ\/ም/.test(sRaw);
-      var s = sRaw.replace(/\b(?:EC|E\.C\.)\b/ig, '').replace(/ዓ\.?ም|ዓ\/ም/g, '').replace(/\s+/g, ' ').trim();
+      var hasGcTag = /\b(?:GC|G\.C\.)\b/i.test(sRaw);
+      var s = sRaw.replace(/\b(?:EC|E\.C\.|GC|G\.C\.)\b/ig, '').replace(/ዓ\.?ም|ዓ\/ም/g, '').replace(/\s+/g, ' ').trim();
       var isEcCol = isEthiopianCol(col);
       var explicitGcCol = Boolean(col && col.calendarType === 'gregorian');
       var curEcYr = gregorianPartsToEthiopian(new Date().getFullYear(), new Date().getMonth() + 1, new Date().getDate()).year;
@@ -26632,7 +27545,7 @@
           var hh3 = dmyM[4] ? applyAmPmHours(parseInt(dmyM[4], 10), dmyM[7]) : 12;
           var mm3 = dmyM[5] ? parseInt(dmyM[5], 10) : 0;
           var ss3 = dmyM[6] ? parseInt(dmyM[6], 10) : 0;
-          var treatAsEth3 = hasEthTag || p2 === 13 || (isEcCol && yr <= curEcYr + 3) || ((preferEthiopian || !explicitGcCol) && yr >= 1990 && yr <= curEcYr + 2);
+          var treatAsEth3 = !hasGcTag && (hasEthTag || p2 === 13 || (isEcCol && yr <= curEcYr + 3) || ((preferEthiopian || !explicitGcCol) && yr >= 1990 && yr <= curEcYr + 2));
           if (treatAsEth3) {
             var eDay = p1, eMon = p2;
             if (eMon > 13 && eDay <= 13 && eMon <= 30) { eMon = p1; eDay = p2; }
@@ -26654,7 +27567,7 @@
           var yHh = ymdM[4] ? applyAmPmHours(parseInt(ymdM[4], 10), ymdM[7]) : 12;
           var yMm = ymdM[5] ? parseInt(ymdM[5], 10) : 0;
           var ySs = ymdM[6] ? parseInt(ymdM[6], 10) : 0;
-          var treatAsEth4 = hasEthTag || mVal === 13 || (isEcCol && yVal <= curEcYr + 3) || ((preferEthiopian || !explicitGcCol) && yVal >= 1990 && yVal <= curEcYr + 2);
+          var treatAsEth4 = !hasGcTag && (hasEthTag || mVal === 13 || (isEcCol && yVal <= curEcYr + 3) || ((preferEthiopian || !explicitGcCol) && yVal >= 1990 && yVal <= curEcYr + 2));
           if (treatAsEth4) {
             if (mVal > 13 && dVal <= 13 && mVal <= 30) { var tmpM = mVal; mVal = dVal; dVal = tmpM; }
             var gp4 = ethiopianToGregorianParts(yVal, mVal, dVal);
@@ -26671,7 +27584,7 @@
             var xlUtc = new Date(Date.UTC(1899, 11, 30) + Math.floor(xlSerial) * 86400000);
             if (!isNaN(xlUtc.getTime())) {
               var xlY = xlUtc.getUTCFullYear(), xlM = xlUtc.getUTCMonth() + 1, xlD = xlUtc.getUTCDate();
-              var xlTreatEth = isEcCol || ((preferEthiopian || !explicitGcCol) && xlY >= 1990 && xlY <= curEcYr + 2);
+              var xlTreatEth = !hasGcTag && (isEcCol || ((preferEthiopian || !explicitGcCol) && xlY >= 1990 && xlY <= curEcYr + 2));
               if (xlTreatEth) {
                 var gpXl = ethiopianToGregorianParts(xlY, xlM, xlD);
                 var resXlEth = buildFromGcParts(gpXl.year, gpXl.month, gpXl.day, 12, 0, 0, false, true, true);
@@ -26703,7 +27616,7 @@
             var eyHh = embYmdM[4] ? applyAmPmHours(parseInt(embYmdM[4], 10), embYmdM[7]) : 12;
             var eyMm = embYmdM[5] ? parseInt(embYmdM[5], 10) : 0;
             var eySs = embYmdM[6] ? parseInt(embYmdM[6], 10) : 0;
-            var eyTreatEth = hasEthTag || eyM === 13 || (isEcCol && eyY <= curEcYr + 3) || ((preferEthiopian || !explicitGcCol) && eyY >= 1990 && eyY <= curEcYr + 2);
+            var eyTreatEth = !hasGcTag && (hasEthTag || eyM === 13 || (isEcCol && eyY <= curEcYr + 3) || ((preferEthiopian || !explicitGcCol) && eyY >= 1990 && eyY <= curEcYr + 2));
             if (eyTreatEth) {
               if (eyM > 13 && eyD <= 13 && eyM <= 30) { var tmpEm = eyM; eyM = eyD; eyD = tmpEm; }
               var eyGp = ethiopianToGregorianParts(eyY, eyM, eyD);
@@ -26724,7 +27637,7 @@
             var eHh3 = embDmyM[4] ? applyAmPmHours(parseInt(embDmyM[4], 10), embDmyM[7]) : 12;
             var eMm3 = embDmyM[5] ? parseInt(embDmyM[5], 10) : 0;
             var eSs3 = embDmyM[6] ? parseInt(embDmyM[6], 10) : 0;
-            var eTreatEth3 = hasEthTag || ep2 === 13 || (isEcCol && eyr <= curEcYr + 3) || ((preferEthiopian || !explicitGcCol) && eyr >= 1990 && eyr <= curEcYr + 2);
+            var eTreatEth3 = !hasGcTag && (hasEthTag || ep2 === 13 || (isEcCol && eyr <= curEcYr + 3) || ((preferEthiopian || !explicitGcCol) && eyr >= 1990 && eyr <= curEcYr + 2));
             if (eTreatEth3) {
               var eeDay = ep1, eeMon = ep2;
               if (eeMon > 13 && eeDay <= 13 && eeMon <= 30) { eeMon = ep1; eeDay = ep2; }
@@ -35334,7 +36247,11 @@
         if (det.payDateCol) nr[det.payDateCol.id] = '';
         if (det.payAmtCol) nr[det.payAmtCol.id] = '';
 
-        bot.rows.push(nr);
+        if (typeof appendRowWithAutoFormulaSync === 'function' && !isLedgerBot(bot)) {
+          appendRowWithAutoFormulaSync(bot, nr, true);
+        } else {
+          bot.rows.push(nr);
+        }
 
         if (paidNowNum > 0 && det.payAmtCol) {
           if (isLedgerBot(bot)) {
@@ -35364,10 +36281,15 @@
         if (det.payDateCol) nr[det.payDateCol.id] = storedDateStr;
         else if (det.genericDateCol) nr[det.genericDateCol.id] = storedDateStr;
         if (det.payAmtCol) nr[det.payAmtCol.id] = amtNum;
-        bot.rows.push(nr);
+        if (typeof appendRowWithAutoFormulaSync === 'function' && !isLedgerBot(bot)) {
+          appendRowWithAutoFormulaSync(bot, nr, true);
+        } else {
+          bot.rows.push(nr);
+        }
       }
 
       recalculateLedgerBotBalances(bot);
+      if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
       bot.updatedAt = nowIso;
       var auditExtra = prodPartsLabel.length > 0 && unitPriceNum > 0 ? (' [' + prodPartsLabel.join(', ') + ' × ' + unitPriceNum + ']') : '';
       var paidAuditExtra = paidNowNum > 0 ? (' · Paid ' + formatEtbAmount(paidNowNum)) : '';
