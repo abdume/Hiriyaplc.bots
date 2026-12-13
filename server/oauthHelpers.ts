@@ -34,13 +34,22 @@ export interface OAuthSessionEntry {
   sessionExpiresAt: number;
 }
 
+export interface PendingDeviceCode {
+  deviceCode: string;
+  clientId: string;
+  tenant: string;
+  expiresAt: number;
+}
+
 const globalStore = globalThis as typeof globalThis & {
   __oauthPendingStates?: Map<string, PendingOAuthState>;
   __oauthSessions?: Map<string, OAuthSessionEntry>;
+  __oauthDeviceCodes?: Map<string, PendingDeviceCode>;
 };
 
 const pendingStates = (globalStore.__oauthPendingStates ??= new Map<string, PendingOAuthState>());
 const sessions = (globalStore.__oauthSessions ??= new Map<string, OAuthSessionEntry>());
+const pendingDeviceCodes = (globalStore.__oauthDeviceCodes ??= new Map<string, PendingDeviceCode>());
 
 export const STATE_COOKIE_NAME = 'oauth_state_nonce';
 export const SESSION_COOKIE_NAME = 'oauth_session';
@@ -222,6 +231,34 @@ export function getOAuthSession(sessionId: string | undefined): OAuthSessionEntr
 
 export function deleteOAuthSession(sessionId: string | undefined): void {
   if (sessionId) sessions.delete(sessionId);
+}
+
+export function savePendingDeviceCode(flowId: string, entry: PendingDeviceCode): void {
+  const now = Date.now();
+  for (const [k, v] of pendingDeviceCodes.entries()) {
+    if (v.expiresAt <= now) pendingDeviceCodes.delete(k);
+  }
+  while (pendingDeviceCodes.size >= 500) {
+    const oldest = pendingDeviceCodes.keys().next().value;
+    if (!oldest) break;
+    pendingDeviceCodes.delete(oldest);
+  }
+  pendingDeviceCodes.set(flowId, entry);
+}
+
+export function getPendingDeviceCode(flowId: string | undefined): PendingDeviceCode | null {
+  if (!flowId) return null;
+  const entry = pendingDeviceCodes.get(flowId);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    pendingDeviceCodes.delete(flowId);
+    return null;
+  }
+  return entry;
+}
+
+export function deletePendingDeviceCode(flowId: string | undefined): void {
+  if (flowId) pendingDeviceCodes.delete(flowId);
 }
 
 export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string): string {

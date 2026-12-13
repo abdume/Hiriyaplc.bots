@@ -16,9 +16,11 @@ import {
   createOAuthState,
   createPkcePair,
   deleteOAuthSession,
+  deletePendingDeviceCode,
   encodeGraphPath,
   getAppUrl,
   getOAuthSession,
+  getPendingDeviceCode,
   getRedirectUri,
   isAllowedRequestOrigin,
   renderOAuthCallbackHtml,
@@ -27,6 +29,7 @@ import {
   sanitizeOneDrivePath,
   sanitizeOneDriveSegment,
   saveOAuthSession,
+  savePendingDeviceCode,
   type OAuthAccountProfile,
   type OAuthSessionEntry,
 } from './server/oauthHelpers.ts';
@@ -4104,6 +4107,137 @@ async function startServer(): Promise<void> {
     deleteOAuthSession(sid);
     res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
     res.json({ ok: true });
+  });
+
+  app.post('/api/onedrive/device-code', async (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      clientId?: unknown;
+      tenant?: unknown;
+    };
+    const clientId = sanitizeMicrosoftClientId(body.clientId);
+    const tenant = sanitizeMicrosoftTenant(body.tenant);
+    try {
+      const dcUrl = `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/devicecode`;
+      const resp = await fetch(dcUrl, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          client_id: clientId,
+          scope: MICROSOFT_SCOPES,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        device_code?: string;
+        user_code?: string;
+        verification_uri?: string;
+        expires_in?: number;
+        interval?: number;
+        message?: string;
+        error?: string;
+        error_description?: string;
+      };
+      if (!resp.ok || !data.device_code || !data.user_code) {
+        res.status(400).json({
+          ok: false,
+          error: data.error_description || data.error || `Microsoft device code request failed (${resp.status})`,
+        });
+        return;
+      }
+      const flowId = crypto.randomBytes(24).toString('hex');
+      const ttlMs = Math.max(60, Number(data.expires_in) || 900) * 1000;
+      savePendingDeviceCode(flowId, {
+        deviceCode: data.device_code,
+        clientId,
+        tenant,
+        expiresAt: Date.now() + ttlMs,
+      });
+      res.json({
+        ok: true,
+        flowId,
+        userCode: data.user_code,
+        verificationUri: data.verification_uri || 'https://microsoft.com/devicelogin',
+        expiresIn: Number(data.expires_in) || 900,
+        interval: Math.max(2, Number(data.interval) || 5),
+        message: data.message || '',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to start device code sign-in';
+      res.status(400).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/onedrive/device-code/poll', async (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { flowId?: unknown };
+    const flowId = typeof body.flowId === 'string' ? body.flowId.trim() : '';
+    const entry = getPendingDeviceCode(flowId);
+    if (!entry) {
+      res.status(400).json({ ok: false, error: 'Device sign-in code expired or not found. Start again.' });
+      return;
+    }
+    try {
+      const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(entry.tenant)}/oauth2/v2.0/token`;
+      const resp = await fetch(tokenUrl, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+          client_id: entry.clientId,
+          device_code: entry.deviceCode,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        error?: string;
+        error_description?: string;
+      };
+      if (data.error === 'authorization_pending' || data.error === 'slow_down') {
+        res.json({ ok: true, status: 'pending', error: data.error });
+        return;
+      }
+      if (!resp.ok || !data.access_token) {
+        deletePendingDeviceCode(flowId);
+        res.status(400).json({
+          ok: false,
+          error: data.error_description || data.error || 'Device sign-in did not complete',
+        });
+        return;
+      }
+      deletePendingDeviceCode(flowId);
+      const account = await fetchMicrosoftProfile(data.access_token);
+      const sessionId = crypto.randomBytes(32).toString('hex');
+      saveOAuthSession(sessionId, {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || '',
+        expiresAt: Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000,
+        clientId: entry.clientId,
+        tenant: entry.tenant,
+        account,
+      });
+      res.cookie(SESSION_COOKIE_NAME, sessionId, {
+        ...BASE_COOKIE_OPTIONS,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+      res.json({ ok: true, status: 'connected', account });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Device sign-in polling failed';
+      res.status(400).json({ ok: false, error: msg });
+    }
   });
 
   app.post('/api/onedrive/folder', async (req: Request, res: Response) => {

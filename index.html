@@ -29020,6 +29020,16 @@
       };
     }
 
+    function resolveOneDriveSpaRedirectUri(redirectMode, redirects) {
+      if (redirectMode === 'root_url') return redirects.spaRoot;
+      if (redirectMode === 'callback_html') return redirects.spaCallback;
+      try {
+        var host = (window.location && window.location.hostname ? window.location.hostname : '').toLowerCase();
+        if (host === 'abdume.github.io') return redirects.spaRoot;
+      } catch (eHost) {}
+      return redirects.spaCallback;
+    }
+
     function shouldUseExpressOneDriveBackend() {
       if (!hasBackendApiServer()) return false;
       if (_odCfg.redirectMode === 'callback_html' || _odCfg.redirectMode === 'root_url') return false;
@@ -29394,7 +29404,7 @@
 
         if (!authUrl) {
           var redirects = getOneDriveRedirectUrls();
-          var targetRedirect = _odCfg.redirectMode === 'root_url' ? redirects.spaRoot : redirects.spaCallback;
+          var targetRedirect = resolveOneDriveSpaRedirectUri(_odCfg.redirectMode, redirects);
           var pkce = await odCreatePkcePairClient();
           _odPendingPkce = {
             state: pkce.state,
@@ -29447,7 +29457,116 @@
       }
     }
 
+    var _odDevicePollTimer = null;
+    var _odDeviceFlow = null;
+
+    function stopOneDriveDevicePolling() {
+      if (_odDevicePollTimer) {
+        clearTimeout(_odDevicePollTimer);
+        _odDevicePollTimer = null;
+      }
+    }
+
+    function cancelOneDriveDeviceCodeFlow(modalRef) {
+      stopOneDriveDevicePolling();
+      _odDeviceFlow = null;
+      if (modalRef) renderOneDriveModal(modalRef);
+    }
+
+    async function startOneDriveDeviceCodeFlow(modalRef) {
+      if (!hasBackendApiServer() || !isAppOnline()) {
+        if (modalRef) {
+          modalRef.statusType = 'error';
+          modalRef.statusMsg = 'Code Sign-In requires the online server backend.';
+          renderOneDriveModal(modalRef);
+        }
+        return;
+      }
+      stopOneDriveDevicePolling();
+      _odDeviceFlow = { loading: true, userCode: '', verificationUri: 'https://microsoft.com/devicelogin', flowId: '', interval: 5 };
+      if (modalRef) { modalRef.statusMsg = ''; renderOneDriveModal(modalRef); }
+      try {
+        var clientId = String(_odCfg.clientId || DEFAULT_ONEDRIVE_CLIENT_ID).trim();
+        var tenant = String(_odCfg.tenant || 'common').trim() || 'common';
+        var resp = await fetch('/api/onedrive/device-code', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ clientId: clientId, tenant: tenant })
+        });
+        var data = await resp.json().catch(function () { return {}; });
+        if (!resp.ok || !data.ok || !data.flowId || !data.userCode) {
+          var rawErr = (data && data.error) || 'Could not start Code Sign-In';
+          if (/AADSTS7000218|public client/i.test(rawErr)) {
+            rawErr = 'In Azure Portal -> Authentication -> Advanced settings, set "Allow public client flows" = Yes (or register the Active Redirect URI shown below under SPA).';
+          }
+          throw new Error(rawErr);
+        }
+        _odDeviceFlow = {
+          loading: false,
+          flowId: data.flowId,
+          userCode: data.userCode,
+          verificationUri: (typeof data.verificationUri === 'string' && /^https:\/\//i.test(data.verificationUri))
+            ? data.verificationUri
+            : 'https://microsoft.com/devicelogin',
+          interval: Math.max(3, Number(data.interval) || 5)
+        };
+        if (state.modal && state.modal.type === 'onedrive') renderOneDriveModal(state.modal);
+
+        var pollTick = async function () {
+          if (!_odDeviceFlow || !_odDeviceFlow.flowId) return;
+          try {
+            var pr = await fetch('/api/onedrive/device-code/poll', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ flowId: _odDeviceFlow.flowId })
+            });
+            var pd = await pr.json().catch(function () { return {}; });
+            if (pr.ok && pd.ok && pd.status === 'connected') {
+              stopOneDriveDevicePolling();
+              _odDeviceFlow = null;
+              await refreshOneDriveStatus();
+              showToast('Microsoft OneDrive connected!');
+              if (state.modal && state.modal.type === 'onedrive') {
+                state.modal.statusType = 'success';
+                state.modal.statusMsg = 'Connected to Microsoft OneDrive!';
+                renderOneDriveModal(state.modal);
+              }
+              flushOneDriveSyncOnOnline('post_connect');
+              return;
+            }
+            if (pr.ok && pd.ok && pd.status === 'pending') {
+              var waitMs = (pd.error === 'slow_down' ? (_odDeviceFlow.interval + 5) : _odDeviceFlow.interval) * 1000;
+              _odDevicePollTimer = setTimeout(pollTick, waitMs);
+              return;
+            }
+            throw new Error((pd && pd.error) || 'Microsoft code sign-in failed');
+          } catch (errPoll) {
+            stopOneDriveDevicePolling();
+            _odDeviceFlow = null;
+            if (state.modal && state.modal.type === 'onedrive') {
+              state.modal.statusType = 'error';
+              state.modal.statusMsg = errPoll && errPoll.message ? errPoll.message : 'Code sign-in timed out';
+              renderOneDriveModal(state.modal);
+            }
+          }
+        };
+        _odDevicePollTimer = setTimeout(pollTick, _odDeviceFlow.interval * 1000);
+      } catch (errDc) {
+        stopOneDriveDevicePolling();
+        _odDeviceFlow = null;
+        if (modalRef) {
+          modalRef.statusType = 'error';
+          modalRef.statusMsg = errDc && errDc.message ? errDc.message : 'Code sign-in failed';
+          renderOneDriveModal(modalRef);
+        }
+      }
+    }
+
     async function disconnectOneDriveAccount(modalRef) {
+      stopOneDriveDevicePolling();
+      _odDeviceFlow = null;
       _odState.memAccessToken = '';
       _odState.memRefreshToken = '';
       _odState.memExpiresAt = 0;
@@ -29995,7 +30114,8 @@
       var redirects = getOneDriveRedirectUrls();
       var activeRedirectUri = shouldUseExpressOneDriveBackend()
         ? redirects.serverCallback
-        : (curRedirectMode === 'root_url' ? redirects.spaRoot : redirects.spaCallback);
+        : resolveOneDriveSpaRedirectUri(curRedirectMode, redirects);
+      var azureAuthUrl = 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationMenuBlade/~/Authentication/appId/' + encodeURIComponent(curClientId || DEFAULT_ONEDRIVE_CLIENT_ID);
       var acctLabel = (_odState.account && (_odState.account.email || _odState.account.name))
         ? ((_odState.account.name ? (_odState.account.name + ' ') : '') + (_odState.account.email ? ('(' + _odState.account.email + ')') : ''))
         : (cfg.lastAccountEmail || '');
@@ -30069,7 +30189,49 @@
             '</div>' +
             '<div style="display:flex;gap:7px;flex-wrap:wrap;">' +
               '<button type="button" id="od-btn-connect" class="btn btn-dark-blue" ' + (_odState.connecting ? 'disabled' : '') + '>' + icon('login', 14) + '<span>' + (_odState.connecting ? 'Waiting for Microsoft...' : (connected ? 'Switch / Reconnect' : 'Connect OneDrive')) + '</span></button>' +
+              ((!connected && hasBackendApiServer()) ? '<button type="button" id="od-btn-device-code" class="btn btn-outline" style="border-color:#0369A1;color:#0369A1;">Code Sign-In (No URI)</button>' : '') +
               (connected ? '<button type="button" id="od-btn-disconnect" class="btn btn-outline" style="color:#DC2626;border-color:#FCA5A5;">Disconnect</button>' : '') +
+            '</div>' +
+          '</div>' +
+
+          (_odDeviceFlow
+            ? ('<div style="border:1.5px solid #0284C7;background:#F0F9FF;border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px;">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+                  '<strong style="font-size:12.5px;color:#0C4A6E;">Microsoft Device Code Sign-In</strong>' +
+                  '<button type="button" id="od-dc-cancel" class="btn btn-outline" style="padding:3px 8px;font-size:10.5px;">Cancel</button>' +
+                '</div>' +
+                (_odDeviceFlow.loading
+                  ? '<div style="font-size:12px;color:#334155;">Requesting one-time sign-in code from Microsoft...</div>'
+                  : ('<div style="font-size:11.5px;color:#334155;">1. Tap Copy Code, then open Microsoft sign-in and paste the code:</div>' +
+                     '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                       '<span class="mono" style="font-size:18px;font-weight:800;letter-spacing:2px;background:#fff;border:1px solid #BAE6FD;padding:6px 12px;border-radius:8px;color:#0F172A;">' + esc(_odDeviceFlow.userCode) + '</span>' +
+                       '<button type="button" id="od-dc-copy" class="btn btn-outline" style="padding:6px 10px;font-size:11.5px;">Copy Code</button>' +
+                       '<a href="' + esc(_odDeviceFlow.verificationUri) + '" target="_blank" rel="noopener noreferrer" class="btn btn-dark-blue" style="padding:6px 12px;font-size:11.5px;text-decoration:none;">Open Microsoft Sign-In &rarr;</a>' +
+                     '</div>' +
+                     '<div style="font-size:11px;color:#0369A1;">Waiting automatically for sign-in confirmation...</div>')) +
+              '</div>')
+            : '') +
+
+          '<div style="border:1px solid #DBEAFE;background:#EFF6FF;border-radius:12px;padding:11px;display:flex;flex-direction:column;gap:7px;">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<div style="font-size:11.5px;font-weight:800;color:#1E3A8A;">Active Redirect URI (SPA in Azure)</div>' +
+              '<a href="' + esc(azureAuthUrl) + '" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="padding:3px 9px;font-size:10.5px;background:#fff;border-color:#93C5FD;color:#1D4ED8;text-decoration:none;">Open Azure Auth &rarr;</a>' +
+            '</div>' +
+            '<div style="font-size:11px;color:#334155;">If Microsoft shows <code>redirect_uri is not valid</code>, copy the <strong>Active URI</strong> below and add it under <strong>Authentication &rarr; Single-page application (SPA)</strong>:</div>' +
+            '<div style="display:flex;align-items:center;gap:6px;background:#fff;padding:6px 8px;border-radius:8px;border:1px solid #BFDBFE;font-size:11px;">' +
+              '<span style="font-weight:700;color:#0369A1;white-space:nowrap;">Active URI:</span>' +
+              '<span class="mono truncate" style="flex:1;color:#0F172A;">' + esc(activeRedirectUri) + '</span>' +
+              '<button type="button" class="btn btn-outline od-copy-uri" data-u="' + esc(activeRedirectUri) + '" style="padding:3px 8px;font-size:10.5px;">Copy</button>' +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:6px;background:#fff;padding:6px 8px;border-radius:8px;border:1px solid #BFDBFE;font-size:11px;">' +
+              '<span style="font-weight:700;color:#475569;white-space:nowrap;">GitHub URL:</span>' +
+              '<span class="mono truncate" style="flex:1;color:#0F172A;">' + esc(redirects.githubPagesRoot) + '</span>' +
+              '<button type="button" class="btn btn-outline od-copy-uri" data-u="' + esc(redirects.githubPagesRoot) + '" style="padding:3px 8px;font-size:10.5px;">Copy</button>' +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:6px;background:#fff;padding:6px 8px;border-radius:8px;border:1px solid #BFDBFE;font-size:11px;">' +
+              '<span style="font-weight:700;color:#047857;white-space:nowrap;">GitHub Callback:</span>' +
+              '<span class="mono truncate" style="flex:1;color:#0F172A;">' + esc(redirects.githubPagesCallback) + '</span>' +
+              '<button type="button" class="btn btn-outline od-copy-uri" data-u="' + esc(redirects.githubPagesCallback) + '" style="padding:3px 8px;font-size:10.5px;">Copy</button>' +
             '</div>' +
           '</div>' +
 
@@ -30093,7 +30255,7 @@
               '<div><label class="field-label">Redirect URI Mode</label><select id="od-redirect-mode" class="form-select" style="font-size:11.5px;">' +
                 '<option value="auto"' + (curRedirectMode === 'auto' ? ' selected' : '') + '>Auto (Recommended)</option>' +
                 '<option value="callback_html"' + (curRedirectMode === 'callback_html' ? ' selected' : '') + '>SPA Callback (/auth-callback.html)</option>' +
-                '<option value="root_url"' + (curRedirectMode === 'root_url' ? ' selected' : '') + '>GitHub Pages Root URL (/Hiriyaplc.bots/)</option>' +
+                '<option value="root_url"' + (curRedirectMode === 'root_url' ? ' selected' : '') + '>Current Root URL (/ or /Hiriyaplc.bots/)</option>' +
                 '<option value="server_callback"' + (curRedirectMode === 'server_callback' ? ' selected' : '') + '>Backend Callback (/auth/callback)</option>' +
               '</select></div>' +
             '</div>' +
@@ -30103,26 +30265,6 @@
             '</div>' +
             '<div style="display:flex;gap:8px;">' +
               '<button type="button" id="od-save-cfg" class="btn btn-outline" style="flex:1;">' + icon('check', 14) + '<span>Save OneDrive Settings</span></button>' +
-            '</div>' +
-          '</div>' +
-
-          '<div style="border:1px solid #DBEAFE;background:#EFF6FF;border-radius:12px;padding:11px;display:flex;flex-direction:column;gap:7px;">' +
-            '<div style="font-size:11.5px;font-weight:800;color:#1E3A8A;">Azure Redirect URIs for App ID ' + esc(curClientId) + '</div>' +
-            '<div style="font-size:11px;color:#334155;">Register under <strong>Single-page application (SPA)</strong> in Microsoft Entra Portal for error-free sign-in on both GitHub Pages &amp; Preview:</div>' +
-            '<div style="display:flex;align-items:center;gap:6px;background:#fff;padding:6px 8px;border-radius:8px;border:1px solid #BFDBFE;font-size:11px;">' +
-              '<span style="font-weight:700;color:#0369A1;white-space:nowrap;">Active URI:</span>' +
-              '<span class="mono truncate" style="flex:1;color:#0F172A;">' + esc(activeRedirectUri) + '</span>' +
-              '<button type="button" class="btn btn-outline od-copy-uri" data-u="' + esc(activeRedirectUri) + '" style="padding:3px 8px;font-size:10.5px;">Copy</button>' +
-            '</div>' +
-            '<div style="display:flex;align-items:center;gap:6px;background:#fff;padding:6px 8px;border-radius:8px;border:1px solid #BFDBFE;font-size:11px;">' +
-              '<span style="font-weight:700;color:#047857;white-space:nowrap;">GitHub Callback:</span>' +
-              '<span class="mono truncate" style="flex:1;color:#0F172A;">' + esc(redirects.githubPagesCallback) + '</span>' +
-              '<button type="button" class="btn btn-outline od-copy-uri" data-u="' + esc(redirects.githubPagesCallback) + '" style="padding:3px 8px;font-size:10.5px;">Copy</button>' +
-            '</div>' +
-            '<div style="display:flex;align-items:center;gap:6px;background:#fff;padding:6px 8px;border-radius:8px;border:1px solid #BFDBFE;font-size:11px;">' +
-              '<span style="font-weight:700;color:#475569;white-space:nowrap;">GitHub Root:</span>' +
-              '<span class="mono truncate" style="flex:1;color:#0F172A;">' + esc(redirects.githubPagesRoot) + '</span>' +
-              '<button type="button" class="btn btn-outline od-copy-uri" data-u="' + esc(redirects.githubPagesRoot) + '" style="padding:3px 8px;font-size:10.5px;">Copy</button>' +
             '</div>' +
           '</div>' +
 
@@ -30181,6 +30323,28 @@
         saveOneDriveConfig(Object.assign({}, _odCfg, draft));
         connectOneDrivePopup(m);
       };
+      var dcBtn = document.getElementById('od-btn-device-code');
+      if (dcBtn) {
+        dcBtn.onclick = function () {
+          var draft = readModalDraft();
+          saveOneDriveConfig(Object.assign({}, _odCfg, draft));
+          startOneDriveDeviceCodeFlow(m);
+        };
+      }
+      var dcCancel = document.getElementById('od-dc-cancel');
+      if (dcCancel) dcCancel.onclick = function () { cancelOneDriveDeviceCodeFlow(m); };
+      var dcCopy = document.getElementById('od-dc-copy');
+      if (dcCopy && _odDeviceFlow) {
+        dcCopy.onclick = function () { copyTextValue(_odDeviceFlow.userCode, 'Microsoft Code'); };
+      }
+      var redirModeSel = document.getElementById('od-redirect-mode');
+      if (redirModeSel) {
+        redirModeSel.onchange = function () {
+          var draft = readModalDraft();
+          saveOneDriveConfig(Object.assign({}, _odCfg, draft));
+          renderOneDriveModal(m);
+        };
+      }
       var discBtn = document.getElementById('od-btn-disconnect');
       if (discBtn) discBtn.onclick = function () { disconnectOneDriveAccount(m); };
 
