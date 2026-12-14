@@ -273,6 +273,7 @@ interface SharedSecurityState {
   telegramKnownChats: KnownTelegramChat[];
   telegramRecipients?: TelegramRecipientEntry[];
   folderTelegramRoutes?: Record<string, string[]>;
+  tableRoutingRules?: unknown[];
   overdueAmharicHeader?: string;
   overdueRedCardHeader?: string;
   overdueMinDays?: number;
@@ -586,6 +587,7 @@ const DEFAULT_SECURITY_STATE: SharedSecurityState = {
   telegramKnownChats: [],
   telegramRecipients: [],
   folderTelegramRoutes: {},
+  tableRoutingRules: [],
   overdueAmharicHeader: 'ከ 10 ቀን በላይ ከወሰዱ የሆነቸዉ የልከፈሉ ሰም ዝርዝር በዚ ሰምንት መዝገት አለበቸዉ',
   overdueRedCardHeader: '🔴 ቀይ ካርድ (RED CARD) — ከ 20 ቀን በላይ በጣም የቆየባቸዉ፣ ያን ሳይዘጉ ቀጣይ ሽያጭ የማይሰጣቸዉ የልከፈሉ ስም ዝርዝር',
   overdueMinDays: 10,
@@ -837,6 +839,7 @@ function loadPersistedSecurityState(): SharedSecurityState {
           telegramKnownChats: Array.isArray(parsed.telegramKnownChats) ? parsed.telegramKnownChats : [],
           telegramRecipients: Array.isArray(parsed.telegramRecipients) ? parsed.telegramRecipients : [],
           folderTelegramRoutes: parsed.folderTelegramRoutes && typeof parsed.folderTelegramRoutes === 'object' ? parsed.folderTelegramRoutes : {},
+          tableRoutingRules: Array.isArray(parsed.tableRoutingRules) ? parsed.tableRoutingRules : [],
           overdueRedCardHeader:
             typeof parsed.overdueRedCardHeader === 'string' && parsed.overdueRedCardHeader.trim()
               ? parsed.overdueRedCardHeader.trim()
@@ -2150,6 +2153,9 @@ async function startServer(): Promise<void> {
         incoming.folderTelegramRoutes && typeof incoming.folderTelegramRoutes === 'object'
           ? incoming.folderTelegramRoutes
           : currentSecurityState.folderTelegramRoutes || {},
+      tableRoutingRules: Array.isArray(incoming.tableRoutingRules)
+        ? incoming.tableRoutingRules
+        : currentSecurityState.tableRoutingRules || [],
       overdueAmharicHeader:
         typeof incoming.overdueAmharicHeader === 'string' && incoming.overdueAmharicHeader.trim()
           ? incoming.overdueAmharicHeader.trim()
@@ -4579,7 +4585,9 @@ async function startServer(): Promise<void> {
         createViteServer({
           server: {
             middlewareMode: true,
-            hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+            ...(process.env.DISABLE_HMR === 'true'
+              ? { hmr: false, ws: false as const }
+              : { hmr: true, ws: { server: httpServer } }),
           },
           appType: 'spa',
         }),

@@ -4293,7 +4293,7 @@
       var copyModeVal = raw.copyMode === 'new_only' ? 'new_only' : 'all';
       var copySinceVal = (typeof raw.copySinceAt === 'string' && raw.copySinceAt) ? raw.copySinceAt : linkedAtVal;
       var baseIds = Array.isArray(raw.baselineRowIds)
-        ? raw.baselineRowIds.filter(function (x) { return typeof x === 'string' && x; }).slice(0, 5000)
+        ? raw.baselineRowIds.filter(function (x) { return typeof x === 'string' && x; }).slice(0, 25000)
         : [];
       return {
         id: String(raw.id || ('troute_' + Date.now() + '_' + (idx || 0))).trim(),
@@ -15088,6 +15088,14 @@
       return { hasValue: Boolean(rawStr), raw: rawStr, num: NaN, text: rawStr };
     }
 
+    function isRoutingSaleNameColumn(col, detectedSnCol) {
+      if (!col) return false;
+      if (detectedSnCol && col.id === detectedSnCol.id) return true;
+      if (col.type === 'date' || col.type === 'checkbox') return false;
+      var nm = String(col.name || '').trim();
+      return /\bsale\s*name\b|\bsales\s*name\b|\bsales\s*person\b|\bseller\b|\bsaler\b|\bsales\s*man\b|salename|salesname|ሻጭ|ሴልስ/i.test(nm);
+    }
+
     function extractRoutingFieldsFromRow(row, bot, snCol) {
       var det = detectLedgerColumns(bot);
       var saleNameCol = snCol || detectSaleNameColumn(bot);
@@ -15130,28 +15138,47 @@
         det.productCols.forEach(function (pc) {
           if (!pc) return;
           var key = String(pc.name || '').trim().toLowerCase();
-          if (key && row[pc.id] !== undefined && row[pc.id] !== null && String(row[pc.id]).trim() !== '') {
-            prodVals[key] = row[pc.id];
-          }
+          if (!key) return;
+          var pcRead = readRoutingScalarCell(row, pc, bot, pc.type === 'amount' || pc.type === 'number');
+          prodVals[key] = pcRead.hasValue ? pcRead.raw : '';
         });
       }
-      var priceVal = (det && det.priceCol && row[det.priceCol.id] !== undefined && row[det.priceCol.id] !== null && String(row[det.priceCol.id]).trim() !== '')
-        ? row[det.priceCol.id]
-        : '';
+      var priceRead = readRoutingScalarCell(row, det && det.priceCol, bot, true);
+      var priceVal = priceRead.hasValue ? (!isNaN(priceRead.num) ? priceRead.num : priceRead.raw) : '';
       var typeVal = (det && det.typeCol && row[det.typeCol.id] !== undefined) ? String(row[det.typeCol.id] || '').trim() : '';
       var noteVal = (det && det.noteCol && row[det.noteCol.id] !== undefined) ? String(row[det.noteCol.id] || '').trim() : '';
 
       var namedExtras = {};
+      var allCols = [];
+      var hasAnyNonSaleNameCell = false;
       (bot.columns || []).forEach(function (c) {
         if (!c || !c.name) return;
+        if (isRoutingSaleNameColumn(c, saleNameCol)) return;
         var k = String(c.name || '').trim().toLowerCase();
-        var v = row[c.id];
-        if (v !== undefined && v !== null && String(v).trim() !== '' && !isFormulaCol(c)) {
-          namedExtras[k] = v;
+        var preferNum = c.type === 'amount' || c.type === 'number';
+        var cRead = readRoutingScalarCell(row, c, bot, preferNum);
+        var valOut = cRead.hasValue ? (!isNaN(cRead.num) && preferNum ? cRead.num : cRead.raw) : (c.type === 'checkbox' ? Boolean(row[c.id]) : '');
+        if (cRead.hasValue || (c.type === 'checkbox' && row[c.id] === true)) {
+          hasAnyNonSaleNameCell = true;
+          if (k) namedExtras[k] = valOut;
         }
+        allCols.push({
+          col: c,
+          name: c.name,
+          normName: k,
+          type: c.type || 'text',
+          isFormula: isFormulaCol(c),
+          hasValue: cRead.hasValue,
+          raw: valOut,
+          num: cRead.num,
+          text: cRead.text
+        });
       });
 
-      var hasAnyData = Boolean(snRead.hasValue || nameRead.hasValue || dateRead.hasValue || payDateRead.hasValue || paidRead.hasValue || saleRead.hasValue || balRead.hasValue);
+      var hasAnyData = Boolean(
+        snRead.hasValue || nameRead.hasValue || dateRead.hasValue || payDateRead.hasValue ||
+        paidRead.hasValue || saleRead.hasValue || balRead.hasValue || priceRead.hasValue || hasAnyNonSaleNameCell
+      );
       return {
         hasAnyData: hasAnyData,
         salename: snRead.text || String(snRead.raw || '').trim(),
@@ -15170,39 +15197,49 @@
         priceVal: priceVal,
         typeVal: typeVal,
         noteVal: noteVal,
-        namedExtras: namedExtras
+        namedExtras: namedExtras,
+        allCols: allCols
       };
     }
 
-    function ensureTargetRoutingColumns(targetBot) {
+    function cloneRoutingColumnDef(srcCol, newId) {
+      var cloned = {
+        id: newId,
+        name: srcCol.name || 'Column',
+        type: srcCol.type || 'text',
+        widthMultiplier: srcCol.widthMultiplier || 1.1,
+        currency: srcCol.currency || 'None',
+        thousandSeparator: Boolean(srcCol.thousandSeparator),
+        decimals: typeof srcCol.decimals === 'number' ? srcCol.decimals : 0,
+        style: srcCol.style ? Object.assign({}, srcCol.style) : { bold: false, italic: false, align: 'left', color: '#0F172A', bgColor: '#FFFFFF' },
+        includeInGraph: srcCol.includeInGraph !== false
+      };
+      if (srcCol.type === 'date') {
+        cloned.calendarType = srcCol.calendarType || 'ethiopian';
+        cloned.dateFormat = srcCol.dateFormat || 'dmy';
+        cloned.autoInsertDate = false;
+      }
+      if (srcCol.formulaExpr) {
+        cloned.formulaExpr = srcCol.formulaExpr;
+      }
+      return cloned;
+    }
+
+    function ensureTargetRoutingColumns(targetBot, sourceBot) {
       if (!targetBot) return null;
       if (!Array.isArray(targetBot.columns)) targetBot.columns = [];
       var changed = false;
       var ts = Date.now();
       var calMode = targetBot.ledgerCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
 
-      var snCol = detectSaleNameColumn(targetBot);
-      if (!snCol) {
-        snCol = {
-          id: 'col_r_salename_' + ts,
-          name: 'SaleName',
-          type: 'text',
-          widthMultiplier: 1.15,
-          currency: 'None',
-          thousandSeparator: false,
-          decimals: 0,
-          style: { bold: true, italic: false, align: 'left', color: '#0D47A1', bgColor: '#FFFFFF' },
-          includeInGraph: true
-        };
-        targetBot.columns.unshift(snCol);
-        changed = true;
-      }
+      // Never auto-create a SaleName column in the target folder/table; only use if target already has one.
+      var existingTargetSnCol = detectSaleNameColumn(targetBot) || null;
 
       if (_detectLedgerColsCache && targetBot.id) delete _detectLedgerColsCache[targetBot.id];
       var det = detectLedgerColumns(targetBot);
 
       if (!det.custCol) {
-        targetBot.columns.splice(Math.min(1, targetBot.columns.length), 0, {
+        targetBot.columns.splice(0, 0, {
           id: 'col_r_name_' + ts,
           name: 'Name',
           type: 'text',
@@ -15232,6 +15269,55 @@
         });
         changed = true;
       }
+
+      if (sourceBot && Array.isArray(sourceBot.columns)) {
+        if (changed && _detectLedgerColsCache && targetBot.id) delete _detectLedgerColsCache[targetBot.id];
+        var tDetNow = detectLedgerColumns(targetBot);
+        var sSnCol = detectSaleNameColumn(sourceBot);
+        var sDet = detectLedgerColumns(sourceBot);
+        var targetNameMap = {};
+        targetBot.columns.forEach(function (tc) {
+          if (tc && tc.name) targetNameMap[String(tc.name).trim().toLowerCase()] = tc;
+        });
+
+        var doesTargetHaveRoleForSourceCol = function (sc) {
+          if (!sc || !sDet) return false;
+          if (sDet.custCol && sc.id === sDet.custCol.id && tDetNow.custCol) return true;
+          if (sDet.payAmtCol && sc.id === sDet.payAmtCol.id && tDetNow.payAmtCol) return true;
+          if (sDet.payDateCol && sc.id === sDet.payDateCol.id && tDetNow.payDateCol) return true;
+          if (((sDet.saleDateCol && sc.id === sDet.saleDateCol.id) || (sDet.genericDateCol && sc.id === sDet.genericDateCol.id)) && (tDetNow.saleDateCol || tDetNow.genericDateCol)) return true;
+          if (((sDet.saleAmtCol && sc.id === sDet.saleAmtCol.id) || (sDet.genericTotalCol && sc.id === sDet.genericTotalCol.id)) && (tDetNow.saleAmtCol || tDetNow.genericTotalCol)) return true;
+          if (sDet.balCol && sc.id === sDet.balCol.id && tDetNow.balCol) return true;
+          if (sDet.priceCol && sc.id === sDet.priceCol.id && tDetNow.priceCol) return true;
+          if (sDet.typeCol && sc.id === sDet.typeCol.id && tDetNow.typeCol) return true;
+          if (sDet.noteCol && sc.id === sDet.noteCol.id && tDetNow.noteCol) return true;
+          return false;
+        };
+
+        var extraAddIdx = 0;
+        sourceBot.columns.forEach(function (sc) {
+          if (!sc || !sc.name) return;
+          if (isRoutingSaleNameColumn(sc, sSnCol)) return;
+          var normNm = String(sc.name).trim().toLowerCase();
+          if (!normNm || targetNameMap[normNm] || doesTargetHaveRoleForSourceCol(sc)) return;
+
+          var newExtraCol = cloneRoutingColumnDef(sc, 'col_rx_' + ts + '_' + (++extraAddIdx));
+          // Insert Product / Price / extra data columns before summary financial columns when present
+          var anchorCol = tDetNow.saleAmtCol || tDetNow.genericTotalCol || tDetNow.payDateCol || tDetNow.payAmtCol || tDetNow.balCol || null;
+          var anchorIdx = anchorCol ? targetBot.columns.findIndex(function (c) { return c && c.id === anchorCol.id; }) : -1;
+          if (anchorIdx >= 0) {
+            targetBot.columns.splice(anchorIdx, 0, newExtraCol);
+          } else {
+            targetBot.columns.push(newExtraCol);
+          }
+          targetNameMap[normNm] = newExtraCol;
+          changed = true;
+        });
+      }
+
+      if (changed && _detectLedgerColsCache && targetBot.id) delete _detectLedgerColsCache[targetBot.id];
+      det = detectLedgerColumns(targetBot);
+
       if (!det.saleAmtCol && !det.genericTotalCol) {
         targetBot.columns.push({
           id: 'col_r_totalsale_' + ts,
@@ -15297,13 +15383,14 @@
       }
       var finalDet = detectLedgerColumns(targetBot);
       return {
-        saleNameCol: detectSaleNameColumn(targetBot),
+        saleNameCol: existingTargetSnCol || detectSaleNameColumn(targetBot) || null,
         custCol: finalDet.custCol,
         dateCol: finalDet.saleDateCol || finalDet.genericDateCol,
         saleAmtCol: finalDet.saleAmtCol || finalDet.genericTotalCol,
         payDateCol: finalDet.payDateCol,
         payAmtCol: finalDet.payAmtCol,
         balCol: finalDet.balCol,
+        priceCol: finalDet.priceCol,
         det: finalDet
       };
     }
@@ -15330,10 +15417,30 @@
       var id = Date.now() + Math.floor(Math.random() * 100);
       var calMode = (sourceBot && sourceBot.ledgerCalendarMode) || (state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian');
       var actor = getCurrentActor();
+      var clonedCols = [];
+      if (sourceBot && Array.isArray(sourceBot.columns) && sourceBot.columns.length > 0) {
+        var sSnCol = detectSaleNameColumn(sourceBot);
+        sourceBot.columns.forEach(function (sc, cIdx) {
+          if (!sc || isRoutingSaleNameColumn(sc, sSnCol)) return;
+          clonedCols.push(cloneRoutingColumnDef(sc, 'col_rc_' + id + '_' + cIdx));
+        });
+      }
+      if (clonedCols.length === 0) {
+        clonedCols = [
+          { id: 'col_r_cust_' + id, name: 'Name', type: 'text', widthMultiplier: 1.35, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: true, italic: false, align: 'left', color: '#0F172A', bgColor: '#FFFFFF' }, includeInGraph: true },
+          { id: 'col_r_date_' + id, name: 'Date', type: 'date', calendarType: calMode, dateFormat: 'dmy', autoInsertDate: false, widthMultiplier: 1.05, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#1E40AF', bgColor: '#FFFFFF' }, includeInGraph: false },
+          { id: 'col_r_prod_' + id, name: 'Product', type: 'number', widthMultiplier: 1.0, currency: 'None', thousandSeparator: true, decimals: 0, style: { bold: false, italic: false, align: 'right', color: '#0F172A', bgColor: '#FFFFFF' }, includeInGraph: true },
+          { id: 'col_r_price_' + id, name: 'Price', type: 'amount', widthMultiplier: 1.0, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: false, italic: false, align: 'right', color: '#0F172A', bgColor: '#FFFFFF' }, includeInGraph: true },
+          { id: 'col_r_tsale_' + id, name: 'Total Sale', type: 'amount', widthMultiplier: 1.15, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#1E40AF', bgColor: '#EFF6FF' }, includeInGraph: true },
+          { id: 'col_r_pdate_' + id, name: 'Paid Date', type: 'date', calendarType: calMode, dateFormat: 'dmy', autoInsertDate: false, widthMultiplier: 1.05, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#047857', bgColor: '#FFFFFF' }, includeInGraph: false },
+          { id: 'col_r_paid_' + id, name: 'Paid', type: 'amount', widthMultiplier: 1.1, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#047857', bgColor: '#FFFFFF' }, includeInGraph: true },
+          { id: 'col_r_rom_' + id, name: 'Rominbalce', type: 'formula', formulaExpr: '={Total Sale} - {Paid}', widthMultiplier: 1.2, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#B45309', bgColor: '#FFFBEB' }, includeInGraph: true }
+        ];
+      }
       var newBot = {
         id: 'bot_' + id,
         name: cleanName,
-        description: 'Routed table (' + (sourceBot ? ('linked from ' + sourceBot.name) : 'SaleName Routing') + ': SaleName, Name, Date, Total Sale, Paid Date, Paid, Rominbalce)',
+        description: 'Routed table (' + (sourceBot ? ('linked from ' + sourceBot.name) : 'SaleName Routing') + ': Name, Product, Price, Date, Total Sale, Paid Date, Paid, Rominbalce)',
         folder: cleanFolder,
         isLedgerTable: false,
         ledgerCalendarMode: calMode,
@@ -15346,17 +15453,10 @@
         createdBy: actor,
         lastEditedBy: actor,
         updatedAt: new Date().toISOString(),
-        columns: [
-          { id: 'col_r_sn_' + id, name: 'SaleName', type: 'text', widthMultiplier: 1.15, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: true, italic: false, align: 'left', color: '#0D47A1', bgColor: '#FFFFFF' }, includeInGraph: true },
-          { id: 'col_r_cust_' + id, name: 'Name', type: 'text', widthMultiplier: 1.35, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: true, italic: false, align: 'left', color: '#0F172A', bgColor: '#FFFFFF' }, includeInGraph: true },
-          { id: 'col_r_date_' + id, name: 'Date', type: 'date', calendarType: calMode, dateFormat: 'dmy', autoInsertDate: false, widthMultiplier: 1.05, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#1E40AF', bgColor: '#FFFFFF' }, includeInGraph: false },
-          { id: 'col_r_tsale_' + id, name: 'Total Sale', type: 'amount', widthMultiplier: 1.15, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#1E40AF', bgColor: '#EFF6FF' }, includeInGraph: true },
-          { id: 'col_r_pdate_' + id, name: 'Paid Date', type: 'date', calendarType: calMode, dateFormat: 'dmy', autoInsertDate: false, widthMultiplier: 1.05, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#047857', bgColor: '#FFFFFF' }, includeInGraph: false },
-          { id: 'col_r_paid_' + id, name: 'Paid', type: 'amount', widthMultiplier: 1.1, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#047857', bgColor: '#FFFFFF' }, includeInGraph: true },
-          { id: 'col_r_rom_' + id, name: 'Rominbalce', type: 'formula', formulaExpr: '={Total Sale} - {Paid}', widthMultiplier: 1.2, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#B45309', bgColor: '#FFFBEB' }, includeInGraph: true }
-        ],
+        columns: clonedCols,
         rows: []
       };
+      ensureTargetRoutingColumns(newBot, sourceBot);
       state.bots.unshift(newBot);
       bumpAppPerfRev();
       if (typeof resetBotUndoBase === 'function') resetBotUndoBase(newBot);
@@ -15394,25 +15494,31 @@
       if (!targetRow || !extracted || !targetCols) return false;
       var changed = false;
       var tDet = targetCols.det;
+      var handledTargetColIds = {};
+      if (targetCols.saleNameCol) handledTargetColIds[targetCols.saleNameCol.id] = true;
 
-      // Copy matching product quantities & price when target shares those columns
+      // Copy matching product quantities & price first so formula columns on target calculate cleanly
       if (tDet && Array.isArray(tDet.productCols) && extracted.prodVals) {
         tDet.productCols.forEach(function (tpc) {
           if (!tpc) return;
           var pk = String(tpc.name || '').trim().toLowerCase();
           if (pk && Object.prototype.hasOwnProperty.call(extracted.prodVals, pk)) {
-            if (assignTargetRoutingCellValue(targetRow, tpc, extracted.prodVals[pk], false)) changed = true;
+            if (assignTargetRoutingCellValue(targetRow, tpc, extracted.prodVals[pk], tpc.type === 'amount' || tpc.type === 'number')) changed = true;
+            handledTargetColIds[tpc.id] = true;
           }
         });
       }
-      if (tDet && tDet.priceCol && extracted.priceVal !== '' && !isFormulaCol(tDet.priceCol)) {
-        if (assignTargetRoutingCellValue(targetRow, tDet.priceCol, extracted.priceVal, false)) changed = true;
+      if (tDet && tDet.priceCol) {
+        if (assignTargetRoutingCellValue(targetRow, tDet.priceCol, extracted.priceVal, true)) changed = true;
+        handledTargetColIds[tDet.priceCol.id] = true;
       }
-      if (tDet && tDet.typeCol && extracted.typeVal) {
+      if (tDet && tDet.typeCol && Object.prototype.hasOwnProperty.call(extracted, 'typeVal')) {
         if (assignTargetRoutingCellValue(targetRow, tDet.typeCol, extracted.typeVal, false)) changed = true;
+        handledTargetColIds[tDet.typeCol.id] = true;
       }
-      if (tDet && tDet.noteCol && extracted.noteVal) {
+      if (tDet && tDet.noteCol && Object.prototype.hasOwnProperty.call(extracted, 'noteVal')) {
         if (assignTargetRoutingCellValue(targetRow, tDet.noteCol, extracted.noteVal, false)) changed = true;
+        handledTargetColIds[tDet.noteCol.id] = true;
       }
 
       if (targetCols.saleNameCol) {
@@ -15420,18 +15526,22 @@
       }
       if (targetCols.custCol) {
         if (assignTargetRoutingCellValue(targetRow, targetCols.custCol, extracted.name, false)) changed = true;
+        handledTargetColIds[targetCols.custCol.id] = true;
       }
       if (targetCols.dateCol) {
         if (assignTargetRoutingCellValue(targetRow, targetCols.dateCol, extracted.date, false)) changed = true;
+        handledTargetColIds[targetCols.dateCol.id] = true;
       }
       if (targetCols.payDateCol) {
         if (assignTargetRoutingCellValue(targetRow, targetCols.payDateCol, extracted.paidDate, false)) changed = true;
+        handledTargetColIds[targetCols.payDateCol.id] = true;
       }
       if (targetCols.payAmtCol) {
         if (assignTargetRoutingCellValue(targetRow, targetCols.payAmtCol, extracted.paid, true)) changed = true;
+        handledTargetColIds[targetCols.payAmtCol.id] = true;
       }
       if (targetCols.saleAmtCol) {
-        // If target Total Sale is a formula & product+price already drives it to the same value, avoid redundant cell override
+        handledTargetColIds[targetCols.saleAmtCol.id] = true;
         var useFormulaOverride = isFormulaCol(targetCols.saleAmtCol);
         if (useFormulaOverride && tDet && tDet.hasProductPriceCols) {
           var tProdCalc = computeRowProductCredit(targetRow, tDet, targetBot);
@@ -15448,6 +15558,7 @@
         }
       }
       if (targetCols.balCol) {
+        handledTargetColIds[targetCols.balCol.id] = true;
         var balIsFormula = isFormulaCol(targetCols.balCol);
         var naturalDiff = roundEtb2((extracted.totalSaleNum || 0) - (extracted.paidNum || 0));
         var balExpr = String(targetCols.balCol.formulaExpr || '').toLowerCase();
@@ -15460,6 +15571,23 @@
         } else {
           if (assignTargetRoutingCellValue(targetRow, targetCols.balCol, extracted.rominbalce, true)) changed = true;
         }
+      }
+
+      // Copy every remaining non-SaleName column from source row by normalized column name
+      if (Array.isArray(extracted.allCols) && targetBot && Array.isArray(targetBot.columns)) {
+        var targetByNorm = {};
+        targetBot.columns.forEach(function (tc) {
+          if (!tc || !tc.name || handledTargetColIds[tc.id]) return;
+          if (isRoutingSaleNameColumn(tc, targetCols.saleNameCol)) return;
+          targetByNorm[String(tc.name).trim().toLowerCase()] = tc;
+        });
+        extracted.allCols.forEach(function (scEntry) {
+          if (!scEntry || !scEntry.normName) return;
+          var tCol = targetByNorm[scEntry.normName];
+          if (!tCol) return;
+          var isNumCol = tCol.type === 'amount' || tCol.type === 'number';
+          if (assignTargetRoutingCellValue(targetRow, tCol, scEntry.raw, isNumCol)) changed = true;
+        });
       }
 
       if (targetRow._routeId !== ruleId) { targetRow._routeId = ruleId; changed = true; }
@@ -15538,7 +15666,7 @@
           out.push(String(sr.id));
         }
       });
-      return out.slice(0, 5000);
+      return out.slice(0, 25000);
     }
 
     var _routingRowSeq = 0;
@@ -15589,7 +15717,7 @@
       rule.targetBotName = targetBot.name || rule.targetBotName;
 
       var srcSaleCol = detectSaleNameColumn(sourceBot);
-      var targetCols = ensureTargetRoutingColumns(targetBot);
+      var targetCols = ensureTargetRoutingColumns(targetBot, sourceBot);
       if (!Array.isArray(targetBot.rows)) targetBot.rows = [];
 
       var alreadyRoutedSrcIdSet = {};
@@ -15710,6 +15838,9 @@
         scheduleSupabasePush(targetBot, true);
         if (typeof scheduleOneDriveSyncForBot === 'function') {
           scheduleOneDriveSyncForBot(targetBot, 'table_routing');
+        }
+        if (typeof document !== 'undefined' && state.activeBotId === targetBot.id && !state.editingCell && typeof renderTableView === 'function') {
+          renderTableView(targetBot);
         }
       }
 
@@ -15875,6 +16006,7 @@
     }
 
     function openBotById(bid) {
+      if (typeof flushPendingPersist === 'function') flushPendingPersist(false);
       state.activeCardMenuId = null;
       state.activeFolderMenuId = null;
       var candidate = state.bots.find(function (x) { return x && x.id === bid; });
@@ -24165,6 +24297,9 @@
 
     function openModal(type, extra) {
       if (!isAccessUnlocked() || isCurrentUserRevoked()) return;
+      if (type === 'cyber_control' && typeof flushPendingPersist === 'function') {
+        flushPendingPersist(false);
+      }
       var opt = extra || {};
       // Always allow Cyber Control so Abdulfeta can unlock with PIN from any browser/Telegram session
       if (type !== 'cyber_control') {
@@ -25965,7 +26100,7 @@
                     var isPreviewOpen = m.previewRouteId === r.id;
                     var previewRowsHtml = '';
                     if (isPreviewOpen && item.targetBot) {
-                      var tColsPrev = ensureTargetRoutingColumns(item.targetBot);
+                      var tPrevSnCol = detectSaleNameColumn(item.targetBot);
                       var rRows = (item.targetBot.rows || []).filter(function (tr) { return tr && tr._routeId === r.id; });
                       var sumSaleP = 0, sumPaidP = 0, sumRomP = 0;
                       previewRowsHtml = '<div style="margin-top:8px;border:1px solid #CBD5E1;border-radius:8px;overflow:hidden;background:#fff;">' +
@@ -25979,6 +26114,8 @@
                               '<thead><tr style="background:#F1F5F9;border-bottom:1px solid #E2E8F0;color:#334155;">' +
                                 '<th style="padding:5px 7px;text-align:left;">SaleName</th>' +
                                 '<th style="padding:5px 7px;text-align:left;">Name</th>' +
+                                '<th style="padding:5px 7px;text-align:left;">Product</th>' +
+                                '<th style="padding:5px 7px;text-align:right;">Price</th>' +
                                 '<th style="padding:5px 7px;text-align:left;">Date</th>' +
                                 '<th style="padding:5px 7px;text-align:right;">Total Sale</th>' +
                                 '<th style="padding:5px 7px;text-align:right;">Paid</th>' +
@@ -25986,13 +26123,20 @@
                                 '<th style="padding:5px 7px;text-align:right;">Rominbalce</th>' +
                               '</tr></thead><tbody>' +
                               rRows.slice(0, 60).map(function (rr) {
-                                var extP = extractRoutingFieldsFromRow(rr, item.targetBot, tColsPrev.saleNameCol);
+                                var extP = extractRoutingFieldsFromRow(rr, item.targetBot, tPrevSnCol);
+                                var prodSummaryP = Object.keys(extP.prodVals || {}).map(function (pk) {
+                                  var pv = extP.prodVals[pk];
+                                  return (pv !== '' && pv !== undefined && pv !== null) ? (pk + ': ' + pv) : '';
+                                }).filter(Boolean).join(', ');
+                                var snLabelP = rr._routedSaleName || extP.salename || (r.matchAllSaleNames ? 'All' : r.saleNameValue) || '—';
                                 sumSaleP = roundEtb2(sumSaleP + (extP.totalSaleNum || 0));
                                 sumPaidP = roundEtb2(sumPaidP + (extP.paidNum || 0));
                                 sumRomP = roundEtb2(sumRomP + (extP.rominbalceNum || 0));
                                 return '<tr style="border-bottom:1px solid #F1F5F9;">' +
-                                  '<td style="padding:4px 7px;font-weight:700;color:#0D47A1;">' + esc(extP.salename || '—') + '</td>' +
+                                  '<td style="padding:4px 7px;font-weight:700;color:#0D47A1;">' + esc(snLabelP) + '</td>' +
                                   '<td style="padding:4px 7px;font-weight:600;">' + esc(extP.name || '—') + '</td>' +
+                                  '<td style="padding:4px 7px;">' + esc(prodSummaryP || '—') + '</td>' +
+                                  '<td class="mono" style="padding:4px 7px;text-align:right;font-variant-numeric:tabular-nums;">' + esc(extP.priceVal !== '' ? String(extP.priceVal) : '—') + '</td>' +
                                   '<td class="mono" style="padding:4px 7px;white-space:nowrap;">' + esc(extP.dateDisplay || '—') + '</td>' +
                                   '<td class="mono" style="padding:4px 7px;text-align:right;font-variant-numeric:tabular-nums;">' + esc(formatStmtNumber(extP.totalSaleNum)) + '</td>' +
                                   '<td class="mono" style="padding:4px 7px;text-align:right;color:#047857;font-variant-numeric:tabular-nums;">' + esc(formatStmtNumber(extP.paidNum)) + '</td>' +
@@ -26001,7 +26145,7 @@
                                 '</tr>';
                               }).join('') +
                               '</tbody><tfoot><tr style="background:#EFF6FF;font-weight:800;border-top:1px solid #CBD5E1;">' +
-                                '<td colspan="3" style="padding:5px 7px;">TOTAL (' + rRows.length + ' rows)</td>' +
+                                '<td colspan="5" style="padding:5px 7px;">TOTAL (' + rRows.length + ' rows)</td>' +
                                 '<td class="mono" style="padding:5px 7px;text-align:right;font-variant-numeric:tabular-nums;">' + esc(formatStmtNumber(sumSaleP)) + '</td>' +
                                 '<td class="mono" style="padding:5px 7px;text-align:right;color:#047857;font-variant-numeric:tabular-nums;">' + esc(formatStmtNumber(sumPaidP)) + '</td>' +
                                 '<td style="padding:5px 7px;"></td>' +
@@ -27078,7 +27222,7 @@
                 var mergedBase = {};
                 (rule.baselineRowIds || []).forEach(function (id) { mergedBase[id] = true; });
                 captureRoutingBaselineRowIds(sbRe, nowIso).forEach(function (id) { mergedBase[id] = true; });
-                rule.baselineRowIds = Object.keys(mergedBase).slice(0, 5000);
+                rule.baselineRowIds = Object.keys(mergedBase).slice(0, 25000);
               }
             }
             var res = executeSingleTableRoute(rule, { alwaysPersistTarget: true });
