@@ -3999,7 +3999,8 @@
 
     function isPredictiveTextColumn(col) {
       if (!col) return false;
-      return col.type !== 'date' && col.type !== 'checkbox' && col.type !== 'number' && col.type !== 'amount' && !isFormulaCol(col);
+      var isDateC = (typeof isEffectiveDateCol === 'function') ? isEffectiveDateCol(col) : (col.type === 'date');
+      return !isDateC && col.type !== 'checkbox' && col.type !== 'number' && col.type !== 'amount' && !isFormulaCol(col);
     }
 
     function isCustomerOrNameColumn(bot, col) {
@@ -8310,6 +8311,66 @@
       return (typeof n === 'number' && !isNaN(n) && isFinite(n)) ? n : '';
     }
 
+    function isExplicitDateColName(name) {
+      var n = String(name || '').trim().toLowerCase();
+      if (!n) return false;
+      return /\b(?:date|dob|birth|expir(?:y|ation)|created(?:\s*at)?|updated(?:\s*at)?|timestamp|pay\s*date|paid\s*date|sale\s*date|due\s*date)\b|ቀን/.test(n);
+    }
+
+    function isNonDateDomainColName(name) {
+      var n = String(name || '').trim().toLowerCase();
+      if (!n || isExplicitDateColName(n)) return false;
+      return /miyaw|miyawa|mad\s*\d*|kuntal|\bkun\b|product|item|qty|quantity|\bpack\b|\bbag\b|\bsack\b|weight|price|rate|cost|amount|\bamt\b|total|\bsale\b|salename|paid|payment|romin|remain|balance|balce|balnce|credit|debit|customer|\bcust\b|client|buyer|\bname\b|note|remark|desc|comment|\bref\b|\btype\b|category|phone|\btel\b|address|ስም|ደንበኛ|ክፍያ|ቀሪ/.test(n);
+    }
+
+    function isEffectiveDateCol(col) {
+      return Boolean(col && col.type === 'date' && !isNonDateDomainColName(col.name));
+    }
+
+    function healMisclassifiedDateColumns(bot) {
+      if (!bot || !Array.isArray(bot.columns)) return false;
+      var changed = false;
+      var rows = Array.isArray(bot.rows) ? bot.rows : [];
+      for (var ci = 0; ci < bot.columns.length; ci++) {
+        var col = bot.columns[ci];
+        if (!col || col.type !== 'date') continue;
+        if (!isNonDateDomainColName(col.name)) continue;
+        var hLow = String(col.name || '').trim().toLowerCase();
+        var nextType = 'text';
+        var numSamples = 0;
+        var totalSamples = 0;
+        for (var ri = 0; ri < rows.length && totalSamples < 40; ri++) {
+          var rv = rows[ri] ? rows[ri][col.id] : '';
+          if (rv === undefined || rv === null) continue;
+          var rs = String(rv).trim();
+          if (!rs) continue;
+          totalSamples++;
+          if (/^-?(?:[$€£¥₹]|ETB|Birr|USD|EUR)?\s*[0-9,]+(?:\.[0-9]+)?\s*(?:ETB|Birr|USD|EUR)?$/i.test(rs)) {
+            numSamples++;
+          }
+        }
+        if (/amount|price|cost|total|paid|balance|romin|credit|debit|fee|revenue/.test(hLow)) {
+          nextType = 'amount';
+        } else if (/miyaw|miyawa|mad\s*\d*|kuntal|\bkun\b|qty|quantity|\bbag\b|\bsack\b|weight/.test(hLow) || (totalSamples > 0 && numSamples >= Math.ceil(totalSamples * 0.6))) {
+          nextType = 'number';
+        }
+        col.type = nextType;
+        delete col.calendarType;
+        delete col.dateFormat;
+        delete col.autoInsertDate;
+        if (nextType === 'amount' || nextType === 'number') {
+          if (typeof col.decimals !== 'number') col.decimals = nextType === 'amount' ? 2 : 0;
+          col.thousandSeparator = true;
+          col.style = Object.assign({}, col.style || {}, { align: 'right' });
+        }
+        changed = true;
+      }
+      if (changed && typeof _detectLedgerColsCache !== 'undefined' && _detectLedgerColsCache && bot.id) {
+        delete _detectLedgerColsCache[bot.id];
+      }
+      return changed;
+    }
+
     function sanitizeRowForSave(row, cols) {
       if (!row || typeof row !== 'object') return row;
       var listCols = Array.isArray(cols) ? cols : [];
@@ -8339,6 +8400,7 @@
         if (!c || typeof c !== 'object') return;
         c.name = sanitizeUserText(c.name, 80) || 'Column';
       });
+      healMisclassifiedDateColumns(bot);
       var rows = Array.isArray(bot.rows) ? bot.rows : [];
       for (var ri = 0; ri < rows.length; ri++) {
         sanitizeRowForSave(rows[ri], cols);
@@ -8846,10 +8908,43 @@
       } catch (e) {}
     }
 
+    function scheduleIdleOrTimeout(fn, delayMs, maxTimeoutMs) {
+      var cancelled = false;
+      var timerId = null;
+      var idleId = null;
+      var run = function () {
+        if (cancelled) return;
+        cancelled = true;
+        timerId = null;
+        idleId = null;
+        fn();
+      };
+      timerId = setTimeout(function () {
+        timerId = null;
+        if (cancelled) return;
+        if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+          idleId = window.requestIdleCallback(function () { run(); }, { timeout: maxTimeoutMs || 1400 });
+        } else {
+          run();
+        }
+      }, delayMs);
+      return {
+        cancel: function () {
+          cancelled = true;
+          if (timerId !== null) { clearTimeout(timerId); timerId = null; }
+          if (idleId !== null && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+            try { window.cancelIdleCallback(idleId); } catch (e) {}
+            idleId = null;
+          }
+        }
+      };
+    }
+
     var _saveBotsTimer = null;
     function flushBotsLocalNow() {
       if (_saveBotsTimer) {
-        clearTimeout(_saveBotsTimer);
+        if (typeof _saveBotsTimer.cancel === 'function') _saveBotsTimer.cancel();
+        else clearTimeout(_saveBotsTimer);
         _saveBotsTimer = null;
       }
       try { localStorage.setItem(STORAGE_BOTS, JSON.stringify(state.bots)); } catch (e) {}
@@ -8857,8 +8952,11 @@
     }
     function saveBotsLocal(opts) {
       if (opts && opts.defer) {
-        if (_saveBotsTimer) clearTimeout(_saveBotsTimer);
-        _saveBotsTimer = setTimeout(flushBotsLocalNow, 260);
+        if (_saveBotsTimer) {
+          if (typeof _saveBotsTimer.cancel === 'function') _saveBotsTimer.cancel();
+          else clearTimeout(_saveBotsTimer);
+        }
+        _saveBotsTimer = scheduleIdleOrTimeout(flushBotsLocalNow, 700, 1400);
         return;
       }
       flushBotsLocalNow();
@@ -10499,7 +10597,8 @@
 
     function flushVaultStateNow() {
       if (_saveVaultTimer) {
-        clearTimeout(_saveVaultTimer);
+        if (typeof _saveVaultTimer.cancel === 'function') _saveVaultTimer.cancel();
+        else clearTimeout(_saveVaultTimer);
         _saveVaultTimer = null;
       }
       trimHeavyFolderHistorySnapshots();
@@ -10528,8 +10627,11 @@
 
     function saveVaultState(opts) {
       if (opts && opts.defer) {
-        if (_saveVaultTimer) clearTimeout(_saveVaultTimer);
-        _saveVaultTimer = setTimeout(flushVaultStateNow, 380);
+        if (_saveVaultTimer) {
+          if (typeof _saveVaultTimer.cancel === 'function') _saveVaultTimer.cancel();
+          else clearTimeout(_saveVaultTimer);
+        }
+        _saveVaultTimer = scheduleIdleOrTimeout(flushVaultStateNow, 900, 1600);
         return;
       }
       flushVaultStateNow();
@@ -13134,6 +13236,30 @@
           if (r._autoFormulaMeta) return true;
           for (var ci = 0; ci < (bot.columns || []).length; ci++) {
             if (isCellFormulaValue(r[bot.columns[ci].id])) return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    function botHasCrossRowFormulas(bot) {
+      if (!bot) return false;
+      var crossRe = /\b(SUM|SUMIF|SUMIFS|COUNTIF|COUNTIFS|FILTER|AVG|AVERAGE|MIN|MAX|TODAY|ROW)\b/i;
+      if (Array.isArray(bot.columns)) {
+        for (var ci = 0; ci < bot.columns.length; ci++) {
+          var col = bot.columns[ci];
+          if (col && isFormulaCol(col) && crossRe.test(String(col.formulaExpr || ''))) return true;
+        }
+      }
+      if (Array.isArray(bot.rows)) {
+        for (var ri = 0; ri < bot.rows.length; ri++) {
+          var r = bot.rows[ri];
+          if (!r) continue;
+          if (r._autoFormulaMeta) return true;
+          var cols = bot.columns || [];
+          for (var c2 = 0; c2 < cols.length; c2++) {
+            var v = r[cols[c2].id];
+            if (isCellFormulaValue(v) && crossRe.test(String(v))) return true;
           }
         }
       }
@@ -16006,7 +16132,6 @@
     }
 
     function openBotById(bid) {
-      if (typeof flushPendingPersist === 'function') flushPendingPersist(false);
       state.activeCardMenuId = null;
       state.activeFolderMenuId = null;
       var candidate = state.bots.find(function (x) { return x && x.id === bid; });
@@ -16021,6 +16146,7 @@
         openModal('folder_unlock_prompt', { kind: 'bot', botId: bid, botName: candidate.name, folder: bFolder, pendingBotId: bid });
         return;
       }
+      var healedOnOpen = (typeof healMisclassifiedDateColumns === 'function') ? healMisclassifiedDateColumns(candidate) : false;
       state.activeBotId = bid;
       state._resetTableScroll = true;
       state._scrollAnchorRowId = null;
@@ -16033,22 +16159,27 @@
       if (targetBot) {
         if (window._tbPostOpenSyncTimer) clearTimeout(window._tbPostOpenSyncTimer);
         window._tbPostOpenSyncTimer = setTimeout(function () {
+          if (typeof flushPendingPersist === 'function') flushPendingPersist(false);
+          if (healedOnOpen && typeof saveBotsLocal === 'function') saveBotsLocal({ defer: true });
           recordAudit('OPEN', targetBot, 'Opened table "' + targetBot.name + '"', { source: 'Browser' });
           if (targetBot.telegramToken) syncTelegramBot(targetBot, true);
           if (state.supabaseConfig.isConnected) pullAndMergeSupabase('bot_open');
-        }, 90);
+        }, 70);
       }
     }
     window.openBotById = openBotById;
 
     var _pendingPersistQueue = [];
     var _pendingPersistTimer = null;
+    var _pendingPersistWaitCount = 0;
 
     function flushPendingPersist(isUnloadFlush) {
       if (_pendingPersistTimer) {
-        clearTimeout(_pendingPersistTimer);
+        if (typeof _pendingPersistTimer.cancel === 'function') _pendingPersistTimer.cancel();
+        else clearTimeout(_pendingPersistTimer);
         _pendingPersistTimer = null;
       }
+      _pendingPersistWaitCount = 0;
       if (!_pendingPersistQueue.length) return;
       var items = _pendingPersistQueue.slice();
       _pendingPersistQueue = [];
@@ -16092,10 +16223,16 @@
         changeReport: changeReport
       });
       if (_pendingPersistTimer) return;
-      _pendingPersistTimer = setTimeout(function () {
+      var runDeferredFlush = function () {
         _pendingPersistTimer = null;
+        if (state.editingCell && _pendingPersistWaitCount < 3) {
+          _pendingPersistWaitCount++;
+          _pendingPersistTimer = scheduleIdleOrTimeout(runDeferredFlush, 550, 1200);
+          return;
+        }
         flushPendingPersist(false);
-      }, 150);
+      };
+      _pendingPersistTimer = scheduleIdleOrTimeout(runDeferredFlush, 420, 1200);
     }
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -16372,24 +16509,108 @@
       showToast('Exported ' + bot.name + ' to CSV');
     }
 
+    function buildStructuredTableExcelSheet(bot) {
+      var colsList = Array.isArray(bot && bot.columns) ? bot.columns : [];
+      var rowsList = Array.isArray(bot && bot.rows) ? bot.rows : [];
+      var folderName = (typeof normalizeFolderName === 'function')
+        ? normalizeFolderName(bot && bot.folder)
+        : ((bot && bot.folder) || 'General');
+      var calTag = (bot && bot.ledgerCalendarMode === 'gregorian')
+        ? 'Gregorian (GC)'
+        : 'Ethiopian Calendar (EC)';
+      var expNow = new Date();
+      var expStamp = (typeof formatDmyDate === 'function') ? formatDmyDate(expNow) : expNow.toISOString().slice(0, 10);
+
+      var aoa = [
+        ['Hiriya Salt Production PLC · MA\'ED Salt — ' + ((bot && bot.name) || 'Table')],
+        ['Table:', (bot && bot.name) || 'Table', 'Folder:', folderName, 'Calendar:', calTag, 'Rows:', rowsList.length, 'Exported:', expStamp],
+        [],
+        ['#'].concat(colsList.map(function (c) { return c.name || 'Column'; }))
+      ];
+
+      var colWidths = [7];
+      colsList.forEach(function (c) {
+        var hdrLen = String(c.name || 'Column').length;
+        var isNumC = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
+        var isDateC = (typeof isEffectiveDateCol === 'function') ? isEffectiveDateCol(c) : (c.type === 'date');
+        var baseW = c.type === 'checkbox' ? 9 : (isDateC ? 15 : (isNumC ? 15 : 18));
+        colWidths.push(Math.max(baseW, Math.min(38, Math.round((hdrLen + 4) * (c.widthMultiplier || 1)))));
+      });
+
+      var prevFC = _activeFormulaEvalCache;
+      _activeFormulaEvalCache = {};
+      var footerSums = {};
+      try {
+        rowsList.forEach(function (r, rIdx) {
+          var rowOut = [rIdx + 1];
+          colsList.forEach(function (c, cIdx) {
+            var v = r ? r[c.id] : '';
+            var outVal = '';
+            if (c.type === 'checkbox') {
+              outVal = v ? 'Yes' : 'No';
+            } else if (isFormulaCol(c) || isCellFormulaValue(v)) {
+              var txtRes = (typeof evalFormulaTextResult === 'function') ? evalFormulaTextResult(r, c, bot, 0) : null;
+              if (txtRes !== null && txtRes !== undefined) {
+                outVal = String(txtRes);
+              } else {
+                var fNum = getRowColNumeric(r, c, bot, 0);
+                if (typeof fNum === 'number' && !isNaN(fNum) && isFinite(fNum)) {
+                  outVal = Math.round(fNum * 100) / 100;
+                } else {
+                  outVal = formatCell(v, c, r, bot);
+                }
+              }
+            } else if ((typeof isEffectiveDateCol === 'function') ? isEffectiveDateCol(c) : (c.type === 'date')) {
+              outVal = (v !== undefined && v !== null && String(v).trim() !== '') ? formatCell(v, c, r, bot) : '';
+            } else if (c.type === 'amount' || c.type === 'number') {
+              var n = parseNumSafe(v);
+              outVal = (v !== '' && v !== undefined && v !== null && !isNaN(n) && isFinite(n)) ? n : '';
+            } else {
+              outVal = v !== undefined && v !== null ? String(v) : '';
+            }
+            var wLen = String(outVal === undefined || outVal === null ? '' : outVal).length + 3;
+            if (wLen > colWidths[cIdx + 1]) colWidths[cIdx + 1] = Math.min(42, wLen);
+            rowOut.push(outVal);
+          });
+          aoa.push(rowOut);
+        });
+
+        footerSums = (typeof computeTableFooterColumnSums === 'function')
+          ? computeTableFooterColumnSums(bot, rowsList, false, false)
+          : {};
+      } finally {
+        _activeFormulaEvalCache = prevFC;
+      }
+
+      var footerRow = ['Σ TOTALS (' + rowsList.length + ' rows)'];
+      colsList.forEach(function (c, cIdx) {
+        if (c.type === 'amount' || c.type === 'number' || isFormulaCol(c)) {
+          var sVal = Object.prototype.hasOwnProperty.call(footerSums, c.id) ? Number(footerSums[c.id] || 0) : 0;
+          var roundedSum = isFinite(sVal) ? (Math.round(sVal * 100) / 100) : 0;
+          var fLen = String(roundedSum).length + 4;
+          if (fLen > colWidths[cIdx + 1]) colWidths[cIdx + 1] = Math.min(42, fLen);
+          footerRow.push(roundedSum);
+        } else {
+          footerRow.push('');
+        }
+      });
+      aoa.push(footerRow);
+
+      var sheetName = String((bot && bot.name) || 'Sheet1').replace(/[\\\/\?\*\[\]:]/g, '').slice(0, 28) || 'Sheet1';
+      var merges = colsList.length > 0 ? [{ s: { r: 0, c: 0 }, e: { r: 0, c: colsList.length } }] : [];
+      return {
+        name: sheetName,
+        aoa: aoa,
+        cols: colWidths.map(function (w) { return { wch: w }; }),
+        merges: merges
+      };
+    }
+
     function exportBotExcel(bot) {
       if (!bot) return;
-      var headers = (bot.columns || []).map(function (c) { return c.name || 'Column'; });
-      var aoa = [headers];
-      (bot.rows || []).forEach(function (r) {
-        aoa.push((bot.columns || []).map(function (c) {
-          var v = r[c.id];
-          if (c.type === 'checkbox') return v ? 'Yes' : 'No';
-          if (isFormulaCol(c) || isCellFormulaValue(v)) return formatCell(v, c, r, bot);
-          if (c.type === 'amount' || c.type === 'number') {
-            var n = parseNumSafe(v);
-            return (v !== '' && v !== undefined && v !== null && !isNaN(n)) ? n : '';
-          }
-          return v !== undefined && v !== null ? String(v) : '';
-        }));
-      });
+      var sh = buildStructuredTableExcelSheet(bot);
       var safeName = (bot.name || 'TableBot').replace(/[^a-z0-9\-_]+/gi, '_');
-      downloadWorkbookAsExcel([{ name: (bot.name || 'Sheet1').slice(0, 31), aoa: aoa }], safeName + '_' + new Date().toISOString().slice(0, 10));
+      downloadWorkbookAsExcel([sh], safeName + '_' + new Date().toISOString().slice(0, 10));
     }
 
     function exportBotPdf(bot) {
@@ -16495,6 +16716,10 @@
     function buildSpreadsheetMlXml(sheets) {
       var wsXml = (sheets || []).map(function (sh, sIdx) {
         var rawName = String(sh.name || ('Sheet' + (sIdx + 1))).replace(/[\\\/\?\*\[\]:]/g, '').slice(0, 31) || ('Sheet' + (sIdx + 1));
+        var colsXml = Array.isArray(sh.cols) ? sh.cols.map(function (c) {
+          var pt = Math.max(48, Math.round((Number(c && c.wch) || 14) * 6.2));
+          return '<Column ss:Width="' + pt + '"/>';
+        }).join('') : '';
         var rowsXml = (sh.aoa || []).map(function (row) {
           var cellsXml = (row || []).map(function (cell) {
             if (typeof cell === 'number' && isFinite(cell)) {
@@ -16504,7 +16729,7 @@
           }).join('');
           return '<Row>' + cellsXml + '</Row>';
         }).join('');
-        return '<Worksheet ss:Name="' + xmlEscapeExcel(rawName) + '"><Table>' + rowsXml + '</Table></Worksheet>';
+        return '<Worksheet ss:Name="' + xmlEscapeExcel(rawName) + '"><Table>' + colsXml + rowsXml + '</Table></Worksheet>';
       }).join('');
       return '<?xml version="1.0" encoding="UTF-8"?>\n' +
         '<?mso-application progid="Excel.Sheet"?>\n' +
@@ -16539,6 +16764,7 @@
             usedNames[nm.toLowerCase()] = true;
             var ws = window.XLSX.utils.aoa_to_sheet(sh.aoa || []);
             if (Array.isArray(sh.cols) && sh.cols.length > 0) ws['!cols'] = sh.cols;
+            if (Array.isArray(sh.merges) && sh.merges.length > 0) ws['!merges'] = sh.merges;
             window.XLSX.utils.book_append_sheet(wb, ws, nm);
           });
           var wbOut = window.XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
@@ -18968,7 +19194,7 @@
             handleHtml +
           '</td>';
         } else if (isEd) {
-          var isDateCol = col.type === 'date';
+          var isDateCol = isEffectiveDateCol(col);
           var inpVal = isDateCol ? toPickerInputValue(val, col) : (val !== undefined && val !== null ? val : '');
           var cellFsEd = (st.fontSize && Number(st.fontSize) >= 10) ? Math.min(32, Number(st.fontSize)) : 13;
           var dispEdStr = formatCell(val, col, row, bot);
@@ -19030,7 +19256,7 @@
             ? ('<div class="cell-cust-wrap">' + innerSpanHtml + '<button type="button" class="cell-cust-stmt-btn" data-cust-stmt-name="' + esc(cleanCustCell) + '" title="Open ' + esc(cleanCustCell) + ' Statement">' + icon('ledger', 11) + '<span>Statement</span></button></div>')
             : innerSpanHtml;
           var isLongFormulaText = (isFrm || isCellFrmVal) && (String(dispCellTxt || '').length > 26 || /EC:|→|\|/.test(String(dispCellTxt || '')));
-          var isNowrapType = !isLongFormulaText && (isAmt || isFrm || isNum || isCellFrmVal || col.type === 'date');
+          var isNowrapType = !isLongFormulaText && (isAmt || isFrm || isNum || isCellFrmVal || isEffectiveDateCol(col));
           rowHtml += '<td class="cell-clickable cell-menu-target cell-selectable' + (isNowrapType ? ' col-nowrap' : '') + cellSelClass + '" data-row-id="' + esc(row.id) + '" data-col-id="' + esc(col.id) + '" data-r-idx="' + idx + '" data-c-idx="' + cIdx + '"' + titleTip + ' style="cursor:' + (isCustNameCell ? 'pointer' : 'text') + ';' + align + bg + '">' +
             commentMarkHtml +
             cellContentHtml +
@@ -19678,7 +19904,7 @@
           var tblScopeFld = tblFolder;
           var repFpCheck = getBotsPerfFingerprint() + '::' + (typeof getUserAccessCacheSig === 'function' ? getUserAccessCacheSig() : '');
           var repIsWarm = (_liveReportSummaryMemo && _liveReportSummaryMemo.fp === repFpCheck);
-          if (visibleRows.length > 150 && !repIsWarm) {
+          if (!repIsWarm) {
             deferredTableReportJob = {
               scopeBot: tblScopeBot,
               scopeFld: tblScopeFld,
@@ -19975,6 +20201,13 @@
       if (oldPadBg) oldPadBg.remove();
       var oldSheetBg = document.getElementById('tb-sheet-backdrop');
       if (oldSheetBg) oldSheetBg.remove();
+      var strayActiveInp = document.getElementById('active-cell-input');
+      if (strayActiveInp && strayActiveInp.parentNode === document.body) strayActiveInp.remove();
+      if (typeof window._tbRestoreEditedTd === 'function') {
+        try { window._tbRestoreEditedTd(); } catch (eRest) {}
+        window._tbRestoreEditedTd = null;
+      }
+      window._tblRefreshBottomReportSlot = null;
       if (window._tbActiveSpeech) {
         try { window._tbActiveSpeech.abort(); } catch (errSp) {}
         window._tbActiveSpeech = null;
@@ -20693,16 +20926,26 @@
           ? appendRowWithAutoFormulaSync(bot, nr, true)
           : (bot.rows.push(nr), { insertedAtIdx: bot.rows.length - 1, updatedFormulas: 0, insertedBeforeSummary: false });
         bot.updatedAt = nr._updatedAt || new Date().toISOString();
-        updateBot(bot, auditAction, auditSummary, { deferPersist: true, editedRow: nr, permission: permKey || 'addRows' });
+        updateBot(bot, auditAction, auditSummary, {
+          deferPersist: true,
+          editedRow: nr,
+          permission: permKey || 'addRows',
+          skipLedgerRecalc: Boolean(!hasPresetValues && !syncAppendRes.insertedBeforeSummary)
+        });
+        var hasCrossFrm = (typeof botHasCrossRowFormulas === 'function')
+          ? botHasCrossRowFormulas(bot)
+          : (typeof botHasAnyFormulaCells === 'function' && botHasAnyFormulaCells(bot));
         var mustFullRefresh = Boolean(
-          (typeof botHasAnyFormulaCells === 'function' && botHasAnyFormulaCells(bot)) ||
           syncAppendRes.updatedFormulas > 0 ||
-          syncAppendRes.insertedBeforeSummary
+          syncAppendRes.insertedBeforeSummary ||
+          (hasPresetValues && hasCrossFrm)
         );
         var tableElNow = document.querySelector('.sheet-table');
         var tbodyElNow = tableElNow && tableElNow.tBodies && tableElNow.tBodies[0] ? tableElNow.tBodies[0] : null;
         var wrapElNow = document.querySelector('.table-wrap');
         if (!mustFullRefresh && !String(state.tableSearchQuery || '').trim() && tbodyElNow && wrapElNow && !(hasPresetValues && typeof isLedgerBot === 'function' && isLedgerBot(bot))) {
+          var emptyPh = tbodyElNow.querySelector('.tbl-empty-search-row');
+          if (emptyPh && emptyPh.parentNode) emptyPh.parentNode.removeChild(emptyPh);
           visibleRows.push(nr);
           var newIdx = visibleRows.length - 1;
           var twAppend = state.tableWindowByBot && state.tableWindowByBot[bot.id];
@@ -20740,6 +20983,7 @@
             }
             var newTrEl = findTableRowElById(wrapElNow, nr.id) || tbodyElNow.lastElementChild;
             if (newTrEl) scrollRowIntoTableView(wrapElNow, newTrEl, true, true);
+            if (typeof window._tbRefreshHScroll === 'function') window._tbRefreshHScroll();
             return;
           }
         }
@@ -20823,16 +21067,86 @@
         };
       }
 
+      var findTableCellTd = function (rid, cid) {
+        var wrapTd = document.querySelector('.table-wrap');
+        var trEl = findTableRowElById(wrapTd, rid);
+        if (!trEl) return null;
+        var tds = trEl.querySelectorAll('td.cell-selectable[data-col-id]');
+        for (var i = 0; i < tds.length; i++) {
+          if (tds[i].getAttribute('data-col-id') === cid) return tds[i];
+        }
+        return null;
+      };
+
+      var restoreActiveEditCellTd = function () {
+        if (typeof window._tbRestoreEditedTd === 'function') {
+          try { window._tbRestoreEditedTd(); } catch (errR) {}
+          window._tbRestoreEditedTd = null;
+        }
+      };
+
+      var highlightActiveEditCellTd = function (tdEl, isDateHighlight) {
+        restoreActiveEditCellTd();
+        if (!tdEl || !document.body.contains(tdEl)) return;
+        var prevId = tdEl.id || '';
+        var prevBg = tdEl.style.background;
+        var prevShadow = tdEl.style.boxShadow;
+        if (!isDateHighlight) tdEl.id = 'tb-active-edit-td';
+        tdEl.style.background = '#EFF6FF';
+        tdEl.style.boxShadow = isDateHighlight ? 'inset 0 0 0 2px #2563EB' : 'inset 0 0 0 2px #0B57D0';
+        window._tbRestoreEditedTd = function () {
+          if (!document.body.contains(tdEl)) return;
+          if (!isDateHighlight) {
+            if (prevId) tdEl.id = prevId;
+            else tdEl.removeAttribute('id');
+          }
+          tdEl.style.background = prevBg;
+          tdEl.style.boxShadow = prevShadow;
+        };
+      };
+
+      var clearSelectionDomInPlace = function () {
+        var tblNow = document.querySelector('.sheet-table');
+        if (tblNow) {
+          tblNow.querySelectorAll('td.cell-selected, td.cell-anchor, td.cell-sel-edge-t, td.cell-sel-edge-b, td.cell-sel-edge-l, td.cell-sel-edge-r').forEach(function (c) {
+            c.classList.remove('cell-selected', 'cell-anchor', 'cell-sel-edge-t', 'cell-sel-edge-b', 'cell-sel-edge-l', 'cell-sel-edge-r');
+          });
+          var h1 = document.getElementById('cell-sel-handle');
+          if (h1 && h1.parentNode) h1.parentNode.removeChild(h1);
+          var h2 = document.getElementById('cell-sel-handle-tl');
+          if (h2 && h2.parentNode) h2.parentNode.removeChild(h2);
+        }
+        var ftbEl = document.getElementById('floating-cell-toolbar');
+        if (ftbEl && ftbEl.parentNode) ftbEl.parentNode.removeChild(ftbEl);
+        var cmEl = document.getElementById('cell-context-menu');
+        if (cmEl && cmEl.parentNode) cmEl.parentNode.removeChild(cmEl);
+        var shEl = document.getElementById('tb-sheet-backdrop');
+        if (shEl && shEl.parentNode) shEl.parentNode.removeChild(shEl);
+        if (window._tbOutsideSelectionClick) {
+          document.removeEventListener('click', window._tbOutsideSelectionClick);
+          window._tbOutsideSelectionClick = null;
+        }
+        if (window._tbCellMenuOutsideClick) {
+          document.removeEventListener('click', window._tbCellMenuOutsideClick);
+          window._tbCellMenuOutsideClick = null;
+        }
+      };
+
       var activeInp = document.getElementById('active-cell-input');
       var commitActiveCell = function (overrideVal, allowBlankDate, skipRender) {
         var ed = state.editingCell;
-        if (!ed || !activeInp) return;
+        var curActiveInp = activeInp || document.getElementById('active-cell-input');
+        if (!ed || !curActiveInp) return;
+        var hadPendingBgRefresh = Boolean(state._pendingBgTableRefresh);
         state._scrollAnchorRowId = ed.rowId;
         state.editingCell = null;
         window._tbLastCellTap = null;
         state.autoOpenDateCal = false;
         state._calDraft = null;
         state._pendingBgTableRefresh = false;
+        restoreActiveEditCellTd();
+        if (curActiveInp.parentNode === document.body) curActiveInp.remove();
+        activeInp = document.getElementById('active-cell-input');
         var oldCalBg = document.getElementById('tb-cal-backdrop');
         if (oldCalBg) oldCalBg.remove();
         var oldCal = document.getElementById('tb-cal-popover');
@@ -20847,9 +21161,16 @@
           document.removeEventListener('click', window._tbDateOutsideClick);
           window._tbDateOutsideClick = null;
         }
-        if (!guardWriteAction('Edit Cell', 'editRow', bot)) { if (!skipRender) renderTableView(bot); return; }
+        if (!guardWriteAction('Edit Cell', 'editRow', bot)) {
+          if (!skipRender) {
+            if (hadPendingBgRefresh) renderTableView(bot);
+            else if (typeof syncAppHistoryAndBackBtn === 'function') syncAppHistoryAndBackBtn();
+          }
+          return;
+        }
         var col = bot.columns.find(function (c) { return c.id === ed.colId; });
-        var raw = overrideVal !== undefined ? String(overrideVal) : activeInp.value;
+        var isEffDateEdit = isEffectiveDateCol(col);
+        var raw = overrideVal !== undefined ? String(overrideVal) : curActiveInp.value;
         var parsed = raw;
         if (isCellFormulaValue(raw)) {
           parsed = String(raw).trim();
@@ -20860,11 +21181,22 @@
             var num = parseFloat(raw.replace(/[^0-9.-]/g, ''));
             parsed = isNaN(num) ? '' : num;
           }
-        } else if (col && col.type === 'date') {
+        } else if (isEffDateEdit) {
           if (String(raw || '').trim() === '') {
             parsed = '';
           } else {
             parsed = formatAutoDateStr(col, parseFlexibleDate(raw, undefined, col, isEthiopianCol(col) ? true : undefined));
+          }
+        }
+        var prevRowIds = (bot.rows || []).map(function (r) { return r && r.id; });
+        var detBalCheck = (typeof detectLedgerColumns === 'function') ? detectLedgerColumns(bot) : null;
+        var balColCheck = (detBalCheck && detBalCheck.balCol && !isFormulaCol(detBalCheck.balCol)) ? detBalCheck.balCol : null;
+        var prevBalByRowId = null;
+        if (balColCheck) {
+          prevBalByRowId = {};
+          for (var bi = 0; bi < (bot.rows || []).length; bi++) {
+            var br = bot.rows[bi];
+            if (br && br.id) prevBalByRowId[br.id] = br[balColCheck.id];
           }
         }
         var oldVal = '';
@@ -20875,28 +21207,110 @@
           editedRowObj[ed.colId] = parsed;
           editedRowObj._actor = getCurrentActor();
           editedRowObj._updatedAt = nowIso;
-          if (col && typeof detectLedgerColumns === 'function') {
-            var detTypeChk = detectLedgerColumns(bot);
-            if (detTypeChk && detTypeChk.typeCol && detTypeChk.typeCol.id === col.id && String(parsed).trim() !== '') {
+          if (col && detBalCheck) {
+            if (detBalCheck.typeCol && detBalCheck.typeCol.id === col.id && String(parsed).trim() !== '') {
               editedRowObj._typeManual = true;
             }
           }
-          if (col && col.type === 'date' && String(parsed).trim() !== '') {
+          if (isEffDateEdit && String(parsed).trim() !== '') {
             editedRowObj._dateEdited = true;
           }
-          if (col && col.type !== 'date' && String(parsed).trim() !== '' && String(parsed) !== '0') {
+          if (col && !isEffDateEdit && String(parsed).trim() !== '' && String(parsed) !== '0') {
             autoFillRowDates(bot, editedRowObj, nowIso, ed.colId);
           }
           if (col && typeof syncRowPaymentHistoryOnEdit === 'function') {
             syncRowPaymentHistoryOnEdit(bot, editedRowObj, col, oldVal, parsed, nowIso);
           }
         }
-        if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
+        var syncChanged = (typeof syncAutoFormulasOnDataEdited === 'function') ? Boolean(syncAutoFormulasOnDataEdited(bot)) : false;
         bot.updatedAt = nowIso;
-        if (String(oldVal === undefined || oldVal === null ? '' : oldVal) !== String(parsed)) {
+        var valueChanged = String(oldVal === undefined || oldVal === null ? '' : oldVal) !== String(parsed);
+        if (valueChanged) {
           updateBot(bot, 'EDIT', 'Edited "' + (col ? col.name : ed.colId) + '": "' + oldVal + '" -> "' + parsed + '"', { deferPersist: true, editedRow: editedRowObj, permission: 'editRow' });
         }
-        if (!skipRender) renderTableView(bot);
+        if (skipRender) return;
+
+        var rowsOrderUnchanged = (bot.rows || []).length === prevRowIds.length;
+        if (rowsOrderUnchanged) {
+          for (var riOrd = 0; riOrd < prevRowIds.length; riOrd++) {
+            if (!bot.rows[riOrd] || bot.rows[riOrd].id !== prevRowIds[riOrd]) {
+              rowsOrderUnchanged = false;
+              break;
+            }
+          }
+        }
+        var canFastPatch = Boolean(
+          !hadPendingBgRefresh &&
+          rowsOrderUnchanged &&
+          !syncChanged &&
+          !String(state.tableSearchQuery || '').trim() &&
+          !(typeof botHasCrossRowFormulas === 'function' && botHasCrossRowFormulas(bot))
+        );
+        var wrapElPatch = canFastPatch ? document.querySelector('.table-wrap') : null;
+        var tblElPatch = wrapElPatch ? wrapElPatch.querySelector('.sheet-table') : null;
+        var tbodyPatch = tblElPatch && tblElPatch.tBodies ? tblElPatch.tBodies[0] : null;
+        var edVisIdx = canFastPatch ? visibleRows.findIndex(function (r) { return r && r.id === ed.rowId; }) : -1;
+        if (canFastPatch && tbodyPatch && edVisIdx !== -1 && editedRowObj) {
+          var rowsToPatch = [{ row: editedRowObj, idx: edVisIdx }];
+          if (prevBalByRowId && balColCheck) {
+            var renderLimit = Math.min(progCursor, visibleRows.length);
+            for (var pi = 0; pi < renderLimit; pi++) {
+              var pr = visibleRows[pi];
+              if (!pr || pr.id === ed.rowId) continue;
+              if (String(prevBalByRowId[pr.id] === undefined ? '' : prevBalByRowId[pr.id]) !== String(pr[balColCheck.id] === undefined ? '' : pr[balColCheck.id])) {
+                rowsToPatch.push({ row: pr, idx: pi });
+              }
+            }
+          }
+          if (rowsToPatch.length <= 40) {
+            var prevFC = _activeFormulaEvalCache;
+            _activeFormulaEvalCache = {};
+            try {
+              var tmpTbl = document.createElement('table');
+              var rowCtxPatch = preRowCtx || { canEditRow: hasUserPermission('editRow', bot), canStmtShow: hasUserPermission('statementShow', bot) };
+              var patchedAllOk = true;
+              for (var k = 0; k < rowsToPatch.length; k++) {
+                var targetInfo = rowsToPatch[k];
+                var oldTr = findTableRowElById(wrapElPatch, targetInfo.row.id);
+                if (!oldTr || !oldTr.parentNode) {
+                  if (targetInfo.idx === edVisIdx) { patchedAllOk = false; break; }
+                  continue;
+                }
+                tmpTbl.innerHTML = '<tbody>' + renderTableRowHtml(bot, targetInfo.row, targetInfo.idx, null, rowCtxPatch) + '</tbody>';
+                var newTr = tmpTbl.tBodies[0] && tmpTbl.tBodies[0].firstElementChild;
+                if (newTr) oldTr.parentNode.replaceChild(newTr, oldTr);
+              }
+              if (patchedAllOk) {
+                var fastSums = (typeof computeTableFooterColumnSums === 'function')
+                  ? computeTableFooterColumnSums(bot, visibleRows, false, false)
+                  : {};
+                bot.columns.forEach(function (sumCol) {
+                  if (sumCol.type !== 'amount' && sumCol.type !== 'number' && !isFormulaCol(sumCol)) return;
+                  var totVal = Object.prototype.hasOwnProperty.call(fastSums, sumCol.id) ? fastSums[sumCol.id] : 0;
+                  var fmtTot = formatNumericValue(totVal, sumCol);
+                  var footEl = document.querySelector('[data-sum-val-col="' + sumCol.id + '"]');
+                  if (footEl) footEl.textContent = fmtTot;
+                  var sigEl = document.querySelector('[data-sigma-col="' + sumCol.id + '"]');
+                  if (sigEl) sigEl.textContent = fmtTot;
+                });
+                refreshTableHeaderStats(visibleRows);
+                if (typeof window._tbRefreshHScroll === 'function') window._tbRefreshHScroll();
+                if (typeof syncAppHistoryAndBackBtn === 'function') syncAppHistoryAndBackBtn();
+                if (valueChanged && !state.tableReportCollapsed && typeof window._tblRefreshBottomReportSlot === 'function') {
+                  if (window._tblCommitReportTimer) clearTimeout(window._tblCommitReportTimer);
+                  window._tblCommitReportTimer = setTimeout(function () {
+                    window._tblCommitReportTimer = null;
+                    if (typeof window._tblRefreshBottomReportSlot === 'function') window._tblRefreshBottomReportSlot();
+                  }, 180);
+                }
+                return;
+              }
+            } finally {
+              _activeFormulaEvalCache = prevFC;
+            }
+          }
+        }
+        renderTableView(bot);
       };
 
       window._tbCommitActiveEditOnExit = function () {
@@ -20910,28 +21324,49 @@
         }
       };
 
+      var mountActiveCellEditorOverlay = function () {};
+
       // Uses global parseCellValueForCol(rawVal, col) defined above renderTableView
 
-      var openCellEditor = function (rid, cid) {
+      var openCellEditor = function (rid, cid, tdEl) {
         if (!guardWriteAction('Edit Cell', 'editRow', bot)) return;
         var colObj = bot.columns.find(function (c) { return c.id === cid; });
-        if (!colObj || colObj.type === 'checkbox') return;
+        var rowObj = bot.rows.find(function (r) { return r && r.id === rid; });
+        if (!colObj || !rowObj || colObj.type === 'checkbox') return;
+        var isEffDate = isEffectiveDateCol(colObj);
         state.selectedRange = null;
         state.extraCells = {};
         state.toolbarSubMode = null;
         state.cellMenu = null;
         state._scrollAnchorRowId = rid;
         state.editingCell = { rowId: rid, colId: cid };
-        state.autoOpenDateCal = (colObj.type === 'date');
+        state.autoOpenDateCal = isEffDate;
         state._calDraft = null;
-        renderTableView(bot);
-        if (colObj.type === 'date') {
-          return;
-        }
-        var ci = document.getElementById('tb-pad-input') || document.getElementById('active-cell-input');
-        if (ci) {
-          try { ci.focus({ preventScroll: true }); } catch (errF) { try { ci.focus(); } catch (errF2) {} }
-          try { ci.select(); } catch (err2) {}
+        clearSelectionDomInPlace();
+
+        var val = rowObj[colObj.id];
+        var inpVal = isEffDate ? toPickerInputValue(val, colObj) : (val !== undefined && val !== null ? String(val) : '');
+        var prevInp = document.getElementById('active-cell-input');
+        if (prevInp && prevInp.parentNode === document.body) prevInp.remove();
+        var hiddenInp = document.createElement('input');
+        hiddenInp.id = 'active-cell-input';
+        hiddenInp.type = 'hidden';
+        if (isEffDate) hiddenInp.setAttribute('data-date-edit', '1');
+        hiddenInp.value = inpVal;
+        hiddenInp.defaultValue = inpVal;
+        document.body.appendChild(hiddenInp);
+        activeInp = hiddenInp;
+
+        var targetTd = (tdEl && document.body.contains(tdEl)) ? tdEl : findTableCellTd(rid, cid);
+        highlightActiveEditCellTd(targetTd, isEffDate);
+        mountActiveCellEditorOverlay();
+
+        if (!isEffDate) {
+          var ci = document.getElementById('tb-pad-input') || document.getElementById('active-cell-input');
+          if (ci) {
+            try { ci.focus({ preventScroll: true }); } catch (errF) { try { ci.focus(); } catch (errF2) {} }
+            try { ci.select(); } catch (err2) {}
+          }
         }
       };
 
@@ -22478,11 +22913,11 @@
           var clickedColObj = bot.columns.find(function (c) { return c.id === cid; });
           var clickedRawVal = (clickedRowObj && clickedColObj) ? clickedRowObj[clickedColObj.id] : '';
           var hasSavedCellVal = clickedRawVal !== undefined && clickedRawVal !== null && String(clickedRawVal).trim() !== '';
-          if ((clickedColObj && clickedColObj.type !== 'date' && hasSavedCellVal) || !hasUserPermission('editRow', bot)) {
+          if ((clickedColObj && !isEffectiveDateCol(clickedColObj) && hasSavedCellVal) || !hasUserPermission('editRow', bot)) {
             var tdRect = typeof td.getBoundingClientRect === 'function' ? td.getBoundingClientRect() : null;
             openCellActionSheet(rid, cid, tdRect);
           } else {
-            openCellEditor(rid, cid);
+            openCellEditor(rid, cid, td);
           }
         };
 
@@ -22520,11 +22955,27 @@
       var tableKeyHandler = function (e) {
         if ((document.getElementById('tb-cal-backdrop') || document.getElementById('tb-pad-backdrop') || document.getElementById('tb-sheet-backdrop')) && e.key === 'Escape') {
           e.preventDefault();
-          cleanupTableGlobalListeners();
+          var hadPendingBgEsc = Boolean(state._pendingBgTableRefresh);
+          var oldCalBgEsc = document.getElementById('tb-cal-backdrop'); if (oldCalBgEsc) oldCalBgEsc.remove();
+          var oldCalEsc = document.getElementById('tb-cal-popover'); if (oldCalEsc) oldCalEsc.remove();
+          var oldPadEsc = document.getElementById('tb-pad-backdrop'); if (oldPadEsc) oldPadEsc.remove();
+          var oldShEsc = document.getElementById('tb-sheet-backdrop'); if (oldShEsc) oldShEsc.remove();
+          var strayEscInp = document.getElementById('active-cell-input');
+          if (strayEscInp && strayEscInp.parentNode === document.body) strayEscInp.remove();
+          activeInp = document.getElementById('active-cell-input');
+          if (window._tbActiveSpeech) {
+            try { window._tbActiveSpeech.abort(); } catch (errSpEsc) {}
+            window._tbActiveSpeech = null;
+          }
+          restoreActiveEditCellTd();
+          if (state.editingCell) state._scrollAnchorRowId = state.editingCell.rowId;
           state.editingCell = null;
           state.autoOpenDateCal = false;
           state._calDraft = null;
-          renderTableView(bot);
+          state._pendingBgTableRefresh = false;
+          window._tbLastCellTap = null;
+          if (hadPendingBgEsc || activeInp) renderTableView(bot);
+          else if (typeof syncAppHistoryAndBackBtn === 'function') syncAppHistoryAndBackBtn();
           return;
         }
         if (state.modal || state.drawerOpen || state.editingTitle || state.editingCell) return;
@@ -22632,10 +23083,13 @@
       window._tbDocPasteHandler = docPasteHandler;
       document.addEventListener('paste', docPasteHandler);
 
-      if (activeInp && state.editingCell) {
-        var isDateEdit = activeInp.getAttribute('data-date-edit') === '1' || activeInp.type === 'date' || activeInp.type === 'datetime-local';
+      mountActiveCellEditorOverlay = function () {
+        activeInp = document.getElementById('active-cell-input');
+        if (!activeInp || !state.editingCell) return;
+        var editColCheck = bot.columns.find(function (c) { return c.id === state.editingCell.colId; });
+        var isDateEdit = isEffectiveDateCol(editColCheck) && (activeInp.getAttribute('data-date-edit') === '1' || activeInp.type === 'date' || activeInp.type === 'datetime-local');
         if (isDateEdit) {
-          var editCol = bot.columns.find(function (c) { return c.id === state.editingCell.colId; });
+          var editCol = editColCheck;
           var closeCalPopover = function () {
             var oldCalBg = document.getElementById('tb-cal-backdrop');
             if (oldCalBg) oldCalBg.remove();
@@ -22644,17 +23098,24 @@
             if (typeof syncAppHistoryAndBackBtn === 'function') syncAppHistoryAndBackBtn();
           };
           var cancelDateEdit = function () {
+            var hadPendingBg = Boolean(state._pendingBgTableRefresh);
             closeCalPopover();
+            restoreActiveEditCellTd();
+            var strayCInp = document.getElementById('active-cell-input');
+            if (strayCInp && strayCInp.parentNode === document.body) strayCInp.remove();
+            activeInp = document.getElementById('active-cell-input');
             if (state.editingCell) state._scrollAnchorRowId = state.editingCell.rowId;
             state.editingCell = null;
             state.autoOpenDateCal = false;
             state._calDraft = null;
             state._pendingBgTableRefresh = false;
+            window._tbLastCellTap = null;
             if (window._tbDateOutsideClick) {
               document.removeEventListener('click', window._tbDateOutsideClick);
               window._tbDateOutsideClick = null;
             }
-            renderTableView(bot);
+            if (hadPendingBg || activeInp) renderTableView(bot);
+            else if (typeof syncAppHistoryAndBackBtn === 'function') syncAppHistoryAndBackBtn();
           };
           var openCalendarPopover = function () {
             closeCalPopover();
@@ -22875,7 +23336,7 @@
           state.autoOpenDateCal = false;
           openCalendarPopover();
         } else {
-          var editColNorm = bot.columns.find(function (c) { return c.id === state.editingCell.colId; });
+          var editColNorm = editColCheck;
           var closeWritePad = function () {
             var oldPadBg = document.getElementById('tb-pad-backdrop');
             if (oldPadBg) oldPadBg.remove();
@@ -22886,17 +23347,23 @@
             if (typeof syncAppHistoryAndBackBtn === 'function') syncAppHistoryAndBackBtn();
           };
           var cancelWritePad = function () {
+            var hadPendingBg = Boolean(state._pendingBgTableRefresh);
             closeWritePad();
+            restoreActiveEditCellTd();
+            var strayPInp = document.getElementById('active-cell-input');
+            if (strayPInp && strayPInp.parentNode === document.body) strayPInp.remove();
+            activeInp = document.getElementById('active-cell-input');
             if (state.editingCell) state._scrollAnchorRowId = state.editingCell.rowId;
             state.editingCell = null;
             window._tbLastCellTap = null;
             state._pendingBgTableRefresh = false;
-            renderTableView(bot);
+            if (hadPendingBg || activeInp) renderTableView(bot);
+            else if (typeof syncAppHistoryAndBackBtn === 'function') syncAppHistoryAndBackBtn();
           };
 
           var padOpenedAt = Date.now();
           var activeCellRect = null;
-          var activeCellTd = document.getElementById('tb-active-edit-td');
+          var activeCellTd = document.getElementById('tb-active-edit-td') || findTableCellTd(state.editingCell.rowId, state.editingCell.colId);
           if (activeCellTd && typeof activeCellTd.getBoundingClientRect === 'function') {
             activeCellRect = activeCellTd.getBoundingClientRect();
           }
@@ -23034,6 +23501,9 @@
               };
             });
           };
+          var schedulePredictiveBar = debounce(function () {
+            if (document.getElementById('tb-pad-input') === padInp) refreshPredictiveBar();
+          }, 85);
 
           var _liveEditTargetRow = state.editingCell ? visibleRows.find(function (vr) { return vr && vr.id === state.editingCell.rowId; }) : null;
           var _liveHasFormulas = Boolean(bot.columns && bot.columns.some(function (c) { return c && isFormulaCol(c); }));
@@ -23099,9 +23569,40 @@
           };
           var scheduleLiveFooterTotals = _canO1SumUpdate
             ? updateLiveFooterTotalsInPlace
-            : debounce(updateLiveFooterTotalsInPlace, 90);
+            : debounce(updateLiveFooterTotalsInPlace, 160);
 
-          var applyFormulaBorderValidation = function () {
+          var updateFormulaPreviewHint = function () {
+            if (!padInp || !padHintEl) return;
+            var vStr = String(padInp.value || '').trim();
+            if (vStr.charAt(0) === '=' && state.editingCell) {
+              var previewRow = visibleRows.find(function (vr) { return vr.id === state.editingCell.rowId; }) || bot.rows.find(function (vr) { return vr.id === state.editingCell.rowId; });
+              var mockRow = previewRow ? Object.assign({}, previewRow) : {};
+              mockRow[editColNorm.id] = padInp.value;
+              var prevFC = _activeFormulaEvalCache;
+              _activeFormulaEvalCache = {};
+              var txtRes = null;
+              var calcVal = NaN;
+              try {
+                txtRes = (typeof evalFormulaTextResult === 'function') ? evalFormulaTextResult(mockRow, editColNorm, bot, 0) : null;
+                if (txtRes === null) calcVal = getRowColNumeric(mockRow, editColNorm, bot, 0);
+              } finally {
+                _activeFormulaEvalCache = prevFC;
+              }
+              padHintEl.style.display = 'block';
+              padHintEl.className = 'tb-pad-hint';
+              padHintEl.textContent = txtRes !== null
+                ? ('Preview: ' + (txtRes || '(empty)'))
+                : ('Preview: ' + formatNumericValue(isNaN(calcVal) ? 0 : calcVal, editColNorm));
+            } else {
+              padHintEl.style.display = 'none';
+              padHintEl.textContent = '';
+            }
+          };
+          var scheduleFormulaPreviewHint = debounce(function () {
+            if (document.getElementById('tb-pad-input') === padInp) updateFormulaPreviewHint();
+          }, 110);
+
+          var applyFormulaBorderValidation = function (deferPreview) {
             if (!padInp) return;
             var res = validateCellFormulaSyntax(padInp.value, editColNorm, bot);
             padInp.classList.toggle('is-invalid', !res.valid);
@@ -23114,27 +23615,11 @@
               }
             } else {
               padInp.removeAttribute('aria-invalid');
-              var vStr = String(padInp.value || '').trim();
               if (padHintEl) {
+                var vStr = String(padInp.value || '').trim();
                 if (vStr.charAt(0) === '=' && state.editingCell) {
-                  var previewRow = visibleRows.find(function (vr) { return vr.id === state.editingCell.rowId; }) || bot.rows.find(function (vr) { return vr.id === state.editingCell.rowId; });
-                  var mockRow = previewRow ? Object.assign({}, previewRow) : {};
-                  mockRow[editColNorm.id] = padInp.value;
-                  var prevFC = _activeFormulaEvalCache;
-                  _activeFormulaEvalCache = {};
-                  var txtRes = null;
-                  var calcVal = NaN;
-                  try {
-                    txtRes = (typeof evalFormulaTextResult === 'function') ? evalFormulaTextResult(mockRow, editColNorm, bot, 0) : null;
-                    if (txtRes === null) calcVal = getRowColNumeric(mockRow, editColNorm, bot, 0);
-                  } finally {
-                    _activeFormulaEvalCache = prevFC;
-                  }
-                  padHintEl.style.display = 'block';
-                  padHintEl.className = 'tb-pad-hint';
-                  padHintEl.textContent = txtRes !== null
-                    ? ('Preview: ' + (txtRes || '(empty)'))
-                    : ('Preview: ' + formatNumericValue(isNaN(calcVal) ? 0 : calcVal, editColNorm));
+                  if (deferPreview) scheduleFormulaPreviewHint();
+                  else updateFormulaPreviewHint();
                 } else {
                   padHintEl.style.display = 'none';
                   padHintEl.textContent = '';
@@ -23232,9 +23717,9 @@
                 padInp.setAttribute('inputmode', 'decimal');
               }
               activeInp.value = padInp.value;
-              applyFormulaBorderValidation();
+              applyFormulaBorderValidation(true);
               scheduleLiveFooterTotals();
-              refreshPredictiveBar();
+              schedulePredictiveBar();
             };
             padInp.onpaste = function (e) {
               var cd = e.clipboardData || window.clipboardData;
@@ -23246,6 +23731,9 @@
                 var fRIdx = visibleRows.findIndex(function (r) { return r.id === edRefFile.rowId; });
                 var fCIdx = bot.columns.findIndex(function (c) { return c.id === edRefFile.colId; });
                 closeWritePad();
+                restoreActiveEditCellTd();
+                var strayFileInp = document.getElementById('active-cell-input');
+                if (strayFileInp && strayFileInp.parentNode === document.body) strayFileInp.remove();
                 state.editingCell = null;
                 openModal('smart_paste', {
                   bot: bot,
@@ -23268,6 +23756,9 @@
                   var sR = visibleRows.findIndex(function (r) { return r.id === edRef.rowId; });
                   var sC = bot.columns.findIndex(function (c) { return c.id === edRef.colId; });
                   closeWritePad();
+                  restoreActiveEditCellTd();
+                  var strayMulInp = document.getElementById('active-cell-input');
+                  if (strayMulInp && strayMulInp.parentNode === document.body) strayMulInp.remove();
                   state.editingCell = null;
                   var resInline = applyMatrixPasteToTable(bot, visibleRows, parsedInline.matrix, {
                     mode: 'cell',
@@ -23377,6 +23868,10 @@
               var edRid = state.editingCell ? state.editingCell.rowId : null;
               var edCid = state.editingCell ? state.editingCell.colId : null;
               closeWritePad();
+              restoreActiveEditCellTd();
+              var straySwInp = document.getElementById('active-cell-input');
+              if (straySwInp && straySwInp.parentNode === document.body) straySwInp.remove();
+              state.editingCell = null;
               if (edRid && edCid) activateExcelCellToolbar(edRid, edCid);
               return;
             }
@@ -23387,6 +23882,10 @@
           padCard.onmousedown = function (e) { e.stopPropagation(); };
           padCard.ontouchstart = function (e) { e.stopPropagation(); };
         }
+      };
+
+      if (activeInp && state.editingCell) {
+        mountActiveCellEditorOverlay();
       }
 
       var hideSigmaBtn = document.getElementById('btn-hide-sigma');
@@ -23527,9 +24026,9 @@
       var tblSumOpenRep = document.getElementById('tbl-sum-open-rep');
       if (tblSumOpenRep) tblSumOpenRep.onclick = function () { openModal('reports', { folder: bot.folder || 'General', botId: state.tableReportScope === 'table' ? bot.id : 'all' }); };
       bindTableReportSlotInteractive(document);
-      if (deferredTableReportJob) {
+      var populateTableReportSlotAsync = function (jobCfg) {
+        if (!jobCfg) return;
         var jobToken = (window._tblDefReportToken = (window._tblDefReportToken || 0) + 1);
-        var jobCfg = deferredTableReportJob;
         setTimeout(function () {
           if (window._tblDefReportToken !== jobToken) return;
           if (state.activeBotId !== bot.id || state.editingCell || state.tableReportCollapsed) return;
@@ -23569,6 +24068,18 @@
           '</div>';
           bindTableReportSlotInteractive(slotEl);
         }, 25);
+      };
+      window._tblRefreshBottomReportSlot = function () {
+        var bFolder = bot.folder || 'General';
+        populateTableReportSlotAsync({
+          scopeBot: state.tableReportScope === 'folder' ? 'all' : bot.id,
+          scopeFld: bFolder,
+          folder: bFolder,
+          botName: bot.name
+        });
+      };
+      if (deferredTableReportJob) {
+        populateTableReportSlotAsync(deferredTableReportJob);
       }
     }
 
@@ -24195,10 +24706,18 @@
       var calEl = document.getElementById('tb-cal-backdrop');
       var padEl = document.getElementById('tb-pad-backdrop');
       if (calEl || padEl) {
+        var hadPendingBgBack = Boolean(state._pendingBgTableRefresh);
         if (calEl) calEl.remove();
         var calPop = document.getElementById('tb-cal-popover');
         if (calPop) calPop.remove();
         if (padEl) padEl.remove();
+        var strayBackInp = document.getElementById('active-cell-input');
+        var wasDomMountedInp = Boolean(strayBackInp && strayBackInp.parentNode !== document.body);
+        if (strayBackInp && strayBackInp.parentNode === document.body) strayBackInp.remove();
+        if (typeof window._tbRestoreEditedTd === 'function') {
+          try { window._tbRestoreEditedTd(); } catch (errRB) {}
+          window._tbRestoreEditedTd = null;
+        }
         if (window._tbActiveSpeech) {
           try { window._tbActiveSpeech.abort(); } catch (errSp) {}
           window._tbActiveSpeech = null;
@@ -24207,9 +24726,10 @@
         state.editingCell = null;
         state.autoOpenDateCal = false;
         state._calDraft = null;
+        state._pendingBgTableRefresh = false;
         window._tbLastCellTap = null;
         var edBot = getActiveBot();
-        if (edBot) renderTableView(edBot);
+        if (edBot && (hadPendingBgBack || wasDomMountedInp)) renderTableView(edBot);
         syncAppHistoryAndBackBtn();
         return true;
       }
@@ -33278,27 +33798,15 @@
     }
 
     function buildBotExcelPayloadForOneDrive(bot) {
-      var headers = (bot.columns || []).map(function (c) { return c.name || 'Column'; });
-      var aoa = [headers];
-      (bot.rows || []).forEach(function (r) {
-        aoa.push((bot.columns || []).map(function (c) {
-          var v = r[c.id];
-          if (c.type === 'checkbox') return v ? 'Yes' : 'No';
-          if (isFormulaCol(c) || isCellFormulaValue(v)) return formatCell(v, c, r, bot);
-          if (c.type === 'amount' || c.type === 'number') {
-            var n = parseNumSafe(v);
-            return (v !== '' && v !== undefined && v !== null && !isNaN(n)) ? n : '';
-          }
-          return v !== undefined && v !== null ? String(v) : '';
-        }));
-      });
+      var sh = buildStructuredTableExcelSheet(bot);
       var safeFileBase = sanitizeOneDriveSegmentClient(bot.name, 'Table');
       if (window.XLSX && window.XLSX.utils && typeof window.XLSX.write === 'function') {
         try {
           var wb = window.XLSX.utils.book_new();
-          var sheetNm = String(bot.name || 'Sheet1').replace(/[\\\/\?\*\[\]:]/g, '').slice(0, 28) || 'Sheet1';
-          var ws = window.XLSX.utils.aoa_to_sheet(aoa);
-          window.XLSX.utils.book_append_sheet(wb, ws, sheetNm);
+          var ws = window.XLSX.utils.aoa_to_sheet(sh.aoa || []);
+          if (Array.isArray(sh.cols) && sh.cols.length > 0) ws['!cols'] = sh.cols;
+          if (Array.isArray(sh.merges) && sh.merges.length > 0) ws['!merges'] = sh.merges;
+          window.XLSX.utils.book_append_sheet(wb, ws, sh.name || 'Sheet1');
           var wbOut = window.XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
           var bytes = wbOut instanceof Uint8Array ? wbOut : new Uint8Array(wbOut);
           return {
@@ -33308,7 +33816,7 @@
           };
         } catch (errXlsxOd) {}
       }
-      var xmlDoc = buildSpreadsheetMlXml([{ name: (bot.name || 'Sheet1').slice(0, 28), aoa: aoa }]);
+      var xmlDoc = buildSpreadsheetMlXml([sh]);
       return {
         fileName: safeFileBase + '.xls',
         bytes: new TextEncoder().encode(xmlDoc),
@@ -35312,26 +35820,27 @@
 
     function inferExcelColType(headerName, sampleValues) {
       var h = String(headerName || '').toLowerCase();
-      if (h.indexOf('date') !== -1 || h.indexOf('ቀን') !== -1 || (/\b(time|day)\b/i.test(h) && !/overdue|unpaid|count|num|age/i.test(h))) return 'date';
+      var nonDateDomain = typeof isNonDateDomainColName === 'function' && isNonDateDomainColName(headerName);
+      if (!nonDateDomain && (h.indexOf('date') !== -1 || h.indexOf('ቀን') !== -1 || (/\b(time|day)\b/i.test(h) && !/overdue|unpaid|count|num|age/i.test(h)))) return 'date';
       if (h.indexOf('paid') !== -1 || h.indexOf('check') !== -1 || h.indexOf('done') !== -1 || h.indexOf('active') !== -1) {
         var boolHits = sampleValues.filter(function (v) { return typeof v === 'boolean' || /^(true|false|yes|no)$/i.test(String(v).trim()); }).length;
         if (boolHits > 0 && boolHits >= Math.ceil(sampleValues.length / 2)) return 'checkbox';
       }
       var nonEmpty = sampleValues.filter(function (v) { return v !== '' && v !== null && v !== undefined; });
-      if (nonEmpty.length === 0) return (/amount|price|cost|total|balance|credit|debit|romin|paid/i.test(h)) ? 'amount' : 'text';
+      if (nonEmpty.length === 0) return (/amount|price|cost|total|balance|credit|debit|romin|paid/i.test(h)) ? 'amount' : (/miyaw|miyawa|mad\s*\d*|kuntal|\bkun\b|qty|quantity/i.test(h) ? 'number' : 'text');
       var curHits = 0, numHits = 0, dateHits = 0, boolHits2 = 0;
       nonEmpty.forEach(function (v) {
         if (typeof v === 'boolean' || /^(true|false|yes|no)$/i.test(String(v).trim())) boolHits2++;
-        else if (v instanceof Date) dateHits++;
+        else if (!nonDateDomain && v instanceof Date) dateHits++;
         else {
           var s = String(v).trim();
           if (/^[$€£¥₹]|^(?:ETB|Birr)\b|\b(?:ETB|Birr)$/i.test(s)) curHits++;
           if (/^-?(?:[$€£¥₹]|ETB|Birr|USD|EUR)?\s*[0-9,]+(\.[0-9]+)?\s*(?:ETB|Birr|USD|EUR)?$/i.test(s)) numHits++;
-          else if (/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/.test(s) || /^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}(?:\s|$)/.test(s) || hasExplicitDatePattern(s)) dateHits++;
+          else if (!nonDateDomain && (/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/.test(s) || /^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}(?:\s|$)/.test(s) || hasExplicitDatePattern(s))) dateHits++;
         }
       });
       if (boolHits2 === nonEmpty.length) return 'checkbox';
-      if (dateHits >= Math.ceil(nonEmpty.length * 0.6)) return 'date';
+      if (!nonDateDomain && dateHits >= Math.ceil(nonEmpty.length * 0.6)) return 'date';
       if (numHits >= Math.ceil(nonEmpty.length * 0.7)) {
         if (curHits > 0 || /amount|price|cost|total|paid|balance|romin|credit|debit|revenue|fee|usd|eur|etb|birr/i.test(h)) return 'amount';
         return 'number';
@@ -35365,13 +35874,36 @@
         }
       }
       return sheets.map(function (sh) {
-        var headers = (sh.aoa[0] || []).map(function (h, idx) {
+        var rawAoa = Array.isArray(sh.aoa) ? sh.aoa : [];
+        var hdrRowIdx = 0;
+        var dropFirstRowNumCol = false;
+        if (rawAoa.length >= 3 && /^Hiriya Salt Production PLC/i.test(String(rawAoa[0] && rawAoa[0][0] || '').trim())) {
+          for (var hi = 1; hi < Math.min(rawAoa.length, 6); hi++) {
+            var firstCellH = String(rawAoa[hi] && rawAoa[hi][0] || '').trim();
+            if (firstCellH === '#') {
+              hdrRowIdx = hi;
+              dropFirstRowNumCol = true;
+              break;
+            }
+          }
+        }
+        var rawHdrs = rawAoa[hdrRowIdx] || [];
+        var colStartIdx = dropFirstRowNumCol ? 1 : 0;
+        var headers = rawHdrs.slice(colStartIdx).map(function (h, idx) {
           var t = String(h === undefined || h === null ? '' : h).trim();
           return t || ('Column ' + (idx + 1));
         });
-        var body = sh.aoa.slice(1).map(function (rowArr) {
+        var bodyRowsRaw = rawAoa.slice(hdrRowIdx + 1);
+        if (bodyRowsRaw.length > 0) {
+          var lastR = bodyRowsRaw[bodyRowsRaw.length - 1];
+          var lastC0 = String(lastR && lastR[0] || '').trim();
+          if (/^Σ\s*TOTALS/i.test(lastC0) || /^TOTALS$/i.test(lastC0)) {
+            bodyRowsRaw = bodyRowsRaw.slice(0, bodyRowsRaw.length - 1);
+          }
+        }
+        var body = bodyRowsRaw.map(function (rowArr) {
           return headers.map(function (_, idx) {
-            var val = rowArr[idx];
+            var val = rowArr[idx + colStartIdx];
             if (val instanceof Date && !isNaN(val.getTime())) {
               var yy = val.getFullYear();
               var mm = String(val.getMonth() + 1).padStart(2, '0');
