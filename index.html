@@ -4282,6 +4282,48 @@
       return out;
     }
 
+    function normalizeClientTableRoutingRule(raw, idx) {
+      if (!raw || typeof raw !== 'object') return null;
+      var srcBotId = String(raw.sourceBotId || '').trim();
+      var tgtBotId = String(raw.targetBotId || '').trim();
+      var tgtFolder = String(raw.targetFolder || 'General').trim() || 'General';
+      if (!srcBotId || !tgtBotId) return null;
+      var nowIso = new Date().toISOString();
+      return {
+        id: String(raw.id || ('troute_' + Date.now() + '_' + (idx || 0))).trim(),
+        sourceBotId: srcBotId,
+        sourceBotName: String(raw.sourceBotName || '').trim(),
+        sourceFolder: String(raw.sourceFolder || 'General').trim() || 'General',
+        saleNameValue: String(raw.saleNameValue || '').trim(),
+        matchAllSaleNames: raw.matchAllSaleNames === true,
+        targetFolder: tgtFolder,
+        targetBotId: tgtBotId,
+        targetBotName: String(raw.targetBotName || '').trim(),
+        linked: raw.linked !== false,
+        linkedAt: (typeof raw.linkedAt === 'string' && raw.linkedAt) ? raw.linkedAt : nowIso,
+        unlinkedAt: (typeof raw.unlinkedAt === 'string') ? raw.unlinkedAt : '',
+        lastSyncedAt: (typeof raw.lastSyncedAt === 'string') ? raw.lastSyncedAt : '',
+        routedRowCount: Math.max(0, parseInt(raw.routedRowCount, 10) || 0),
+        lastSyncCopied: Math.max(0, parseInt(raw.lastSyncCopied, 10) || 0),
+        lastSyncUpdated: Math.max(0, parseInt(raw.lastSyncUpdated, 10) || 0),
+        createdBy: String(raw.createdBy || '').trim(),
+        updatedAt: (typeof raw.updatedAt === 'string' && raw.updatedAt) ? raw.updatedAt : nowIso
+      };
+    }
+
+    function normalizeClientTableRoutingRules(raw) {
+      if (!Array.isArray(raw)) return [];
+      var out = [];
+      var seenIds = {};
+      raw.forEach(function (item, idx) {
+        var r = normalizeClientTableRoutingRule(item, idx);
+        if (!r || seenIds[r.id]) return;
+        seenIds[r.id] = true;
+        out.push(r);
+      });
+      return out;
+    }
+
     var DEFAULT_ADMIN_CFG = {
       adminEmail: 'umery1969@gmail.com',
       cyberSecurityManager: 'Abdulfeta',
@@ -4300,6 +4342,7 @@
       botLocks: {},
       revokedUsers: {},
       userAccessRules: createDefaultUserAccessRules(),
+      tableRoutingRules: [],
       userHomepageReceipts: {},
       telegramKnownChats: [],
       telegramRecipients: [],
@@ -6463,6 +6506,7 @@
         botLocks: state.adminConfig.botLocks || {},
         revokedUsers: state.adminConfig.revokedUsers || {},
         userAccessRules: getConfiguredUserAccessRules(),
+        tableRoutingRules: getConfiguredTableRoutingRules(),
         telegramKnownChats: Array.isArray(state.adminConfig.telegramKnownChats) ? state.adminConfig.telegramKnownChats : [],
         telegramRecipients: Array.isArray(state.adminConfig.telegramRecipients) ? state.adminConfig.telegramRecipients : [],
         folderTelegramRoutes: (state.adminConfig.folderTelegramRoutes && typeof state.adminConfig.folderTelegramRoutes === 'object') ? state.adminConfig.folderTelegramRoutes : {},
@@ -6542,6 +6586,9 @@
           state.selectedFolder = 'all';
           state.dashReportFolder = 'all';
         }
+      }
+      if (Array.isArray(remote.tableRoutingRules)) {
+        state.adminConfig.tableRoutingRules = normalizeClientTableRoutingRules(remote.tableRoutingRules);
       }
       if (Array.isArray(remote.telegramKnownChats)) state.adminConfig.telegramKnownChats = remote.telegramKnownChats;
       if (Array.isArray(remote.telegramRecipients)) state.adminConfig.telegramRecipients = remote.telegramRecipients;
@@ -7620,7 +7667,7 @@
         }
       } else if (state.modal && state.modal.type === 'cyber_control' && !state.modal.gateRecoveryOpen) {
         var aeCy = document.activeElement;
-        var typingCy = aeCy && (aeCy.id === 'cy-blk-inp' || aeCy.id === 'cy-gate-inp' || (aeCy.id && aeCy.id.indexOf('cyp-') === 0) || (aeCy.className && String(aeCy.className).indexOf('cyp-') !== -1));
+        var typingCy = aeCy && (aeCy.id === 'cy-blk-inp' || aeCy.id === 'cy-gate-inp' || (aeCy.id && (aeCy.id.indexOf('cyp-') === 0 || aeCy.id.indexOf('cyr-') === 0)) || (aeCy.className && String(aeCy.className).indexOf('cyp-') !== -1));
         if (!typingCy && !(state.modal.tab === 'permissions' && (state.modal.permDirty || state.modal.editRuleId))) {
           renderCyberControlModal(state.modal);
         }
@@ -8894,6 +8941,18 @@
         state.adminConfig.userAccessRules = normalizeClientUserAccessRules(state.adminConfig.userAccessRules);
       }
       return state.adminConfig.userAccessRules;
+    }
+
+    function getConfiguredTableRoutingRules() {
+      if (!state.adminConfig || typeof state.adminConfig !== 'object') {
+        return [];
+      }
+      if (!Array.isArray(state.adminConfig.tableRoutingRules)) {
+        state.adminConfig.tableRoutingRules = [];
+      } else {
+        state.adminConfig.tableRoutingRules = normalizeClientTableRoutingRules(state.adminConfig.tableRoutingRules);
+      }
+      return state.adminConfig.tableRoutingRules;
     }
 
     function doesRuleMatchSignalList(rule, rawValues, tgIdVal, tgUserVal) {
@@ -14296,6 +14355,9 @@
           if (addedCount > 0 || editedCount > 0 || deletedCount > 0) {
             bot.updatedAt = new Date().toISOString();
             bot.lastEditedBy = 'Telegram Bot';
+            if (typeof syncTableRoutesForSourceBot === 'function') {
+              syncTableRoutesForSourceBot(bot, { reason: 'telegram_sync' });
+            }
             saveBotsLocal();
             await pushBotToSupabase(bot);
           }
@@ -14847,6 +14909,803 @@
       });
     }
 
+    var _routingSyncInProgress = {};
+
+    function normalizeSaleNameMatchToken(raw) {
+      return String(raw === undefined || raw === null ? '' : raw)
+        .replace(/[\u200B-\u200D\uFEFF]/g, '')
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, ' ');
+    }
+
+    function detectSaleNameColumn(bot) {
+      if (!bot || !Array.isArray(bot.columns)) return null;
+      var exactTargets = [
+        'salename', 'sale name', 'sales name', 'salesname',
+        'salesperson', 'sale person', 'seller', 'saler',
+        'sales man', 'salesman', 'rep', 'sales rep', 'ሻጭ', 'ሴልስ'
+      ];
+      for (var i = 0; i < exactTargets.length; i++) {
+        var t = exactTargets[i];
+        var hit = bot.columns.find(function (c) {
+          return c && String(c.name || '').trim().toLowerCase() === t;
+        });
+        if (hit) return hit;
+      }
+      return bot.columns.find(function (c) {
+        if (!c || c.type === 'date' || c.type === 'checkbox') return false;
+        var nm = String(c.name || '').trim();
+        return /\bsale\s*name\b|\bsales\s*name\b|\bsales\s*person\b|\bseller\b|\bsaler\b|\bsales\s*man\b|salename|salesname|ሻጭ|ሴልስ/i.test(nm);
+      }) || null;
+    }
+
+    function collectSourceSaleNames(bot) {
+      var snCol = detectSaleNameColumn(bot);
+      if (!bot || !Array.isArray(bot.rows)) return { col: snCol, items: [], totalRows: 0 };
+      var det = detectLedgerColumns(bot);
+      var byNorm = {};
+      var order = [];
+      bot.rows.forEach(function (r) {
+        if (!r) return;
+        var raw = snCol ? String(r[snCol.id] === undefined || r[snCol.id] === null ? '' : r[snCol.id]).trim() : '';
+        var norm = normalizeSaleNameMatchToken(raw);
+        if (!norm) return;
+        if (!byNorm[norm]) {
+          byNorm[norm] = { value: raw, norm: norm, count: 0, totalSale: 0, totalPaid: 0, totalRominbalce: 0 };
+          order.push(byNorm[norm]);
+        }
+        var rec = byNorm[norm];
+        rec.count++;
+        var sCol = det && (det.saleAmtCol || det.genericTotalCol);
+        var sNum = sCol ? getRowColNumeric(r, sCol, bot, 0) : NaN;
+        if (isNaN(sNum) && det && det.hasProductPriceCols) {
+          var pc = computeRowProductCredit(r, det, bot);
+          if (pc && pc.hasProductPrice) sNum = pc.credit;
+        }
+        var pNum = (det && det.payAmtCol) ? getRowColNumeric(r, det.payAmtCol, bot, 0) : NaN;
+        var bNum = (det && det.balCol) ? getRowColNumeric(r, det.balCol, bot, 0) : NaN;
+        if (!isNaN(sNum) && isFinite(sNum)) rec.totalSale = roundEtb2(rec.totalSale + sNum);
+        if (!isNaN(pNum) && isFinite(pNum)) rec.totalPaid = roundEtb2(rec.totalPaid + pNum);
+        if (!isNaN(bNum) && isFinite(bNum)) rec.totalRominbalce = roundEtb2(rec.totalRominbalce + bNum);
+      });
+      order.sort(function (a, b) {
+        if (b.count !== a.count) return b.count - a.count;
+        return a.value.localeCompare(b.value);
+      });
+      return { col: snCol, items: order, totalRows: bot.rows.length };
+    }
+
+    function ensureSaleNameColumnOnBot(bot) {
+      if (!bot) return null;
+      var existing = detectSaleNameColumn(bot);
+      if (existing) return existing;
+      if (!Array.isArray(bot.columns)) bot.columns = [];
+      var newCol = {
+        id: 'col_salename_' + Date.now() + '_' + Math.floor(Math.random() * 100),
+        name: 'SaleName',
+        type: 'text',
+        widthMultiplier: 1.15,
+        currency: 'None',
+        thousandSeparator: false,
+        decimals: 0,
+        style: { bold: true, italic: false, align: 'left', color: '#0D47A1', bgColor: '#FFFFFF' },
+        includeInGraph: true
+      };
+      var insertIdx = Math.min(1, bot.columns.length);
+      bot.columns.splice(insertIdx, 0, newCol);
+      if (_detectLedgerColsCache && bot.id) delete _detectLedgerColsCache[bot.id];
+      return newCol;
+    }
+
+    function readRoutingScalarCell(row, col, bot, preferNumeric) {
+      if (!row || !col) return { hasValue: false, raw: '', num: NaN, text: '' };
+      var rawVal = row[col.id];
+      var rawStr = (rawVal === undefined || rawVal === null) ? '' : String(rawVal).trim();
+      if (isFormulaCol(col) || isCellFormulaValue(rawVal)) {
+        var fTxt = evalFormulaTextResult(row, col, bot, 0);
+        var fNum = evalFormulaCell(row, col, bot, 0);
+        if (preferNumeric && !isNaN(fNum) && isFinite(fNum)) {
+          return { hasValue: true, raw: fNum, num: roundEtb2(fNum), text: formatNumericValue(fNum, col) };
+        }
+        if (fTxt !== null && fTxt !== undefined && String(fTxt).trim() !== '') {
+          return { hasValue: true, raw: String(fTxt), num: fNum, text: String(fTxt) };
+        }
+        if (!isNaN(fNum) && isFinite(fNum)) {
+          return { hasValue: true, raw: fNum, num: roundEtb2(fNum), text: formatNumericValue(fNum, col) };
+        }
+        return { hasValue: false, raw: '', num: NaN, text: '' };
+      }
+      if (col.type === 'date') {
+        if (col.autoInsertDate === true && row._dateEdited !== true && !rawStr) {
+          return { hasValue: false, raw: '', num: NaN, text: '' };
+        }
+        if (!rawStr) return { hasValue: false, raw: '', num: NaN, text: '' };
+        var fmtD = formatCell(rawVal, col, row, bot);
+        return { hasValue: true, raw: rawStr, num: NaN, text: fmtD || rawStr };
+      }
+      if (col.type === 'amount' || col.type === 'number' || preferNumeric) {
+        var n = parseNumSafe(rawVal);
+        if (!isNaN(n) && isFinite(n) && rawStr !== '') {
+          return { hasValue: true, raw: roundEtb2(n), num: roundEtb2(n), text: formatNumericValue(n, col) };
+        }
+        return { hasValue: Boolean(rawStr), raw: rawStr, num: NaN, text: rawStr };
+      }
+      return { hasValue: Boolean(rawStr), raw: rawStr, num: NaN, text: rawStr };
+    }
+
+    function extractRoutingFieldsFromRow(row, bot, snCol) {
+      var det = detectLedgerColumns(bot);
+      var saleNameCol = snCol || detectSaleNameColumn(bot);
+      var snRead = readRoutingScalarCell(row, saleNameCol, bot, false);
+
+      var nameCol = (det && det.custCol) || (bot.columns || []).find(function (c) {
+        if (!c || (saleNameCol && c.id === saleNameCol.id)) return false;
+        if (det && ((det.typeCol && c.id === det.typeCol.id) || (det.noteCol && c.id === det.noteCol.id))) return false;
+        return c.type === 'text';
+      }) || null;
+      var nameRead = readRoutingScalarCell(row, nameCol, bot, false);
+
+      var dateCol = (det && (det.saleDateCol || det.genericDateCol)) || null;
+      var dateRead = readRoutingScalarCell(row, dateCol, bot, false);
+
+      var payDateCol = (det && det.payDateCol) || null;
+      var payDateRead = readRoutingScalarCell(row, payDateCol, bot, false);
+
+      var paidCol = (det && det.payAmtCol) || null;
+      var paidRead = readRoutingScalarCell(row, paidCol, bot, true);
+
+      var saleAmtCol = (det && (det.saleAmtCol || det.genericTotalCol)) || null;
+      var saleRead = readRoutingScalarCell(row, saleAmtCol, bot, true);
+      if ((!saleRead.hasValue || isNaN(saleRead.num)) && det && det.hasProductPriceCols) {
+        var prodCalc = computeRowProductCredit(row, det, bot);
+        if (prodCalc && prodCalc.hasProductPrice) {
+          saleRead = { hasValue: true, raw: prodCalc.credit, num: prodCalc.credit, text: formatStmtNumber(prodCalc.credit) };
+        }
+      }
+
+      var balCol = (det && det.balCol) || null;
+      var balRead = readRoutingScalarCell(row, balCol, bot, true);
+      if ((!balRead.hasValue || isNaN(balRead.num)) && (!isNaN(saleRead.num) || !isNaN(paidRead.num))) {
+        var calcBal = roundEtb2((isNaN(saleRead.num) ? 0 : saleRead.num) - (isNaN(paidRead.num) ? 0 : paidRead.num));
+        balRead = { hasValue: true, raw: calcBal, num: calcBal, text: formatStmtNumber(calcBal) };
+      }
+
+      var prodVals = {};
+      if (det && Array.isArray(det.productCols)) {
+        det.productCols.forEach(function (pc) {
+          if (!pc) return;
+          var key = String(pc.name || '').trim().toLowerCase();
+          if (key && row[pc.id] !== undefined && row[pc.id] !== null && String(row[pc.id]).trim() !== '') {
+            prodVals[key] = row[pc.id];
+          }
+        });
+      }
+      var priceVal = (det && det.priceCol && row[det.priceCol.id] !== undefined && row[det.priceCol.id] !== null && String(row[det.priceCol.id]).trim() !== '')
+        ? row[det.priceCol.id]
+        : '';
+      var typeVal = (det && det.typeCol && row[det.typeCol.id] !== undefined) ? String(row[det.typeCol.id] || '').trim() : '';
+      var noteVal = (det && det.noteCol && row[det.noteCol.id] !== undefined) ? String(row[det.noteCol.id] || '').trim() : '';
+
+      var namedExtras = {};
+      (bot.columns || []).forEach(function (c) {
+        if (!c || !c.name) return;
+        var k = String(c.name || '').trim().toLowerCase();
+        var v = row[c.id];
+        if (v !== undefined && v !== null && String(v).trim() !== '' && !isFormulaCol(c)) {
+          namedExtras[k] = v;
+        }
+      });
+
+      var hasAnyData = Boolean(snRead.hasValue || nameRead.hasValue || dateRead.hasValue || payDateRead.hasValue || paidRead.hasValue || saleRead.hasValue || balRead.hasValue);
+      return {
+        hasAnyData: hasAnyData,
+        salename: snRead.text || String(snRead.raw || '').trim(),
+        name: nameRead.text || String(nameRead.raw || '').trim(),
+        date: dateRead.raw || dateRead.text || '',
+        dateDisplay: dateRead.text || String(dateRead.raw || ''),
+        paidDate: payDateRead.raw || payDateRead.text || '',
+        paidDateDisplay: payDateRead.text || String(payDateRead.raw || ''),
+        paid: paidRead.hasValue ? (!isNaN(paidRead.num) ? paidRead.num : paidRead.raw) : '',
+        paidNum: isNaN(paidRead.num) ? 0 : paidRead.num,
+        totalsale: saleRead.hasValue ? (!isNaN(saleRead.num) ? saleRead.num : saleRead.raw) : '',
+        totalSaleNum: isNaN(saleRead.num) ? 0 : saleRead.num,
+        rominbalce: balRead.hasValue ? (!isNaN(balRead.num) ? balRead.num : balRead.raw) : '',
+        rominbalceNum: isNaN(balRead.num) ? 0 : balRead.num,
+        prodVals: prodVals,
+        priceVal: priceVal,
+        typeVal: typeVal,
+        noteVal: noteVal,
+        namedExtras: namedExtras
+      };
+    }
+
+    function ensureTargetRoutingColumns(targetBot) {
+      if (!targetBot) return null;
+      if (!Array.isArray(targetBot.columns)) targetBot.columns = [];
+      var changed = false;
+      var ts = Date.now();
+      var calMode = targetBot.ledgerCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian';
+
+      var snCol = detectSaleNameColumn(targetBot);
+      if (!snCol) {
+        snCol = {
+          id: 'col_r_salename_' + ts,
+          name: 'SaleName',
+          type: 'text',
+          widthMultiplier: 1.15,
+          currency: 'None',
+          thousandSeparator: false,
+          decimals: 0,
+          style: { bold: true, italic: false, align: 'left', color: '#0D47A1', bgColor: '#FFFFFF' },
+          includeInGraph: true
+        };
+        targetBot.columns.unshift(snCol);
+        changed = true;
+      }
+
+      if (_detectLedgerColsCache && targetBot.id) delete _detectLedgerColsCache[targetBot.id];
+      var det = detectLedgerColumns(targetBot);
+
+      if (!det.custCol) {
+        targetBot.columns.splice(Math.min(1, targetBot.columns.length), 0, {
+          id: 'col_r_name_' + ts,
+          name: 'Name',
+          type: 'text',
+          widthMultiplier: 1.35,
+          currency: 'None',
+          thousandSeparator: false,
+          decimals: 0,
+          style: { bold: true, italic: false, align: 'left', color: '#0F172A', bgColor: '#FFFFFF' },
+          includeInGraph: true
+        });
+        changed = true;
+      }
+      if (!det.saleDateCol && !det.genericDateCol) {
+        targetBot.columns.push({
+          id: 'col_r_date_' + ts,
+          name: 'Date',
+          type: 'date',
+          calendarType: calMode,
+          dateFormat: 'dmy',
+          autoInsertDate: false,
+          widthMultiplier: 1.05,
+          currency: 'None',
+          thousandSeparator: false,
+          decimals: 0,
+          style: { bold: false, italic: false, align: 'left', color: '#1E40AF', bgColor: '#FFFFFF' },
+          includeInGraph: false
+        });
+        changed = true;
+      }
+      if (!det.saleAmtCol && !det.genericTotalCol) {
+        targetBot.columns.push({
+          id: 'col_r_totalsale_' + ts,
+          name: 'Total Sale',
+          type: 'amount',
+          widthMultiplier: 1.15,
+          currency: 'ETB',
+          thousandSeparator: true,
+          decimals: 2,
+          style: { bold: true, italic: false, align: 'right', color: '#1E40AF', bgColor: '#EFF6FF' },
+          includeInGraph: true
+        });
+        changed = true;
+      }
+      if (!det.payDateCol) {
+        targetBot.columns.push({
+          id: 'col_r_paiddate_' + ts,
+          name: 'Paid Date',
+          type: 'date',
+          calendarType: calMode,
+          dateFormat: 'dmy',
+          autoInsertDate: false,
+          widthMultiplier: 1.05,
+          currency: 'None',
+          thousandSeparator: false,
+          decimals: 0,
+          style: { bold: false, italic: false, align: 'left', color: '#047857', bgColor: '#FFFFFF' },
+          includeInGraph: false
+        });
+        changed = true;
+      }
+      if (!det.payAmtCol) {
+        targetBot.columns.push({
+          id: 'col_r_paid_' + ts,
+          name: 'Paid',
+          type: 'amount',
+          widthMultiplier: 1.1,
+          currency: 'ETB',
+          thousandSeparator: true,
+          decimals: 2,
+          style: { bold: true, italic: false, align: 'right', color: '#047857', bgColor: '#FFFFFF' },
+          includeInGraph: true
+        });
+        changed = true;
+      }
+      if (!det.balCol) {
+        targetBot.columns.push({
+          id: 'col_r_rominbalce_' + ts,
+          name: 'Rominbalce',
+          type: 'amount',
+          widthMultiplier: 1.2,
+          currency: 'ETB',
+          thousandSeparator: true,
+          decimals: 2,
+          style: { bold: true, italic: false, align: 'right', color: '#B45309', bgColor: '#FFFBEB' },
+          includeInGraph: true
+        });
+        changed = true;
+      }
+
+      if (changed && _detectLedgerColsCache && targetBot.id) {
+        delete _detectLedgerColsCache[targetBot.id];
+      }
+      var finalDet = detectLedgerColumns(targetBot);
+      return {
+        saleNameCol: detectSaleNameColumn(targetBot),
+        custCol: finalDet.custCol,
+        dateCol: finalDet.saleDateCol || finalDet.genericDateCol,
+        saleAmtCol: finalDet.saleAmtCol || finalDet.genericTotalCol,
+        payDateCol: finalDet.payDateCol,
+        payAmtCol: finalDet.payAmtCol,
+        balCol: finalDet.balCol,
+        det: finalDet
+      };
+    }
+
+    function createRoutingTargetTable(targetFolder, tableName, sourceBot) {
+      var cleanFolder = normalizeFolderName(targetFolder || 'General');
+      var cleanName = sanitizeUserText(tableName || ((cleanFolder || 'Routed') + ' Table'), 120) || 'Routed Table';
+      var existingNames = {};
+      (state.bots || []).forEach(function (b) {
+        if (b && !isBotTombstoned(b)) existingNames[String(b.name || '').trim().toLowerCase()] = true;
+      });
+      if (existingNames[cleanName.toLowerCase()]) {
+        var idxN = 2;
+        while (existingNames[(cleanName + ' ' + idxN).toLowerCase()]) idxN++;
+        cleanName = cleanName + ' ' + idxN;
+      }
+      if (!state.customFolders.some(function (f) { return String(f || '').trim().toLowerCase() === cleanFolder.toLowerCase(); })) {
+        state.customFolders.push(cleanFolder);
+        saveCustomFolders();
+      }
+      if (clearFolderTombstone(cleanFolder, null)) {
+        pushSharedSecurityState('routing_create_folder');
+      }
+      var id = Date.now() + Math.floor(Math.random() * 100);
+      var calMode = (sourceBot && sourceBot.ledgerCalendarMode) || (state.reportCalendarMode === 'gregorian' ? 'gregorian' : 'ethiopian');
+      var actor = getCurrentActor();
+      var newBot = {
+        id: 'bot_' + id,
+        name: cleanName,
+        description: 'Routed table (' + (sourceBot ? ('linked from ' + sourceBot.name) : 'SaleName Routing') + ': SaleName, Name, Date, Total Sale, Paid Date, Paid, Rominbalce)',
+        folder: cleanFolder,
+        isLedgerTable: false,
+        ledgerCalendarMode: calMode,
+        telegramToken: '',
+        webhookUrl: '',
+        webhookSecret: '',
+        webhookActive: false,
+        botStatus: 'simulator',
+        isFavorite: false,
+        createdBy: actor,
+        lastEditedBy: actor,
+        updatedAt: new Date().toISOString(),
+        columns: [
+          { id: 'col_r_sn_' + id, name: 'SaleName', type: 'text', widthMultiplier: 1.15, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: true, italic: false, align: 'left', color: '#0D47A1', bgColor: '#FFFFFF' }, includeInGraph: true },
+          { id: 'col_r_cust_' + id, name: 'Name', type: 'text', widthMultiplier: 1.35, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: true, italic: false, align: 'left', color: '#0F172A', bgColor: '#FFFFFF' }, includeInGraph: true },
+          { id: 'col_r_date_' + id, name: 'Date', type: 'date', calendarType: calMode, dateFormat: 'dmy', autoInsertDate: false, widthMultiplier: 1.05, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#1E40AF', bgColor: '#FFFFFF' }, includeInGraph: false },
+          { id: 'col_r_tsale_' + id, name: 'Total Sale', type: 'amount', widthMultiplier: 1.15, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#1E40AF', bgColor: '#EFF6FF' }, includeInGraph: true },
+          { id: 'col_r_pdate_' + id, name: 'Paid Date', type: 'date', calendarType: calMode, dateFormat: 'dmy', autoInsertDate: false, widthMultiplier: 1.05, currency: 'None', thousandSeparator: false, decimals: 0, style: { bold: false, italic: false, align: 'left', color: '#047857', bgColor: '#FFFFFF' }, includeInGraph: false },
+          { id: 'col_r_paid_' + id, name: 'Paid', type: 'amount', widthMultiplier: 1.1, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#047857', bgColor: '#FFFFFF' }, includeInGraph: true },
+          { id: 'col_r_rom_' + id, name: 'Rominbalce', type: 'formula', formulaExpr: '={Total Sale} - {Paid}', widthMultiplier: 1.2, currency: 'ETB', thousandSeparator: true, decimals: 2, style: { bold: true, italic: false, align: 'right', color: '#B45309', bgColor: '#FFFBEB' }, includeInGraph: true }
+        ],
+        rows: []
+      };
+      state.bots.unshift(newBot);
+      bumpAppPerfRev();
+      if (typeof resetBotUndoBase === 'function') resetBotUndoBase(newBot);
+      saveBotsLocal();
+      recordFolderSnapshot(newBot, 'CREATED', 'Created target table "' + cleanName + '" in folder "' + cleanFolder + '" for SaleName routing', true);
+      recordAudit('ADD', newBot, 'Created routing target table "' + cleanName + '" in "' + cleanFolder + '"');
+      pushBotToSupabase(newBot);
+      return newBot;
+    }
+
+    function assignTargetRoutingCellValue(targetRow, col, value, isNumericField) {
+      if (!targetRow || !col) return false;
+      var prev = targetRow[col.id];
+      var nextVal = value;
+      if (isNumericField && isFormulaCol(col)) {
+        if (value !== '' && value !== undefined && value !== null && !isNaN(Number(value))) {
+          nextVal = '=' + roundEtb2(Number(value));
+        } else {
+          nextVal = '';
+        }
+      } else if (value === undefined || value === null) {
+        nextVal = '';
+      }
+      if (col.type === 'date' && String(nextVal || '').trim() !== '') {
+        targetRow._dateEdited = true;
+      }
+      if (String(prev === undefined || prev === null ? '' : prev) !== String(nextVal)) {
+        targetRow[col.id] = nextVal;
+        return true;
+      }
+      return false;
+    }
+
+    function writeExtractedFieldsToTargetRow(targetRow, extracted, targetCols, targetBot, ruleId, srcBot, srcRow) {
+      if (!targetRow || !extracted || !targetCols) return false;
+      var changed = false;
+      var tDet = targetCols.det;
+
+      // Copy matching product quantities & price when target shares those columns
+      if (tDet && Array.isArray(tDet.productCols) && extracted.prodVals) {
+        tDet.productCols.forEach(function (tpc) {
+          if (!tpc) return;
+          var pk = String(tpc.name || '').trim().toLowerCase();
+          if (pk && Object.prototype.hasOwnProperty.call(extracted.prodVals, pk)) {
+            if (assignTargetRoutingCellValue(targetRow, tpc, extracted.prodVals[pk], false)) changed = true;
+          }
+        });
+      }
+      if (tDet && tDet.priceCol && extracted.priceVal !== '' && !isFormulaCol(tDet.priceCol)) {
+        if (assignTargetRoutingCellValue(targetRow, tDet.priceCol, extracted.priceVal, false)) changed = true;
+      }
+      if (tDet && tDet.typeCol && extracted.typeVal) {
+        if (assignTargetRoutingCellValue(targetRow, tDet.typeCol, extracted.typeVal, false)) changed = true;
+      }
+      if (tDet && tDet.noteCol && extracted.noteVal) {
+        if (assignTargetRoutingCellValue(targetRow, tDet.noteCol, extracted.noteVal, false)) changed = true;
+      }
+
+      if (targetCols.saleNameCol) {
+        if (assignTargetRoutingCellValue(targetRow, targetCols.saleNameCol, extracted.salename, false)) changed = true;
+      }
+      if (targetCols.custCol) {
+        if (assignTargetRoutingCellValue(targetRow, targetCols.custCol, extracted.name, false)) changed = true;
+      }
+      if (targetCols.dateCol) {
+        if (assignTargetRoutingCellValue(targetRow, targetCols.dateCol, extracted.date, false)) changed = true;
+      }
+      if (targetCols.payDateCol) {
+        if (assignTargetRoutingCellValue(targetRow, targetCols.payDateCol, extracted.paidDate, false)) changed = true;
+      }
+      if (targetCols.payAmtCol) {
+        if (assignTargetRoutingCellValue(targetRow, targetCols.payAmtCol, extracted.paid, true)) changed = true;
+      }
+      if (targetCols.saleAmtCol) {
+        // If target Total Sale is a formula & product+price already drives it to the same value, avoid redundant cell override
+        var useFormulaOverride = isFormulaCol(targetCols.saleAmtCol);
+        if (useFormulaOverride && tDet && tDet.hasProductPriceCols) {
+          var tProdCalc = computeRowProductCredit(targetRow, tDet, targetBot);
+          if (tProdCalc && tProdCalc.hasProductPrice && Math.abs(tProdCalc.credit - extracted.totalSaleNum) <= 0.01) {
+            if (targetRow[targetCols.saleAmtCol.id] && String(targetRow[targetCols.saleAmtCol.id]).charAt(0) === '=') {
+              targetRow[targetCols.saleAmtCol.id] = '';
+              changed = true;
+            }
+            useFormulaOverride = false;
+          }
+        }
+        if (useFormulaOverride || !isFormulaCol(targetCols.saleAmtCol)) {
+          if (assignTargetRoutingCellValue(targetRow, targetCols.saleAmtCol, extracted.totalsale, true)) changed = true;
+        }
+      }
+      if (targetCols.balCol) {
+        var balIsFormula = isFormulaCol(targetCols.balCol);
+        var naturalDiff = roundEtb2((extracted.totalSaleNum || 0) - (extracted.paidNum || 0));
+        var balExpr = String(targetCols.balCol.formulaExpr || '').toLowerCase();
+        var isSimpleSubFormula = balIsFormula && /total\s*sale/i.test(balExpr) && /paid/i.test(balExpr) && Math.abs(naturalDiff - extracted.rominbalceNum) <= 0.01;
+        if (isSimpleSubFormula) {
+          if (targetRow[targetCols.balCol.id] && String(targetRow[targetCols.balCol.id]).charAt(0) === '=') {
+            targetRow[targetCols.balCol.id] = '';
+            changed = true;
+          }
+        } else {
+          if (assignTargetRoutingCellValue(targetRow, targetCols.balCol, extracted.rominbalce, true)) changed = true;
+        }
+      }
+
+      if (targetRow._routeId !== ruleId) { targetRow._routeId = ruleId; changed = true; }
+      if (targetRow._routedFromBotId !== srcBot.id) { targetRow._routedFromBotId = srcBot.id; changed = true; }
+      if (targetRow._routedFromRowId !== srcRow.id) { targetRow._routedFromRowId = srcRow.id; changed = true; }
+      if (targetRow._routedSaleName !== (extracted.salename || '')) { targetRow._routedSaleName = extracted.salename || ''; changed = true; }
+      targetRow._updatedAt = new Date().toISOString();
+      return changed;
+    }
+
+    function doesRowMatchRoutingRule(extracted, rule) {
+      if (!extracted || !extracted.hasAnyData || !rule) return false;
+      if (rule.matchAllSaleNames || rule.saleNameValue === '*') return true;
+      var targetNorm = normalizeSaleNameMatchToken(rule.saleNameValue);
+      if (!targetNorm) return false;
+      var rowNorm = normalizeSaleNameMatchToken(extracted.salename);
+      return Boolean(rowNorm && rowNorm === targetNorm);
+    }
+
+    function executeSingleTableRoute(rule, opts) {
+      opts = opts || {};
+      if (!rule || !rule.sourceBotId || !rule.targetBotId) return { ok: false, error: 'Invalid route rule.' };
+      if (rule.sourceBotId === rule.targetBotId) return { ok: false, error: 'Source and Target table cannot be the same.' };
+      if (rule.linked === false && !opts.forceEvenIfUnlinked) {
+        return { ok: true, skipped: true, copied: 0, updated: 0, removed: 0, routedCount: rule.routedRowCount || 0 };
+      }
+      var sourceBot = (state.bots || []).find(function (b) { return b && b.id === rule.sourceBotId && !isBotTombstoned(b); });
+      var targetBot = (state.bots || []).find(function (b) { return b && b.id === rule.targetBotId && !isBotTombstoned(b); });
+      if (!sourceBot) return { ok: false, error: 'Source table no longer exists.' };
+      if (!targetBot) return { ok: false, error: 'Target table no longer exists.' };
+
+      if (targetBot.folder && normalizeFolderName(targetBot.folder) !== normalizeFolderName(rule.targetFolder)) {
+        rule.targetFolder = normalizeFolderName(targetBot.folder);
+      } else {
+        rule.targetFolder = normalizeFolderName(targetBot.folder || rule.targetFolder || 'General');
+      }
+      rule.sourceBotName = sourceBot.name || rule.sourceBotName;
+      rule.sourceFolder = normalizeFolderName(sourceBot.folder || rule.sourceFolder || 'General');
+      rule.targetBotName = targetBot.name || rule.targetBotName;
+
+      var srcSaleCol = detectSaleNameColumn(sourceBot);
+      var targetCols = ensureTargetRoutingColumns(targetBot);
+      if (!Array.isArray(targetBot.rows)) targetBot.rows = [];
+
+      var matchedEntries = [];
+      var matchedSrcRowIdSet = {};
+      (sourceBot.rows || []).forEach(function (sr) {
+        if (!sr) return;
+        var ext = extractRoutingFieldsFromRow(sr, sourceBot, srcSaleCol);
+        if (!doesRowMatchRoutingRule(ext, rule)) return;
+        matchedEntries.push({ srcRow: sr, extracted: ext });
+        if (sr.id) matchedSrcRowIdSet[String(sr.id)] = true;
+      });
+
+      var copiedCount = 0;
+      var updatedCount = 0;
+      var removedCount = 0;
+      var prevEvalCache = _activeFormulaEvalCache;
+      _activeFormulaEvalCache = {};
+      try {
+        matchedEntries.forEach(function (item) {
+          var sr = item.srcRow;
+          var ext = item.extracted;
+          var existingIdx = targetBot.rows.findIndex(function (tr) {
+            if (!tr) return false;
+            if (tr._routeId === rule.id && String(tr._routedFromRowId || '') === String(sr.id || '')) return true;
+            if (!tr._routeId && tr._routedFromBotId === sourceBot.id && String(tr._routedFromRowId || '') === String(sr.id || '')) return true;
+            return false;
+          });
+          if (existingIdx >= 0) {
+            var existingRow = targetBot.rows[existingIdx];
+            if (writeExtractedFieldsToTargetRow(existingRow, ext, targetCols, targetBot, rule.id, sourceBot, sr)) {
+              updatedCount++;
+            }
+          } else {
+            var nr = buildBlankRowForBot(targetBot);
+            nr.id = 'rt_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+            nr._createdAt = sr._createdAt || new Date().toISOString();
+            nr._actor = sr._actor || getCurrentActor();
+            writeExtractedFieldsToTargetRow(nr, ext, targetCols, targetBot, rule.id, sourceBot, sr);
+            targetBot.rows.push(nr);
+            copiedCount++;
+          }
+        });
+
+        var beforeLen = targetBot.rows.length;
+        targetBot.rows = targetBot.rows.filter(function (tr) {
+          if (!tr) return false;
+          if (tr._routeId === rule.id) {
+            return Boolean(matchedSrcRowIdSet[String(tr._routedFromRowId || '')]);
+          }
+          return true;
+        });
+        removedCount = Math.max(0, beforeLen - targetBot.rows.length);
+      } finally {
+        _activeFormulaEvalCache = prevEvalCache;
+      }
+
+      var nowIso = new Date().toISOString();
+      var totalRoutedNow = targetBot.rows.filter(function (tr) { return tr && tr._routeId === rule.id; }).length;
+      rule.routedRowCount = totalRoutedNow;
+      rule.lastSyncedAt = nowIso;
+      rule.lastSyncCopied = copiedCount;
+      rule.lastSyncUpdated = updatedCount;
+      rule.updatedAt = nowIso;
+
+      var didMutateTarget = (copiedCount > 0 || updatedCount > 0 || removedCount > 0 || opts.alwaysPersistTarget);
+      if (didMutateTarget) {
+        if (targetBot.isLedgerTable === true && typeof recalculateLedgerBotBalances === 'function') {
+          recalculateLedgerBotBalances(targetBot);
+        }
+        targetBot._rev = (Number(targetBot._rev) || 0) + 1;
+        sanitizeBotForSave(targetBot);
+        targetBot._sanitizedRev = targetBot._rev;
+        targetBot.lastEditedBy = getCurrentActor();
+        targetBot.updatedAt = nowIso;
+        if (clearFolderTombstone(targetBot.folder || 'General', targetBot.id)) {
+          pushSharedSecurityState('routing_target_clear');
+        }
+        state.bots = state.bots.map(function (b) { return b.id === targetBot.id ? targetBot : b; });
+        bumpAppPerfRev();
+        if (typeof resetBotUndoBase === 'function') resetBotUndoBase(targetBot);
+        saveBotsLocal({ defer: Boolean(opts.defer) });
+        if (!opts.skipSnapshot && (copiedCount > 0 || updatedCount > 0 || removedCount > 0)) {
+          recordFolderSnapshot(targetBot, 'MODIFIED', 'Routed ' + totalRoutedNow + ' row(s) from "' + sourceBot.name + '" (' + (rule.matchAllSaleNames ? 'All SaleNames' : ('salename: ' + rule.saleNameValue)) + ')', removedCount > 0, {
+            defer: Boolean(opts.defer),
+            auditAction: copiedCount > 0 ? 'ADD' : 'EDIT'
+          });
+        }
+        if (copiedCount > 0 || updatedCount > 0 || removedCount > 0) {
+          recordAudit(copiedCount > 0 ? 'ADD' : 'EDIT', targetBot, 'Routed ' + (copiedCount > 0 ? ('+' + copiedCount + ' copied') : (updatedCount + ' updated')) + (removedCount > 0 ? (', -' + removedCount + ' removed') : '') + ' from "' + sourceBot.name + '" [' + (rule.matchAllSaleNames ? 'All' : rule.saleNameValue) + ']', { source: 'Routing' });
+        }
+        scheduleSupabasePush(targetBot, true);
+        if (typeof scheduleOneDriveSyncForBot === 'function') {
+          scheduleOneDriveSyncForBot(targetBot, 'table_routing');
+        }
+      }
+
+      return {
+        ok: true,
+        copied: copiedCount,
+        updated: updatedCount,
+        removed: removedCount,
+        matchedCount: matchedEntries.length,
+        routedCount: totalRoutedNow,
+        targetBot: targetBot
+      };
+    }
+
+    function syncTableRoutesForSourceBot(sourceBot, opts) {
+      if (!sourceBot || !sourceBot.id || _routingSyncInProgress[sourceBot.id]) return { count: 0, copied: 0, updated: 0, removed: 0 };
+      var rules = getConfiguredTableRoutingRules();
+      var matchingRules = rules.filter(function (r) { return r && r.linked !== false && r.sourceBotId === sourceBot.id; });
+      if (matchingRules.length === 0) return { count: 0, copied: 0, updated: 0, removed: 0 };
+      _routingSyncInProgress[sourceBot.id] = true;
+      var totalCopied = 0, totalUpdated = 0, totalRemoved = 0, ran = 0;
+      try {
+        matchingRules.forEach(function (r) {
+          var res = executeSingleTableRoute(r, opts);
+          if (res && res.ok && !res.skipped) {
+            ran++;
+            totalCopied += res.copied || 0;
+            totalUpdated += res.updated || 0;
+            totalRemoved += res.removed || 0;
+          }
+        });
+        if (ran > 0) {
+          saveAdminState({ defer: Boolean(opts && opts.defer) });
+          if (opts && opts.syncSecurityState) {
+            pushSharedSecurityState('table_routing_sync');
+          }
+        }
+      } finally {
+        delete _routingSyncInProgress[sourceBot.id];
+      }
+      return { count: ran, copied: totalCopied, updated: totalUpdated, removed: totalRemoved };
+    }
+
+    function getTableRoutingSummary(botsList) {
+      var bots = Array.isArray(botsList) ? botsList : (state.bots || []).filter(function (b) { return b && !isBotTombstoned(b); });
+      var botById = {};
+      bots.forEach(function (b) { if (b && b.id) botById[b.id] = b; });
+      var rules = getConfiguredTableRoutingRules();
+      var activeCount = 0;
+      var unlinkedCount = 0;
+      var totalRoutedRows = 0;
+      var linkedFolderSet = {};
+      var linkedTableSet = {};
+      var byFolder = {};
+      var byBot = {};
+      var ensureFolderBucket = function (fName) {
+        var cleanF = normalizeFolderName(fName || 'General');
+        var fl = cleanF.toLowerCase();
+        if (!byFolder[fl]) {
+          byFolder[fl] = { folderName: cleanF, incomingRoutes: [], outgoingRoutes: [], linkedTableIds: {}, totalIncomingRows: 0, totalOutgoingRows: 0 };
+        }
+        return byFolder[fl];
+      };
+      var ensureBotBucket = function (bid) {
+        if (!byBot[bid]) byBot[bid] = { incomingRoutes: [], outgoingRoutes: [], totalIncomingRows: 0, totalOutgoingRows: 0 };
+        return byBot[bid];
+      };
+
+      var detailed = rules.map(function (r) {
+        var sBot = botById[r.sourceBotId] || null;
+        var tBot = botById[r.targetBotId] || null;
+        var sFolder = normalizeFolderName((sBot && sBot.folder) || r.sourceFolder || 'General');
+        var tFolder = normalizeFolderName((tBot && tBot.folder) || r.targetFolder || 'General');
+        var liveRoutedRows = tBot && Array.isArray(tBot.rows)
+          ? tBot.rows.filter(function (tr) { return tr && tr._routeId === r.id; }).length
+          : (r.routedRowCount || 0);
+        var isLinked = r.linked !== false;
+        if (isLinked) {
+          activeCount++;
+          totalRoutedRows += liveRoutedRows;
+          linkedFolderSet[tFolder.toLowerCase()] = tFolder;
+          linkedTableSet[r.targetBotId] = true;
+        } else {
+          unlinkedCount++;
+        }
+        var rec = {
+          rule: r,
+          sourceBot: sBot,
+          targetBot: tBot,
+          sourceFolder: sFolder,
+          targetFolder: tFolder,
+          sourceName: (sBot && sBot.name) || r.sourceBotName || 'Missing Source Table',
+          targetName: (tBot && tBot.name) || r.targetBotName || 'Missing Target Table',
+          routedRows: liveRoutedRows,
+          isLinked: isLinked
+        };
+        if (isLinked) {
+          var tfB = ensureFolderBucket(tFolder);
+          tfB.incomingRoutes.push(rec);
+          tfB.linkedTableIds[r.targetBotId] = true;
+          tfB.totalIncomingRows += liveRoutedRows;
+
+          var sfB = ensureFolderBucket(sFolder);
+          sfB.outgoingRoutes.push(rec);
+          sfB.totalOutgoingRows += liveRoutedRows;
+
+          var tbB = ensureBotBucket(r.targetBotId);
+          tbB.incomingRoutes.push(rec);
+          tbB.totalIncomingRows += liveRoutedRows;
+
+          var sbB = ensureBotBucket(r.sourceBotId);
+          sbB.outgoingRoutes.push(rec);
+          sbB.totalOutgoingRows += liveRoutedRows;
+        }
+        return rec;
+      });
+
+      return {
+        items: detailed,
+        activeCount: activeCount,
+        unlinkedCount: unlinkedCount,
+        totalRoutedRows: totalRoutedRows,
+        linkedFolderCount: Object.keys(linkedFolderSet).length,
+        linkedTableCount: Object.keys(linkedTableSet).length,
+        linkedFoldersList: Object.keys(linkedFolderSet).map(function (k) { return linkedFolderSet[k]; }),
+        byFolder: byFolder,
+        byBot: byBot
+      };
+    }
+
+    function openBotById(bid) {
+      state.activeCardMenuId = null;
+      state.activeFolderMenuId = null;
+      var candidate = state.bots.find(function (x) { return x && x.id === bid; });
+      if (!candidate) return;
+      if (!canUserAccessBot(candidate)) { showToast('Access denied for this folder/table.'); return; }
+      var bFolder = candidate.folder || 'General';
+      if (isFolderLocked(bFolder) && !isFolderUnlocked(bFolder)) {
+        openModal('folder_unlock_prompt', { kind: 'folder', folder: bFolder, pendingBotId: bid });
+        return;
+      }
+      if (isBotDirectlyLocked(candidate) && !isBotDirectlyUnlocked(candidate)) {
+        openModal('folder_unlock_prompt', { kind: 'bot', botId: bid, botName: candidate.name, folder: bFolder, pendingBotId: bid });
+        return;
+      }
+      state.activeBotId = bid;
+      state._resetTableScroll = true;
+      state._scrollAnchorRowId = null;
+      state._pendingScrollToRowId = null;
+      state.selectedRowIds = {};
+      state.editingCell = null;
+      state.tableSearchQuery = '';
+      renderApp();
+      var targetBot = getActiveBot();
+      if (targetBot) {
+        if (window._tbPostOpenSyncTimer) clearTimeout(window._tbPostOpenSyncTimer);
+        window._tbPostOpenSyncTimer = setTimeout(function () {
+          recordAudit('OPEN', targetBot, 'Opened table "' + targetBot.name + '"', { source: 'Browser' });
+          if (targetBot.telegramToken) syncTelegramBot(targetBot, true);
+          if (state.supabaseConfig.isConnected) pullAndMergeSupabase('bot_open');
+        }, 90);
+      }
+    }
+    window.openBotById = openBotById;
+
     var _pendingPersistQueue = [];
     var _pendingPersistTimer = null;
 
@@ -14879,6 +15738,9 @@
         }
       }
       Object.keys(latestBots).forEach(function (bid) {
+        if (typeof syncTableRoutesForSourceBot === 'function') {
+          syncTableRoutesForSourceBot(latestBots[bid], { reason: 'cell_edit', defer: !isUnloadFlush });
+        }
         scheduleSupabasePush(latestBots[bid], true);
         if (typeof scheduleOneDriveSyncForBot === 'function') {
           scheduleOneDriveSyncForBot(latestBots[bid], 'cell_edit');
@@ -14971,6 +15833,9 @@
       if (opts.deferPersist) {
         schedulePostPaintPersist(updated, auditAction, auditSummary, computedChangeReport);
       } else {
+        if (!opts.skipRouting && typeof syncTableRoutesForSourceBot === 'function') {
+          syncTableRoutesForSourceBot(updated, { reason: auditAction || 'update' });
+        }
         saveBotsLocal();
         if (!opts.skipSnapshot) {
           recordFolderSnapshot(updated, 'MODIFIED', auditSummary || ('Updated ' + updated.name), String(auditAction || '').toUpperCase() === 'DELETE', {
@@ -15794,6 +16659,9 @@
       var dashDeliverySnap = (isAdmDash && typeof buildAdminHomepageDeliverySnapshot === 'function')
         ? buildAdminHomepageDeliverySnapshot(activeAllUnfilteredBots)
         : [];
+      var dashRoutingSummary = (typeof getTableRoutingSummary === 'function')
+        ? getTableRoutingSummary(activeAllUnfilteredBots)
+        : { byFolder: {}, byBot: {} };
       var selFolderLower = String(state.selectedFolder || '').trim().toLowerCase();
       var filtered = activeAllBots.filter(function (b) {
         var f = normalizeFolderName(b.folder);
@@ -16138,7 +17006,28 @@
               return '<span class="pill-badge" style="display:inline-flex;align-items:center;gap:3px;padding:2px 7px;font-size:10px;font-weight:800;border:1px solid ' + (allLatestF ? '#6EE7B7;background:#ECFDF5;color:#065F46' : '#FCD34D;background:#FFFBEB;color:#92400E') + ';" title="Reached User Homepage: ' + esc(hpFolderTip) + '">' + icon('checkCircle', 11) + '<span class="truncate" style="max-width:74px;">' + esc(fLbl) + '</span></span>';
             })()
           : '';
+        var fRouteBucket = (dashRoutingSummary && dashRoutingSummary.byFolder) ? dashRoutingSummary.byFolder[fLower] : null;
+        var fRouteMetaHtml = '';
+        if (fRouteBucket && (fRouteBucket.incomingRoutes.length > 0 || fRouteBucket.outgoingRoutes.length > 0)) {
+          var fInCnt = fRouteBucket.incomingRoutes.length;
+          var fOutCnt = fRouteBucket.outgoingRoutes.length;
+          var fTipParts = [];
+          fRouteBucket.incomingRoutes.forEach(function (ir) {
+            fTipParts.push('Linked from ' + ir.sourceFolder + '/' + ir.sourceName + ' (' + (ir.rule.matchAllSaleNames ? 'All' : ir.rule.saleNameValue) + ') -> ' + ir.targetName + ': ' + ir.routedRows + ' rows');
+          });
+          fRouteBucket.outgoingRoutes.forEach(function (or) {
+            fTipParts.push('Routing ' + or.sourceName + ' (' + (or.rule.matchAllSaleNames ? 'All' : or.rule.saleNameValue) + ') -> ' + or.targetFolder + '/' + or.targetName + ': ' + or.routedRows + ' rows');
+          });
+          var fRouteLabel = fInCnt > 0
+            ? ('Linked · ' + fInCnt + ' file · ' + fRouteBucket.totalIncomingRows + ' rows')
+            : ('Routing · ' + fOutCnt + ' link · ' + fRouteBucket.totalOutgoingRows + ' rows');
+          fRouteMetaHtml = '<div class="num-tab" style="margin-top:4px;font-size:10.5px;font-weight:700;color:' + (fInCnt > 0 ? '#065F46' : '#0D47A1') + ';display:flex;align-items:center;gap:4px;" title="' + esc(fTipParts.join(' | ')) + '">' +
+            icon('swap', 11) +
+            '<span class="truncate">' + esc(fRouteLabel) + '</span>' +
+          '</div>';
+        }
         fHtml += '</div>' +
+          fRouteMetaHtml +
           '<div class="card-footer">' +
             '<span class="card-time-stamp" data-live-ago="' + esc(folderLatestIso || '') + '" title="Last updated">' + icon('clock', 11) + '<span>' + esc(folderStamp) + '</span></span>' +
             '<div style="display:inline-flex;align-items:center;gap:5px;">' +
@@ -16295,7 +17184,26 @@
               return '<span class="pill-badge" style="display:inline-flex;align-items:center;gap:3px;padding:2px 6px;font-size:9.5px;font-weight:800;border:1px solid ' + (allLatestB ? '#6EE7B7;background:#ECFDF5;color:#065F46' : '#FCD34D;background:#FFFBEB;color:#92400E') + ';" title="Visible on User Homepage: ' + esc(bTip) + '">' + icon('checkCircle', 11) + '<span class="truncate" style="max-width:68px;">' + esc(bLbl) + '</span></span>';
             })()
           : '';
+        var bRouteBucket = (dashRoutingSummary && dashRoutingSummary.byBot) ? dashRoutingSummary.byBot[b.id] : null;
+        var bRouteMetaHtml = '';
+        if (bRouteBucket && (bRouteBucket.incomingRoutes.length > 0 || bRouteBucket.outgoingRoutes.length > 0)) {
+          var bTipArr = [];
+          bRouteBucket.incomingRoutes.forEach(function (ir) {
+            bTipArr.push('Linked from ' + ir.sourceFolder + '/' + ir.sourceName + ' (' + (ir.rule.matchAllSaleNames ? 'All' : ir.rule.saleNameValue) + '): ' + ir.routedRows + ' rows');
+          });
+          bRouteBucket.outgoingRoutes.forEach(function (or) {
+            bTipArr.push('Routes (' + (or.rule.matchAllSaleNames ? 'All' : or.rule.saleNameValue) + ') -> ' + or.targetFolder + '/' + or.targetName + ': ' + or.routedRows + ' rows');
+          });
+          var bRouteTxt = bRouteBucket.incomingRoutes.length > 0
+            ? ('Linked · ' + bRouteBucket.totalIncomingRows + ' routed rows (' + bRouteBucket.incomingRoutes.map(function (ir) { return ir.rule.matchAllSaleNames ? 'All' : ir.rule.saleNameValue; }).join(', ') + ')')
+            : ('Routing · ' + bRouteBucket.outgoingRoutes.length + ' linked table(s) · ' + bRouteBucket.totalOutgoingRows + ' rows');
+          bRouteMetaHtml = '<div class="num-tab" style="margin-top:4px;font-size:10.5px;font-weight:700;color:' + (bRouteBucket.incomingRoutes.length > 0 ? '#065F46' : '#0D47A1') + ';display:flex;align-items:center;gap:4px;" title="' + esc(bTipArr.join(' | ')) + '">' +
+            icon('swap', 11) +
+            '<span class="truncate">' + esc(bRouteTxt) + '</span>' +
+          '</div>';
+        }
         cHtml += '</div>' +
+          bRouteMetaHtml +
           '<div class="card-footer">' +
             '<span class="card-time-stamp" data-live-ago="' + esc(b.updatedAt || '') + '"' + (inOpenFolder ? ' data-live-ago-mode="folder"' : '') + ' title="Updated: ' + esc(formatRealDateTime(b.updatedAt)) + '">' +
               icon('clock', 11) +
@@ -17112,37 +18020,8 @@
       });
       document.querySelectorAll('[data-open-bot]').forEach(function (card) {
         card.onclick = function () {
-          state.activeCardMenuId = null;
-          state.activeFolderMenuId = null;
           var bid = card.getAttribute('data-open-bot');
-          var candidate = state.bots.find(function (x) { return x.id === bid; });
-          if (!canUserAccessBot(candidate)) { showToast('Access denied for this folder/table.'); return; }
-          var bFolder = candidate ? (candidate.folder || 'General') : 'General';
-          if (isFolderLocked(bFolder) && !isFolderUnlocked(bFolder)) {
-            openModal('folder_unlock_prompt', { kind: 'folder', folder: bFolder, pendingBotId: bid });
-            return;
-          }
-          if (candidate && isBotDirectlyLocked(candidate) && !isBotDirectlyUnlocked(candidate)) {
-            openModal('folder_unlock_prompt', { kind: 'bot', botId: bid, botName: candidate.name, folder: bFolder, pendingBotId: bid });
-            return;
-          }
-          state.activeBotId = bid;
-          state._resetTableScroll = true;
-          state._scrollAnchorRowId = null;
-          state._pendingScrollToRowId = null;
-          state.selectedRowIds = {};
-          state.editingCell = null;
-          state.tableSearchQuery = '';
-          renderApp();
-          var targetBot = getActiveBot();
-          if (targetBot) {
-            if (window._tbPostOpenSyncTimer) clearTimeout(window._tbPostOpenSyncTimer);
-            window._tbPostOpenSyncTimer = setTimeout(function () {
-              recordAudit('OPEN', targetBot, 'Opened table "' + targetBot.name + '"', { source: 'Browser' });
-              if (targetBot.telegramToken) syncTelegramBot(targetBot, true);
-              if (state.supabaseConfig.isConnected) pullAndMergeSupabase('bot_open');
-            }, 90);
-          }
+          openBotById(bid);
         };
       });
       document.querySelectorAll('[data-card-menu]').forEach(function (btn) {
@@ -18199,6 +19078,23 @@
       }
       html += '</header>';
       html += '<div id="offline-status-banner-slot">' + buildOfflineStatusBannerHtml() + '</div>';
+      var tblRouteBucket = (typeof getTableRoutingSummary === 'function') ? (getTableRoutingSummary().byBot[bot.id] || null) : null;
+      if (tblRouteBucket && (tblRouteBucket.incomingRoutes.length > 0 || tblRouteBucket.outgoingRoutes.length > 0)) {
+        var rParts = [];
+        tblRouteBucket.outgoingRoutes.forEach(function (or) {
+          rParts.push('Routing (' + esc(or.rule.matchAllSaleNames ? 'All' : or.rule.saleNameValue) + ') &rarr; ' + esc(or.targetFolder) + ' / ' + esc(or.targetName) + ' (' + or.routedRows + ' rows)');
+        });
+        tblRouteBucket.incomingRoutes.forEach(function (ir) {
+          rParts.push('Linked from ' + esc(ir.sourceFolder) + ' / ' + esc(ir.sourceName) + ' (' + esc(ir.rule.matchAllSaleNames ? 'All' : ir.rule.saleNameValue) + ' &middot; ' + ir.routedRows + ' rows)');
+        });
+        html += '<div style="background:#EFF6FF;border-bottom:1px solid #BFDBFE;padding:6px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:#1E3A8A;">' +
+          '<div class="num-tab" style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">' +
+            icon('swap', 13) +
+            '<span class="truncate" style="font-weight:700;">' + rParts.join(' &middot; ') + '</span>' +
+          '</div>' +
+          (isAdmTbl ? '<button type="button" id="btn-tbl-open-routing" class="btn btn-outline" style="padding:3px 9px;font-size:11px;background:#fff;white-space:nowrap;">Manage Routing</button>' : '') +
+        '</div>';
+      }
 
       var isDesktopVp = typeof window !== 'undefined' ? ((window.innerWidth || 1024) >= 900) : true;
       var isFitDesktop = Boolean(isDesktopVp && state.tableDesktopFit !== false);
@@ -19358,6 +20254,10 @@
       };
 
       var editTitleBtn = document.getElementById('btn-edit-title');
+      var tblOpenRoutingBtn = document.getElementById('btn-tbl-open-routing');
+      if (tblOpenRoutingBtn) tblOpenRoutingBtn.onclick = function () {
+        openModal('cyber_control', { tab: 'routing' });
+      };
       if (editTitleBtn) editTitleBtn.onclick = function () {
         state.editingTitle = true; renderTableView(bot);
         var ti = document.getElementById('inp-title-edit'); if (ti) { ti.focus(); ti.select(); }
@@ -24145,6 +25045,7 @@
         { v: 'custom', l: 'Custom Minutes...' }
       ];
       var accessRules = getConfiguredUserAccessRules();
+      var routingSummary = getTableRoutingSummary();
       var allWorkspaceFolders = getRawWorkspaceFolders();
       var allWorkspaceBots = (state.bots || []).filter(function (b) { return b && !isBotTombstoned(b); });
 
@@ -24579,6 +25480,290 @@
               '</div>';
             }).join('')) +
         '</div>';
+      } else if (m.tab === 'routing') {
+        var defaultSrcBot = allWorkspaceBots.find(function (b) { return /\babdi\b/i.test(String(b.name || '')); }) ||
+          allWorkspaceBots.find(function (b) { return Boolean(detectSaleNameColumn(b)); }) ||
+          allWorkspaceBots[0] || null;
+        if (!m.routeDraft || typeof m.routeDraft !== 'object') {
+          var defFolder = allWorkspaceFolders[0] || 'General';
+          var defTgtBot = allWorkspaceBots.find(function (b) {
+            return (!defaultSrcBot || b.id !== defaultSrcBot.id) && normalizeFolderName(b.folder).toLowerCase() === defFolder.toLowerCase();
+          }) || allWorkspaceBots.find(function (b) { return !defaultSrcBot || b.id !== defaultSrcBot.id; }) || null;
+          m.routeDraft = {
+            sourceBotId: defaultSrcBot ? defaultSrcBot.id : '',
+            saleNameValue: '',
+            matchAllSaleNames: false,
+            targetFolder: defTgtBot ? normalizeFolderName(defTgtBot.folder) : defFolder,
+            targetBotId: defTgtBot ? defTgtBot.id : '__NEW__',
+            newTableName: '',
+            newFolderMode: false,
+            newFolderName: ''
+          };
+        }
+        var rd = m.routeDraft;
+        var selSrcBot = allWorkspaceBots.find(function (b) { return b.id === rd.sourceBotId; }) || defaultSrcBot || null;
+        if (selSrcBot && rd.sourceBotId !== selSrcBot.id) rd.sourceBotId = selSrcBot.id;
+        var srcSaleInfo = selSrcBot ? collectSourceSaleNames(selSrcBot) : { col: null, items: [], totalRows: 0 };
+        if (!rd.matchAllSaleNames && !rd.saleNameValue && srcSaleInfo.items.length > 0) {
+          rd.saleNameValue = srcSaleInfo.items[0].value;
+        }
+        var activeTgtFolder = rd.newFolderMode
+          ? (String(rd.newFolderName || '').trim() || 'General')
+          : (rd.targetFolder || allWorkspaceFolders[0] || 'General');
+        var folderTgtBots = allWorkspaceBots.filter(function (b) {
+          if (selSrcBot && b.id === selSrcBot.id) return false;
+          return normalizeFolderName(b.folder).toLowerCase() === normalizeFolderName(activeTgtFolder).toLowerCase();
+        });
+        if (rd.targetBotId !== '__NEW__' && !folderTgtBots.some(function (b) { return b.id === rd.targetBotId; })) {
+          rd.targetBotId = folderTgtBots[0] ? folderTgtBots[0].id : '__NEW__';
+        }
+        var previewMatchCount = 0;
+        if (selSrcBot) {
+          if (rd.matchAllSaleNames) {
+            previewMatchCount = (selSrcBot.rows || []).filter(function (r) {
+              return extractRoutingFieldsFromRow(r, selSrcBot, srcSaleInfo.col).hasAnyData;
+            }).length;
+          } else if (rd.saleNameValue) {
+            var matchNormPrev = normalizeSaleNameMatchToken(rd.saleNameValue);
+            previewMatchCount = (selSrcBot.rows || []).filter(function (r) {
+              var ext = extractRoutingFieldsFromRow(r, selSrcBot, srcSaleInfo.col);
+              return ext.hasAnyData && normalizeSaleNameMatchToken(ext.salename) === matchNormPrev;
+            }).length;
+          }
+        }
+        var routeItems = routingSummary.items || [];
+        var linkedFolderSummaryList = Object.keys(routingSummary.byFolder || {}).map(function (fk) {
+          return routingSummary.byFolder[fk];
+        }).filter(function (fb) { return fb && fb.incomingRoutes.length > 0; });
+
+        bodyHtml =
+          '<div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;">' +
+            '<div style="padding:10px 12px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;">' +
+              '<div style="font-size:10.5px;font-weight:700;color:#64748B;">Active Links</div>' +
+              '<div class="mono" style="font-size:17px;font-weight:800;color:#065F46;font-variant-numeric:tabular-nums;margin-top:2px;">' + routingSummary.activeCount + '</div>' +
+              '<div style="font-size:10px;color:#64748B;">' + routingSummary.unlinkedCount + ' unlinked</div>' +
+            '</div>' +
+            '<div style="padding:10px 12px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;">' +
+              '<div style="font-size:10.5px;font-weight:700;color:#64748B;">Linked Folders</div>' +
+              '<div class="mono" style="font-size:17px;font-weight:800;color:#0D47A1;font-variant-numeric:tabular-nums;margin-top:2px;">' + routingSummary.linkedFolderCount + '</div>' +
+              '<div style="font-size:10px;color:#64748B;">destination folders</div>' +
+            '</div>' +
+            '<div style="padding:10px 12px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;">' +
+              '<div style="font-size:10.5px;font-weight:700;color:#64748B;">Linked Tables</div>' +
+              '<div class="mono" style="font-size:17px;font-weight:800;color:#0F172A;font-variant-numeric:tabular-nums;margin-top:2px;">' + routingSummary.linkedTableCount + '</div>' +
+              '<div style="font-size:10px;color:#64748B;">receiving data</div>' +
+            '</div>' +
+            '<div style="padding:10px 12px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;">' +
+              '<div style="font-size:10.5px;font-weight:700;color:#64748B;">Routed Rows Data</div>' +
+              '<div class="mono" style="font-size:17px;font-weight:800;color:#B45309;font-variant-numeric:tabular-nums;margin-top:2px;">' + routingSummary.totalRoutedRows + '</div>' +
+              '<div style="font-size:10px;color:#64748B;">copied &amp; synced</div>' +
+            '</div>' +
+          '</div>' +
+
+          '<div style="padding:14px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:12px;display:flex;flex-direction:column;gap:10px;">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+              '<div>' +
+                '<div style="font-size:13.5px;font-weight:800;color:#0F172A;">Link Source SaleName Rows to Target Folder &amp; Table</div>' +
+                '<div style="font-size:11px;color:#475569;margin-top:1px;">Copies salename, name, date, paid, paid date, rominbalce &amp; totalsale automatically with zero errors.</div>' +
+              '</div>' +
+              (routingSummary.activeCount > 0
+                ? '<button type="button" id="cyr-sync-all" class="btn btn-outline" style="padding:6px 11px;font-size:11.5px;white-space:nowrap;">' + icon('refresh', 13) + '<span>Sync All Links</span></button>'
+                : '') +
+            '</div>' +
+
+            '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">' +
+              '<div>' +
+                '<label class="field-label" for="cyr-src-bot">Source Table (e.g. Abdi Table)</label>' +
+                '<select id="cyr-src-bot" class="form-select">' +
+                  (allWorkspaceBots.length === 0
+                    ? '<option value="">No tables available</option>'
+                    : allWorkspaceBots.map(function (b) {
+                        var hasSn = Boolean(detectSaleNameColumn(b));
+                        var rc = Array.isArray(b.rows) ? b.rows.length : 0;
+                        return '<option value="' + esc(b.id) + '"' + (selSrcBot && selSrcBot.id === b.id ? ' selected' : '') + '>' + esc(normalizeFolderName(b.folder) + ' / ' + b.name) + ' (' + rc + ' rows' + (hasSn ? ' · SaleName' : '') + ')</option>';
+                      }).join('')) +
+                '</select>' +
+                '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px;flex-wrap:wrap;">' +
+                  '<span style="font-size:10.5px;color:' + (srcSaleInfo.col ? '#065F46' : '#B45309') + ';font-weight:700;">' +
+                    (srcSaleInfo.col
+                      ? ('Column: ' + esc(srcSaleInfo.col.name) + ' · ' + srcSaleInfo.items.length + ' value(s)')
+                      : 'No "SaleName" column on this table yet') +
+                  '</span>' +
+                  ((selSrcBot && !srcSaleInfo.col)
+                    ? '<button type="button" id="cyr-add-sn-col" class="btn btn-outline" style="padding:3px 8px;font-size:10.5px;">+ Add SaleName Col</button>'
+                    : '') +
+                '</div>' +
+              '</div>' +
+              '<div>' +
+                '<label class="field-label" for="cyr-salename-pick">SaleName Row Filter</label>' +
+                '<select id="cyr-salename-pick" class="form-select">' +
+                  '<option value="__ALL__"' + (rd.matchAllSaleNames ? ' selected' : '') + '>All SaleName Rows (' + (selSrcBot && Array.isArray(selSrcBot.rows) ? selSrcBot.rows.length : 0) + ')</option>' +
+                  srcSaleInfo.items.map(function (it) {
+                    var selOpt = !rd.matchAllSaleNames && normalizeSaleNameMatchToken(rd.saleNameValue) === it.norm;
+                    return '<option value="' + esc(it.value) + '"' + (selOpt ? ' selected' : '') + '>' + esc(it.value) + ' (' + it.count + ' rows · Sale ' + formatStmtNumber(it.totalSale) + ')</option>';
+                  }).join('') +
+                  '<option value="__CUSTOM__"' + (!rd.matchAllSaleNames && rd.saleNameValue && !srcSaleInfo.items.some(function (it) { return it.norm === normalizeSaleNameMatchToken(rd.saleNameValue); }) ? ' selected' : '') + '>Custom SaleName value...</option>' +
+                '</select>' +
+                '<input id="cyr-salename-val" class="form-input" style="margin-top:5px;padding:6px 9px;font-size:12px;' + (rd.matchAllSaleNames ? 'display:none;' : '') + '" value="' + esc(rd.saleNameValue || '') + '" placeholder="Type exact salename value (e.g. Sisayi, Abdi)..." />' +
+              '</div>' +
+            '</div>' +
+
+            '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:start;">' +
+              '<div>' +
+                '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">' +
+                  '<label class="field-label" style="margin:0;" for="cyr-tgt-folder">Target Folder</label>' +
+                  '<button type="button" id="cyr-toggle-new-folder" style="font-size:10.5px;font-weight:700;color:#0D47A1;">' + (rd.newFolderMode ? 'Pick Existing' : '+ New Folder') + '</button>' +
+                '</div>' +
+                (rd.newFolderMode
+                  ? '<input id="cyr-new-folder-inp" class="form-input" value="' + esc(rd.newFolderName || '') + '" placeholder="Enter new folder name..." />'
+                  : '<select id="cyr-tgt-folder" class="form-select">' +
+                      allWorkspaceFolders.map(function (fn) {
+                        var fCnt = allWorkspaceBots.filter(function (b) { return normalizeFolderName(b.folder).toLowerCase() === fn.toLowerCase(); }).length;
+                        return '<option value="' + esc(fn) + '"' + (normalizeFolderName(rd.targetFolder).toLowerCase() === fn.toLowerCase() ? ' selected' : '') + '>' + esc(fn) + ' (' + fCnt + ' tables)</option>';
+                      }).join('') +
+                    '</select>') +
+              '</div>' +
+              '<div>' +
+                '<label class="field-label" for="cyr-tgt-bot">Target Table</label>' +
+                '<select id="cyr-tgt-bot" class="form-select">' +
+                  folderTgtBots.map(function (b) {
+                    var rc = Array.isArray(b.rows) ? b.rows.length : 0;
+                    return '<option value="' + esc(b.id) + '"' + (rd.targetBotId === b.id ? ' selected' : '') + '>' + esc(b.name) + ' (' + rc + ' rows)</option>';
+                  }).join('') +
+                  '<option value="__NEW__"' + (rd.targetBotId === '__NEW__' ? ' selected' : '') + '>+ Create New Table in Folder</option>' +
+                '</select>' +
+                (rd.targetBotId === '__NEW__'
+                  ? '<input id="cyr-new-tbl-inp" class="form-input" style="margin-top:5px;padding:6px 9px;font-size:12px;" value="' + esc(rd.newTableName || '') + '" placeholder="New table name (e.g. ' + esc((rd.matchAllSaleNames ? activeTgtFolder : (rd.saleNameValue || activeTgtFolder)) + ' Sales') + ')..." />'
+                  : '') +
+              '</div>' +
+            '</div>' +
+
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-top:6px;border-top:1px solid #E2E8F0;">' +
+              '<div class="mono" style="font-size:11px;color:#334155;font-variant-numeric:tabular-nums;">' +
+                (selSrcBot
+                  ? ('Ready: <strong>' + previewMatchCount + '</strong> row(s) &rarr; <strong>' + esc(activeTgtFolder) + '</strong>')
+                  : 'Select a source table to route') +
+              '</div>' +
+              '<button type="button" id="cyr-link-create" class="btn btn-green" style="padding:8px 16px;white-space:nowrap;">' + icon('check', 14) + '<span>Link &amp; Copy Data Now</span></button>' +
+            '</div>' +
+          '</div>' +
+
+          (linkedFolderSummaryList.length > 0
+            ? '<div style="border:1px solid #CBD5E1;border-radius:10px;overflow:hidden;background:#fff;">' +
+                '<div style="padding:8px 12px;background:#F1F5F9;border-bottom:1px solid #CBD5E1;font-size:11.5px;font-weight:800;color:#0F172A;">Linked Folders &amp; Tables Summary</div>' +
+                '<div style="overflow-x:auto;">' +
+                  '<table style="width:100%;border-collapse:collapse;font-size:11.5px;">' +
+                    '<thead><tr style="background:#F8FAFC;border-bottom:1px solid #E2E8F0;color:#475569;">' +
+                      '<th style="padding:6px 10px;text-align:left;font-weight:700;">Target Folder</th>' +
+                      '<th style="padding:6px 10px;text-align:left;font-weight:700;">Linked Table(s)</th>' +
+                      '<th style="padding:6px 10px;text-align:right;font-weight:700;">Links</th>' +
+                      '<th style="padding:6px 10px;text-align:right;font-weight:700;">Routed Rows</th>' +
+                    '</tr></thead>' +
+                    '<tbody>' +
+                      linkedFolderSummaryList.map(function (fb) {
+                        var tNames = fb.incomingRoutes.map(function (ir) {
+                          return ir.targetName + ' (' + (ir.rule.matchAllSaleNames ? 'All' : ir.rule.saleNameValue) + ')';
+                        }).join(', ');
+                        return '<tr style="border-bottom:1px solid #F1F5F9;">' +
+                          '<td style="padding:6px 10px;font-weight:700;color:#0D47A1;">' + esc(fb.folderName) + '</td>' +
+                          '<td style="padding:6px 10px;color:#334155;">' + esc(tNames) + '</td>' +
+                          '<td class="mono" style="padding:6px 10px;text-align:right;font-variant-numeric:tabular-nums;">' + fb.incomingRoutes.length + '</td>' +
+                          '<td class="mono" style="padding:6px 10px;text-align:right;font-weight:800;color:#065F46;font-variant-numeric:tabular-nums;">' + fb.totalIncomingRows + '</td>' +
+                        '</tr>';
+                      }).join('') +
+                    '</tbody>' +
+                  '</table>' +
+                '</div>' +
+              '</div>'
+            : '') +
+
+          '<div style="display:flex;flex-direction:column;gap:8px;">' +
+            '<div style="font-size:12px;font-weight:800;color:#0F172A;">Configured Table Routing Links (' + routeItems.length + ')</div>' +
+            (routeItems.length === 0
+              ? '<div style="padding:18px;text-align:center;color:#64748B;font-size:12px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;">No routing links created yet. Choose a source table and salename above, select the destination folder and table, and click Link &amp; Copy Data Now.</div>'
+              : '<div style="display:flex;flex-direction:column;gap:8px;max-height:310px;overflow-y:auto;">' +
+                  routeItems.map(function (item) {
+                    var r = item.rule;
+                    var isPreviewOpen = m.previewRouteId === r.id;
+                    var previewRowsHtml = '';
+                    if (isPreviewOpen && item.targetBot) {
+                      var tColsPrev = ensureTargetRoutingColumns(item.targetBot);
+                      var rRows = (item.targetBot.rows || []).filter(function (tr) { return tr && tr._routeId === r.id; });
+                      var sumSaleP = 0, sumPaidP = 0, sumRomP = 0;
+                      previewRowsHtml = '<div style="margin-top:8px;border:1px solid #CBD5E1;border-radius:8px;overflow:hidden;background:#fff;">' +
+                        '<div style="padding:6px 10px;background:#F8FAFC;border-bottom:1px solid #E2E8F0;font-size:11px;font-weight:700;color:#0F172A;display:flex;justify-content:space-between;align-items:center;">' +
+                          '<span>Routed Data in ' + esc(item.targetFolder + ' / ' + item.targetName) + ' (' + rRows.length + ' rows)</span>' +
+                          '<button type="button" class="cyr-open-target-tbl" data-tbotid="' + esc(item.targetBot.id) + '" style="font-size:11px;font-weight:700;color:#0D47A1;">Open Table &rarr;</button>' +
+                        '</div>' +
+                        (rRows.length === 0
+                          ? '<div style="padding:12px;text-align:center;font-size:11.5px;color:#64748B;">No routed rows copied yet. Click Sync Now to copy matching rows.</div>'
+                          : '<div style="overflow-x:auto;max-height:200px;"><table style="width:100%;border-collapse:collapse;font-size:11px;">' +
+                              '<thead><tr style="background:#F1F5F9;border-bottom:1px solid #E2E8F0;color:#334155;">' +
+                                '<th style="padding:5px 7px;text-align:left;">SaleName</th>' +
+                                '<th style="padding:5px 7px;text-align:left;">Name</th>' +
+                                '<th style="padding:5px 7px;text-align:left;">Date</th>' +
+                                '<th style="padding:5px 7px;text-align:right;">Total Sale</th>' +
+                                '<th style="padding:5px 7px;text-align:right;">Paid</th>' +
+                                '<th style="padding:5px 7px;text-align:left;">Paid Date</th>' +
+                                '<th style="padding:5px 7px;text-align:right;">Rominbalce</th>' +
+                              '</tr></thead><tbody>' +
+                              rRows.slice(0, 60).map(function (rr) {
+                                var extP = extractRoutingFieldsFromRow(rr, item.targetBot, tColsPrev.saleNameCol);
+                                sumSaleP = roundEtb2(sumSaleP + (extP.totalSaleNum || 0));
+                                sumPaidP = roundEtb2(sumPaidP + (extP.paidNum || 0));
+                                sumRomP = roundEtb2(sumRomP + (extP.rominbalceNum || 0));
+                                return '<tr style="border-bottom:1px solid #F1F5F9;">' +
+                                  '<td style="padding:4px 7px;font-weight:700;color:#0D47A1;">' + esc(extP.salename || '—') + '</td>' +
+                                  '<td style="padding:4px 7px;font-weight:600;">' + esc(extP.name || '—') + '</td>' +
+                                  '<td class="mono" style="padding:4px 7px;white-space:nowrap;">' + esc(extP.dateDisplay || '—') + '</td>' +
+                                  '<td class="mono" style="padding:4px 7px;text-align:right;font-variant-numeric:tabular-nums;">' + esc(formatStmtNumber(extP.totalSaleNum)) + '</td>' +
+                                  '<td class="mono" style="padding:4px 7px;text-align:right;color:#047857;font-variant-numeric:tabular-nums;">' + esc(formatStmtNumber(extP.paidNum)) + '</td>' +
+                                  '<td class="mono" style="padding:4px 7px;white-space:nowrap;">' + esc(extP.paidDateDisplay || '—') + '</td>' +
+                                  '<td class="mono" style="padding:4px 7px;text-align:right;font-weight:700;color:#B45309;font-variant-numeric:tabular-nums;">' + esc(formatStmtNumber(extP.rominbalceNum)) + '</td>' +
+                                '</tr>';
+                              }).join('') +
+                              '</tbody><tfoot><tr style="background:#EFF6FF;font-weight:800;border-top:1px solid #CBD5E1;">' +
+                                '<td colspan="3" style="padding:5px 7px;">TOTAL (' + rRows.length + ' rows)</td>' +
+                                '<td class="mono" style="padding:5px 7px;text-align:right;font-variant-numeric:tabular-nums;">' + esc(formatStmtNumber(sumSaleP)) + '</td>' +
+                                '<td class="mono" style="padding:5px 7px;text-align:right;color:#047857;font-variant-numeric:tabular-nums;">' + esc(formatStmtNumber(sumPaidP)) + '</td>' +
+                                '<td style="padding:5px 7px;"></td>' +
+                                '<td class="mono" style="padding:5px 7px;text-align:right;color:#B45309;font-variant-numeric:tabular-nums;">' + esc(formatStmtNumber(sumRomP)) + '</td>' +
+                              '</tr></tfoot></table></div>') +
+                      '</div>';
+                    }
+                    return '<div style="padding:10px 12px;border:1px solid ' + (item.isLinked ? '#CBD5E1;background:#fff' : '#E2E8F0;background:#F8FAFC') + ';border-radius:10px;">' +
+                      '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">' +
+                        '<div style="min-width:0;flex:1;">' +
+                          '<div style="font-size:12.5px;font-weight:800;color:#0F172A;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                            '<span>' + esc(item.sourceFolder + ' / ' + item.sourceName) + '</span>' +
+                            '<span style="color:#64748B;">&rarr;</span>' +
+                            '<span style="color:#0D47A1;">' + esc(item.targetFolder + ' / ' + item.targetName) + '</span>' +
+                          '</div>' +
+                          '<div class="mono" style="font-size:11px;color:#475569;margin-top:4px;font-variant-numeric:tabular-nums;">' +
+                            '<span style="font-weight:800;color:' + (item.isLinked ? '#16A34A' : '#64748B') + ';">' + (item.isLinked ? 'Linked' : 'Unlinked') + '</span>' +
+                            ' &middot; SaleName: <strong>' + esc(r.matchAllSaleNames ? 'All Rows' : (r.saleNameValue || '—')) + '</strong>' +
+                            ' &middot; Routed: <strong>' + item.routedRows + ' row(s)</strong>' +
+                          '</div>' +
+                          '<div class="mono" style="font-size:10.5px;color:#64748B;margin-top:2px;">' +
+                            'Link Time: ' + esc(formatDateAndMinutes(r.linkedAt)) +
+                            (r.lastSyncedAt ? (' &middot; Last Copy: ' + esc(formatDateAndMinutes(r.lastSyncedAt))) : '') +
+                            (!item.isLinked && r.unlinkedAt ? (' &middot; Unlinked: ' + esc(formatDateAndMinutes(r.unlinkedAt))) : '') +
+                          '</div>' +
+                        '</div>' +
+                        '<div style="display:flex;gap:5px;flex-wrap:wrap;flex-shrink:0;">' +
+                          '<button type="button" class="btn btn-outline cyr-view-btn" data-rid="' + esc(r.id) + '" style="padding:5px 9px;font-size:11px;white-space:nowrap;">' + (isPreviewOpen ? 'Hide Data' : ('View Data (' + item.routedRows + ')')) + '</button>' +
+                          (item.isLinked
+                            ? '<button type="button" class="btn btn-outline cyr-sync-btn" data-rid="' + esc(r.id) + '" style="padding:5px 9px;font-size:11px;white-space:nowrap;">Sync Now</button>' +
+                              '<button type="button" class="btn btn-outline cyr-unlink-btn" data-rid="' + esc(r.id) + '" style="padding:5px 9px;font-size:11px;color:#B45309;border-color:#FCD34D;white-space:nowrap;">Unlink</button>'
+                            : '<button type="button" class="btn btn-green cyr-relink-btn" data-rid="' + esc(r.id) + '" style="padding:5px 9px;font-size:11px;white-space:nowrap;">Re-Link &amp; Copy</button>') +
+                          '<button type="button" class="btn btn-red cyr-del-btn" data-rid="' + esc(r.id) + '" style="padding:5px 9px;font-size:11px;white-space:nowrap;">Remove</button>' +
+                        '</div>' +
+                      '</div>' +
+                      previewRowsHtml +
+                    '</div>';
+                  }).join('') +
+                '</div>') +
+          '</div>';
       } else {
         if (m.showCyberCodes === undefined) m.showCyberCodes = false;
         var ct = m.showCyberCodes ? 'text' : 'password';
@@ -24623,6 +25808,7 @@
         '</header>' +
         '<div class="admin-tabs">' +
           '<button class="admin-tab-btn ' + (m.tab === 'control' ? 'active' : '') + '" data-cytab="control">Transmit &amp; Terminate</button>' +
+          '<button class="admin-tab-btn ' + (m.tab === 'routing' ? 'active' : '') + '" data-cytab="routing">Routing (' + routingSummary.activeCount + ')</button>' +
           '<button class="admin-tab-btn ' + (m.tab === 'permissions' ? 'active' : '') + '" data-cytab="permissions">User Permissions (' + accessRules.length + ')</button>' +
           '<button class="admin-tab-btn ' + (m.tab === 'block' ? 'active' : '') + '" data-cytab="block">Block &amp; Timed Unblock (' + blockedUsers.length + ')</button>' +
           '<button class="admin-tab-btn ' + (m.tab === 'codes' ? 'active' : '') + '" data-cytab="codes">Cyber PIN &amp; App Locks</button>' +
@@ -25186,6 +26372,294 @@
             recordAudit('DELETE', null, mgr + ' removed user record "' + uid + '"', { actor: mgr, source: 'Security' });
             m.statusType = 'success';
             m.statusMsg = 'Deleted user record "' + uid + '".';
+            renderApp(true);
+            renderCyberControlModal(m);
+          };
+        });
+      } else if (m.tab === 'routing') {
+        var rdState = m.routeDraft || {};
+        var srcBotSel = document.getElementById('cyr-src-bot');
+        var snPickSel = document.getElementById('cyr-salename-pick');
+        var snValInp = document.getElementById('cyr-salename-val');
+        var tgtFldSel = document.getElementById('cyr-tgt-folder');
+        var newFldInp = document.getElementById('cyr-new-folder-inp');
+        var tgtBotSel = document.getElementById('cyr-tgt-bot');
+        var newTblInp = document.getElementById('cyr-new-tbl-inp');
+
+        if (srcBotSel) srcBotSel.onchange = function () {
+          rdState.sourceBotId = srcBotSel.value;
+          rdState.saleNameValue = '';
+          rdState.matchAllSaleNames = false;
+          m.statusMsg = null;
+          renderCyberControlModal(m);
+        };
+        if (snPickSel) snPickSel.onchange = function () {
+          var v = snPickSel.value;
+          if (v === '__ALL__') {
+            rdState.matchAllSaleNames = true;
+            rdState.saleNameValue = '*';
+          } else if (v === '__CUSTOM__') {
+            rdState.matchAllSaleNames = false;
+            rdState.saleNameValue = snValInp ? snValInp.value.trim() : '';
+          } else {
+            rdState.matchAllSaleNames = false;
+            rdState.saleNameValue = v;
+          }
+          renderCyberControlModal(m);
+        };
+        if (snValInp) snValInp.oninput = function () {
+          rdState.matchAllSaleNames = false;
+          rdState.saleNameValue = snValInp.value;
+        };
+        var toggleNewFldBtn = document.getElementById('cyr-toggle-new-folder');
+        if (toggleNewFldBtn) toggleNewFldBtn.onclick = function () {
+          rdState.newFolderMode = !rdState.newFolderMode;
+          rdState.targetBotId = rdState.newFolderMode ? '__NEW__' : '';
+          renderCyberControlModal(m);
+        };
+        if (tgtFldSel) tgtFldSel.onchange = function () {
+          rdState.targetFolder = tgtFldSel.value;
+          rdState.targetBotId = '';
+          renderCyberControlModal(m);
+        };
+        if (newFldInp) newFldInp.oninput = function () {
+          rdState.newFolderName = newFldInp.value;
+        };
+        if (tgtBotSel) tgtBotSel.onchange = function () {
+          rdState.targetBotId = tgtBotSel.value;
+          renderCyberControlModal(m);
+        };
+        if (newTblInp) newTblInp.oninput = function () {
+          rdState.newTableName = newTblInp.value;
+        };
+
+        var addSnColBtn = document.getElementById('cyr-add-sn-col');
+        if (addSnColBtn) addSnColBtn.onclick = function () {
+          var sb = allWorkspaceBots.find(function (b) { return b.id === rdState.sourceBotId; });
+          if (!sb) return;
+          var createdCol = ensureSaleNameColumnOnBot(sb);
+          updateBot(sb, 'ADD', 'Added "' + (createdCol ? createdCol.name : 'SaleName') + '" column for Routing', { permission: 'addColumns', skipRouting: true });
+          m.statusType = 'success';
+          m.statusMsg = 'Added "SaleName" column to "' + sb.name + '". Enter salesperson names in that column to route rows.';
+          renderApp(true);
+          renderCyberControlModal(m);
+        };
+
+        var syncAllBtn = document.getElementById('cyr-sync-all');
+        if (syncAllBtn) syncAllBtn.onclick = function () {
+          var rulesNow = getConfiguredTableRoutingRules();
+          var ran = 0, totCopied = 0, totUpd = 0;
+          rulesNow.forEach(function (r) {
+            if (!r || r.linked === false) return;
+            var res = executeSingleTableRoute(r, { skipSnapshot: false });
+            if (res && res.ok && !res.skipped) {
+              ran++;
+              totCopied += res.copied || 0;
+              totUpd += res.updated || 0;
+            }
+          });
+          saveAdminState();
+          pushSharedSecurityState('table_routing_sync_all');
+          m.statusType = 'success';
+          m.statusMsg = 'Synced ' + ran + ' active route(s): +' + totCopied + ' copied, ' + totUpd + ' updated.';
+          renderApp(true);
+          renderCyberControlModal(m);
+        };
+
+        var linkCreateBtn = document.getElementById('cyr-link-create');
+        if (linkCreateBtn) linkCreateBtn.onclick = function () {
+          var srcId = srcBotSel ? srcBotSel.value : rdState.sourceBotId;
+          var srcBot = allWorkspaceBots.find(function (b) { return b.id === srcId; });
+          if (!srcBot) {
+            m.statusType = 'error';
+            m.statusMsg = 'Please select a Source Table first.';
+            renderCyberControlModal(m);
+            return;
+          }
+          var isAllSn = Boolean(rdState.matchAllSaleNames || (snPickSel && snPickSel.value === '__ALL__'));
+          var snVal = isAllSn ? '*' : String((snValInp ? snValInp.value : rdState.saleNameValue) || '').trim();
+          if (!isAllSn && !snVal) {
+            m.statusType = 'error';
+            m.statusMsg = 'Enter or select a SaleName value (or choose All SaleName Rows).';
+            renderCyberControlModal(m);
+            return;
+          }
+          var destFolder = rdState.newFolderMode
+            ? normalizeFolderName((newFldInp ? newFldInp.value : rdState.newFolderName) || 'General')
+            : normalizeFolderName((tgtFldSel ? tgtFldSel.value : rdState.targetFolder) || 'General');
+          if (!destFolder) destFolder = 'General';
+
+          var destBotId = tgtBotSel ? tgtBotSel.value : rdState.targetBotId;
+          var destBot = null;
+          if (!destBotId || destBotId === '__NEW__') {
+            var desiredName = String((newTblInp ? newTblInp.value : rdState.newTableName) || '').trim() ||
+              ((isAllSn ? destFolder : snVal) + ' Sales');
+            destBot = createRoutingTargetTable(destFolder, desiredName, srcBot);
+            destBotId = destBot.id;
+          } else {
+            destBot = allWorkspaceBots.find(function (b) { return b.id === destBotId; });
+            if (destBot) destFolder = normalizeFolderName(destBot.folder || destFolder);
+          }
+          if (!destBot) {
+            m.statusType = 'error';
+            m.statusMsg = 'Could not resolve Target Table.';
+            renderCyberControlModal(m);
+            return;
+          }
+          if (destBot.id === srcBot.id) {
+            m.statusType = 'error';
+            m.statusMsg = 'Source Table and Target Table cannot be the same.';
+            renderCyberControlModal(m);
+            return;
+          }
+
+          var curRoutes = getConfiguredTableRoutingRules().slice();
+          var dupIdx = curRoutes.findIndex(function (r) {
+            return r.sourceBotId === srcBot.id &&
+              r.targetBotId === destBot.id &&
+              Boolean(r.matchAllSaleNames) === isAllSn &&
+              (isAllSn || normalizeSaleNameMatchToken(r.saleNameValue) === normalizeSaleNameMatchToken(snVal));
+          });
+          var nowIso = new Date().toISOString();
+          var ruleObj;
+          if (dupIdx >= 0) {
+            ruleObj = curRoutes[dupIdx];
+            ruleObj.linked = true;
+            ruleObj.linkedAt = nowIso;
+            ruleObj.unlinkedAt = '';
+            ruleObj.targetFolder = destFolder;
+            ruleObj.targetBotName = destBot.name;
+            ruleObj.sourceBotName = srcBot.name;
+            ruleObj.sourceFolder = normalizeFolderName(srcBot.folder || 'General');
+            ruleObj.updatedAt = nowIso;
+          } else {
+            ruleObj = normalizeClientTableRoutingRule({
+              id: 'troute_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+              sourceBotId: srcBot.id,
+              sourceBotName: srcBot.name,
+              sourceFolder: normalizeFolderName(srcBot.folder || 'General'),
+              saleNameValue: snVal,
+              matchAllSaleNames: isAllSn,
+              targetFolder: destFolder,
+              targetBotId: destBot.id,
+              targetBotName: destBot.name,
+              linked: true,
+              linkedAt: nowIso,
+              unlinkedAt: '',
+              lastSyncedAt: '',
+              routedRowCount: 0,
+              createdBy: getCurrentActor(),
+              updatedAt: nowIso
+            });
+            curRoutes.unshift(ruleObj);
+          }
+          state.adminConfig.tableRoutingRules = curRoutes;
+
+          var execRes = executeSingleTableRoute(ruleObj, { alwaysPersistTarget: true });
+          saveAdminState();
+          pushSharedSecurityState('table_routing_link');
+          if (!execRes || !execRes.ok) {
+            m.statusType = 'error';
+            m.statusMsg = (execRes && execRes.error) || 'Failed to link route.';
+          } else {
+            m.previewRouteId = ruleObj.id;
+            m.routeDraft.newFolderMode = false;
+            m.routeDraft.newFolderName = '';
+            m.routeDraft.newTableName = '';
+            m.routeDraft.targetFolder = destFolder;
+            m.routeDraft.targetBotId = destBot.id;
+            recordAudit('ADD', destBot, mgr + ' linked SaleName "' + (isAllSn ? 'All' : snVal) + '" from "' + srcBot.name + '" -> "' + destFolder + ' / ' + destBot.name + '" (' + execRes.routedCount + ' rows)', { actor: mgr, source: 'Routing' });
+            m.statusType = 'success';
+            m.statusMsg = 'Linked "' + srcBot.name + '" (' + (isAllSn ? 'All SaleNames' : snVal) + ') -> "' + destFolder + ' / ' + destBot.name + '": ' + execRes.routedCount + ' row(s) routed (+' + execRes.copied + ' copied, ' + execRes.updated + ' updated).';
+          }
+          renderApp(true);
+          renderCyberControlModal(m);
+        };
+
+        document.querySelectorAll('.cyr-view-btn').forEach(function (btn) {
+          btn.onclick = function () {
+            var rid = btn.getAttribute('data-rid');
+            m.previewRouteId = (m.previewRouteId === rid) ? null : rid;
+            renderCyberControlModal(m);
+          };
+        });
+        document.querySelectorAll('.cyr-open-target-tbl').forEach(function (btn) {
+          btn.onclick = function () {
+            var tbid = btn.getAttribute('data-tbotid');
+            var tb = allWorkspaceBots.find(function (b) { return b.id === tbid; });
+            if (!tb) return;
+            closeModal();
+            openBotById(tb.id);
+          };
+        });
+        document.querySelectorAll('.cyr-sync-btn').forEach(function (btn) {
+          btn.onclick = function () {
+            var rid = btn.getAttribute('data-rid');
+            var rulesNow = getConfiguredTableRoutingRules();
+            var rule = rulesNow.find(function (r) { return r.id === rid; });
+            if (!rule) return;
+            var res = executeSingleTableRoute(rule, { forceEvenIfUnlinked: false });
+            saveAdminState();
+            pushSharedSecurityState('table_routing_sync_one');
+            m.statusType = res.ok ? 'success' : 'error';
+            m.statusMsg = res.ok
+              ? ('Synced "' + rule.targetFolder + ' / ' + rule.targetBotName + '": ' + res.routedCount + ' row(s) routed (+' + res.copied + ' new, ' + res.updated + ' updated).')
+              : (res.error || 'Sync failed.');
+            renderApp(true);
+            renderCyberControlModal(m);
+          };
+        });
+        document.querySelectorAll('.cyr-unlink-btn').forEach(function (btn) {
+          btn.onclick = function () {
+            var rid = btn.getAttribute('data-rid');
+            var rulesNow = getConfiguredTableRoutingRules();
+            var rule = rulesNow.find(function (r) { return r.id === rid; });
+            if (!rule) return;
+            rule.linked = false;
+            rule.unlinkedAt = new Date().toISOString();
+            rule.updatedAt = rule.unlinkedAt;
+            saveAdminState();
+            pushSharedSecurityState('table_routing_unlink');
+            recordAudit('EDIT', null, mgr + ' unlinked table route "' + rule.sourceBotName + '" -> "' + rule.targetFolder + ' / ' + rule.targetBotName + '"', { actor: mgr, source: 'Routing' });
+            m.statusType = 'success';
+            m.statusMsg = 'Unlinked "' + rule.targetFolder + ' / ' + rule.targetBotName + '". Copied rows stay saved, and live routing is stopped.';
+            renderApp(true);
+            renderCyberControlModal(m);
+          };
+        });
+        document.querySelectorAll('.cyr-relink-btn').forEach(function (btn) {
+          btn.onclick = function () {
+            var rid = btn.getAttribute('data-rid');
+            var rulesNow = getConfiguredTableRoutingRules();
+            var rule = rulesNow.find(function (r) { return r.id === rid; });
+            if (!rule) return;
+            var nowIso = new Date().toISOString();
+            rule.linked = true;
+            rule.linkedAt = nowIso;
+            rule.unlinkedAt = '';
+            rule.updatedAt = nowIso;
+            var res = executeSingleTableRoute(rule, { alwaysPersistTarget: true });
+            saveAdminState();
+            pushSharedSecurityState('table_routing_relink');
+            recordAudit('ADD', null, mgr + ' re-linked route "' + rule.sourceBotName + '" -> "' + rule.targetFolder + ' / ' + rule.targetBotName + '"', { actor: mgr, source: 'Routing' });
+            m.statusType = res.ok ? 'success' : 'error';
+            m.statusMsg = res.ok
+              ? ('Re-linked & copied into "' + rule.targetFolder + ' / ' + rule.targetBotName + '": ' + res.routedCount + ' row(s).')
+              : (res.error || 'Re-link failed.');
+            renderApp(true);
+            renderCyberControlModal(m);
+          };
+        });
+        document.querySelectorAll('.cyr-del-btn').forEach(function (btn) {
+          btn.onclick = function () {
+            var rid = btn.getAttribute('data-rid');
+            state.adminConfig.tableRoutingRules = getConfiguredTableRoutingRules().filter(function (r) { return r.id !== rid; });
+            if (m.previewRouteId === rid) m.previewRouteId = null;
+            saveAdminState();
+            pushSharedSecurityState('table_routing_delete');
+            recordAudit('DELETE', null, mgr + ' removed table routing rule "' + rid + '"', { actor: mgr, source: 'Routing' });
+            m.statusType = 'success';
+            m.statusMsg = 'Removed routing rule.';
             renderApp(true);
             renderCyberControlModal(m);
           };
@@ -25888,6 +27362,13 @@
           if (mergedRouteIds.length > 0) {
             state.adminConfig.folderTelegramRoutes[newLowKey] = mergedRouteIds;
           }
+        }
+        if (Array.isArray(state.adminConfig.tableRoutingRules)) {
+          state.adminConfig.tableRoutingRules.forEach(function (tr) {
+            if (!tr) return;
+            if (String(tr.sourceFolder || '').trim().toLowerCase() === oldLow) tr.sourceFolder = newClean;
+            if (String(tr.targetFolder || '').trim().toLowerCase() === oldLow) tr.targetFolder = newClean;
+          });
         }
         saveAdminState();
       }
