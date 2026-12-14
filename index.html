@@ -4289,6 +4289,12 @@
       var tgtFolder = String(raw.targetFolder || 'General').trim() || 'General';
       if (!srcBotId || !tgtBotId) return null;
       var nowIso = new Date().toISOString();
+      var linkedAtVal = (typeof raw.linkedAt === 'string' && raw.linkedAt) ? raw.linkedAt : nowIso;
+      var copyModeVal = raw.copyMode === 'new_only' ? 'new_only' : 'all';
+      var copySinceVal = (typeof raw.copySinceAt === 'string' && raw.copySinceAt) ? raw.copySinceAt : linkedAtVal;
+      var baseIds = Array.isArray(raw.baselineRowIds)
+        ? raw.baselineRowIds.filter(function (x) { return typeof x === 'string' && x; }).slice(0, 5000)
+        : [];
       return {
         id: String(raw.id || ('troute_' + Date.now() + '_' + (idx || 0))).trim(),
         sourceBotId: srcBotId,
@@ -4299,8 +4305,12 @@
         targetFolder: tgtFolder,
         targetBotId: tgtBotId,
         targetBotName: String(raw.targetBotName || '').trim(),
+        copyMode: copyModeVal,
+        copySinceAt: copySinceVal,
+        baselineRowIds: baseIds,
+        lastManualInsertAt: (typeof raw.lastManualInsertAt === 'string') ? raw.lastManualInsertAt : '',
         linked: raw.linked !== false,
-        linkedAt: (typeof raw.linkedAt === 'string' && raw.linkedAt) ? raw.linkedAt : nowIso,
+        linkedAt: linkedAtVal,
         unlinkedAt: (typeof raw.unlinkedAt === 'string') ? raw.unlinkedAt : '',
         lastSyncedAt: (typeof raw.lastSyncedAt === 'string') ? raw.lastSyncedAt : '',
         routedRowCount: Math.max(0, parseInt(raw.routedRowCount, 10) || 0),
@@ -14976,6 +14986,50 @@
       return { col: snCol, items: order, totalRows: bot.rows.length };
     }
 
+    function getSaleNameSourceBots(botsList) {
+      var list = Array.isArray(botsList) ? botsList : (state.bots || []).filter(function (b) { return b && !isBotTombstoned(b); });
+      return list.filter(function (b) { return b && !isBotTombstoned(b) && Boolean(detectSaleNameColumn(b)); });
+    }
+
+    function collectSourceSaleNamesAcrossBots(botsList) {
+      var bots = Array.isArray(botsList) ? botsList : getSaleNameSourceBots();
+      var byNorm = {};
+      var order = [];
+      var totalRows = 0;
+      bots.forEach(function (bot) {
+        if (!bot || !Array.isArray(bot.rows)) return;
+        totalRows += bot.rows.length;
+        var res = collectSourceSaleNames(bot);
+        if (!res || !Array.isArray(res.items)) return;
+        res.items.forEach(function (it) {
+          if (!it || !it.norm) return;
+          if (!byNorm[it.norm]) {
+            byNorm[it.norm] = {
+              value: it.value,
+              norm: it.norm,
+              count: 0,
+              tableCount: 0,
+              totalSale: 0,
+              totalPaid: 0,
+              totalRominbalce: 0
+            };
+            order.push(byNorm[it.norm]);
+          }
+          var agg = byNorm[it.norm];
+          agg.count += it.count || 0;
+          agg.tableCount += 1;
+          agg.totalSale = roundEtb2(agg.totalSale + (it.totalSale || 0));
+          agg.totalPaid = roundEtb2(agg.totalPaid + (it.totalPaid || 0));
+          agg.totalRominbalce = roundEtb2(agg.totalRominbalce + (it.totalRominbalce || 0));
+        });
+      });
+      order.sort(function (a, b) {
+        if (b.count !== a.count) return b.count - a.count;
+        return a.value.localeCompare(b.value);
+      });
+      return { tableCount: bots.length, items: order, totalRows: totalRows };
+    }
+
     function ensureSaleNameColumnOnBot(bot) {
       if (!bot) return null;
       var existing = detectSaleNameColumn(bot);
@@ -15425,6 +15479,94 @@
       return Boolean(rowNorm && rowNorm === targetNorm);
     }
 
+    function toLocalDateTimeInputValue(isoStr) {
+      var d = isoStr ? new Date(isoStr) : new Date();
+      if (isNaN(d.getTime())) d = new Date();
+      var pad2 = function (n) { return (n < 10 ? '0' : '') + n; };
+      return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    }
+
+    function fromLocalDateTimeInputValue(val) {
+      var s = String(val || '').trim();
+      if (!s) return '';
+      var d = new Date(s);
+      return isNaN(d.getTime()) ? '' : d.toISOString();
+    }
+
+    function getLastManualInsertInfo(bot) {
+      if (!bot) return { lastManualInsertAt: '', latestRowCreatedAt: '', latestRowUpdatedAt: '', manualRowCount: 0 };
+      var maxCreatedMs = 0;
+      var maxUpdatedMs = 0;
+      var manualCount = 0;
+      var snCol = detectSaleNameColumn(bot);
+      (bot.rows || []).forEach(function (r) {
+        if (!r || r._msgId || r._routeId) return;
+        var ext = extractRoutingFieldsFromRow(r, bot, snCol);
+        if (!ext.hasAnyData) return;
+        manualCount++;
+        var cMs = r._createdAt ? Date.parse(r._createdAt) : 0;
+        var uMs = r._updatedAt ? Date.parse(r._updatedAt) : 0;
+        if (cMs && !isNaN(cMs) && cMs > maxCreatedMs) maxCreatedMs = cMs;
+        if (uMs && !isNaN(uMs) && uMs > maxUpdatedMs) maxUpdatedMs = uMs;
+      });
+      var botManualMs = bot.lastManualInsertAt ? Date.parse(bot.lastManualInsertAt) : 0;
+      var bestInsertMs = Math.max(maxCreatedMs || 0, botManualMs || 0);
+      if (!bestInsertMs && maxUpdatedMs) bestInsertMs = maxUpdatedMs;
+      return {
+        lastManualInsertAt: bestInsertMs ? new Date(bestInsertMs).toISOString() : '',
+        latestRowCreatedAt: maxCreatedMs ? new Date(maxCreatedMs).toISOString() : '',
+        latestRowUpdatedAt: maxUpdatedMs ? new Date(maxUpdatedMs).toISOString() : '',
+        manualRowCount: manualCount
+      };
+    }
+
+    function captureRoutingBaselineRowIds(sourceBot, cutoffIso) {
+      if (!sourceBot || !Array.isArray(sourceBot.rows)) return [];
+      var snCol = detectSaleNameColumn(sourceBot);
+      var cutoffMs = cutoffIso ? Date.parse(cutoffIso) : 0;
+      var out = [];
+      sourceBot.rows.forEach(function (sr) {
+        if (!sr || !sr.id) return;
+        var ext = extractRoutingFieldsFromRow(sr, sourceBot, snCol);
+        if (!ext.hasAnyData) return;
+        if (cutoffMs && !isNaN(cutoffMs)) {
+          var rowMs = (sr._createdAt && Date.parse(sr._createdAt)) || (sr._updatedAt && Date.parse(sr._updatedAt)) || 0;
+          if (!rowMs || rowMs < cutoffMs) {
+            out.push(String(sr.id));
+          }
+        } else {
+          out.push(String(sr.id));
+        }
+      });
+      return out.slice(0, 5000);
+    }
+
+    var _routingRowSeq = 0;
+
+    function doesSourceRowPassNewInsertCutoff(sr, ext, rule) {
+      if (!rule || rule.copyMode !== 'new_only') return true;
+      var srId = sr && sr.id ? String(sr.id) : '';
+      var baseSet = Array.isArray(rule.baselineRowIds) ? rule.baselineRowIds : [];
+      if (srId && baseSet.length > 0 && baseSet.indexOf(srId) !== -1) {
+        return false;
+      }
+      var cutoffMs = rule.copySinceAt ? Date.parse(rule.copySinceAt) : (rule.linkedAt ? Date.parse(rule.linkedAt) : 0);
+      if (!cutoffMs || isNaN(cutoffMs)) return true;
+      var createdMs = sr && sr._createdAt ? Date.parse(sr._createdAt) : 0;
+      var updatedMs = sr && sr._updatedAt ? Date.parse(sr._updatedAt) : 0;
+      if (createdMs && !isNaN(createdMs)) {
+        if (createdMs >= cutoffMs) return true;
+        if (updatedMs && !isNaN(updatedMs) && updatedMs >= cutoffMs) {
+          return true;
+        }
+        return false;
+      }
+      if (updatedMs && !isNaN(updatedMs)) {
+        return updatedMs >= cutoffMs;
+      }
+      return false;
+    }
+
     function executeSingleTableRoute(rule, opts) {
       opts = opts || {};
       if (!rule || !rule.sourceBotId || !rule.targetBotId) return { ok: false, error: 'Invalid route rule.' };
@@ -15450,14 +15592,33 @@
       var targetCols = ensureTargetRoutingColumns(targetBot);
       if (!Array.isArray(targetBot.rows)) targetBot.rows = [];
 
+      var alreadyRoutedSrcIdSet = {};
+      targetBot.rows.forEach(function (tr) {
+        if (tr && tr._routeId === rule.id && tr._routedFromRowId) {
+          alreadyRoutedSrcIdSet[String(tr._routedFromRowId)] = true;
+        }
+      });
+
       var matchedEntries = [];
       var matchedSrcRowIdSet = {};
+      var latestManualInsertMs = rule.lastManualInsertAt ? (Date.parse(rule.lastManualInsertAt) || 0) : 0;
+      var srcManualInfo = getLastManualInsertInfo(sourceBot);
+      if (srcManualInfo.lastManualInsertAt) {
+        var srcManMs = Date.parse(srcManualInfo.lastManualInsertAt) || 0;
+        if (srcManMs > latestManualInsertMs) latestManualInsertMs = srcManMs;
+      }
+
       (sourceBot.rows || []).forEach(function (sr) {
         if (!sr) return;
         var ext = extractRoutingFieldsFromRow(sr, sourceBot, srcSaleCol);
         if (!doesRowMatchRoutingRule(ext, rule)) return;
+        var srId = sr.id ? String(sr.id) : '';
+        var isAlreadyRouted = Boolean(srId && alreadyRoutedSrcIdSet[srId]);
+        if (rule.copyMode === 'new_only' && !isAlreadyRouted && !doesSourceRowPassNewInsertCutoff(sr, ext, rule)) {
+          return;
+        }
         matchedEntries.push({ srcRow: sr, extracted: ext });
-        if (sr.id) matchedSrcRowIdSet[String(sr.id)] = true;
+        if (srId) matchedSrcRowIdSet[srId] = true;
       });
 
       var copiedCount = 0;
@@ -15469,6 +15630,10 @@
         matchedEntries.forEach(function (item) {
           var sr = item.srcRow;
           var ext = item.extracted;
+          if (!sr._msgId && !sr._routeId) {
+            var rTsMs = (sr._createdAt && Date.parse(sr._createdAt)) || (sr._updatedAt && Date.parse(sr._updatedAt)) || 0;
+            if (rTsMs > latestManualInsertMs) latestManualInsertMs = rTsMs;
+          }
           var existingIdx = targetBot.rows.findIndex(function (tr) {
             if (!tr) return false;
             if (tr._routeId === rule.id && String(tr._routedFromRowId || '') === String(sr.id || '')) return true;
@@ -15482,7 +15647,8 @@
             }
           } else {
             var nr = buildBlankRowForBot(targetBot);
-            nr.id = 'rt_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+            _routingRowSeq = (_routingRowSeq + 1) % 1000000;
+            nr.id = 'rt_' + Date.now() + '_' + _routingRowSeq + '_' + Math.floor(Math.random() * 1000);
             nr._createdAt = sr._createdAt || new Date().toISOString();
             nr._actor = sr._actor || getCurrentActor();
             writeExtractedFieldsToTargetRow(nr, ext, targetCols, targetBot, rule.id, sourceBot, sr);
@@ -15510,6 +15676,9 @@
       rule.lastSyncedAt = nowIso;
       rule.lastSyncCopied = copiedCount;
       rule.lastSyncUpdated = updatedCount;
+      if (latestManualInsertMs > 0) {
+        rule.lastManualInsertAt = new Date(latestManualInsertMs).toISOString();
+      }
       rule.updatedAt = nowIso;
 
       var didMutateTarget = (copiedCount > 0 || updatedCount > 0 || removedCount > 0 || opts.alwaysPersistTarget);
@@ -15577,6 +15746,24 @@
           if (opts && opts.syncSecurityState) {
             pushSharedSecurityState('table_routing_sync');
           }
+          if (typeof document !== 'undefined' && state.activeBotId === sourceBot.id) {
+            var bannerTxtEl = document.getElementById('tbl-routing-banner-txt');
+            if (bannerTxtEl) {
+              var bBucket = getTableRoutingSummary().byBot[sourceBot.id];
+              if (bBucket) {
+                var bParts = [];
+                bBucket.outgoingRoutes.forEach(function (or) {
+                  var mTag = or.rule.copyMode === 'new_only' ? ' · New Inserts Only' : '';
+                  bParts.push('Routing (' + esc(or.rule.matchAllSaleNames ? 'All' : or.rule.saleNameValue) + mTag + ') &rarr; ' + esc(or.targetFolder) + ' / ' + esc(or.targetName) + ' (' + or.routedRows + ' rows)');
+                });
+                bBucket.incomingRoutes.forEach(function (ir) {
+                  var mTagI = ir.rule.copyMode === 'new_only' ? ' · New Inserts Only' : '';
+                  bParts.push('Linked from ' + esc(ir.sourceFolder) + ' / ' + esc(ir.sourceName) + ' (' + esc(ir.rule.matchAllSaleNames ? 'All' : ir.rule.saleNameValue) + mTagI + ' &middot; ' + ir.routedRows + ' rows)');
+                });
+                if (bParts.length > 0) bannerTxtEl.innerHTML = bParts.join(' &middot; ');
+              }
+            }
+          }
         }
       } finally {
         delete _routingSyncInProgress[sourceBot.id];
@@ -15600,13 +15787,18 @@
         var cleanF = normalizeFolderName(fName || 'General');
         var fl = cleanF.toLowerCase();
         if (!byFolder[fl]) {
-          byFolder[fl] = { folderName: cleanF, incomingRoutes: [], outgoingRoutes: [], linkedTableIds: {}, totalIncomingRows: 0, totalOutgoingRows: 0 };
+          byFolder[fl] = { folderName: cleanF, incomingRoutes: [], outgoingRoutes: [], linkedTableIds: {}, totalIncomingRows: 0, totalOutgoingRows: 0, latestLinkedAt: '', latestManualInsertAt: '' };
         }
         return byFolder[fl];
       };
       var ensureBotBucket = function (bid) {
-        if (!byBot[bid]) byBot[bid] = { incomingRoutes: [], outgoingRoutes: [], totalIncomingRows: 0, totalOutgoingRows: 0 };
+        if (!byBot[bid]) byBot[bid] = { incomingRoutes: [], outgoingRoutes: [], totalIncomingRows: 0, totalOutgoingRows: 0, latestLinkedAt: '', latestManualInsertAt: '' };
         return byBot[bid];
+      };
+      var pickLaterIso = function (curIso, nextIso) {
+        if (!nextIso) return curIso || '';
+        if (!curIso) return nextIso;
+        return (Date.parse(nextIso) || 0) > (Date.parse(curIso) || 0) ? nextIso : curIso;
       };
 
       var detailed = rules.map(function (r) {
@@ -15617,6 +15809,8 @@
         var liveRoutedRows = tBot && Array.isArray(tBot.rows)
           ? tBot.rows.filter(function (tr) { return tr && tr._routeId === r.id; }).length
           : (r.routedRowCount || 0);
+        var sManualInfo = sBot ? getLastManualInsertInfo(sBot) : { lastManualInsertAt: '' };
+        var effLastManual = pickLaterIso(r.lastManualInsertAt || '', sManualInfo.lastManualInsertAt || '');
         var isLinked = r.linked !== false;
         if (isLinked) {
           activeCount++;
@@ -15635,6 +15829,7 @@
           sourceName: (sBot && sBot.name) || r.sourceBotName || 'Missing Source Table',
           targetName: (tBot && tBot.name) || r.targetBotName || 'Missing Target Table',
           routedRows: liveRoutedRows,
+          lastManualInsertAt: effLastManual,
           isLinked: isLinked
         };
         if (isLinked) {
@@ -15642,18 +15837,26 @@
           tfB.incomingRoutes.push(rec);
           tfB.linkedTableIds[r.targetBotId] = true;
           tfB.totalIncomingRows += liveRoutedRows;
+          tfB.latestLinkedAt = pickLaterIso(tfB.latestLinkedAt, r.linkedAt);
+          tfB.latestManualInsertAt = pickLaterIso(tfB.latestManualInsertAt, effLastManual);
 
           var sfB = ensureFolderBucket(sFolder);
           sfB.outgoingRoutes.push(rec);
           sfB.totalOutgoingRows += liveRoutedRows;
+          sfB.latestLinkedAt = pickLaterIso(sfB.latestLinkedAt, r.linkedAt);
+          sfB.latestManualInsertAt = pickLaterIso(sfB.latestManualInsertAt, effLastManual);
 
           var tbB = ensureBotBucket(r.targetBotId);
           tbB.incomingRoutes.push(rec);
           tbB.totalIncomingRows += liveRoutedRows;
+          tbB.latestLinkedAt = pickLaterIso(tbB.latestLinkedAt, r.linkedAt);
+          tbB.latestManualInsertAt = pickLaterIso(tbB.latestManualInsertAt, effLastManual);
 
           var sbB = ensureBotBucket(r.sourceBotId);
           sbB.outgoingRoutes.push(rec);
           sbB.totalOutgoingRows += liveRoutedRows;
+          sbB.latestLinkedAt = pickLaterIso(sbB.latestLinkedAt, r.linkedAt);
+          sbB.latestManualInsertAt = pickLaterIso(sbB.latestManualInsertAt, effLastManual);
         }
         return rec;
       });
@@ -15823,6 +16026,9 @@
       updated.lastEditedBy = getCurrentActor();
       if (!opts.preserveUpdatedAt) {
         updated.updatedAt = new Date().toISOString();
+        if (!opts.skipRouting && !window._tbIsUndoRedo && (auditAction === 'ADD' || auditAction === 'EDIT' || opts.editedRow)) {
+          updated.lastManualInsertAt = updated.updatedAt;
+        }
       } else {
         updated.updatedAt = updated.updatedAt || new Date().toISOString();
       }
@@ -19082,15 +19288,17 @@
       if (tblRouteBucket && (tblRouteBucket.incomingRoutes.length > 0 || tblRouteBucket.outgoingRoutes.length > 0)) {
         var rParts = [];
         tblRouteBucket.outgoingRoutes.forEach(function (or) {
-          rParts.push('Routing (' + esc(or.rule.matchAllSaleNames ? 'All' : or.rule.saleNameValue) + ') &rarr; ' + esc(or.targetFolder) + ' / ' + esc(or.targetName) + ' (' + or.routedRows + ' rows)');
+          var mTag = or.rule.copyMode === 'new_only' ? ' · New Inserts Only' : '';
+          rParts.push('Routing (' + esc(or.rule.matchAllSaleNames ? 'All' : or.rule.saleNameValue) + mTag + ') &rarr; ' + esc(or.targetFolder) + ' / ' + esc(or.targetName) + ' (' + or.routedRows + ' rows)');
         });
         tblRouteBucket.incomingRoutes.forEach(function (ir) {
-          rParts.push('Linked from ' + esc(ir.sourceFolder) + ' / ' + esc(ir.sourceName) + ' (' + esc(ir.rule.matchAllSaleNames ? 'All' : ir.rule.saleNameValue) + ' &middot; ' + ir.routedRows + ' rows)');
+          var mTagI = ir.rule.copyMode === 'new_only' ? ' · New Inserts Only' : '';
+          rParts.push('Linked from ' + esc(ir.sourceFolder) + ' / ' + esc(ir.sourceName) + ' (' + esc(ir.rule.matchAllSaleNames ? 'All' : ir.rule.saleNameValue) + mTagI + ' &middot; ' + ir.routedRows + ' rows)');
         });
         html += '<div style="background:#EFF6FF;border-bottom:1px solid #BFDBFE;padding:6px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:#1E3A8A;">' +
           '<div class="num-tab" style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">' +
             icon('swap', 13) +
-            '<span class="truncate" style="font-weight:700;">' + rParts.join(' &middot; ') + '</span>' +
+            '<span id="tbl-routing-banner-txt" class="truncate" style="font-weight:700;">' + rParts.join(' &middot; ') + '</span>' +
           '</div>' +
           (isAdmTbl ? '<button type="button" id="btn-tbl-open-routing" class="btn btn-outline" style="padding:3px 9px;font-size:11px;background:#fff;white-space:nowrap;">Manage Routing</button>' : '') +
         '</div>';
@@ -25481,8 +25689,9 @@
             }).join('')) +
         '</div>';
       } else if (m.tab === 'routing') {
+        var allSaleNameSourceBots = getSaleNameSourceBots(allWorkspaceBots);
         var defaultSrcBot = allWorkspaceBots.find(function (b) { return /\babdi\b/i.test(String(b.name || '')); }) ||
-          allWorkspaceBots.find(function (b) { return Boolean(detectSaleNameColumn(b)); }) ||
+          allSaleNameSourceBots[0] ||
           allWorkspaceBots[0] || null;
         if (!m.routeDraft || typeof m.routeDraft !== 'object') {
           var defFolder = allWorkspaceFolders[0] || 'General';
@@ -25490,9 +25699,11 @@
             return (!defaultSrcBot || b.id !== defaultSrcBot.id) && normalizeFolderName(b.folder).toLowerCase() === defFolder.toLowerCase();
           }) || allWorkspaceBots.find(function (b) { return !defaultSrcBot || b.id !== defaultSrcBot.id; }) || null;
           m.routeDraft = {
-            sourceBotId: defaultSrcBot ? defaultSrcBot.id : '',
+            sourceBotId: defaultSrcBot ? defaultSrcBot.id : '__ALL_TABLES__',
             saleNameValue: '',
             matchAllSaleNames: false,
+            copyMode: 'all',
+            copySinceLocal: toLocalDateTimeInputValue(new Date().toISOString()),
             targetFolder: defTgtBot ? normalizeFolderName(defTgtBot.folder) : defFolder,
             targetBotId: defTgtBot ? defTgtBot.id : '__NEW__',
             newTableName: '',
@@ -25501,36 +25712,58 @@
           };
         }
         var rd = m.routeDraft;
-        var selSrcBot = allWorkspaceBots.find(function (b) { return b.id === rd.sourceBotId; }) || defaultSrcBot || null;
-        if (selSrcBot && rd.sourceBotId !== selSrcBot.id) rd.sourceBotId = selSrcBot.id;
-        var srcSaleInfo = selSrcBot ? collectSourceSaleNames(selSrcBot) : { col: null, items: [], totalRows: 0 };
+        if (!rd.copyMode) rd.copyMode = 'all';
+        if (!rd.copySinceLocal) rd.copySinceLocal = toLocalDateTimeInputValue(new Date().toISOString());
+        var isAllTablesMode = (rd.sourceBotId === '__ALL_TABLES__');
+        var selSrcBot = isAllTablesMode ? null : (allWorkspaceBots.find(function (b) { return b.id === rd.sourceBotId; }) || defaultSrcBot || null);
+        if (!isAllTablesMode && selSrcBot && rd.sourceBotId !== selSrcBot.id) rd.sourceBotId = selSrcBot.id;
+
+        var multiSrcCandidates = allSaleNameSourceBots.length > 0 ? allSaleNameSourceBots : allWorkspaceBots;
+        var srcSaleInfo = isAllTablesMode
+          ? collectSourceSaleNamesAcrossBots(multiSrcCandidates)
+          : (selSrcBot ? collectSourceSaleNames(selSrcBot) : { col: null, items: [], totalRows: 0 });
         if (!rd.matchAllSaleNames && !rd.saleNameValue && srcSaleInfo.items.length > 0) {
           rd.saleNameValue = srcSaleInfo.items[0].value;
         }
+
         var activeTgtFolder = rd.newFolderMode
           ? (String(rd.newFolderName || '').trim() || 'General')
           : (rd.targetFolder || allWorkspaceFolders[0] || 'General');
         var folderTgtBots = allWorkspaceBots.filter(function (b) {
-          if (selSrcBot && b.id === selSrcBot.id) return false;
+          if (!isAllTablesMode && selSrcBot && b.id === selSrcBot.id) return false;
           return normalizeFolderName(b.folder).toLowerCase() === normalizeFolderName(activeTgtFolder).toLowerCase();
         });
         if (rd.targetBotId !== '__NEW__' && !folderTgtBots.some(function (b) { return b.id === rd.targetBotId; })) {
           rd.targetBotId = folderTgtBots[0] ? folderTgtBots[0].id : '__NEW__';
         }
+
+        var previewBotsList = isAllTablesMode
+          ? multiSrcCandidates.filter(function (b) { return rd.targetBotId === '__NEW__' || b.id !== rd.targetBotId; })
+          : (selSrcBot ? [selSrcBot] : []);
         var previewMatchCount = 0;
-        if (selSrcBot) {
-          if (rd.matchAllSaleNames) {
-            previewMatchCount = (selSrcBot.rows || []).filter(function (r) {
-              return extractRoutingFieldsFromRow(r, selSrcBot, srcSaleInfo.col).hasAnyData;
-            }).length;
-          } else if (rd.saleNameValue) {
-            var matchNormPrev = normalizeSaleNameMatchToken(rd.saleNameValue);
-            previewMatchCount = (selSrcBot.rows || []).filter(function (r) {
-              var ext = extractRoutingFieldsFromRow(r, selSrcBot, srcSaleInfo.col);
-              return ext.hasAnyData && normalizeSaleNameMatchToken(ext.salename) === matchNormPrev;
-            }).length;
-          }
-        }
+        var previewNewOnlyCount = 0;
+        var previewSinceIso = rd.copySinceCustomEdited
+          ? (fromLocalDateTimeInputValue(rd.copySinceLocal) || new Date().toISOString())
+          : new Date().toISOString();
+        var previewSinceMs = Date.parse(previewSinceIso) || 0;
+        previewBotsList.forEach(function (sb) {
+          var sbCol = detectSaleNameColumn(sb);
+          var matchNormPrev = normalizeSaleNameMatchToken(rd.saleNameValue);
+          (sb.rows || []).forEach(function (r) {
+            if (!r) return;
+            var ext = extractRoutingFieldsFromRow(r, sb, sbCol);
+            if (!ext.hasAnyData) return;
+            var matched = rd.matchAllSaleNames || (rd.saleNameValue && normalizeSaleNameMatchToken(ext.salename) === matchNormPrev);
+            if (!matched) return;
+            previewMatchCount++;
+            if (rd.copyMode === 'new_only' && previewSinceMs) {
+              var rMs = (r._createdAt && Date.parse(r._createdAt)) || (r._updatedAt && Date.parse(r._updatedAt)) || 0;
+              if (rMs >= previewSinceMs) previewNewOnlyCount++;
+            }
+          });
+        });
+
+        var selSrcManualInfo = (!isAllTablesMode && selSrcBot) ? getLastManualInsertInfo(selSrcBot) : { lastManualInsertAt: '' };
         var routeItems = routingSummary.items || [];
         var linkedFolderSummaryList = Object.keys(routingSummary.byFolder || {}).map(function (fk) {
           return routingSummary.byFolder[fk];
@@ -25564,47 +25797,85 @@
             '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
               '<div>' +
                 '<div style="font-size:13.5px;font-weight:800;color:#0F172A;">Link Source SaleName Rows to Target Folder &amp; Table</div>' +
-                '<div style="font-size:11px;color:#475569;margin-top:1px;">Copies salename, name, date, paid, paid date, rominbalce &amp; totalsale automatically with zero errors.</div>' +
+                '<div style="font-size:11px;color:#475569;margin-top:1px;">Link one table or All SaleName tables, and choose All Data or New Data Only (copied automatically when inserted).</div>' +
               '</div>' +
               (routingSummary.activeCount > 0
-                ? '<button type="button" id="cyr-sync-all" class="btn btn-outline" style="padding:6px 11px;font-size:11.5px;white-space:nowrap;">' + icon('refresh', 13) + '<span>Sync All Links</span></button>'
+                ? '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+                    '<button type="button" id="cyr-sync-all" class="btn btn-outline" style="padding:6px 11px;font-size:11.5px;white-space:nowrap;">' + icon('refresh', 13) + '<span>Sync All Links</span></button>' +
+                    (routingSummary.activeCount > 1
+                      ? '<button type="button" id="cyr-unlink-all" class="btn btn-outline" style="padding:6px 11px;font-size:11.5px;color:#B45309;border-color:#FCD34D;white-space:nowrap;">Unlink All</button>'
+                      : '') +
+                  '</div>'
                 : '') +
             '</div>' +
 
             '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">' +
               '<div>' +
-                '<label class="field-label" for="cyr-src-bot">Source Table (e.g. Abdi Table)</label>' +
+                '<label class="field-label" for="cyr-src-bot">Source Table (or All SaleName Tables)</label>' +
                 '<select id="cyr-src-bot" class="form-select">' +
                   (allWorkspaceBots.length === 0
                     ? '<option value="">No tables available</option>'
-                    : allWorkspaceBots.map(function (b) {
+                    : '<option value="__ALL_TABLES__"' + (isAllTablesMode ? ' selected' : '') + '>All Tables (SaleName Data &middot; ' + multiSrcCandidates.length + ' tables, ' + (srcSaleInfo.totalRows || 0) + ' rows)</option>' +
+                      allWorkspaceBots.map(function (b) {
                         var hasSn = Boolean(detectSaleNameColumn(b));
                         var rc = Array.isArray(b.rows) ? b.rows.length : 0;
-                        return '<option value="' + esc(b.id) + '"' + (selSrcBot && selSrcBot.id === b.id ? ' selected' : '') + '>' + esc(normalizeFolderName(b.folder) + ' / ' + b.name) + ' (' + rc + ' rows' + (hasSn ? ' · SaleName' : '') + ')</option>';
+                        return '<option value="' + esc(b.id) + '"' + (!isAllTablesMode && selSrcBot && selSrcBot.id === b.id ? ' selected' : '') + '>' + esc(normalizeFolderName(b.folder) + ' / ' + b.name) + ' (' + rc + ' rows' + (hasSn ? ' · SaleName' : '') + ')</option>';
                       }).join('')) +
                 '</select>' +
                 '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px;flex-wrap:wrap;">' +
-                  '<span style="font-size:10.5px;color:' + (srcSaleInfo.col ? '#065F46' : '#B45309') + ';font-weight:700;">' +
-                    (srcSaleInfo.col
-                      ? ('Column: ' + esc(srcSaleInfo.col.name) + ' · ' + srcSaleInfo.items.length + ' value(s)')
-                      : 'No "SaleName" column on this table yet') +
+                  '<span style="font-size:10.5px;color:' + ((isAllTablesMode ? allSaleNameSourceBots.length > 0 : Boolean(srcSaleInfo.col)) ? '#065F46' : '#B45309') + ';font-weight:700;">' +
+                    (isAllTablesMode
+                      ? (allSaleNameSourceBots.length > 0
+                          ? (allSaleNameSourceBots.length + ' of ' + allWorkspaceBots.length + ' table(s) have SaleName &middot; ' + srcSaleInfo.items.length + ' value(s)')
+                          : 'No tables have a "SaleName" column yet')
+                      : (srcSaleInfo.col
+                          ? ('Column: ' + esc(srcSaleInfo.col.name) + ' &middot; ' + srcSaleInfo.items.length + ' value(s)')
+                          : 'No "SaleName" column on this table yet')) +
                   '</span>' +
-                  ((selSrcBot && !srcSaleInfo.col)
-                    ? '<button type="button" id="cyr-add-sn-col" class="btn btn-outline" style="padding:3px 8px;font-size:10.5px;">+ Add SaleName Col</button>'
-                    : '') +
+                  ((isAllTablesMode && allSaleNameSourceBots.length < allWorkspaceBots.length)
+                    ? '<button type="button" id="cyr-add-sn-col" class="btn btn-outline" style="padding:3px 8px;font-size:10.5px;">+ Add SaleName Col to Tables</button>'
+                    : ((!isAllTablesMode && selSrcBot && !srcSaleInfo.col)
+                        ? '<button type="button" id="cyr-add-sn-col" class="btn btn-outline" style="padding:3px 8px;font-size:10.5px;">+ Add SaleName Col</button>'
+                        : '')) +
                 '</div>' +
               '</div>' +
               '<div>' +
                 '<label class="field-label" for="cyr-salename-pick">SaleName Row Filter</label>' +
                 '<select id="cyr-salename-pick" class="form-select">' +
-                  '<option value="__ALL__"' + (rd.matchAllSaleNames ? ' selected' : '') + '>All SaleName Rows (' + (selSrcBot && Array.isArray(selSrcBot.rows) ? selSrcBot.rows.length : 0) + ')</option>' +
+                  '<option value="__ALL__"' + (rd.matchAllSaleNames ? ' selected' : '') + '>All SaleName Rows (' + (srcSaleInfo.totalRows || 0) + ')</option>' +
                   srcSaleInfo.items.map(function (it) {
                     var selOpt = !rd.matchAllSaleNames && normalizeSaleNameMatchToken(rd.saleNameValue) === it.norm;
-                    return '<option value="' + esc(it.value) + '"' + (selOpt ? ' selected' : '') + '>' + esc(it.value) + ' (' + it.count + ' rows · Sale ' + formatStmtNumber(it.totalSale) + ')</option>';
+                    var tblPart = (isAllTablesMode && it.tableCount) ? (' · ' + it.tableCount + ' tbl') : '';
+                    return '<option value="' + esc(it.value) + '"' + (selOpt ? ' selected' : '') + '>' + esc(it.value) + ' (' + it.count + ' rows' + tblPart + ' · Sale ' + formatStmtNumber(it.totalSale) + ')</option>';
                   }).join('') +
                   '<option value="__CUSTOM__"' + (!rd.matchAllSaleNames && rd.saleNameValue && !srcSaleInfo.items.some(function (it) { return it.norm === normalizeSaleNameMatchToken(rd.saleNameValue); }) ? ' selected' : '') + '>Custom SaleName value...</option>' +
                 '</select>' +
                 '<input id="cyr-salename-val" class="form-input" style="margin-top:5px;padding:6px 9px;font-size:12px;' + (rd.matchAllSaleNames ? 'display:none;' : '') + '" value="' + esc(rd.saleNameValue || '') + '" placeholder="Type exact salename value (e.g. Sisayi, Abdi)..." />' +
+              '</div>' +
+            '</div>' +
+
+            '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:start;padding:9px 10px;background:#fff;border:1px solid #E2E8F0;border-radius:10px;">' +
+              '<div>' +
+                '<label class="field-label" for="cyr-copy-mode">Copy Option (When Linking / Inserting)</label>' +
+                '<select id="cyr-copy-mode" class="form-select">' +
+                  '<option value="all"' + (rd.copyMode !== 'new_only' ? ' selected' : '') + '>All Data (Existing Rows + New Inserts)</option>' +
+                  '<option value="new_only"' + (rd.copyMode === 'new_only' ? ' selected' : '') + '>New Data Only (Copy On New Insert From Time)</option>' +
+                '</select>' +
+              '</div>' +
+              '<div>' +
+                (rd.copyMode === 'new_only'
+                  ? '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">' +
+                      '<label class="field-label" style="margin:0;" for="cyr-copy-since">Copy New Inserts Since</label>' +
+                      '<div style="display:flex;gap:6px;">' +
+                        (selSrcManualInfo.lastManualInsertAt
+                          ? '<button type="button" id="cyr-copy-since-last" style="font-size:10.5px;font-weight:700;color:#047857;">Last Insert</button>'
+                          : '') +
+                        '<button type="button" id="cyr-copy-since-now" style="font-size:10.5px;font-weight:700;color:#0D47A1;">Now</button>' +
+                      '</div>' +
+                    '</div>' +
+                    '<input id="cyr-copy-since" type="datetime-local" class="form-input mono" style="padding:6px 9px;font-size:12px;" value="' + esc(rd.copySinceLocal || '') + '" />'
+                  : '<div class="field-label" style="margin-bottom:4px;">Insert Sync Behavior</div>' +
+                    '<div style="font-size:11px;color:#475569;line-height:1.35;padding-top:3px;">Copies all matching rows right away and automatically copies every new row insert or edit in real time.</div>') +
               '</div>' +
             '</div>' +
 
@@ -25640,11 +25911,17 @@
 
             '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-top:6px;border-top:1px solid #E2E8F0;">' +
               '<div class="mono" style="font-size:11px;color:#334155;font-variant-numeric:tabular-nums;">' +
-                (selSrcBot
-                  ? ('Ready: <strong>' + previewMatchCount + '</strong> row(s) &rarr; <strong>' + esc(activeTgtFolder) + '</strong>')
+                ((isAllTablesMode ? previewBotsList.length > 0 : Boolean(selSrcBot))
+                  ? (rd.copyMode === 'new_only'
+                      ? ('Ready: ' + (isAllTablesMode ? ('<strong>' + previewBotsList.length + '</strong> tables &middot; ') : '') + '<strong>' + previewNewOnlyCount + '</strong> since time + new inserts (' + previewMatchCount + ' existing skipped) &rarr; <strong>' + esc(activeTgtFolder) + '</strong>')
+                      : ('Ready: ' + (isAllTablesMode ? ('<strong>' + previewBotsList.length + '</strong> tables &middot; ') : '') + '<strong>' + previewMatchCount + '</strong> row(s) + future inserts &rarr; <strong>' + esc(activeTgtFolder) + '</strong>'))
                   : 'Select a source table to route') +
               '</div>' +
-              '<button type="button" id="cyr-link-create" class="btn btn-green" style="padding:8px 16px;white-space:nowrap;">' + icon('check', 14) + '<span>Link &amp; Copy Data Now</span></button>' +
+              '<button type="button" id="cyr-link-create" class="btn btn-green" style="padding:8px 16px;white-space:nowrap;">' + icon('check', 14) + '<span>' +
+                (isAllTablesMode
+                  ? (rd.copyMode === 'new_only' ? 'Link All Tables (New Inserts Only)' : 'Link All Tables &amp; Copy Now')
+                  : (rd.copyMode === 'new_only' ? 'Link &amp; Copy New Inserts Only' : 'Link &amp; Copy Data Now')) +
+              '</span></button>' +
             '</div>' +
           '</div>' +
 
@@ -25680,10 +25957,11 @@
           '<div style="display:flex;flex-direction:column;gap:8px;">' +
             '<div style="font-size:12px;font-weight:800;color:#0F172A;">Configured Table Routing Links (' + routeItems.length + ')</div>' +
             (routeItems.length === 0
-              ? '<div style="padding:18px;text-align:center;color:#64748B;font-size:12px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;">No routing links created yet. Choose a source table and salename above, select the destination folder and table, and click Link &amp; Copy Data Now.</div>'
+              ? '<div style="padding:18px;text-align:center;color:#64748B;font-size:12px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;">No routing links created yet. Choose a source table (or All Tables) and salename above, pick your copy option, select the destination folder and table, and click Link.</div>'
               : '<div style="display:flex;flex-direction:column;gap:8px;max-height:310px;overflow-y:auto;">' +
                   routeItems.map(function (item) {
                     var r = item.rule;
+                    var isNewOnly = r.copyMode === 'new_only';
                     var isPreviewOpen = m.previewRouteId === r.id;
                     var previewRowsHtml = '';
                     if (isPreviewOpen && item.targetBot) {
@@ -25696,7 +25974,7 @@
                           '<button type="button" class="cyr-open-target-tbl" data-tbotid="' + esc(item.targetBot.id) + '" style="font-size:11px;font-weight:700;color:#0D47A1;">Open Table &rarr;</button>' +
                         '</div>' +
                         (rRows.length === 0
-                          ? '<div style="padding:12px;text-align:center;font-size:11.5px;color:#64748B;">No routed rows copied yet. Click Sync Now to copy matching rows.</div>'
+                          ? '<div style="padding:12px;text-align:center;font-size:11.5px;color:#64748B;">No routed rows copied yet.' + (isNewOnly ? ' Waiting for new rows inserted after ' + esc(formatDateAndMinutes(r.copySinceAt || r.linkedAt)) + '.' : ' Click Sync Now to copy matching rows.') + '</div>'
                           : '<div style="overflow-x:auto;max-height:200px;"><table style="width:100%;border-collapse:collapse;font-size:11px;">' +
                               '<thead><tr style="background:#F1F5F9;border-bottom:1px solid #E2E8F0;color:#334155;">' +
                                 '<th style="padding:5px 7px;text-align:left;">SaleName</th>' +
@@ -25743,15 +26021,18 @@
                             '<span style="font-weight:800;color:' + (item.isLinked ? '#16A34A' : '#64748B') + ';">' + (item.isLinked ? 'Linked' : 'Unlinked') + '</span>' +
                             ' &middot; SaleName: <strong>' + esc(r.matchAllSaleNames ? 'All Rows' : (r.saleNameValue || '—')) + '</strong>' +
                             ' &middot; Routed: <strong>' + item.routedRows + ' row(s)</strong>' +
+                            ' &middot; <span style="font-weight:700;color:' + (isNewOnly ? '#B45309' : '#0D47A1') + ';">' + (isNewOnly ? ('New Inserts Only (since ' + esc(formatDateAndMinutes(r.copySinceAt || r.linkedAt)) + ')') : 'All Existing + New Inserts') + '</span>' +
                           '</div>' +
                           '<div class="mono" style="font-size:10.5px;color:#64748B;margin-top:2px;">' +
                             'Link Time: ' + esc(formatDateAndMinutes(r.linkedAt)) +
+                            (item.lastManualInsertAt ? (' &middot; Last Insert: ' + esc(formatDateAndMinutes(item.lastManualInsertAt))) : '') +
                             (r.lastSyncedAt ? (' &middot; Last Copy: ' + esc(formatDateAndMinutes(r.lastSyncedAt))) : '') +
                             (!item.isLinked && r.unlinkedAt ? (' &middot; Unlinked: ' + esc(formatDateAndMinutes(r.unlinkedAt))) : '') +
                           '</div>' +
                         '</div>' +
                         '<div style="display:flex;gap:5px;flex-wrap:wrap;flex-shrink:0;">' +
                           '<button type="button" class="btn btn-outline cyr-view-btn" data-rid="' + esc(r.id) + '" style="padding:5px 9px;font-size:11px;white-space:nowrap;">' + (isPreviewOpen ? 'Hide Data' : ('View Data (' + item.routedRows + ')')) + '</button>' +
+                          '<button type="button" class="btn btn-outline cyr-mode-btn" data-rid="' + esc(r.id) + '" style="padding:5px 9px;font-size:11px;white-space:nowrap;" title="Switch between New Inserts Only and All Data">' + (isNewOnly ? 'Include Old Data' : 'New Inserts Only') + '</button>' +
                           (item.isLinked
                             ? '<button type="button" class="btn btn-outline cyr-sync-btn" data-rid="' + esc(r.id) + '" style="padding:5px 9px;font-size:11px;white-space:nowrap;">Sync Now</button>' +
                               '<button type="button" class="btn btn-outline cyr-unlink-btn" data-rid="' + esc(r.id) + '" style="padding:5px 9px;font-size:11px;color:#B45309;border-color:#FCD34D;white-space:nowrap;">Unlink</button>'
@@ -26381,6 +26662,10 @@
         var srcBotSel = document.getElementById('cyr-src-bot');
         var snPickSel = document.getElementById('cyr-salename-pick');
         var snValInp = document.getElementById('cyr-salename-val');
+        var copyModeSel = document.getElementById('cyr-copy-mode');
+        var copySinceInp = document.getElementById('cyr-copy-since');
+        var copySinceNowBtn = document.getElementById('cyr-copy-since-now');
+        var copySinceLastBtn = document.getElementById('cyr-copy-since-last');
         var tgtFldSel = document.getElementById('cyr-tgt-folder');
         var newFldInp = document.getElementById('cyr-new-folder-inp');
         var tgtBotSel = document.getElementById('cyr-tgt-bot');
@@ -26389,7 +26674,7 @@
         if (srcBotSel) srcBotSel.onchange = function () {
           rdState.sourceBotId = srcBotSel.value;
           rdState.saleNameValue = '';
-          rdState.matchAllSaleNames = false;
+          rdState.matchAllSaleNames = (srcBotSel.value === '__ALL_TABLES__');
           m.statusMsg = null;
           renderCyberControlModal(m);
         };
@@ -26410,6 +26695,30 @@
         if (snValInp) snValInp.oninput = function () {
           rdState.matchAllSaleNames = false;
           rdState.saleNameValue = snValInp.value;
+        };
+        if (copyModeSel) copyModeSel.onchange = function () {
+          rdState.copyMode = copyModeSel.value === 'new_only' ? 'new_only' : 'all';
+          if (rdState.copyMode === 'new_only' && !rdState.copySinceLocal) {
+            rdState.copySinceLocal = toLocalDateTimeInputValue(new Date().toISOString());
+            rdState.copySinceCustomEdited = false;
+          }
+          renderCyberControlModal(m);
+        };
+        if (copySinceInp) copySinceInp.oninput = function () {
+          rdState.copySinceLocal = copySinceInp.value;
+          rdState.copySinceCustomEdited = true;
+        };
+        if (copySinceNowBtn) copySinceNowBtn.onclick = function () {
+          rdState.copySinceLocal = toLocalDateTimeInputValue(new Date().toISOString());
+          rdState.copySinceCustomEdited = false;
+          renderCyberControlModal(m);
+        };
+        if (copySinceLastBtn) copySinceLastBtn.onclick = function () {
+          var sb = allWorkspaceBots.find(function (b) { return b.id === rdState.sourceBotId; });
+          var info = sb ? getLastManualInsertInfo(sb) : { lastManualInsertAt: '' };
+          rdState.copySinceLocal = toLocalDateTimeInputValue(info.lastManualInsertAt || new Date().toISOString());
+          rdState.copySinceCustomEdited = Boolean(info.lastManualInsertAt);
+          renderCyberControlModal(m);
         };
         var toggleNewFldBtn = document.getElementById('cyr-toggle-new-folder');
         if (toggleNewFldBtn) toggleNewFldBtn.onclick = function () {
@@ -26435,12 +26744,28 @@
 
         var addSnColBtn = document.getElementById('cyr-add-sn-col');
         if (addSnColBtn) addSnColBtn.onclick = function () {
-          var sb = allWorkspaceBots.find(function (b) { return b.id === rdState.sourceBotId; });
-          if (!sb) return;
-          var createdCol = ensureSaleNameColumnOnBot(sb);
-          updateBot(sb, 'ADD', 'Added "' + (createdCol ? createdCol.name : 'SaleName') + '" column for Routing', { permission: 'addColumns', skipRouting: true });
-          m.statusType = 'success';
-          m.statusMsg = 'Added "SaleName" column to "' + sb.name + '". Enter salesperson names in that column to route rows.';
+          if (rdState.sourceBotId === '__ALL_TABLES__') {
+            var addedColTables = 0;
+            allWorkspaceBots.forEach(function (sb) {
+              if (!sb || detectSaleNameColumn(sb)) return;
+              var createdC = ensureSaleNameColumnOnBot(sb);
+              if (createdC) {
+                updateBot(sb, 'ADD', 'Added "' + createdC.name + '" column for All-Table Routing', { permission: 'addColumns', skipRouting: true });
+                addedColTables++;
+              }
+            });
+            m.statusType = 'success';
+            m.statusMsg = addedColTables > 0
+              ? ('Added "SaleName" column to ' + addedColTables + ' table(s).')
+              : 'All workspace tables already have a "SaleName" column.';
+          } else {
+            var sb = allWorkspaceBots.find(function (b) { return b.id === rdState.sourceBotId; });
+            if (!sb) return;
+            var createdCol = ensureSaleNameColumnOnBot(sb);
+            updateBot(sb, 'ADD', 'Added "' + (createdCol ? createdCol.name : 'SaleName') + '" column for Routing', { permission: 'addColumns', skipRouting: true });
+            m.statusType = 'success';
+            m.statusMsg = 'Added "SaleName" column to "' + sb.name + '". Enter salesperson names in that column to route rows.';
+          }
           renderApp(true);
           renderCyberControlModal(m);
         };
@@ -26466,16 +26791,30 @@
           renderCyberControlModal(m);
         };
 
+        var unlinkAllBtn = document.getElementById('cyr-unlink-all');
+        if (unlinkAllBtn) unlinkAllBtn.onclick = function () {
+          var nowIsoU = new Date().toISOString();
+          var unlinkedCnt = 0;
+          getConfiguredTableRoutingRules().forEach(function (r) {
+            if (!r || r.linked === false) return;
+            r.linked = false;
+            r.unlinkedAt = nowIsoU;
+            r.updatedAt = nowIsoU;
+            unlinkedCnt++;
+          });
+          saveAdminState();
+          pushSharedSecurityState('table_routing_unlink_all');
+          recordAudit('EDIT', null, mgr + ' unlinked ' + unlinkedCnt + ' active table route(s)', { actor: mgr, source: 'Routing' });
+          m.statusType = 'success';
+          m.statusMsg = 'Unlinked ' + unlinkedCnt + ' active link(s). Copied rows stay saved, and live routing is stopped.';
+          renderApp(true);
+          renderCyberControlModal(m);
+        };
+
         var linkCreateBtn = document.getElementById('cyr-link-create');
         if (linkCreateBtn) linkCreateBtn.onclick = function () {
           var srcId = srcBotSel ? srcBotSel.value : rdState.sourceBotId;
-          var srcBot = allWorkspaceBots.find(function (b) { return b.id === srcId; });
-          if (!srcBot) {
-            m.statusType = 'error';
-            m.statusMsg = 'Please select a Source Table first.';
-            renderCyberControlModal(m);
-            return;
-          }
+          var isAllTablesSel = (srcId === '__ALL_TABLES__');
           var isAllSn = Boolean(rdState.matchAllSaleNames || (snPickSel && snPickSel.value === '__ALL__'));
           var snVal = isAllSn ? '*' : String((snValInp ? snValInp.value : rdState.saleNameValue) || '').trim();
           if (!isAllSn && !snVal) {
@@ -26484,6 +26823,25 @@
             renderCyberControlModal(m);
             return;
           }
+
+          var copyModeChosen = (copyModeSel && copyModeSel.value === 'new_only') || (!copyModeSel && rdState.copyMode === 'new_only')
+            ? 'new_only'
+            : 'all';
+          var nowIso = new Date().toISOString();
+          var copySinceChosen = copyModeChosen === 'new_only'
+            ? (rdState.copySinceCustomEdited
+                ? (fromLocalDateTimeInputValue((copySinceInp && copySinceInp.value) || rdState.copySinceLocal) || nowIso)
+                : nowIso)
+            : nowIso;
+
+          var singleSrcBot = isAllTablesSel ? null : allWorkspaceBots.find(function (b) { return b.id === srcId; });
+          if (!isAllTablesSel && !singleSrcBot) {
+            m.statusType = 'error';
+            m.statusMsg = 'Please select a Source Table first.';
+            renderCyberControlModal(m);
+            return;
+          }
+
           var destFolder = rdState.newFolderMode
             ? normalizeFolderName((newFldInp ? newFldInp.value : rdState.newFolderName) || 'General')
             : normalizeFolderName((tgtFldSel ? tgtFldSel.value : rdState.targetFolder) || 'General');
@@ -26494,7 +26852,8 @@
           if (!destBotId || destBotId === '__NEW__') {
             var desiredName = String((newTblInp ? newTblInp.value : rdState.newTableName) || '').trim() ||
               ((isAllSn ? destFolder : snVal) + ' Sales');
-            destBot = createRoutingTargetTable(destFolder, desiredName, srcBot);
+            var seedSrcForCols = singleSrcBot || getSaleNameSourceBots(allWorkspaceBots)[0] || allWorkspaceBots[0] || null;
+            destBot = createRoutingTargetTable(destFolder, desiredName, seedSrcForCols);
             destBotId = destBot.id;
           } else {
             destBot = allWorkspaceBots.find(function (b) { return b.id === destBotId; });
@@ -26506,71 +26865,114 @@
             renderCyberControlModal(m);
             return;
           }
-          if (destBot.id === srcBot.id) {
-            m.statusType = 'error';
-            m.statusMsg = 'Source Table and Target Table cannot be the same.';
-            renderCyberControlModal(m);
-            return;
+
+          var sourceBotsToLink = [];
+          if (isAllTablesSel) {
+            var snPool = getSaleNameSourceBots(allWorkspaceBots).filter(function (b) { return b.id !== destBot.id; });
+            sourceBotsToLink = snPool.length > 0
+              ? snPool
+              : allWorkspaceBots.filter(function (b) { return b.id !== destBot.id; });
+            if (sourceBotsToLink.length === 0) {
+              m.statusType = 'error';
+              m.statusMsg = 'No other source tables found to link into "' + destBot.name + '".';
+              renderCyberControlModal(m);
+              return;
+            }
+          } else {
+            if (destBot.id === singleSrcBot.id) {
+              m.statusType = 'error';
+              m.statusMsg = 'Source Table and Target Table cannot be the same.';
+              renderCyberControlModal(m);
+              return;
+            }
+            sourceBotsToLink = [singleSrcBot];
           }
 
           var curRoutes = getConfiguredTableRoutingRules().slice();
-          var dupIdx = curRoutes.findIndex(function (r) {
-            return r.sourceBotId === srcBot.id &&
-              r.targetBotId === destBot.id &&
-              Boolean(r.matchAllSaleNames) === isAllSn &&
-              (isAllSn || normalizeSaleNameMatchToken(r.saleNameValue) === normalizeSaleNameMatchToken(snVal));
-          });
-          var nowIso = new Date().toISOString();
-          var ruleObj;
-          if (dupIdx >= 0) {
-            ruleObj = curRoutes[dupIdx];
-            ruleObj.linked = true;
-            ruleObj.linkedAt = nowIso;
-            ruleObj.unlinkedAt = '';
-            ruleObj.targetFolder = destFolder;
-            ruleObj.targetBotName = destBot.name;
-            ruleObj.sourceBotName = srcBot.name;
-            ruleObj.sourceFolder = normalizeFolderName(srcBot.folder || 'General');
-            ruleObj.updatedAt = nowIso;
-          } else {
-            ruleObj = normalizeClientTableRoutingRule({
-              id: 'troute_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
-              sourceBotId: srcBot.id,
-              sourceBotName: srcBot.name,
-              sourceFolder: normalizeFolderName(srcBot.folder || 'General'),
-              saleNameValue: snVal,
-              matchAllSaleNames: isAllSn,
-              targetFolder: destFolder,
-              targetBotId: destBot.id,
-              targetBotName: destBot.name,
-              linked: true,
-              linkedAt: nowIso,
-              unlinkedAt: '',
-              lastSyncedAt: '',
-              routedRowCount: 0,
-              createdBy: getCurrentActor(),
-              updatedAt: nowIso
-            });
-            curRoutes.unshift(ruleObj);
-          }
-          state.adminConfig.tableRoutingRules = curRoutes;
+          var linkedRoutesCount = 0;
+          var totalCopied = 0;
+          var totalUpdated = 0;
+          var totalRouted = 0;
+          var lastRuleObj = null;
 
-          var execRes = executeSingleTableRoute(ruleObj, { alwaysPersistTarget: true });
+          sourceBotsToLink.forEach(function (srcBot, sIdx) {
+            var baseIds = copyModeChosen === 'new_only'
+              ? captureRoutingBaselineRowIds(srcBot, copySinceChosen)
+              : [];
+            var dupIdx = curRoutes.findIndex(function (r) {
+              return r.sourceBotId === srcBot.id &&
+                r.targetBotId === destBot.id &&
+                Boolean(r.matchAllSaleNames) === isAllSn &&
+                (isAllSn || normalizeSaleNameMatchToken(r.saleNameValue) === normalizeSaleNameMatchToken(snVal));
+            });
+            var ruleObj;
+            if (dupIdx >= 0) {
+              ruleObj = curRoutes[dupIdx];
+              ruleObj.linked = true;
+              ruleObj.linkedAt = nowIso;
+              ruleObj.unlinkedAt = '';
+              ruleObj.copyMode = copyModeChosen;
+              ruleObj.copySinceAt = copySinceChosen;
+              ruleObj.baselineRowIds = baseIds;
+              ruleObj.targetFolder = destFolder;
+              ruleObj.targetBotName = destBot.name;
+              ruleObj.sourceBotName = srcBot.name;
+              ruleObj.sourceFolder = normalizeFolderName(srcBot.folder || 'General');
+              ruleObj.updatedAt = nowIso;
+            } else {
+              ruleObj = normalizeClientTableRoutingRule({
+                id: 'troute_' + Date.now() + '_' + sIdx + '_' + Math.floor(Math.random() * 1000),
+                sourceBotId: srcBot.id,
+                sourceBotName: srcBot.name,
+                sourceFolder: normalizeFolderName(srcBot.folder || 'General'),
+                saleNameValue: snVal,
+                matchAllSaleNames: isAllSn,
+                targetFolder: destFolder,
+                targetBotId: destBot.id,
+                targetBotName: destBot.name,
+                copyMode: copyModeChosen,
+                copySinceAt: copySinceChosen,
+                baselineRowIds: baseIds,
+                linked: true,
+                linkedAt: nowIso,
+                unlinkedAt: '',
+                lastSyncedAt: '',
+                routedRowCount: 0,
+                createdBy: getCurrentActor(),
+                updatedAt: nowIso
+              });
+              curRoutes.unshift(ruleObj);
+            }
+            state.adminConfig.tableRoutingRules = curRoutes;
+            var execRes = executeSingleTableRoute(ruleObj, { alwaysPersistTarget: sIdx === 0 });
+            if (execRes && execRes.ok) {
+              linkedRoutesCount++;
+              totalCopied += execRes.copied || 0;
+              totalUpdated += execRes.updated || 0;
+              totalRouted += execRes.routedCount || 0;
+              lastRuleObj = ruleObj;
+            }
+          });
+
           saveAdminState();
           pushSharedSecurityState('table_routing_link');
-          if (!execRes || !execRes.ok) {
+          if (linkedRoutesCount === 0) {
             m.statusType = 'error';
-            m.statusMsg = (execRes && execRes.error) || 'Failed to link route.';
+            m.statusMsg = 'Failed to link source table(s).';
           } else {
-            m.previewRouteId = ruleObj.id;
+            m.previewRouteId = lastRuleObj ? lastRuleObj.id : null;
             m.routeDraft.newFolderMode = false;
             m.routeDraft.newFolderName = '';
             m.routeDraft.newTableName = '';
             m.routeDraft.targetFolder = destFolder;
             m.routeDraft.targetBotId = destBot.id;
-            recordAudit('ADD', destBot, mgr + ' linked SaleName "' + (isAllSn ? 'All' : snVal) + '" from "' + srcBot.name + '" -> "' + destFolder + ' / ' + destBot.name + '" (' + execRes.routedCount + ' rows)', { actor: mgr, source: 'Routing' });
+            var modeLabel = copyModeChosen === 'new_only'
+              ? ('New Inserts Only since ' + formatDateAndMinutes(copySinceChosen))
+              : 'All Existing + New Inserts';
+            var srcDesc = isAllTablesSel ? (linkedRoutesCount + ' SaleName table(s)') : ('"' + sourceBotsToLink[0].name + '"');
+            recordAudit('ADD', destBot, mgr + ' linked SaleName "' + (isAllSn ? 'All' : snVal) + '" from ' + srcDesc + ' -> "' + destFolder + ' / ' + destBot.name + '" [' + modeLabel + '] (' + totalRouted + ' rows)', { actor: mgr, source: 'Routing' });
             m.statusType = 'success';
-            m.statusMsg = 'Linked "' + srcBot.name + '" (' + (isAllSn ? 'All SaleNames' : snVal) + ') -> "' + destFolder + ' / ' + destBot.name + '": ' + execRes.routedCount + ' row(s) routed (+' + execRes.copied + ' copied, ' + execRes.updated + ' updated).';
+            m.statusMsg = 'Linked ' + srcDesc + ' (' + (isAllSn ? 'All SaleNames' : snVal) + ') -> "' + destFolder + ' / ' + destBot.name + '" [' + modeLabel + ']: ' + totalRouted + ' row(s) routed (+' + totalCopied + ' copied, ' + totalUpdated + ' updated).';
           }
           renderApp(true);
           renderCyberControlModal(m);
@@ -26580,6 +26982,37 @@
           btn.onclick = function () {
             var rid = btn.getAttribute('data-rid');
             m.previewRouteId = (m.previewRouteId === rid) ? null : rid;
+            renderCyberControlModal(m);
+          };
+        });
+        document.querySelectorAll('.cyr-mode-btn').forEach(function (btn) {
+          btn.onclick = function () {
+            var rid = btn.getAttribute('data-rid');
+            var rulesNow = getConfiguredTableRoutingRules();
+            var rule = rulesNow.find(function (r) { return r.id === rid; });
+            if (!rule) return;
+            var nowIsoM = new Date().toISOString();
+            var srcB = allWorkspaceBots.find(function (b) { return b.id === rule.sourceBotId; });
+            if (rule.copyMode === 'new_only') {
+              rule.copyMode = 'all';
+              rule.baselineRowIds = [];
+              rule.updatedAt = nowIsoM;
+              var resAll = rule.linked !== false ? executeSingleTableRoute(rule, { alwaysPersistTarget: true }) : { ok: true, routedCount: rule.routedRowCount || 0 };
+              saveAdminState();
+              pushSharedSecurityState('table_routing_mode');
+              m.statusType = 'success';
+              m.statusMsg = 'Switched "' + rule.targetFolder + ' / ' + rule.targetBotName + '" to All Data + New Inserts (' + (resAll.routedCount || 0) + ' rows routed).';
+            } else {
+              rule.copyMode = 'new_only';
+              rule.copySinceAt = nowIsoM;
+              rule.baselineRowIds = srcB ? captureRoutingBaselineRowIds(srcB, nowIsoM) : [];
+              rule.updatedAt = nowIsoM;
+              saveAdminState();
+              pushSharedSecurityState('table_routing_mode');
+              m.statusType = 'success';
+              m.statusMsg = 'Switched "' + rule.targetFolder + ' / ' + rule.targetBotName + '" to New Inserts Only (from ' + formatDateAndMinutes(nowIsoM) + ').';
+            }
+            renderApp(true);
             renderCyberControlModal(m);
           };
         });
@@ -26638,6 +27071,16 @@
             rule.linkedAt = nowIso;
             rule.unlinkedAt = '';
             rule.updatedAt = nowIso;
+            if (rule.copyMode === 'new_only') {
+              rule.copySinceAt = nowIso;
+              var sbRe = allWorkspaceBots.find(function (b) { return b.id === rule.sourceBotId; });
+              if (sbRe) {
+                var mergedBase = {};
+                (rule.baselineRowIds || []).forEach(function (id) { mergedBase[id] = true; });
+                captureRoutingBaselineRowIds(sbRe, nowIso).forEach(function (id) { mergedBase[id] = true; });
+                rule.baselineRowIds = Object.keys(mergedBase).slice(0, 5000);
+              }
+            }
             var res = executeSingleTableRoute(rule, { alwaysPersistTarget: true });
             saveAdminState();
             pushSharedSecurityState('table_routing_relink');
@@ -35776,7 +36219,7 @@
           var baseStamp = Date.now();
           plan.items.forEach(function (item, idx) {
             if (item.action === 'add') {
-              var nr = { id: 'xlr_' + baseStamp + '_' + idx, _actor: getCurrentActor() };
+              var nr = { id: 'xlr_' + baseStamp + '_' + idx, _actor: getCurrentActor(), _createdAt: nowIso, _updatedAt: nowIso };
               targetBot.columns.forEach(function (c) {
                 if (item.values.hasOwnProperty(c.id)) nr[c.id] = item.values[c.id];
                 else if (c.type === 'amount' || c.type === 'number') nr[c.id] = '';
@@ -35794,6 +36237,7 @@
                 exRow[cid] = item.values[cid];
               });
               exRow._actor = getCurrentActor();
+              exRow._updatedAt = nowIso;
               if (!firstAffectedRowId && exRow.id) firstAffectedRowId = exRow.id;
               updatedCnt++;
             }
@@ -35845,7 +36289,7 @@
             if (existingCol) colMap[hIdx] = existingCol;
           });
           sh.rows.forEach(function (arr, rIdx) {
-            var nr = { id: 'xlr_' + Date.now() + '_' + sIdx + '_' + rIdx, _actor: getCurrentActor() };
+            var nr = { id: 'xlr_' + Date.now() + '_' + sIdx + '_' + rIdx, _actor: getCurrentActor(), _createdAt: nowIso, _updatedAt: nowIso };
             targetBot.columns.forEach(function (c) {
               if (c.type === 'amount' || c.type === 'number') nr[c.id] = '';
               else if (c.type === 'checkbox') nr[c.id] = false;
