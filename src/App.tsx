@@ -165,11 +165,30 @@ export default function App() {
     }, 3000);
   }, []);
 
-  // Persist bots to localStorage (debounced, off the critical path)
+  // Persist bots to localStorage (debounced idle, off the critical UI frame)
   const botsRef = useRef<BotTable[]>(bots);
   botsRef.current = bots;
 
+  const activeBotIdRef = useRef<string | null>(activeBotId);
+  activeBotIdRef.current = activeBotId;
+
+  const filterPreviewBotRef = useRef<BotTable | null>(filterPreviewBot);
+  filterPreviewBotRef.current = filterPreviewBot;
+
+  const supabaseConfigRef = useRef<SupabaseConfig>(supabaseConfig);
+  supabaseConfigRef.current = supabaseConfig;
+
+  const localSaveDirtyRef = useRef(false);
+  const localSaveTimerRef = useRef<number | null>(null);
+  const localIdleCancelRef = useRef<(() => void) | null>(null);
+
+  const pendingRemoteBotsRef = useRef<Map<string, BotTable>>(new Map());
+  const remoteSyncTimerRef = useRef<number | null>(null);
+  const remoteIdleCancelRef = useRef<(() => void) | null>(null);
+
   const persistLocal = useCallback(() => {
+    if (!localSaveDirtyRef.current) return;
+    localSaveDirtyRef.current = false;
     try {
       localStorage.setItem(LOCAL_STORAGE_BOTS_KEY, JSON.stringify(botsRef.current));
     } catch {
@@ -177,23 +196,126 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    const t = window.setTimeout(persistLocal, 500);
-    return () => window.clearTimeout(t);
-  }, [bots, persistLocal]);
+  const scheduleLocalPersist = useCallback(() => {
+    localSaveDirtyRef.current = true;
+    if (localSaveTimerRef.current !== null) {
+      window.clearTimeout(localSaveTimerRef.current);
+      localSaveTimerRef.current = null;
+    }
+    if (localIdleCancelRef.current) {
+      localIdleCancelRef.current();
+      localIdleCancelRef.current = null;
+    }
+    localSaveTimerRef.current = window.setTimeout(() => {
+      localSaveTimerRef.current = null;
+      localIdleCancelRef.current = runWhenIdle(() => {
+        localIdleCancelRef.current = null;
+        persistLocal();
+      }, 1200);
+    }, 450);
+  }, [persistLocal]);
 
-  // Flush any pending save when the app is hidden or closed
+  const flushRemoteQueue = useCallback((isUnloadFlush = false) => {
+    if (remoteSyncTimerRef.current !== null) {
+      window.clearTimeout(remoteSyncTimerRef.current);
+      remoteSyncTimerRef.current = null;
+    }
+    if (remoteIdleCancelRef.current) {
+      remoteIdleCancelRef.current();
+      remoteIdleCancelRef.current = null;
+    }
+    if (pendingRemoteBotsRef.current.size === 0) return;
+
+    const batch = Array.from(pendingRemoteBotsRef.current.values());
+    pendingRemoteBotsRef.current.clear();
+
+    const cfg = supabaseConfigRef.current;
+    const actor = cfg.userEmail || 'Workspace';
+
+    for (let i = 0; i < batch.length; i++) {
+      const bot = batch[i];
+      fetch('/api/workspace/bot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bot, actor }),
+        keepalive: isUnloadFlush,
+      }).catch(() => {
+        // ignore when server unavailable
+      });
+    }
+
+    if (cfg.isConnected) {
+      if (!isUnloadFlush) setSyncStatus('syncing');
+      Promise.all(batch.map((bot) => syncBotToSupabase(bot, cfg.userId)))
+        .then((results) => {
+          if (isUnloadFlush) return;
+          const allOk = results.every(Boolean);
+          setSyncStatus(allOk ? 'synced' : 'local');
+        })
+        .catch(() => {
+          if (!isUnloadFlush) setSyncStatus('error');
+        });
+    }
+  }, []);
+
+  const scheduleRemoteBotSync = useCallback(
+    (bot: BotTable) => {
+      pendingRemoteBotsRef.current.set(bot.id, bot);
+      if (remoteSyncTimerRef.current !== null) {
+        window.clearTimeout(remoteSyncTimerRef.current);
+        remoteSyncTimerRef.current = null;
+      }
+      if (remoteIdleCancelRef.current) {
+        remoteIdleCancelRef.current();
+        remoteIdleCancelRef.current = null;
+      }
+      remoteSyncTimerRef.current = window.setTimeout(() => {
+        remoteSyncTimerRef.current = null;
+        remoteIdleCancelRef.current = runWhenIdle(() => {
+          remoteIdleCancelRef.current = null;
+          flushRemoteQueue(false);
+        }, 1200);
+      }, 500);
+    },
+    [flushRemoteQueue],
+  );
+
+  const isInitialMountRef = useRef(true);
   useEffect(() => {
-    const onVisibility = () => {
-      if (document.visibilityState === 'hidden') persistLocal();
+    if (isInitialMountRef.current) {
+      isInitialMountRef.current = false;
+      return;
+    }
+    scheduleLocalPersist();
+  }, [bots, scheduleLocalPersist]);
+
+  // Flush any pending local/remote saves when the app is hidden or closed
+  useEffect(() => {
+    const flushAllPending = () => {
+      if (localSaveTimerRef.current !== null) {
+        window.clearTimeout(localSaveTimerRef.current);
+        localSaveTimerRef.current = null;
+      }
+      if (localIdleCancelRef.current) {
+        localIdleCancelRef.current();
+        localIdleCancelRef.current = null;
+      }
+      persistLocal();
+      flushRemoteQueue(true);
     };
-    window.addEventListener('pagehide', persistLocal);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushAllPending();
+      }
+    };
+    window.addEventListener('pagehide', flushAllPending);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      window.removeEventListener('pagehide', persistLocal);
+      window.removeEventListener('pagehide', flushAllPending);
       document.removeEventListener('visibilitychange', onVisibility);
+      flushAllPending();
     };
-  }, [persistLocal]);
+  }, [persistLocal, flushRemoteQueue]);
 
   // Sync with backend workspace API if available (background, non-blocking)
   useEffect(() => {
@@ -237,7 +359,8 @@ export default function App() {
   }, []);
 
   const handleSyncAllFromOrToSupabase = useCallback(async () => {
-    if (!supabaseConfig.isConnected) {
+    const cfg = supabaseConfigRef.current;
+    if (!cfg.isConnected) {
       setSyncStatus('local');
       return;
     }
@@ -262,14 +385,14 @@ export default function App() {
         const client = getSupabaseClient();
         const userId = client ? (await client.auth.getUser()).data.user?.id : undefined;
         if (userId) {
-          await Promise.all(bots.map((b) => syncBotToSupabase(b, userId)));
+          await Promise.all(botsRef.current.map((b) => syncBotToSupabase(b, userId)));
         }
       }
       setSyncStatus('synced');
     } catch {
       setSyncStatus('error');
     }
-  }, [supabaseConfig.isConnected, bots]);
+  }, []);
 
   // Supabase fetch + realtime subscription (deferred until after first paint)
   useEffect(() => {
@@ -322,7 +445,7 @@ export default function App() {
         },
         (deletedId) => {
           setBots((prev) => prev.filter((b) => b.id !== deletedId));
-          if (activeBotId === deletedId) {
+          if (activeBotIdRef.current === deletedId) {
             setActiveBotId(null);
             setView('grid');
           }
@@ -335,7 +458,7 @@ export default function App() {
       cancelIdle();
       if (unsubscribe) unsubscribe();
     };
-  }, [supabaseConfig.isConnected, supabaseConfig.url, supabaseConfig.anonKey, activeBotId]);
+  }, [supabaseConfig.isConnected, supabaseConfig.url, supabaseConfig.anonKey]);
 
   const existingFolders = useMemo(() => {
     const set = new Set<string>(['General', 'Customer Ledger', 'Sales & Orders', 'Crypto Alerts', 'Support Tickets']);
@@ -349,10 +472,14 @@ export default function App() {
     () => bots.find((b) => b.id === activeBotId) || null,
     [bots, activeBotId],
   );
+  const activeBotRef = useRef<BotTable | null>(activeBot);
+  activeBotRef.current = activeBot;
 
   const displayedBot = filterPreviewBot && activeBot && filterPreviewBot.id === activeBot.id
     ? filterPreviewBot
     : activeBot;
+  const displayedBotRef = useRef<BotTable | null>(displayedBot);
+  displayedBotRef.current = displayedBot;
 
   const settingsBot = useMemo(
     () => bots.find((b) => b.id === settingsBotId) || activeBot || bots[0] || null,
@@ -364,33 +491,33 @@ export default function App() {
     [bots, telegramBotId, activeBot],
   );
 
-  const persistBotToServer = (bot: BotTable) => {
+  const persistBotToServer = useCallback((bot: BotTable) => {
     fetch('/api/workspace/bot', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bot, actor: supabaseConfig.userEmail || 'Workspace' }),
+      body: JSON.stringify({ bot, actor: supabaseConfigRef.current.userEmail || 'Workspace' }),
     }).catch(() => {
       // ignore when server unavailable
     });
-  };
+  }, []);
 
-  const handleUpdateBot = (updatedBot: BotTable) => {
+  const handleUpdateBot = useCallback((updatedBot: BotTable) => {
     const withTimestamp: BotTable = {
       ...updatedBot,
       updatedAt: updatedBot.updatedAt || new Date().toISOString(),
     };
-    setBots((prev) => prev.map((b) => (b.id === withTimestamp.id ? withTimestamp : b)));
-    if (filterPreviewBot && filterPreviewBot.id === withTimestamp.id) {
+    const nextBots = botsRef.current.map((b) => (b.id === withTimestamp.id ? withTimestamp : b));
+    botsRef.current = nextBots;
+    setBots(nextBots);
+
+    const preview = filterPreviewBotRef.current;
+    if (preview && preview.id === withTimestamp.id) {
       setFilterPreviewBot(null);
     }
-    persistBotToServer(withTimestamp);
-    if (supabaseConfig.isConnected) {
-      setSyncStatus('syncing');
-      syncBotToSupabase(withTimestamp, supabaseConfig.userId)
-        .then((ok) => setSyncStatus(ok ? 'synced' : 'local'))
-        .catch(() => setSyncStatus('error'));
-    }
-  };
+
+    scheduleLocalPersist();
+    scheduleRemoteBotSync(withTimestamp);
+  }, [scheduleLocalPersist, scheduleRemoteBotSync]);
 
   const handleCreateBot = (newBot: BotTable) => {
     setBots((prev) => [newBot, ...prev]);
@@ -478,6 +605,7 @@ export default function App() {
 
   const handleDeleteBot = (botId: string) => {
     const target = bots.find((b) => b.id === botId);
+    pendingRemoteBotsRef.current.delete(botId);
     setBots((prev) => prev.filter((b) => b.id !== botId));
     if (activeBotId === botId) {
       setActiveBotId(null);
@@ -515,7 +643,7 @@ export default function App() {
     setIsBotSettingsOpen(true);
   };
 
-  const handleExportCsv = (bot: BotTable) => {
+  const handleExportCsv = useCallback((bot: BotTable) => {
     const headers = ['#', ...bot.columns.map((c) => c.name)];
     const csvLines = [headers.map((h) => `"${String(h).replace(/"/g, '""')}"`).join(',')];
     bot.rows.forEach((row, idx) => {
@@ -540,7 +668,7 @@ export default function App() {
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
     showToast(`Exported ${bot.name}.csv`);
-  };
+  }, [showToast]);
 
   const handleBackupJson = () => {
     const payload = JSON.stringify({ exportedAt: new Date().toISOString(), bots }, null, 2);
@@ -563,11 +691,12 @@ export default function App() {
     showToast('Standalone HTML exported');
   };
 
-  const handleAddColumn = () => {
-    if (!activeBot) return;
+  const handleAddColumn = useCallback(() => {
+    const current = activeBotRef.current;
+    if (!current) return;
     const newCol: ColumnDef = {
       id: `col_${Date.now()}`,
-      name: `Column ${activeBot.columns.length + 1}`,
+      name: `Column ${current.columns.length + 1}`,
       type: 'text',
       widthMultiplier: 1.0,
       currency: 'None',
@@ -577,24 +706,67 @@ export default function App() {
       includeInGraph: true,
     };
     const updatedBot: BotTable = {
-      ...activeBot,
-      columns: [...activeBot.columns, newCol],
+      ...current,
+      columns: [...current.columns, newCol],
       updatedAt: new Date().toISOString(),
     };
     handleUpdateBot(updatedBot);
     setEditingColumn(newCol);
-  };
+  }, [handleUpdateBot]);
 
-  const handleSaveColumn = (updatedCol: ColumnDef) => {
-    if (!activeBot) return;
+  const handleSaveColumn = useCallback((updatedCol: ColumnDef) => {
+    const current = activeBotRef.current;
+    if (!current) return;
     const updatedBot: BotTable = {
-      ...activeBot,
-      columns: activeBot.columns.map((c) => (c.id === updatedCol.id ? updatedCol : c)),
+      ...current,
+      columns: current.columns.map((c) => (c.id === updatedCol.id ? updatedCol : c)),
       updatedAt: new Date().toISOString(),
     };
     handleUpdateBot(updatedBot);
     setEditingColumn(null);
-  };
+  }, [handleUpdateBot]);
+
+  const handleTableBack = useCallback(() => {
+    setView('grid');
+    setFilterPreviewBot(null);
+  }, []);
+
+  const handleOpenColumnProperties = useCallback((col: ColumnDef) => {
+    setEditingColumn(col);
+  }, []);
+
+  const handleOpenLiveTester = useCallback(() => {
+    const current = displayedBotRef.current;
+    if (!current) return;
+    setTelegramBotId(current.id);
+    setTelegramInitialTab('simulator');
+    setIsTelegramOpen(true);
+  }, []);
+
+  const handleOpenFilterModal = useCallback(() => {
+    setIsFilterOpen(true);
+  }, []);
+
+  const handleOpenPivotGraph = useCallback(() => {
+    setPivotColumn(undefined);
+    setIsPivotOpen(true);
+  }, []);
+
+  const handleOpenReports = useCallback(() => {
+    setIsReportsOpen(true);
+  }, []);
+
+  const handleOpenBotSettings = useCallback(() => {
+    const current = displayedBotRef.current;
+    if (!current) return;
+    setSettingsBotId(current.id);
+    setIsBotSettingsOpen(true);
+  }, []);
+
+  const handleExportDisplayedCsv = useCallback(() => {
+    const current = displayedBotRef.current;
+    if (current) handleExportCsv(current);
+  }, [handleExportCsv]);
 
   const handleDrawerNavigate = (
     target: 'all_bots' | 'reports' | 'supabase' | 'telegram' | 'backup' | 'settings' | 'help' | 'export_html',
@@ -672,28 +844,15 @@ export default function App() {
         <Suspense fallback={<div className="min-h-screen bg-[#F4F6F9]" />}>
           <TableView
             bot={displayedBot}
-            onBack={() => {
-              setView('grid');
-              setFilterPreviewBot(null);
-            }}
+            onBack={handleTableBack}
             onUpdateBot={handleUpdateBot}
-            onOpenColumnProperties={(col) => setEditingColumn(col)}
-            onOpenLiveTester={() => {
-              setTelegramBotId(displayedBot.id);
-              setTelegramInitialTab('simulator');
-              setIsTelegramOpen(true);
-            }}
-            onOpenFilterModal={() => setIsFilterOpen(true)}
-            onOpenPivotGraph={() => {
-              setPivotColumn(undefined);
-              setIsPivotOpen(true);
-            }}
-            onOpenReports={() => setIsReportsOpen(true)}
-            onOpenBotSettings={() => {
-              setSettingsBotId(displayedBot.id);
-              setIsBotSettingsOpen(true);
-            }}
-            onExportCsv={() => handleExportCsv(displayedBot)}
+            onOpenColumnProperties={handleOpenColumnProperties}
+            onOpenLiveTester={handleOpenLiveTester}
+            onOpenFilterModal={handleOpenFilterModal}
+            onOpenPivotGraph={handleOpenPivotGraph}
+            onOpenReports={handleOpenReports}
+            onOpenBotSettings={handleOpenBotSettings}
+            onExportCsv={handleExportDisplayedCsv}
             onAddColumn={handleAddColumn}
           />
         </Suspense>
@@ -701,7 +860,7 @@ export default function App() {
         <BotCardGrid
           bots={bots}
           onOpenDrawer={() => setIsDrawerOpen(true)}
-          onOpenReports={() => setIsReportsOpen(true)}
+          onOpenReports={handleOpenReports}
           onSelectBot={(id) => {
             setActiveBotId(id);
             setFilterPreviewBot(null);
