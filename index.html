@@ -1676,14 +1676,21 @@
       .modal-body { padding: 12px; }
     }
     .modal-body.tinted { background: var(--bg-app); }
-    .fh-excel-modal { max-width: min(1400px, 97vw) !important; height: min(88vh, 840px); }
+    .fh-excel-modal { max-width: min(1440px, 98vw) !important; height: min(90vh, 880px); }
+    .fh-excel-modal.is-preview-max { max-width: min(1600px, 99.5vw) !important; width: 99.5vw !important; height: 96vh !important; max-height: 96vh !important; }
     .fh-excel-split {
       display: grid;
-      grid-template-columns: minmax(300px, 370px) minmax(0, 1fr);
+      grid-template-columns: minmax(290px, 360px) minmax(0, 1fr);
       flex: 1 1 auto;
       min-height: 0;
       overflow: hidden;
       background: #fff;
+    }
+    .fh-excel-split.is-timeline-collapsed {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .fh-excel-split.is-timeline-collapsed .fh-timeline-pane {
+      display: none;
     }
     .fh-timeline-pane {
       border-right: 1px solid #E2E8F0;
@@ -1763,15 +1770,43 @@
       overflow: hidden;
       background: #F8FAFC;
     }
+    .fh-sticky-num-th {
+      position: sticky;
+      left: 0;
+      z-index: 3;
+      background: #EFF6FF;
+      border-right: 1px solid #BFDBFE;
+    }
+    .fh-sticky-num-td {
+      position: sticky;
+      left: 0;
+      z-index: 1;
+      border-right: 1px solid #E2E8F0;
+    }
+    .fh-sticky-num-tf {
+      position: sticky;
+      left: 0;
+      z-index: 2;
+      border-right: 1px solid #1E3A8A;
+    }
     @media (max-width: 900px) {
-      .fh-excel-modal { height: 95vh; max-height: 95vh; }
+      .fh-excel-modal { height: 96vh; max-height: 96vh; }
       .fh-excel-split {
         grid-template-columns: 1fr;
-        grid-template-rows: minmax(220px, 42%) minmax(0, 1fr);
+        grid-template-rows: minmax(140px, 30%) minmax(300px, 1fr);
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+      .fh-excel-split.is-timeline-collapsed {
+        grid-template-rows: minmax(340px, 1fr);
       }
       .fh-timeline-pane {
         border-right: none;
         border-bottom: 2px solid #CBD5E1;
+      }
+      .fh-preview-pane {
+        min-height: 300px;
+        overflow: visible;
       }
     }
     .field-label {
@@ -3051,6 +3086,7 @@
     var SESSION_CYBER_UNLOCK_KEY = 'tablebot_cyber_unlocked_v1';
     var SECURITY_BOT_ID = '__tablebot_security_config__';
     var NOTIFICATION_BOT_ID = '__tablebot_notifications_feed__';
+    var ACTIVITY_BOT_ID = '__tablebot_shared_activity__';
     var CLIENT_SESSION_ID = 'sess_' + Math.random().toString(36).slice(2) + '_' + Date.now();
 
     // Non-blocking on-demand CDN SDK loaders (never block first paint)
@@ -3434,7 +3470,7 @@
           var parsed = JSON.parse(raw);
           if (Array.isArray(parsed)) {
             return parsed.filter(function (b) {
-              return b && b.id !== SECURITY_BOT_ID && b.id !== NOTIFICATION_BOT_ID && !isBotTombstonedWith(b, tomb);
+              return b && b.id !== SECURITY_BOT_ID && b.id !== NOTIFICATION_BOT_ID && b.id !== ACTIVITY_BOT_ID && !isBotTombstonedWith(b, tomb);
             });
           }
         }
@@ -6591,6 +6627,10 @@
         forceLogoutCurrentUser('Your account was blocked or logged out from another session.');
       }
 
+      if (rulesChanged && isAccessUnlocked() && !isCurrentUserRevoked() && typeof emitUserHomepageArrivalIfApplicable === 'function') {
+        setTimeout(function () { emitUserHomepageArrivalIfApplicable(); }, 60);
+      }
+
       if (!(opts && opts.silent) && (codeChanged || lockToggled || cyberChanged || forceLockTriggered || purgedFromTomb || locksChanged || rulesChanged)) {
         if (!isAccessUnlocked()) {
           if (codeChanged || lockToggled || forceLockTriggered || !document.getElementById('lock-form')) {
@@ -7043,6 +7083,7 @@
         if (ln && ln.id) byId[ln.id] = Object.assign({}, ln);
       });
       var newlyAdded = [];
+      var backfilledActivity = false;
       remoteList.forEach(function (rn) {
         if (!rn || !rn.id) return;
         var cur = byId[rn.id];
@@ -7056,13 +7097,59 @@
           if (rn.pdfSent) { cur.pdfSent = true; cur.pdfSentAt = rn.pdfSentAt || cur.pdfSentAt; cur.pdfError = ''; }
           else if (rn.pdfError && !cur.pdfSent) cur.pdfError = rn.pdfError;
         }
+        // Backfill workspaceUsers & auditLogs from incoming remote activity notifications (helps static hosts)
+        var actType = String(rn.action || '').toUpperCase();
+        if (actType === 'OPEN' || actType === 'ADD' || actType === 'EDIT' || actType === 'DELETE') {
+          var bfLogId = 'ntflog_' + String(rn.id);
+          if (!(state.auditLogs || []).some(function (l) { return l && (l.id === bfLogId || (l.timestamp === rn.timestamp && l.actor === rn.actor && l.action === actType && l.botName === rn.botName)); })) {
+            state.auditLogs.push({
+              id: bfLogId,
+              timestamp: rn.timestamp || new Date().toISOString(),
+              actor: rn.actor || rn.telegramFullName || rn.telegramUsername || rn.telegramId || 'User',
+              action: actType,
+              source: rn.source || 'Browser',
+              platform: rn.platform || '',
+              deviceId: rn.deviceId || '',
+              deviceLabel: rn.deviceLabel || '',
+              telegramId: rn.telegramId || '',
+              telegramUsername: rn.telegramUsername || '',
+              telegramFullName: rn.telegramFullName || '',
+              botId: rn.botId || '',
+              botName: rn.botName || 'Workspace',
+              summary: rn.summary || '',
+              changeReport: rn.changeReport || undefined
+            });
+            backfilledActivity = true;
+          }
+          if (typeof touchWorkspaceUser === 'function') {
+            touchWorkspaceUser(rn.actor || rn.telegramId || 'User', actType, rn.source || 'Browser', rn.botName || 'Workspace', {
+              timestamp: rn.timestamp,
+              botId: rn.botId || '',
+              summary: rn.summary || '',
+              deviceId: rn.deviceId || '',
+              deviceLabel: rn.deviceLabel || '',
+              platform: rn.platform || '',
+              telegramId: rn.telegramId || '',
+              telegramUsername: rn.telegramUsername || '',
+              telegramFullName: rn.telegramFullName || '',
+              skipIncrementIfKnown: true
+            });
+          }
+        }
       });
+      if (backfilledActivity) {
+        state.auditLogs.sort(function (a, b) {
+          return new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime();
+        });
+        if (state.auditLogs.length > 250) state.auditLogs = state.auditLogs.slice(0, 250);
+        saveAdminState({ defer: true });
+      }
       var merged = Object.keys(byId).map(function (k) { return byId[k]; }).sort(function (a, b) {
         return new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime();
       }).slice(0, 200);
       var prevSig = (state.notifications || []).map(function (n) { return n.id + ':' + (n.read ? 1 : 0) + ':' + (n.telegramSent ? 1 : 0) + ':' + (n.pdfSent ? 1 : 0); }).join('|');
       var nextSig = merged.map(function (n) { return n.id + ':' + (n.read ? 1 : 0) + ':' + (n.telegramSent ? 1 : 0) + ':' + (n.pdfSent ? 1 : 0); }).join('|');
-      if (prevSig !== nextSig || newlyAdded.length > 0) {
+      if (prevSig !== nextSig || newlyAdded.length > 0 || backfilledActivity) {
         state.notifications = merged;
         if (opts && opts.triggerAlerts && newlyAdded.length > 0) {
           newlyAdded.forEach(function (nn) {
@@ -7082,6 +7169,7 @@
           var typingSetup = ae && (ae.id === 'ntf-tg-token' || ae.id === 'ntf-tg-chatid' || ae.id === 'ntf-target');
           if (!typingSetup) renderNotificationsModal(state.modal);
         }
+        if (backfilledActivity && typeof refreshLiveActivityViews === 'function') refreshLiveActivityViews();
         return true;
       }
       return false;
@@ -7508,6 +7596,67 @@
       return changed;
     }
 
+    function mergeWorkspaceUserRecordFields(targetU, srcU) {
+      if (!targetU || !srcU) return targetU;
+      if ((srcU.activeSeconds || 0) > (targetU.activeSeconds || 0)) targetU.activeSeconds = srcU.activeSeconds;
+      if ((srcU.opens || 0) > (targetU.opens || 0)) targetU.opens = srcU.opens;
+      if ((srcU.adds || 0) > (targetU.adds || 0)) targetU.adds = srcU.adds;
+      if ((srcU.edits || 0) > (targetU.edits || 0)) targetU.edits = srcU.edits;
+      if ((srcU.deletes || 0) > (targetU.deletes || 0)) targetU.deletes = srcU.deletes;
+      if (srcU.ruleId && !targetU.ruleId) targetU.ruleId = srcU.ruleId;
+      if (srcU.telegramId && !targetU.telegramId) targetU.telegramId = srcU.telegramId;
+      if (srcU.telegramUsername && !targetU.telegramUsername) targetU.telegramUsername = srcU.telegramUsername;
+      if (srcU.telegramFullName && !targetU.telegramFullName) targetU.telegramFullName = srcU.telegramFullName;
+      if (srcU.deviceLabel && !targetU.deviceLabel) targetU.deviceLabel = srcU.deviceLabel;
+      if (srcU.deviceId && !targetU.deviceId) targetU.deviceId = srcU.deviceId;
+      if (Array.isArray(srcU.deviceIds)) {
+        if (!Array.isArray(targetU.deviceIds)) targetU.deviceIds = [];
+        srcU.deviceIds.forEach(function (d) { if (d && targetU.deviceIds.indexOf(d) === -1) targetU.deviceIds.push(d); });
+      }
+      var srcLastMs = srcU.lastSeen ? (Date.parse(srcU.lastSeen) || 0) : 0;
+      var tgtLastMs = targetU.lastSeen ? (Date.parse(targetU.lastSeen) || 0) : 0;
+      if (srcLastMs > tgtLastMs) {
+        targetU.lastSeen = srcU.lastSeen;
+        if (srcU.lastAction) targetU.lastAction = srcU.lastAction;
+        if (srcU.lastBotName) targetU.lastBotName = srcU.lastBotName;
+        if (srcU.ruleId) targetU.ruleId = srcU.ruleId;
+      }
+      var srcFirstMs = srcU.firstSeen ? (Date.parse(srcU.firstSeen) || 0) : 0;
+      var tgtFirstMs = targetU.firstSeen ? (Date.parse(targetU.firstSeen) || 0) : 0;
+      if (srcFirstMs > 0 && (!tgtFirstMs || srcFirstMs < tgtFirstMs)) targetU.firstSeen = srcU.firstSeen;
+      var srcHpMs = srcU.homepageSeenAt ? (Date.parse(srcU.homepageSeenAt) || 0) : 0;
+      var tgtHpMs = targetU.homepageSeenAt ? (Date.parse(targetU.homepageSeenAt) || 0) : 0;
+      if (srcHpMs >= tgtHpMs && srcHpMs > 0) {
+        targetU.homepageSeenAt = srcU.homepageSeenAt;
+        if (srcU.homepageRuleId) targetU.homepageRuleId = srcU.homepageRuleId;
+        if (srcU.homepageRuleUpdatedAt) targetU.homepageRuleUpdatedAt = srcU.homepageRuleUpdatedAt;
+        if (Array.isArray(srcU.homepageFolders)) targetU.homepageFolders = srcU.homepageFolders;
+        if (Array.isArray(srcU.homepageTables)) targetU.homepageTables = srcU.homepageTables;
+      }
+      var srcOpenMs = srcU.lastOpenedAt ? (Date.parse(srcU.lastOpenedAt) || 0) : 0;
+      var tgtOpenMs = targetU.lastOpenedAt ? (Date.parse(targetU.lastOpenedAt) || 0) : 0;
+      if (srcOpenMs >= tgtOpenMs && srcOpenMs > 0) {
+        targetU.lastOpenedAt = srcU.lastOpenedAt;
+        if (srcU.lastOpenedBotId) targetU.lastOpenedBotId = srcU.lastOpenedBotId;
+        if (srcU.lastOpenedBotName) targetU.lastOpenedBotName = srcU.lastOpenedBotName;
+      }
+      var srcChgMs = srcU.lastChangedAt ? (Date.parse(srcU.lastChangedAt) || 0) : 0;
+      var tgtChgMs = targetU.lastChangedAt ? (Date.parse(targetU.lastChangedAt) || 0) : 0;
+      if (srcChgMs >= tgtChgMs && srcChgMs > 0) {
+        targetU.lastChangedAt = srcU.lastChangedAt;
+        if (srcU.lastChangedBotId) targetU.lastChangedBotId = srcU.lastChangedBotId;
+        if (srcU.lastChangedBotName) targetU.lastChangedBotName = srcU.lastChangedBotName;
+        if (srcU.lastChangeAction) targetU.lastChangeAction = srcU.lastChangeAction;
+        if (srcU.lastChangeSummary) targetU.lastChangeSummary = srcU.lastChangeSummary;
+      }
+      if (srcU.blocked && !targetU.blocked && (!targetU.unblockedAt || new Date(srcU.loggedOutAt || 0) > new Date(targetU.unblockedAt || 0))) {
+        targetU.blocked = true;
+        targetU.blockExpiresAt = srcU.blockExpiresAt || targetU.blockExpiresAt || null;
+        targetU.blockDurationMins = srcU.blockDurationMins || targetU.blockDurationMins || 0;
+      }
+      return targetU;
+    }
+
     function mergeServerActivityState(data) {
       if (!data || typeof data !== 'object') return;
       var dirty = false;
@@ -7520,35 +7669,21 @@
         data.users.forEach(function (su) {
           if (!su || !su.id) return;
           var key = String(su.id).toLowerCase();
-          userMap[key] = Object.assign({}, su);
-          mergedUsers.push(userMap[key]);
+          if (userMap[key]) {
+            mergeWorkspaceUserRecordFields(userMap[key], su);
+          } else {
+            userMap[key] = Object.assign({}, su);
+            mergedUsers.push(userMap[key]);
+          }
         });
         (state.workspaceUsers || []).forEach(function (lu) {
           if (!lu || !lu.id) return;
           var key = String(lu.id).toLowerCase();
           if (!userMap[key]) {
-            mergedUsers.push(lu);
+            userMap[key] = Object.assign({}, lu);
+            mergedUsers.push(userMap[key]);
           } else {
-            var su = userMap[key];
-            if ((lu.activeSeconds || 0) > (su.activeSeconds || 0)) su.activeSeconds = lu.activeSeconds;
-            if ((lu.opens || 0) > (su.opens || 0)) su.opens = lu.opens;
-            if ((lu.adds || 0) > (su.adds || 0)) su.adds = lu.adds;
-            if ((lu.edits || 0) > (su.edits || 0)) su.edits = lu.edits;
-            if ((lu.deletes || 0) > (su.deletes || 0)) su.deletes = lu.deletes;
-            var luHpMs = lu.homepageSeenAt ? (Date.parse(lu.homepageSeenAt) || 0) : 0;
-            var suHpMs = su.homepageSeenAt ? (Date.parse(su.homepageSeenAt) || 0) : 0;
-            if (luHpMs > suHpMs) {
-              su.homepageSeenAt = lu.homepageSeenAt;
-              su.homepageRuleId = lu.homepageRuleId || su.homepageRuleId;
-              su.homepageRuleUpdatedAt = lu.homepageRuleUpdatedAt || su.homepageRuleUpdatedAt;
-              su.homepageFolders = lu.homepageFolders || su.homepageFolders;
-              su.homepageTables = lu.homepageTables || su.homepageTables;
-            }
-            if (lu.blocked && !su.blocked && (!su.unblockedAt || new Date(lu.loggedOutAt || 0) > new Date(su.unblockedAt || 0))) {
-              su.blocked = true;
-              su.blockExpiresAt = lu.blockExpiresAt || su.blockExpiresAt || null;
-              su.blockDurationMins = lu.blockDurationMins || su.blockDurationMins || 0;
-            }
+            mergeWorkspaceUserRecordFields(userMap[key], lu);
           }
         });
         state.workspaceUsers = mergedUsers;
@@ -7631,7 +7766,12 @@
     }
 
     async function pullServerActivityState(reason) {
-      if (!hasBackendApiServer()) return false;
+      if (!hasBackendApiServer()) {
+        if (typeof pullActivityFromSupabase === 'function' && state.supabaseConfig && state.supabaseConfig.isConnected) {
+          return pullActivityFromSupabase(reason || 'poll');
+        }
+        return false;
+      }
       try {
         var dev = detectClientDeviceInfo();
         var actor = getCurrentActor();
@@ -7654,12 +7794,30 @@
 
     async function pushActivityHeartbeat(explicitDeltaSec, actionOpt, extraOpts) {
       var idInfo = getClientIdentityDetails();
+      var matchedRuleHb = (typeof findMatchingUserAccessRule === 'function') ? findMatchingUserAccessRule() : null;
+      var ruleIdHb = matchedRuleHb ? String(matchedRuleHb.id || '') : '';
       if (!hasBackendApiServer()) {
         var optsClient = extraOpts || {};
+        var isImportantHb = false;
         if (optsClient.homepageSeen && typeof upsertLocalHomepageReceipt === 'function') {
           upsertLocalHomepageReceipt(optsClient.homepageSeen);
+          isImportantHb = true;
+        }
+        if (typeof touchWorkspaceUser === 'function' && idInfo.actor) {
+          touchWorkspaceUser(idInfo.actor, actionOpt || '', idInfo.source || 'Browser', '', {
+            ruleId: (optsClient.homepageSeen && optsClient.homepageSeen.ruleId) || ruleIdHb,
+            deviceId: idInfo.deviceId,
+            deviceLabel: idInfo.deviceLabel,
+            platform: idInfo.platform,
+            telegramId: idInfo.telegramId,
+            telegramUsername: idInfo.telegramUsername,
+            telegramFullName: idInfo.telegramFullName,
+            deltaSeconds: document.hidden ? 0 : (Number(explicitDeltaSec) || 0),
+            skipIncrementIfKnown: actionOpt !== 'OPEN' && actionOpt !== 'ADD' && actionOpt !== 'EDIT' && actionOpt !== 'DELETE'
+          });
         }
         if (actionOpt === 'APP_OPEN' || optsClient.appOpened) {
+          isImportantHb = true;
           maybeCreateClientNotification({
             action: 'APP_OPEN',
             actor: idInfo.actor,
@@ -7676,6 +7834,9 @@
             summary: 'App opened at ' + (optsClient.appOpenDisplay || formatAppOpenTimestamp(optsClient.appOpenTime || new Date().toISOString()).fullText),
             appOpenTime: optsClient.appOpenDisplay || optsClient.appOpenTime || ''
           });
+        }
+        if (typeof schedulePushActivityToSupabase === 'function') {
+          schedulePushActivityToSupabase(isImportantHb);
         }
         return false;
       }
@@ -7696,6 +7857,7 @@
           telegramId: idInfo.telegramId,
           telegramUsername: idInfo.telegramUsername,
           telegramFullName: idInfo.telegramFullName,
+          ruleId: (opts.homepageSeen && opts.homepageSeen.ruleId) || ruleIdHb,
           action: actionOpt || '',
           appOpened: Boolean(opts.appOpened),
           appOpenTime: opts.appOpenTime || '',
@@ -7716,6 +7878,9 @@
             applySharedSecurityState(data.securityState, { from: 'heartbeat', silent: true });
           }
           mergeServerActivityState(data);
+          if (typeof schedulePushActivityToSupabase === 'function' && opts.homepageSeen) {
+            schedulePushActivityToSupabase(true);
+          }
           return true;
         }
       } catch (e) {}
@@ -7723,8 +7888,14 @@
     }
 
     async function pushActivityLogToServer(entryOrEntries) {
-      if (!hasBackendApiServer()) return;
+      if (!hasBackendApiServer()) {
+        if (typeof schedulePushActivityToSupabase === 'function') {
+          schedulePushActivityToSupabase(true);
+        }
+        return;
+      }
       var idInfo = getClientIdentityDetails();
+      var matchedRuleLog = (typeof findMatchingUserAccessRule === 'function') ? findMatchingUserAccessRule() : null;
       var arr = Array.isArray(entryOrEntries) ? entryOrEntries : [entryOrEntries];
       var payload = {
         actor: idInfo.actor,
@@ -7735,10 +7906,14 @@
         telegramId: idInfo.telegramId,
         telegramUsername: idInfo.telegramUsername,
         telegramFullName: idInfo.telegramFullName,
+        ruleId: matchedRuleLog ? String(matchedRuleLog.id || '') : '',
         entries: arr
       };
       var firstId = (arr[0] && arr[0].id) ? String(arr[0].id) : String(Date.now());
       await queueOrPostApi('/api/activity/log', payload, 'api_log_' + firstId);
+      if (typeof schedulePushActivityToSupabase === 'function') {
+        schedulePushActivityToSupabase(true);
+      }
     }
 
     async function postServerBlockAction(payload) {
@@ -7791,7 +7966,16 @@
     }
 
     function startSharedSecurityEvents() {
-      if (!hasBackendApiServer()) return;
+      if (!hasBackendApiServer()) {
+        setInterval(function () {
+          if (!document.hidden && state.supabaseConfig && state.supabaseConfig.isConnected && isAppOnline()) {
+            if (state.modal && (state.modal.type === 'cyber_control' || state.modal.type === 'admin')) {
+              if (typeof pullActivityFromSupabase === 'function') pullActivityFromSupabase('modal_poll');
+            }
+          }
+        }, 7000);
+        return;
+      }
       if (typeof window.EventSource !== 'undefined') {
         try {
           var es = new EventSource('/api/security-events');
@@ -8711,6 +8895,14 @@
             }
             var okNtf = await pushNotificationsToSupabase({ fromQueue: true });
             if (okNtf) { removeSyncItemById(it.id); flushed++; }
+          } else if (it.kind === 'supabase_activity') {
+            if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
+            if (!sbQUser) {
+              if (_sbLastSessionStatus !== 'network') removeSyncItemById(it.id);
+              continue;
+            }
+            var okAct = (typeof pushActivityToSupabase === 'function') ? await pushActivityToSupabase({ fromQueue: true }) : true;
+            if (okAct) { removeSyncItemById(it.id); flushed++; }
           } else if (it.kind === 'supabase_bot_delete' && it.botId) {
             if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
             if (!sbQUser) {
@@ -9454,23 +9646,63 @@
       if (!prev || nextMs >= prevMs) {
         state.adminConfig.userHomepageReceipts[key] = normalized;
       }
+      var matchedExistingU = false;
       (state.workspaceUsers || []).forEach(function (u) {
         if (!u) return;
         var matchesU =
+          (normalized.ruleId && u.ruleId && String(u.ruleId) === normalized.ruleId) ||
+          (normalized.ruleId && u.homepageRuleId && String(u.homepageRuleId) === normalized.ruleId) ||
           (normalized.telegramId && u.telegramId && String(u.telegramId) === normalized.telegramId) ||
           (normalized.telegramUsername && u.telegramUsername && normalizeAccessIdentityToken(u.telegramUsername) === normalizeAccessIdentityToken(normalized.telegramUsername)) ||
           matchesUserRecordKey(u, normalized.actor);
         if (matchesU) {
+          matchedExistingU = true;
+          if (normalized.ruleId && !u.ruleId) u.ruleId = normalized.ruleId;
           var uPrevMs = u.homepageSeenAt ? (Date.parse(u.homepageSeenAt) || 0) : 0;
           if (nextMs >= uPrevMs) {
             u.homepageSeenAt = normalized.seenAt;
-            if (normalized.ruleId) u.homepageRuleId = normalized.ruleId;
+            if (normalized.ruleId) {
+              u.homepageRuleId = normalized.ruleId;
+              u.ruleId = normalized.ruleId;
+            }
             if (normalized.ruleUpdatedAt) u.homepageRuleUpdatedAt = normalized.ruleUpdatedAt;
             u.homepageFolders = normalized.folders;
             u.homepageTables = normalized.tables;
           }
         }
       });
+      if (!matchedExistingU) {
+        if (!Array.isArray(state.workspaceUsers)) state.workspaceUsers = [];
+        state.workspaceUsers.push({
+          id: normalized.actor || normalized.key,
+          label: normalized.label || normalized.actor || 'User',
+          actor: normalized.actor || 'User',
+          role: 'editor',
+          ruleId: normalized.ruleId || '',
+          homepageRuleId: normalized.ruleId || '',
+          homepageRuleUpdatedAt: normalized.ruleUpdatedAt || '',
+          homepageSeenAt: normalized.seenAt,
+          homepageFolders: normalized.folders,
+          homepageTables: normalized.tables,
+          source: normalized.source || (normalized.telegramId ? 'Telegram' : 'Browser'),
+          platform: normalized.platform || (normalized.telegramId ? 'Telegram' : 'Phone'),
+          deviceId: normalized.deviceId || '',
+          deviceIds: normalized.deviceId ? [normalized.deviceId] : [],
+          deviceLabel: normalized.deviceLabel || normalized.source || 'Browser',
+          telegramId: normalized.telegramId || '',
+          telegramUsername: normalized.telegramUsername || '',
+          telegramFullName: normalized.telegramFullName || '',
+          blocked: false,
+          opens: 0,
+          adds: 0,
+          edits: 0,
+          deletes: 0,
+          activeSeconds: 0,
+          firstSeen: normalized.seenAt,
+          lastSeen: normalized.seenAt,
+          lastAction: 'HOMEPAGE_VIEW'
+        });
+      }
       saveAdminState({ defer: true });
       broadcastLocalSync('homepage_seen');
       return normalized;
@@ -9484,8 +9716,14 @@
       if (!isRestrictedSession) return;
       var sigInfo = getUserIdentitySignals();
       var idInfo = getClientIdentityDetails();
-      var folderList = Array.isArray(folders) ? folders.slice(0, 80) : [];
-      var tableList = Array.isArray(activeAllBots) ? activeAllBots.slice(0, 200) : [];
+      var folderList = Array.isArray(folders)
+        ? folders.slice(0, 80)
+        : (typeof getAllFolders === 'function'
+            ? getAllFolders().filter(function (f) { return typeof canUserAccessFolder !== 'function' || canUserAccessFolder(f); }).slice(0, 80)
+            : []);
+      var tableList = Array.isArray(activeAllBots)
+        ? activeAllBots.slice(0, 200)
+        : (state.bots || []).filter(function (b) { return b && !isBotTombstoned(b) && (typeof canUserAccessBot !== 'function' || canUserAccessBot(b)); }).slice(0, 200);
       var ruleId = matchedRule ? String(matchedRule.id || '') : '';
       var ruleStamp = matchedRule ? String(matchedRule.ruleSetAt || matchedRule.updatedAt || matchedRule.createdAt || '') : '';
       var tblSig = tableList.map(function (b) { return String(b.id || '') + ':' + String(b.name || ''); }).join(',');
@@ -9526,6 +9764,9 @@
       state._lastHomepageDeliveryReport = { sig: sigStr, at: nowMs };
       upsertLocalHomepageReceipt(receiptPayload);
       pushActivityHeartbeat(0, 'HOMEPAGE_VIEW', { homepageSeen: receiptPayload });
+      if (typeof schedulePushActivityToSupabase === 'function') {
+        schedulePushActivityToSupabase(true);
+      }
     }
 
     function doesRuleExpectedBotMatch(rule, bot) {
@@ -9745,6 +9986,122 @@
         }
       }
       return out;
+    }
+
+    function formatChangeReportBrief(cr, fallbackSummary) {
+      if (cr && Array.isArray(cr.items) && cr.items.length > 0) {
+        var topItems = cr.items.slice(0, 2).map(function (it) {
+          var who = it.rowLabel ? (String(it.rowLabel) + ' · ') : '';
+          var fld = it.field ? (String(it.field) + ': ') : '';
+          if (it.before !== undefined && it.before !== '' && it.after !== undefined && it.after !== '' && String(it.before) !== String(it.after)) {
+            return who + fld + String(it.before) + ' → ' + String(it.after);
+          }
+          return who + fld + (it.after !== undefined && it.after !== '' ? String(it.after) : (it.before !== undefined ? String(it.before) : ''));
+        }).filter(Boolean);
+        if (topItems.length > 0) {
+          return topItems.join(' | ') + (cr.items.length > 2 ? (' (+' + (cr.items.length - 2) + ' more)') : '');
+        }
+      }
+      return String(fallbackSummary || (cr && cr.summaryText) || 'Updated data');
+    }
+
+    function getUserActivitySummaryForRule(rule) {
+      var receipt = getUserHomepageReceiptForRule(rule);
+      var matchedUsers = (state.workspaceUsers || []).filter(function (u) {
+        if (!u || !rule) return false;
+        if (rule.id && ((u.ruleId && String(u.ruleId) === String(rule.id)) || (u.homepageRuleId && String(u.homepageRuleId) === String(rule.id)))) return true;
+        return doesRuleMatchSignalList(rule, [u.actor, u.label, u.telegramUsername, u.telegramFullName, u.id], u.telegramId, u.telegramUsername);
+      });
+      var matchingLogs = (state.auditLogs || []).filter(function (l) {
+        if (!l || !rule) return false;
+        if (rule.id && l.ruleId && String(l.ruleId) === String(rule.id)) return true;
+        return doesRuleMatchSignalList(rule, [l.actor, l.telegramUsername, l.telegramFullName], l.telegramId, l.telegramUsername);
+      });
+
+      var userOpens = 0, userAdds = 0, userEdits = 0, userDeletes = 0;
+      var lastSeen = receipt && receipt.seenAt ? receipt.seenAt : '';
+      var lastOpenedAt = '';
+      var lastOpenedBotName = '';
+      var lastChangedAt = '';
+      var lastChangedBotName = '';
+      var lastChangeAction = '';
+      var lastChangeSummary = '';
+
+      var pickLatest = function (a, b) {
+        var am = a ? (Date.parse(a) || 0) : 0;
+        var bm = b ? (Date.parse(b) || 0) : 0;
+        return bm > am ? b : a;
+      };
+
+      matchedUsers.forEach(function (u) {
+        userOpens += Number(u.opens || 0);
+        userAdds += Number(u.adds || 0);
+        userEdits += Number(u.edits || 0);
+        userDeletes += Number(u.deletes || 0);
+        lastSeen = pickLatest(lastSeen, u.lastSeen);
+        if (u.lastOpenedAt && pickLatest(lastOpenedAt, u.lastOpenedAt) === u.lastOpenedAt) {
+          lastOpenedAt = u.lastOpenedAt;
+          if (u.lastOpenedBotName) lastOpenedBotName = u.lastOpenedBotName;
+        }
+        if (u.lastChangedAt && pickLatest(lastChangedAt, u.lastChangedAt) === u.lastChangedAt) {
+          lastChangedAt = u.lastChangedAt;
+          if (u.lastChangedBotName) lastChangedBotName = u.lastChangedBotName;
+          if (u.lastChangeAction) lastChangeAction = u.lastChangeAction;
+          if (u.lastChangeSummary) lastChangeSummary = u.lastChangeSummary;
+        }
+      });
+
+      var logOpens = 0, logAdds = 0, logEdits = 0, logDeletes = 0;
+      var recentChanges = [];
+      var recentOpens = [];
+      matchingLogs.forEach(function (l) {
+        var actUp = String(l.action || '').toUpperCase();
+        lastSeen = pickLatest(lastSeen, l.timestamp);
+        if (actUp === 'OPEN') {
+          logOpens++;
+          if (recentOpens.length < 3) recentOpens.push(l);
+          if (l.timestamp && pickLatest(lastOpenedAt, l.timestamp) === l.timestamp) {
+            lastOpenedAt = l.timestamp;
+            if (l.botName) lastOpenedBotName = l.botName;
+          }
+        } else if (actUp === 'ADD' || actUp === 'EDIT' || actUp === 'DELETE') {
+          if (actUp === 'ADD') logAdds++;
+          else if (actUp === 'EDIT') logEdits++;
+          else logDeletes++;
+          if (recentChanges.length < 5) recentChanges.push(l);
+          if (l.timestamp && pickLatest(lastChangedAt, l.timestamp) === l.timestamp) {
+            lastChangedAt = l.timestamp;
+            if (l.botName) lastChangedBotName = l.botName;
+            lastChangeAction = actUp;
+            lastChangeSummary = formatChangeReportBrief(l.changeReport, l.summary);
+          }
+        }
+      });
+
+      var actorFilterKey = '';
+      if (matchingLogs.length > 0 && matchingLogs[0].actor) actorFilterKey = matchingLogs[0].actor;
+      else if (matchedUsers.length > 0 && matchedUsers[0].id) actorFilterKey = matchedUsers[0].id;
+      else if (receipt && receipt.actor) actorFilterKey = receipt.actor;
+      else if (rule) actorFilterKey = rule.displayName || rule.label || '';
+
+      return {
+        matchedUsers: matchedUsers,
+        receipt: receipt,
+        opensCount: Math.max(userOpens, logOpens),
+        addsCount: Math.max(userAdds, logAdds),
+        editsCount: Math.max(userEdits, logEdits),
+        deletesCount: Math.max(userDeletes, logDeletes),
+        lastSeen: lastSeen,
+        lastOpenedAt: lastOpenedAt,
+        lastOpenedBotName: lastOpenedBotName,
+        lastChangedAt: lastChangedAt,
+        lastChangedBotName: lastChangedBotName,
+        lastChangeAction: lastChangeAction,
+        lastChangeSummary: lastChangeSummary,
+        recentChanges: recentChanges,
+        recentOpens: recentOpens,
+        actorFilterKey: actorFilterKey
+      };
     }
 
     function formatDurationUsed(totalSeconds) {
@@ -9979,17 +10336,25 @@
       var dev = detectClientDeviceInfo();
       var isTg = source === 'Telegram' || Boolean(meta.telegramId);
       var u = state.workspaceUsers.find(function (x) {
-        return (meta.telegramId && x.telegramId && String(x.telegramId) === String(meta.telegramId)) ||
+        return (meta.ruleId && x.ruleId && String(x.ruleId) === String(meta.ruleId)) ||
+          (meta.telegramId && x.telegramId && String(x.telegramId) === String(meta.telegramId)) ||
+          (meta.telegramUsername && x.telegramUsername && normalizeAccessIdentityToken(x.telegramUsername) === normalizeAccessIdentityToken(meta.telegramUsername)) ||
+          (meta.deviceId && x.deviceId && String(x.deviceId) === String(meta.deviceId)) ||
           String(x.id || '').toLowerCase() === lower ||
+          String(x.actor || '').toLowerCase() === lower ||
           String(x.label || '').toLowerCase() === lower;
       });
-      var nowIso = new Date().toISOString();
+      var nowIso = meta.timestamp ? String(meta.timestamp) : new Date().toISOString();
+      var nowMs = Date.parse(nowIso) || Date.now();
+      var isNewUser = false;
       if (!u) {
+        isNewUser = true;
         u = {
           id: norm,
           label: norm,
           actor: norm,
           role: lower === String(state.adminConfig.adminEmail || '').toLowerCase() ? 'admin' : 'editor',
+          ruleId: meta.ruleId ? String(meta.ruleId) : '',
           source: isTg ? 'Telegram' : (source || dev.source),
           platform: isTg ? 'Telegram' : (meta.platform || dev.platform),
           deviceId: isTg ? '' : (meta.deviceId || dev.deviceId),
@@ -9997,6 +10362,7 @@
           deviceLabel: isTg ? 'Telegram Bot / User' : (meta.deviceLabel || dev.deviceLabel),
           telegramId: meta.telegramId || (dev.telegramUser && !isTg ? dev.telegramUser.id : ''),
           telegramUsername: meta.telegramUsername || (dev.telegramUser && !isTg ? dev.telegramUser.username : ''),
+          telegramFullName: meta.telegramFullName || (dev.telegramUser && !isTg ? dev.telegramUser.fullName : ''),
           blocked: false,
           opens: 0,
           adds: 0,
@@ -10008,11 +10374,16 @@
         };
         state.workspaceUsers.push(u);
       }
-      u.lastSeen = nowIso;
+      var curLastMs = u.lastSeen ? (Date.parse(u.lastSeen) || 0) : 0;
+      if (nowMs >= curLastMs) u.lastSeen = nowIso;
       if (!u.firstSeen) u.firstSeen = nowIso;
+      if (meta.ruleId && !u.ruleId) u.ruleId = String(meta.ruleId);
       if (meta.telegramId) u.telegramId = meta.telegramId;
       if (meta.telegramUsername) u.telegramUsername = meta.telegramUsername;
       if (meta.telegramFullName) u.telegramFullName = meta.telegramFullName;
+      if (Number(meta.deltaSeconds) > 0) {
+        u.activeSeconds = (Number(u.activeSeconds) || 0) + Number(meta.deltaSeconds);
+      }
       if (!isTg && (meta.deviceId || dev.deviceId)) {
         var did = meta.deviceId || dev.deviceId;
         u.deviceId = did;
@@ -10021,12 +10392,32 @@
         u.deviceLabel = meta.deviceLabel || dev.deviceLabel;
       }
       if (source) u.source = isTg ? 'Telegram' : (u.source || dev.source);
-      if (action) u.lastAction = action;
+      var actUp = String(action || '').toUpperCase();
+      if (actUp) u.lastAction = actUp;
       if (botName) u.lastBotName = botName;
-      if (action === 'OPEN') u.opens = (u.opens || 0) + 1;
-      else if (action === 'ADD') u.adds = (u.adds || 0) + 1;
-      else if (action === 'EDIT') u.edits = (u.edits || 0) + 1;
-      else if (action === 'DELETE') u.deletes = (u.deletes || 0) + 1;
+      if (!meta.skipIncrementIfKnown || isNewUser) {
+        if (actUp === 'OPEN') u.opens = (u.opens || 0) + 1;
+        else if (actUp === 'ADD') u.adds = (u.adds || 0) + 1;
+        else if (actUp === 'EDIT') u.edits = (u.edits || 0) + 1;
+        else if (actUp === 'DELETE') u.deletes = (u.deletes || 0) + 1;
+      }
+      if (actUp === 'OPEN') {
+        var prevOpenMs = u.lastOpenedAt ? (Date.parse(u.lastOpenedAt) || 0) : 0;
+        if (nowMs >= prevOpenMs) {
+          u.lastOpenedAt = nowIso;
+          if (meta.botId) u.lastOpenedBotId = String(meta.botId);
+          if (botName) u.lastOpenedBotName = String(botName);
+        }
+      } else if (actUp === 'ADD' || actUp === 'EDIT' || actUp === 'DELETE') {
+        var prevChgMs = u.lastChangedAt ? (Date.parse(u.lastChangedAt) || 0) : 0;
+        if (nowMs >= prevChgMs) {
+          u.lastChangedAt = nowIso;
+          if (meta.botId) u.lastChangedBotId = String(meta.botId);
+          if (botName) u.lastChangedBotName = String(botName);
+          u.lastChangeAction = actUp;
+          u.lastChangeSummary = formatChangeReportBrief(meta.changeReport, meta.summary);
+        }
+      }
     }
 
     function recordAudit(action, bot, summary, extra) {
@@ -10037,6 +10428,8 @@
       var isTg = source === 'Telegram' || Boolean(extra.telegramId);
       var bName = bot ? bot.name : (extra.botName || 'Workspace');
       var actUp = String(action || '').toUpperCase();
+      var matchedRuleRec = !extra.ruleId && (typeof findMatchingUserAccessRule === 'function') ? findMatchingUserAccessRule() : null;
+      var ruleIdRec = extra.ruleId ? String(extra.ruleId) : (matchedRuleRec && matchedRuleRec.role !== 'admin' ? String(matchedRuleRec.id || '') : '');
       var cr = extra.changeReport
         ? sanitizeChangeReportClient(extra.changeReport)
         : ((actUp === 'ADD' || actUp === 'EDIT' || actUp === 'DELETE')
@@ -10046,6 +10439,7 @@
         id: 'log_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
         timestamp: new Date().toISOString(),
         actor: actor,
+        ruleId: ruleIdRec,
         action: action,
         source: source,
         platform: isTg ? 'Telegram' : (extra.platform || idInfo.platform),
@@ -10067,11 +10461,15 @@
       saveAdminState({ defer: true });
       pushAuditLogToSupabase(entry);
       pushActivityLogToServer(extra.skipNotify ? Object.assign({}, entry, { skipNotify: true }) : entry);
+      if (typeof schedulePushActivityToSupabase === 'function') {
+        schedulePushActivityToSupabase(actUp === 'OPEN' || actUp === 'ADD' || actUp === 'EDIT' || actUp === 'DELETE');
+      }
       if (!hasBackendApiServer() && !extra.skipNotify) {
         if (actUp === 'OPEN' || actUp === 'ADD' || actUp === 'EDIT' || actUp === 'DELETE' || actUp === 'APP_OPEN') {
           maybeCreateClientNotification({
             action: actUp,
             actor: entry.actor,
+            ruleId: entry.ruleId,
             label: entry.actor,
             source: entry.source,
             platform: entry.platform,
@@ -13731,6 +14129,185 @@
       }
     }
 
+    function mergeRemoteAuditLogsList(remoteLogs) {
+      if (!Array.isArray(remoteLogs) || remoteLogs.length === 0) return false;
+      var byId = {};
+      (state.auditLogs || []).forEach(function (ll) { if (ll && ll.id) byId[ll.id] = ll; });
+      var added = false;
+      remoteLogs.forEach(function (rl) {
+        if (!rl || !rl.id) return;
+        if (!byId[rl.id]) {
+          byId[rl.id] = rl;
+          added = true;
+        }
+      });
+      if (added) {
+        state.auditLogs = Object.keys(byId).map(function (k) { return byId[k]; }).sort(function (a, b) {
+          return (Date.parse(b.timestamp || 0) || 0) - (Date.parse(a.timestamp || 0) || 0);
+        }).slice(0, 250);
+      }
+      return added;
+    }
+
+    function mergeRemoteWorkspaceUsersList(remoteUsers) {
+      if (!Array.isArray(remoteUsers) || remoteUsers.length === 0) return false;
+      var userMap = {};
+      var merged = [];
+      (state.workspaceUsers || []).forEach(function (lu) {
+        if (!lu || !lu.id) return;
+        var k = String(lu.id).toLowerCase();
+        if (!userMap[k]) {
+          userMap[k] = Object.assign({}, lu);
+          merged.push(userMap[k]);
+        } else {
+          mergeWorkspaceUserRecordFields(userMap[k], lu);
+        }
+      });
+      var changed = false;
+      remoteUsers.forEach(function (ru) {
+        if (!ru || !ru.id) return;
+        var k = String(ru.id).toLowerCase();
+        if (!userMap[k]) {
+          userMap[k] = Object.assign({}, ru);
+          merged.push(userMap[k]);
+          changed = true;
+        } else {
+          var prevSig = JSON.stringify({
+            ls: userMap[k].lastSeen, hp: userMap[k].homepageSeenAt, lo: userMap[k].lastOpenedAt,
+            lc: userMap[k].lastChangedAt, op: userMap[k].opens, ad: userMap[k].adds,
+            ed: userMap[k].edits, dl: userMap[k].deletes, sec: userMap[k].activeSeconds
+          });
+          mergeWorkspaceUserRecordFields(userMap[k], ru);
+          var nextSig = JSON.stringify({
+            ls: userMap[k].lastSeen, hp: userMap[k].homepageSeenAt, lo: userMap[k].lastOpenedAt,
+            lc: userMap[k].lastChangedAt, op: userMap[k].opens, ad: userMap[k].adds,
+            ed: userMap[k].edits, dl: userMap[k].deletes, sec: userMap[k].activeSeconds
+          });
+          if (prevSig !== nextSig) changed = true;
+        }
+      });
+      if (changed) state.workspaceUsers = merged.slice(0, 120);
+      return changed;
+    }
+
+    function buildSharedActivityPayload() {
+      return {
+        id: ACTIVITY_BOT_ID,
+        homepageReceipts: (state.adminConfig && state.adminConfig.userHomepageReceipts && typeof state.adminConfig.userHomepageReceipts === 'object')
+          ? state.adminConfig.userHomepageReceipts
+          : {},
+        workspaceUsers: (state.workspaceUsers || []).slice(0, 120),
+        logs: (state.auditLogs || []).slice(0, 150),
+        updatedAt: new Date().toISOString()
+      };
+    }
+
+    function applySharedActivitySnapshot(remoteAct) {
+      if (!remoteAct || typeof remoteAct !== 'object') return false;
+      var dirty = false;
+      if (remoteAct.homepageReceipts && typeof remoteAct.homepageReceipts === 'object') {
+        if (mergeUserHomepageReceiptsMap(remoteAct.homepageReceipts)) dirty = true;
+      }
+      if (Array.isArray(remoteAct.workspaceUsers)) {
+        if (mergeRemoteWorkspaceUsersList(remoteAct.workspaceUsers)) dirty = true;
+      } else if (Array.isArray(remoteAct.users)) {
+        if (mergeRemoteWorkspaceUsersList(remoteAct.users)) dirty = true;
+      }
+      if (Array.isArray(remoteAct.logs)) {
+        if (mergeRemoteAuditLogsList(remoteAct.logs)) dirty = true;
+      }
+      if (dirty) {
+        saveAdminState({ defer: true });
+        if (typeof refreshLiveActivityViews === 'function') refreshLiveActivityViews();
+      }
+      return dirty;
+    }
+
+    async function pullActivityFromSupabase(reason) {
+      if (!state.supabaseConfig || !state.supabaseConfig.isConnected || !isAppOnline()) return false;
+      await ensureSupabaseSdkLoaded();
+      var client = getSbClient();
+      if (!client) return false;
+      try {
+        var user = await ensureValidSupabaseSession(client);
+        if (!user) return false;
+        state.authSession = { id: user.id, email: user.email };
+        var res = await client.from('user_bots').select('id, bot_data, updated_at').eq('id', ACTIVITY_BOT_ID).maybeSingle();
+        if (!res.error && res.data && res.data.bot_data) {
+          return applySharedActivitySnapshot(res.data.bot_data);
+        }
+      } catch (e) {}
+      return false;
+    }
+
+    var _sbActPushInFlight = false;
+    var _sbActPushQueued = false;
+    async function pushActivityToSupabase(opts) {
+      if (!state.supabaseConfig || !state.supabaseConfig.isConnected) return false;
+      if (!isAppOnline()) {
+        if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_activity', kind: 'supabase_activity' });
+        return false;
+      }
+      if (_sbActPushInFlight) {
+        _sbActPushQueued = true;
+        return false;
+      }
+      _sbActPushInFlight = true;
+      try {
+        await ensureSupabaseSdkLoaded();
+        var client = getSbClient();
+        if (!client) return false;
+        var user = await ensureValidSupabaseSession(client);
+        if (!user) {
+          if (!(opts && opts.fromQueue) && _sbLastSessionStatus === 'network') {
+            enqueueSyncItem({ id: 'sb_activity', kind: 'supabase_activity' });
+          }
+          return false;
+        }
+        state.authSession = { id: user.id, email: user.email };
+        try {
+          var existingRes = await client.from('user_bots').select('id, bot_data').eq('id', ACTIVITY_BOT_ID).maybeSingle();
+          if (!existingRes.error && existingRes.data && existingRes.data.bot_data) {
+            applySharedActivitySnapshot(existingRes.data.bot_data);
+          }
+        } catch (ePull) {}
+        var nowIso = new Date().toISOString();
+        var payload = buildSharedActivityPayload();
+        payload.updatedAt = nowIso;
+        var resUp = await client.from('user_bots').upsert({
+          id: ACTIVITY_BOT_ID,
+          user_id: user.id,
+          bot_data: payload,
+          updated_at: nowIso
+        });
+        if (resUp && resUp.error) {
+          if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_activity', kind: 'supabase_activity' });
+          return false;
+        }
+        removeSyncItemById('sb_activity');
+        return true;
+      } catch (e) {
+        if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_activity', kind: 'supabase_activity' });
+        return false;
+      } finally {
+        _sbActPushInFlight = false;
+        if (_sbActPushQueued) {
+          _sbActPushQueued = false;
+          setTimeout(function () { pushActivityToSupabase(); }, 350);
+        }
+      }
+    }
+
+    var _sbActPushTimer = null;
+    function schedulePushActivityToSupabase(immediate) {
+      if (!state.supabaseConfig || !state.supabaseConfig.isConnected) return;
+      if (_sbActPushTimer) clearTimeout(_sbActPushTimer);
+      _sbActPushTimer = setTimeout(function () {
+        _sbActPushTimer = null;
+        pushActivityToSupabase();
+      }, immediate ? 250 : 4000);
+    }
+
     var _sbPushTimers = {};
     function scheduleSupabasePush(bot, skipLocalSave) {
       if (!bot || !bot.id) return;
@@ -13861,6 +14438,7 @@
         var remoteMap = {};
         var remoteSecCfg = null;
         var remoteNotifyFeed = null;
+        var remoteActSnap = null;
         remoteRows.forEach(function (r) {
           if (r && r.id === SECURITY_BOT_ID && r.bot_data) {
             remoteSecCfg = r.bot_data;
@@ -13870,7 +14448,11 @@
             remoteNotifyFeed = r.bot_data;
             return;
           }
-          if (r && r.bot_data && r.bot_data.id && r.bot_data.id !== SECURITY_BOT_ID && r.bot_data.id !== NOTIFICATION_BOT_ID) {
+          if (r && r.id === ACTIVITY_BOT_ID && r.bot_data) {
+            remoteActSnap = r.bot_data;
+            return;
+          }
+          if (r && r.bot_data && r.bot_data.id && r.bot_data.id !== SECURITY_BOT_ID && r.bot_data.id !== NOTIFICATION_BOT_ID && r.bot_data.id !== ACTIVITY_BOT_ID) {
             remoteMap[r.bot_data.id] = r.bot_data;
           }
         });
@@ -13885,6 +14467,11 @@
         } else if (Array.isArray(state.notifications) && state.notifications.length > 0 && !hasBackendApiServer()) {
           await pushNotificationsToSupabase();
         }
+        if (remoteActSnap) {
+          applySharedActivitySnapshot(remoteActSnap);
+        } else if ((state.adminConfig && state.adminConfig.userHomepageReceipts && Object.keys(state.adminConfig.userHomepageReceipts).length > 0) || (state.workspaceUsers || []).length > 0 || (state.auditLogs || []).length > 0) {
+          await pushActivityToSupabase();
+        }
 
         var merged = [];
         var localSeen = {};
@@ -13893,7 +14480,7 @@
 
         var queuedDelMap = getQueuedDeleteBotIdsMap();
         state.bots.forEach(function (lb) {
-          if (!lb || lb.id === SECURITY_BOT_ID || lb.id === NOTIFICATION_BOT_ID || isBotTombstoned(lb) || queuedDelMap[lb.id]) return;
+          if (!lb || lb.id === SECURITY_BOT_ID || lb.id === NOTIFICATION_BOT_ID || lb.id === ACTIVITY_BOT_ID || isBotTombstoned(lb) || queuedDelMap[lb.id]) return;
           localSeen[lb.id] = true;
           var rb = remoteMap[lb.id];
           if (!rb) {
@@ -13913,7 +14500,7 @@
 
         remoteRows.forEach(function (r) {
           var rb = r && r.bot_data;
-          if (rb && rb.id && rb.id !== SECURITY_BOT_ID && rb.id !== NOTIFICATION_BOT_ID && !localSeen[rb.id]) {
+          if (rb && rb.id && rb.id !== SECURITY_BOT_ID && rb.id !== NOTIFICATION_BOT_ID && rb.id !== ACTIVITY_BOT_ID && !localSeen[rb.id]) {
             if (isBotTombstoned(rb) || queuedDelMap[rb.id]) {
               toDeleteRemoteIds.push(rb.id);
             } else {
@@ -14013,6 +14600,10 @@
                   if (Array.isArray(up.notifications)) mergeNotificationsList(up.notifications, { triggerAlerts: true });
                   return;
                 }
+                if (up.id === ACTIVITY_BOT_ID || payload.new.id === ACTIVITY_BOT_ID) {
+                  applySharedActivitySnapshot(up);
+                  return;
+                }
                 if (isBotTombstoned(up)) return;
                 var idx = state.bots.findIndex(function (b) { return b.id === up.id; });
                 if (idx >= 0) state.bots[idx] = up; else state.bots.unshift(up);
@@ -14023,7 +14614,7 @@
                 showToast('Live Supabase sync: ' + up.name);
                 renderApp();
               } else if (payload.eventType === 'DELETE' && payload.old && payload.old.id) {
-                if (payload.old.id === SECURITY_BOT_ID || payload.old.id === NOTIFICATION_BOT_ID) return;
+                if (payload.old.id === SECURITY_BOT_ID || payload.old.id === NOTIFICATION_BOT_ID || payload.old.id === ACTIVITY_BOT_ID) return;
                 state.bots = state.bots.filter(function (b) { return b.id !== payload.old.id; });
                 bumpAppPerfRev();
                 saveBotsLocal();
@@ -15003,7 +15594,12 @@
         window._tbPostOpenSyncTimer = setTimeout(function () {
           if (typeof flushPendingPersist === 'function') flushPendingPersist(false);
           if (healedOnOpen && typeof saveBotsLocal === 'function') saveBotsLocal({ defer: true });
-          recordAudit('OPEN', targetBot, 'Opened table "' + targetBot.name + '"', { source: 'Browser' });
+          var openRule = (typeof findMatchingUserAccessRule === 'function') ? findMatchingUserAccessRule() : null;
+          recordAudit('OPEN', targetBot, 'Opened table "' + targetBot.name + '"', {
+            source: 'Browser',
+            ruleId: openRule && openRule.role !== 'admin' ? String(openRule.id || '') : ''
+          });
+          if (typeof emitUserHomepageArrivalIfApplicable === 'function') emitUserHomepageArrivalIfApplicable();
           if (targetBot.telegramToken) syncTelegramBot(targetBot, true);
           if (state.supabaseConfig.isConnected) pullAndMergeSupabase('bot_open');
         }, 70);
@@ -23670,8 +24266,8 @@
       flushPendingPersist();
       state.modal = Object.assign({ type: type }, opt);
       renderModal();
-      if (type === 'cyber_control' && typeof pullServerActivityState === 'function' && hasBackendApiServer()) {
-        pullServerActivityState('cyber_open');
+      if ((type === 'cyber_control' || type === 'admin') && typeof pullServerActivityState === 'function') {
+        pullServerActivityState(type + '_open');
       }
       if ((type === 'file_history' || type === 'backup') && typeof pullServerFileHistory === 'function') {
         pullServerFileHistory(opt.botId || '');
@@ -24993,7 +25589,7 @@
             '<span style="font-size:12px;font-weight:800;color:#0F172A;">Configured User &amp; Folder/Table Rules (' + accessRules.length + ')</span>' +
             '<button type="button" id="cyp-restore-defaults" class="btn btn-outline" style="padding:4px 9px;font-size:11px;">Restore Sisayi / Shamse Defaults</button>' +
           '</div>' +
-          '<div style="display:flex;flex-direction:column;gap:8px;max-height:300px;overflow-y:auto;">' +
+          '<div style="display:flex;flex-direction:column;gap:8px;">' +
             (accessRules.length === 0
               ? '<div style="padding:14px;text-align:center;color:#64748B;font-size:12px;">No user rules configured.</div>'
               : accessRules.map(function (r) {
@@ -25010,19 +25606,68 @@
                     if (cleanTn && !seenRL[cleanTn.toLowerCase()]) { seenRL[cleanTn.toLowerCase()] = true; resolvedTableLabels.push(cleanTn); }
                   });
                   var hpStat = getRuleHomepageDeliveryStatus(r, allWorkspaceBots);
+                  var actSum = getUserActivitySummaryForRule(r);
+                  var effectiveSeenAt = hpStat.seenAt || actSum.lastOpenedAt || actSum.lastSeen || '';
                   var ruleSetIso = r.ruleSetAt || r.updatedAt || r.createdAt || '';
                   var ruleSetDisplay = ruleSetIso ? formatDateAndMinutes(ruleSetIso) : 'Default';
                   var hpBadgeHtml = hpStat.hasReceipt
                     ? (hpStat.isLatest
-                        ? '<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:800;background:#ECFDF5;color:#065F46;border:1px solid #6EE7B7;" title="User Homepage loaded with current rule">' + icon('checkCircle', 12) + '<span>Reached User Homepage &middot; ' + esc(formatDateAndMinutes(hpStat.seenAt)) + ' (' + esc(timeAgo(hpStat.seenAt)) + ')</span></span>'
-                        : '<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:800;background:#FFFBEB;color:#92400E;border:1px solid #FCD34D;" title="Rule updated after last User Homepage view">' + icon('check', 11) + '<span>Updated &middot; Last Homepage: ' + esc(formatDateAndMinutes(hpStat.seenAt)) + ' (' + esc(timeAgo(hpStat.seenAt)) + ')</span></span>')
-                    : '<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:700;background:#F1F5F9;color:#64748B;border:1px solid #CBD5E1;">&#9675; Waiting User Homepage</span>';
+                        ? '<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:800;background:#ECFDF5;color:#065F46;border:1px solid #6EE7B7;" title="User Homepage loaded with current rule">' + icon('checkCircle', 12) + '<span>✓ Homepage Seen &middot; ' + esc(formatDateAndMinutes(hpStat.seenAt)) + ' (' + esc(timeAgo(hpStat.seenAt)) + ')</span></span>'
+                        : '<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:800;background:#FFFBEB;color:#92400E;border:1px solid #FCD34D;" title="Rule updated after last User Homepage view">' + icon('check', 11) + '<span>✓ Seen Before Update &middot; ' + esc(formatDateAndMinutes(hpStat.seenAt)) + ' (' + esc(timeAgo(hpStat.seenAt)) + ')</span></span>')
+                    : (effectiveSeenAt
+                        ? '<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:800;background:#ECFDF5;color:#065F46;border:1px solid #6EE7B7;">' + icon('checkCircle', 12) + '<span>✓ Active &middot; ' + esc(formatDateAndMinutes(effectiveSeenAt)) + ' (' + esc(timeAgo(effectiveSeenAt)) + ')</span></span>'
+                        : '<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:700;background:#F1F5F9;color:#64748B;border:1px solid #CBD5E1;">&#9675; Waiting User Homepage</span>');
                   var folderCheckChips = (hpStat.folderStatuses || []).map(function (fs) {
                     return '<span style="display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border-radius:6px;font-size:10px;font-weight:700;' + (fs.seen ? 'background:#ECFDF5;color:#065F46;border:1px solid #6EE7B7;' : 'background:#F8FAFC;color:#64748B;border:1px dashed #CBD5E1;') + '">' + (fs.seen ? icon('check', 10) : '<span>&#9675;</span>') + '<span>📁 ' + esc(fs.name) + '</span></span>';
                   }).join('');
                   var tableCheckChips = (hpStat.tableStatuses || []).map(function (ts) {
-                    return '<span style="display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border-radius:6px;font-size:10px;font-weight:700;' + (ts.seen ? 'background:#DCFCE7;color:#166534;border:1px solid #4ADE80;' : 'background:#F8FAFC;color:#64748B;border:1px dashed #CBD5E1;') + '" title="' + (ts.seen ? ('Shown on user homepage @ ' + esc(formatDateAndMinutes(hpStat.seenAt))) : 'Not yet opened on user homepage') + '">' + (ts.seen ? icon('check', 10) : '<span>&#9675;</span>') + '<span>' + esc((ts.folder ? ts.folder + ' / ' : '') + ts.name) + '</span></span>';
+                    var openedThisTable = Boolean(actSum.lastOpenedBotName && ts.name && actSum.lastOpenedBotName.toLowerCase() === String(ts.name).toLowerCase());
+                    var isSeenTbl = ts.seen || openedThisTable;
+                    return '<span style="display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border-radius:6px;font-size:10px;font-weight:700;' + (isSeenTbl ? 'background:#DCFCE7;color:#166534;border:1px solid #4ADE80;' : 'background:#F8FAFC;color:#64748B;border:1px dashed #CBD5E1;') + '" title="' + (isSeenTbl ? ('Seen / Opened @ ' + esc(formatDateAndMinutes(hpStat.seenAt || actSum.lastOpenedAt))) : 'Not yet loaded on user device') + '">' + (isSeenTbl ? icon('check', 10) : '<span>&#9675;</span>') + '<span>' + esc((ts.folder ? ts.folder + ' / ' : '') + ts.name) + '</span></span>';
                   }).join('');
+
+                  var recentChangesHtml = '';
+                  if (actSum.recentChanges && actSum.recentChanges.length > 0) {
+                    recentChangesHtml = '<div style="margin-top:5px;display:flex;flex-direction:column;gap:3px;">' +
+                      actSum.recentChanges.slice(0, 3).map(function (lg) {
+                        var actUp = String(lg.action || '').toUpperCase();
+                        var acCls = actUp === 'ADD' ? 'act-add' : actUp === 'DELETE' ? 'act-delete' : 'act-edit';
+                        var brief = formatChangeReportBrief(lg.changeReport, lg.summary);
+                        return '<div style="display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:10.5px;background:#fff;border:1px solid #E2E8F0;border-radius:6px;padding:3px 7px;">' +
+                          '<span style="min-width:0;flex:1;"><span class="act-badge ' + acCls + '" style="font-size:9px;margin-right:4px;">' + esc(actUp) + '</span>' +
+                            '<strong style="color:#0F172A;">' + esc(lg.botName || 'Table') + ':</strong> ' +
+                            '<span style="color:#334155;">' + esc(brief) + '</span>' +
+                          '</span>' +
+                          '<span class="mono" style="font-size:9.5px;color:#475569;white-space:nowrap;">' + esc(formatDateAndMinutes(lg.timestamp)) + ' (' + esc(timeAgo(lg.timestamp)) + ')</span>' +
+                        '</div>';
+                      }).join('') +
+                    '</div>';
+                  } else if (actSum.lastChangeSummary) {
+                    recentChangesHtml = '<div style="margin-top:5px;font-size:10.5px;background:#fff;border:1px solid #E2E8F0;border-radius:6px;padding:3px 7px;color:#334155;">' +
+                      '<strong style="color:#0F172A;">' + esc(actSum.lastChangeAction || 'CHANGE') + (actSum.lastChangedBotName ? (' · ' + esc(actSum.lastChangedBotName)) : '') + ':</strong> ' +
+                      esc(actSum.lastChangeSummary) +
+                      (actSum.lastChangedAt ? (' <span class="mono" style="color:#475569;">(' + esc(formatDateAndMinutes(actSum.lastChangedAt)) + ' · ' + esc(timeAgo(actSum.lastChangedAt)) + ')</span>') : '') +
+                    '</div>';
+                  }
+
+                  var telemetryBoxHtml = '<div style="margin-top:6px;padding:7px 9px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:8px;display:flex;flex-direction:column;gap:4px;">' +
+                    '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">' +
+                      '<div class="mono" style="font-size:10.5px;color:#0F172A;">' +
+                        '<strong>Seen (Minutes):</strong> ' + (effectiveSeenAt ? ('<span style="color:#065F46;font-weight:800;">' + esc(formatDateAndMinutes(effectiveSeenAt)) + '</span> <span style="color:#64748B;">(' + esc(timeAgo(effectiveSeenAt)) + ')</span>') : '<span style="color:#64748B;">Not yet</span>') +
+                        ' &middot; <strong>Table Open:</strong> ' + (actSum.lastOpenedAt ? ('<span style="color:#1D4ED8;font-weight:800;">' + esc(actSum.lastOpenedBotName || 'Table') + '</span> @ ' + esc(formatDateAndMinutes(actSum.lastOpenedAt)) + ' <span style="color:#64748B;">(' + esc(timeAgo(actSum.lastOpenedAt)) + ')</span>') : '<span style="color:#64748B;">No table open yet</span>') +
+                      '</div>' +
+                      '<button type="button" class="btn btn-outline cyp-rule-logs" data-rid="' + esc(r.id) + '" data-actor="' + esc(actSum.actorFilterKey) + '" style="padding:2px 8px;font-size:10px;background:#fff;">View Full Logs</button>' +
+                    '</div>' +
+                    '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:10.5px;">' +
+                      '<span style="background:#DBEAFE;color:#1E40AF;padding:1px 6px;border-radius:5px;font-weight:800;">Opens: ' + actSum.opensCount + '</span>' +
+                      '<span style="background:#DCFCE7;color:#166534;padding:1px 6px;border-radius:5px;font-weight:800;">+ Inserts: ' + actSum.addsCount + '</span>' +
+                      '<span style="background:#FEF3C7;color:#92400E;padding:1px 6px;border-radius:5px;font-weight:800;">✎ Edits: ' + actSum.editsCount + '</span>' +
+                      '<span style="background:#FEE2E2;color:#991B1B;padding:1px 6px;border-radius:5px;font-weight:800;">🗑 Deletes: ' + actSum.deletesCount + '</span>' +
+                      (actSum.lastChangedAt ? ('<span class="mono" style="color:#475569;font-size:10px;">Last Change: <strong>' + esc(formatDateAndMinutes(actSum.lastChangedAt)) + '</strong> (' + esc(timeAgo(actSum.lastChangedAt)) + ')</span>') : '') +
+                    '</div>' +
+                    recentChangesHtml +
+                  '</div>';
+
                   return '<div style="padding:10px 12px;border:1px solid ' + (m.editRuleId === r.id ? '#2563EB;background:#EFF6FF' : '#E2E8F0;background:#fff') + ';border-radius:10px;display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">' +
                     '<div style="min-width:0;flex:1;">' +
                       '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
@@ -25037,6 +25682,7 @@
                       ((folderCheckChips || tableCheckChips)
                         ? '<div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:5px;">' + folderCheckChips + tableCheckChips + '</div>'
                         : '') +
+                      telemetryBoxHtml +
                       '<div style="font-size:10.5px;color:#047857;margin-top:4px;"><strong>Allowed (' + pList.length + '/8):</strong> ' + esc(pList.join(', ') || 'Read-only view') + '</div>' +
                     '</div>' +
                     '<div style="display:flex;gap:6px;flex-shrink:0;">' +
@@ -25096,9 +25742,11 @@
                     '<span style="font-size:10.5px;background:#EFF6FF;color:#1D4ED8;padding:1px 6px;border-radius:4px;font-weight:700;">' + esc(u.deviceLabel || u.source || 'Browser') + '</span>' +
                     (u.telegramId ? '<span class="mono" style="font-size:10.5px;background:#E0F2FE;color:#0369A1;padding:1px 6px;border-radius:4px;font-weight:700;">TG ID: ' + esc(u.telegramId) + (u.telegramUsername ? ' (' + esc(u.telegramUsername) + ')' : '') + '</span>' : '') +
                   '</div>' +
-                  '<div class="mono" style="font-size:10.5px;color:#475569;margin-top:4px;">Use Time: <strong>' + formatDurationUsed(u.activeSeconds || 0) + '</strong> &middot; Last: <strong>' + formatDateAndMinutes(u.lastSeen) + '</strong> (' + timeAgo(u.lastSeen) + ') &middot; First: ' + formatDateAndMinutes(u.firstSeen || u.lastSeen) + '</div>' +
-                  (u.homepageSeenAt ? '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:4px;font-size:10.5px;color:#065F46;font-weight:700;">' + icon('checkCircle', 12) + '<span>Homepage Check: ' + esc(formatDateAndMinutes(u.homepageSeenAt)) + ' &middot; ' + hpFldsU.length + ' folder(s), ' + hpTblsU.length + ' table(s)' + (hpTblsU.length ? (': ' + esc(hpTblsU.map(function (t) { return (t.folder ? t.folder + '/' : '') + t.name; }).slice(0, 6).join(', '))) : '') + '</span></div>' : '') +
-                  '<div class="mono" style="font-size:10.5px;color:#64748B;margin-top:2px;">Open:' + (u.opens || 0) + ' Add:' + (u.adds || 0) + ' Edit:' + (u.edits || 0) + ' Del:' + (u.deletes || 0) + (u.deviceId ? ' &middot; Device:' + esc(u.deviceId) : '') + (u.ip ? ' &middot; IP:' + esc(u.ip) : '') + '</div>' +
+                  '<div class="mono" style="font-size:10.5px;color:#475569;margin-top:4px;">Use Time: <strong>' + formatDurationUsed(u.activeSeconds || 0) + '</strong> &middot; Seen: <strong>' + formatDateAndMinutes(u.lastSeen) + '</strong> (' + timeAgo(u.lastSeen) + ') &middot; First: ' + formatDateAndMinutes(u.firstSeen || u.lastSeen) + '</div>' +
+                  (u.homepageSeenAt ? '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:4px;font-size:10.5px;color:#065F46;font-weight:700;">' + icon('checkCircle', 12) + '<span>✓ Homepage Check: ' + esc(formatDateAndMinutes(u.homepageSeenAt)) + ' (' + esc(timeAgo(u.homepageSeenAt)) + ') &middot; ' + hpFldsU.length + ' folder(s), ' + hpTblsU.length + ' table(s)' + (hpTblsU.length ? (': ' + esc(hpTblsU.map(function (t) { return (t.folder ? t.folder + '/' : '') + t.name; }).slice(0, 6).join(', '))) : '') + '</span></div>' : '') +
+                  (u.lastOpenedAt ? '<div class="mono" style="font-size:10.5px;color:#1D4ED8;margin-top:3px;"><strong>Last Table Open:</strong> ' + esc(u.lastOpenedBotName || u.lastBotName || 'Table') + ' &middot; ' + esc(formatDateAndMinutes(u.lastOpenedAt)) + ' (' + esc(timeAgo(u.lastOpenedAt)) + ')</div>' : '') +
+                  (u.lastChangedAt ? '<div style="font-size:10.5px;color:#92400E;margin-top:2px;"><strong>Last Change (' + esc(u.lastChangeAction || 'UPDATE') + '):</strong> ' + esc(u.lastChangedBotName || '') + (u.lastChangeSummary ? (' &mdash; ' + esc(u.lastChangeSummary)) : '') + ' <span class="mono" style="color:#64748B;">(' + esc(formatDateAndMinutes(u.lastChangedAt)) + ' · ' + esc(timeAgo(u.lastChangedAt)) + ')</span></div>' : '') +
+                  '<div class="mono" style="font-size:10.5px;color:#64748B;margin-top:2px;">Open:' + (u.opens || 0) + ' Insert:' + (u.adds || 0) + ' Edit:' + (u.edits || 0) + ' Del:' + (u.deletes || 0) + (u.deviceId ? ' &middot; Device:' + esc(u.deviceId) : '') + (u.ip ? ' &middot; IP:' + esc(u.ip) : '') + '</div>' +
                 '</div>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
                   (u.blocked
@@ -25632,6 +26280,18 @@
             recordAudit('DELETE', null, mgr + ' removed user permission rule "' + rid + '"', { actor: mgr, source: 'Security' });
             renderApp(true);
             renderCyberControlModal(m);
+          };
+        });
+
+        document.querySelectorAll('.cyp-rule-logs').forEach(function (btn) {
+          btn.onclick = function () {
+            var actorKey = btn.getAttribute('data-actor') || '';
+            var hasExactUsr = actorKey && userList.some(function (u) { return u && u.id === actorKey; });
+            openModal('admin', {
+              tab: 'logs',
+              userFilter: hasExactUsr ? actorKey : 'ALL',
+              search: (!hasExactUsr && actorKey) ? actorKey : ''
+            });
           };
         });
 
@@ -32809,9 +33469,11 @@
                     '<span style="font-size:10.5px;background:#EFF6FF;color:#1D4ED8;padding:1px 6px;border-radius:4px;font-weight:700;">' + esc(u.deviceLabel || u.source || 'Browser') + '</span>' +
                     (u.telegramId ? '<span class="mono" style="font-size:10.5px;background:#E0F2FE;color:#0369A1;padding:1px 6px;border-radius:4px;font-weight:700;">TG ID: ' + esc(u.telegramId) + (u.telegramUsername ? ' (' + esc(u.telegramUsername) + ')' : '') + '</span>' : '') +
                   '</div>' +
-                  '<div class="mono" style="font-size:10.5px;color:#334155;margin-top:4px;">Use Time: <strong>' + formatDurationUsed(u.activeSeconds || 0) + '</strong> &middot; Last Used: <strong>' + formatDateAndMinutes(u.lastSeen) + '</strong> (' + timeAgo(u.lastSeen) + ') &middot; First: ' + formatDateAndMinutes(u.firstSeen || u.lastSeen) + '</div>' +
-                  (u.homepageSeenAt ? '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:3px;font-size:10.5px;color:#065F46;font-weight:700;">' + icon('checkCircle', 12) + '<span>Homepage Check: ' + esc(formatDateAndMinutes(u.homepageSeenAt)) + ' &middot; ' + hpFldsAdm.length + ' folder(s), ' + hpTblsAdm.length + ' table(s)' + (hpTblsAdm.length ? (': ' + esc(hpTblsAdm.map(function (t) { return (t.folder ? t.folder + '/' : '') + t.name; }).slice(0, 6).join(', '))) : '') + '</span></div>' : '') +
-                  '<div class="mono" style="font-size:10.5px;color:#64748B;margin-top:2px;">Opens: <strong>' + (u.opens || 0) + '</strong> &middot; Adds: <strong>' + (u.adds || 0) + '</strong> &middot; Edits: <strong>' + (u.edits || 0) + '</strong> &middot; Deletes: <strong>' + (u.deletes || 0) + '</strong>' + (u.deviceId ? ' &middot; ID: ' + esc(u.deviceId) : '') + (u.ip ? ' &middot; IP: ' + esc(u.ip) : '') + '</div></div>' +
+                  '<div class="mono" style="font-size:10.5px;color:#334155;margin-top:4px;">Use Time: <strong>' + formatDurationUsed(u.activeSeconds || 0) + '</strong> &middot; Last Seen: <strong>' + formatDateAndMinutes(u.lastSeen) + '</strong> (' + timeAgo(u.lastSeen) + ') &middot; First: ' + formatDateAndMinutes(u.firstSeen || u.lastSeen) + '</div>' +
+                  (u.homepageSeenAt ? '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:3px;font-size:10.5px;color:#065F46;font-weight:700;">' + icon('checkCircle', 12) + '<span>✓ Homepage Check: ' + esc(formatDateAndMinutes(u.homepageSeenAt)) + ' (' + esc(timeAgo(u.homepageSeenAt)) + ') &middot; ' + hpFldsAdm.length + ' folder(s), ' + hpTblsAdm.length + ' table(s)' + (hpTblsAdm.length ? (': ' + esc(hpTblsAdm.map(function (t) { return (t.folder ? t.folder + '/' : '') + t.name; }).slice(0, 6).join(', '))) : '') + '</span></div>' : '') +
+                  (u.lastOpenedAt ? '<div class="mono" style="font-size:10.5px;color:#1D4ED8;margin-top:2px;"><strong>Last Table Open:</strong> ' + esc(u.lastOpenedBotName || u.lastBotName || 'Table') + ' &middot; ' + esc(formatDateAndMinutes(u.lastOpenedAt)) + ' (' + esc(timeAgo(u.lastOpenedAt)) + ')</div>' : '') +
+                  (u.lastChangedAt ? '<div style="font-size:10.5px;color:#92400E;margin-top:2px;"><strong>Last Change (' + esc(u.lastChangeAction || 'UPDATE') + '):</strong> ' + esc(u.lastChangedBotName || '') + (u.lastChangeSummary ? (' &mdash; ' + esc(u.lastChangeSummary)) : '') + ' <span class="mono" style="color:#64748B;">(' + esc(formatDateAndMinutes(u.lastChangedAt)) + ' · ' + esc(timeAgo(u.lastChangedAt)) + ')</span></div>' : '') +
+                  '<div class="mono" style="font-size:10.5px;color:#64748B;margin-top:2px;">Opens: <strong>' + (u.opens || 0) + '</strong> &middot; Inserts: <strong>' + (u.adds || 0) + '</strong> &middot; Edits: <strong>' + (u.edits || 0) + '</strong> &middot; Deletes: <strong>' + (u.deletes || 0) + '</strong>' + (u.deviceId ? ' &middot; ID: ' + esc(u.deviceId) : '') + (u.ip ? ' &middot; IP: ' + esc(u.ip) : '') + '</div></div>' +
                 '</div>' +
                 '<div style="display:flex;gap:6px;">' +
                   '<button class="btn ' + (u.blocked ? 'btn-green' : 'btn-red') + ' adm-tog-blk" data-uid="' + esc(u.id) + '" style="padding:5px 11px;font-size:11px;">' + (u.blocked ? 'Unblock User' : 'Block & Logout') + '</button>' +
@@ -35104,9 +35766,15 @@
                   var loadedSnapObj = getHistorySnapshotObj(h);
                   var isBkHistPrev = m.previewSnapId === h.id;
                   var bkHistPrevHtml = isBkHistPrev
-                    ? (loadedSnapObj
-                        ? renderHistorySnapshotPreviewHtml(loadedSnapObj, { searchQuery: m.previewSearch || '', showAll: Boolean(m.previewShowAll) })
-                        : '<div style="margin-top:8px;padding:14px;border:1px solid #BFDBFE;border-radius:8px;background:#EFF6FF;font-size:12px;color:#1E40AF;">Loading full table snapshot data...</div>')
+                    ? ('<div style="margin-top:8px;">' +
+                        '<div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:6px;">' +
+                          '<input id="bk-hist-prev-search" class="form-input" placeholder="Search full table snapshot..." style="flex:1;min-width:170px;max-width:300px;padding:4px 9px;font-size:11.5px;" value="' + esc(m.previewSearch || '') + '" />' +
+                          '<button type="button" class="btn btn-primary bk-open-full-prev" data-bid="' + esc(h.botId) + '" data-snap="' + esc(h.id) + '" style="padding:4px 10px;font-size:11px;">Open Full Table Screen</button>' +
+                        '</div>' +
+                        (loadedSnapObj
+                          ? renderHistorySnapshotPreviewHtml(loadedSnapObj, { searchQuery: m.previewSearch || '', showAll: Boolean(m.previewShowAll), maxHeight: '460px', minHeight: '220px' })
+                          : '<div style="padding:14px;border:1px solid #BFDBFE;border-radius:8px;background:#EFF6FF;font-size:12px;color:#1E40AF;">Loading full table snapshot data...</div>') +
+                      '</div>')
                     : '';
                   return '<div style="padding:10px 12px;border:1px solid #E2E8F0;border-radius:10px;background:#fff;">' +
                     '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
@@ -35317,6 +35985,7 @@
             var sid = b.getAttribute('data-snap');
             m.previewSnapId = m.previewSnapId === sid ? null : sid;
             m.previewShowAll = false;
+            m.previewSearch = '';
             renderBackupModal(m);
             if (m.previewSnapId) {
               var snapObj = state.folderHistory.find(function (h) { return h.id === m.previewSnapId; });
@@ -35326,6 +35995,28 @@
                 });
               }
             }
+          };
+        });
+        var bkSearchInp = document.getElementById('bk-hist-prev-search');
+        if (bkSearchInp) {
+          bkSearchInp.oninput = function (e) {
+            m.previewSearch = e.target.value;
+            var pos = e.target.selectionStart || m.previewSearch.length;
+            renderBackupModal(m);
+            var reBkInp = document.getElementById('bk-hist-prev-search');
+            if (reBkInp) {
+              reBkInp.focus();
+              try { reBkInp.setSelectionRange(pos, pos); } catch (eBkSel) {}
+            }
+          };
+        }
+        document.querySelectorAll('.bk-open-full-prev').forEach(function (b) {
+          b.onclick = function () {
+            openModal('file_history', {
+              botId: b.getAttribute('data-bid'),
+              selectedSnapId: b.getAttribute('data-snap'),
+              previewExpanded: true
+            });
           };
         });
         document.querySelectorAll('.fvh-show-all-rows-btn').forEach(function (b) {
@@ -35383,7 +36074,10 @@
       var allRows = Array.isArray(sb.rows) ? sb.rows : [];
       var searchQ = String(opts.searchQuery || '').trim().toLowerCase();
       var highlightRowMap = opts.highlightRowMap || {};
-      var maxHeightCss = opts.maxHeight || '360px';
+      var maxHeightCss = opts.maxHeight || '420px';
+      var minHeightCss = opts.minHeight || '220px';
+      var wrapText = Boolean(opts.wrapText);
+      var cellWrapCss = wrapText ? 'white-space:normal;word-break:break-word;min-width:95px;' : 'white-space:nowrap;';
       var prevFCache = _activeFormulaEvalCache;
       _activeFormulaEvalCache = {};
       var colSums = {};
@@ -35437,12 +36131,15 @@
               var rowBg = hlState === 'added' ? '#ECFDF5' : (hlState === 'edited' ? '#FEFCE8' : (hlState === 'deleted' ? '#FEF2F2' : '#FFFFFF'));
               var rowNumBg = hlState === 'added' ? '#D1FAE5' : (hlState === 'edited' ? '#FEF08A' : (hlState === 'deleted' ? '#FECACA' : '#F8FAFC'));
               return '<tr style="border-bottom:1px solid #E2E8F0;background:' + rowBg + ';">' +
-                '<td class="mono" style="padding:5px 8px;color:#64748B;font-size:10.5px;font-weight:700;background:' + rowNumBg + ';border-right:1px solid #E2E8F0;text-align:center;">' + origNum + '</td>' +
+                '<td class="mono fh-sticky-num-td" style="padding:5px 8px;color:#64748B;font-size:10.5px;font-weight:700;background:' + rowNumBg + ';border-right:1px solid #E2E8F0;text-align:center;">' + origNum + '</td>' +
                 cols.map(function (c) {
                   var cellText = formatCell(r[c.id], c, r, sb);
+                  if ((cellText === '' || cellText === null || cellText === undefined) && r[c.id] !== undefined && r[c.id] !== null && r[c.id] !== '') {
+                    cellText = String(r[c.id]);
+                  }
                   var isNumCol = c.type === 'amount' || c.type === 'number' || isFormulaCol(c);
                   var colColor = resolveEffectiveColumnTextColor(c, false);
-                  return '<td class="' + (isNumCol ? 'mono' : '') + '" style="padding:5px 9px;white-space:nowrap;text-align:' + (isNumCol ? 'right' : 'left') + ';color:' + esc(colColor) + ';font-weight:' + ((c.style && c.style.bold) || isFormulaCol(c) || c.type === 'amount' ? '700' : '500') + ';">' + esc(cellText) + '</td>';
+                  return '<td class="' + (isNumCol ? 'mono' : '') + '" style="padding:5px 9px;' + cellWrapCss + 'text-align:' + (isNumCol ? 'right' : 'left') + ';color:' + esc(colColor) + ';font-weight:' + ((c.style && c.style.bold) || isFormulaCol(c) || c.type === 'amount' ? '700' : '500') + ';">' + esc(cellText) + '</td>';
                 }).join('') +
               '</tr>';
             }).join('')
@@ -35465,6 +36162,11 @@
           return '<td style="padding:7px 9px;background:linear-gradient(180deg,#EFF6FF 0%,#DBEAFE 100%);border-top:2px solid #1E3A8A;"></td>';
         }).join('');
 
+        var metaHeaderHtml = '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 11px;background:#F8FAFC;border-bottom:1px solid #E2E8F0;font-size:11px;">' +
+          '<span style="font-weight:800;color:#0F172A;">All Columns (' + cols.length + ') &middot; Rows (' + allRows.length + ')</span>' +
+          '<span style="color:#475569;font-size:10.5px;">Scroll horizontally &amp; vertically for all table cells</span>' +
+        '</div>';
+
         var sumChipsHtml = summableCols.length > 0
           ? '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 11px;background:#EFF6FF;border-bottom:1px solid #BFDBFE;font-size:11px;">' +
               '<span style="font-weight:800;color:#1E3A8A;">Σ Totals (' + allRows.length + ' rows):</span>' +
@@ -35478,12 +36180,13 @@
             '</div>'
           : '';
 
-        return '<div style="border:1px solid #CBD5E1;border-radius:10px;overflow:hidden;background:#FFFFFF;display:flex;flex-direction:column;min-height:0;' + (opts.flexFill ? 'flex:1 1 auto;' : 'margin-top:8px;') + '">' +
+        return '<div style="border:1px solid #CBD5E1;border-radius:10px;overflow:hidden;background:#FFFFFF;display:flex;flex-direction:column;min-height:' + minHeightCss + ';' + (opts.flexFill ? 'flex:1 1 auto;' : 'margin-top:8px;') + '">' +
+          metaHeaderHtml +
           sumChipsHtml +
-          '<div style="overflow:auto;flex:1 1 auto;min-height:0;' + (opts.flexFill ? '' : ('max-height:' + maxHeightCss + ';')) + '">' +
-            '<table style="width:100%;border-collapse:collapse;font-size:11.5px;">' +
+          '<div style="overflow:auto;-webkit-overflow-scrolling:touch;flex:1 1 auto;min-height:' + minHeightCss + ';' + (opts.flexFill ? '' : ('max-height:' + maxHeightCss + ';')) + '">' +
+            '<table style="width:max-content;min-width:100%;border-collapse:collapse;font-size:11.5px;">' +
               '<thead style="position:sticky;top:0;z-index:2;"><tr style="background:#EFF6FF;">' +
-                '<th style="padding:6px 8px;text-align:center;border-bottom:1px solid #BFDBFE;color:#475569;background:#EFF6FF;">#</th>' +
+                '<th class="fh-sticky-num-th" style="padding:6px 8px;text-align:center;border-bottom:1px solid #BFDBFE;color:#475569;background:#EFF6FF;">#</th>' +
                 cols.map(function (c) {
                   var typeBadgeCol = isFormulaCol(c) ? '#6D28D9' : c.type === 'amount' ? '#E65100' : '#475569';
                   return '<th style="padding:6px 9px;text-align:' + (c.type === 'amount' || c.type === 'number' || isFormulaCol(c) ? 'right' : 'left') + ';border-bottom:1px solid #BFDBFE;white-space:nowrap;background:#EFF6FF;">' +
@@ -35493,7 +36196,7 @@
               '</tr></thead>' +
               '<tbody>' + bodyRowsHtml + '</tbody>' +
               '<tfoot><tr>' +
-                '<td style="padding:7px 8px;text-align:center;background:#BFDBFE;border-top:2px solid #1E3A8A;color:#1E3A8A;font-weight:900;">Σ</td>' +
+                '<td class="fh-sticky-num-tf" style="padding:7px 8px;text-align:center;background:#BFDBFE;border-top:2px solid #1E3A8A;color:#1E3A8A;font-weight:900;">Σ</td>' +
                 sumRowCellsHtml +
               '</tr></tfoot>' +
             '</table>' +
@@ -35754,7 +36457,10 @@
       } else if (isLoadingSnap) {
         inspectorBodyHtml = '<div style="padding:40px;text-align:center;color:#1E40AF;font-size:13px;font-weight:600;">Loading full snapshot rows from storage...</div>';
       } else if (!inspectorBot) {
-        inspectorBodyHtml = '<div style="padding:28px;border:1px solid #FECACA;background:#FFFBFB;border-radius:10px;color:#991B1B;font-size:12.5px;">Snapshot data is unavailable for this entry, though change summary was recorded: <strong>' + esc(selectedSnap ? selectedSnap.diffSummary : '') + '</strong>.</div>';
+        inspectorBodyHtml = '<div style="padding:24px;border:1px solid #FECACA;background:#FFFBFB;border-radius:10px;color:#991B1B;font-size:12.5px;display:flex;flex-direction:column;gap:10px;align-items:flex-start;">' +
+          '<div>Snapshot table rows were not attached to this older checkpoint, though change summary was recorded: <strong>' + esc(selectedSnap ? selectedSnap.diffSummary : '') + '</strong>.</div>' +
+          (activeLiveBot ? '<button type="button" id="fvh-fallback-live" class="btn btn-primary" style="padding:6px 12px;font-size:11.5px;">View Current Live Table Data (' + (activeLiveBot.rows || []).length + ' rows)</button>' : '') +
+        '</div>';
       } else if (m.inspectorTab === 'diff') {
         var diffRowsHtml = '';
         if (pairDiff && (pairDiff.deletedRows.length > 0 || pairDiff.addedRows.length > 0 || pairDiff.editedCells.length > 0)) {
@@ -35817,12 +36523,14 @@
         inspectorBodyHtml = renderHistorySnapshotPreviewHtml(inspectorBot, {
           searchQuery: m.previewSearch,
           showAll: Boolean(m.previewShowAll),
+          wrapText: Boolean(m.previewWrapText),
           highlightRowMap: highlightRowMap,
-          flexFill: true
+          flexFill: true,
+          minHeight: '240px'
         });
       }
 
-      var html = '<div class="modal-backdrop" id="m-bg"><div class="modal-card wide fh-excel-modal" id="m-card">' +
+      var html = '<div class="modal-backdrop" id="m-bg"><div class="modal-card wide fh-excel-modal ' + (m.previewExpanded ? 'is-preview-max' : '') + '" id="m-card">' +
         '<header class="modal-header" style="padding:11px 16px;">' +
           '<div style="display:flex;align-items:center;gap:10px;min-width:0;">' +
             icon('history', 20) +
@@ -35832,6 +36540,7 @@
             '</div>' +
           '</div>' +
           '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+            '<button type="button" id="fvh-toggle-expand" class="btn btn-outline" style="font-size:11px;padding:6px 10px;background:rgba(255,255,255,0.16);color:#fff;border-color:rgba(255,255,255,0.35);">' + (m.previewExpanded ? 'Exit Full Screen' : 'Full Screen Table') + '</button>' +
             (activeLiveBot ? '<button type="button" id="fvh-save-cp" class="btn btn-green" style="font-size:11px;padding:6px 10px;">' + icon('plus', 13) + '<span>Save Checkpoint</span></button>' : '') +
             '<button type="button" id="fvh-open-vault" class="btn btn-outline" style="font-size:11px;padding:6px 10px;background:rgba(255,255,255,0.12);color:#fff;border-color:rgba(255,255,255,0.28);">' + icon('folder', 13) + '<span>All Folders Backup</span></button>' +
             '<button class="icon-btn" id="fvh-close">' + icon('close', 18) + '</button>' +
@@ -35864,7 +36573,7 @@
             '<option value="RESTORED"' + (m.changeFilter === 'RESTORED' ? ' selected' : '') + '>Restored</option>' +
           '</select>' +
         '</div>' +
-        '<div class="fh-excel-split">' +
+        '<div class="fh-excel-split ' + (m.timelineCollapsed ? 'is-timeline-collapsed' : '') + '">' +
           '<div class="fh-timeline-pane">' +
             '<div class="fh-timeline-scroll">' + timelineHtml + '</div>' +
           '</div>' +
@@ -35881,6 +36590,7 @@
                   '</div>' +
                 '</div>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
+                  '<button type="button" id="fvh-toggle-timeline" class="btn btn-outline" style="padding:6px 10px;font-size:11px;">' + (m.timelineCollapsed ? 'Show Timeline' : 'Hide Timeline') + '</button>' +
                   ((!isLiveSelected && selectedSnap && inspectorBot && canRestorePerm) ? '<button type="button" id="fvh-restore-selected" class="btn btn-green" style="padding:6px 12px;font-size:11.5px;">' + icon('restore', 14) + '<span>Restore This Version</span></button>' : '') +
                   ((!isLiveSelected && selectedSnap && inspectorBot && canAddFilePerm) ? '<button type="button" id="fvh-copy-selected" class="btn btn-primary" style="padding:6px 12px;font-size:11.5px;">' + icon('copy', 14) + '<span>Copy to New Table</span></button>' : '') +
                   ((inspectorBot && typeof exportBotExcel === 'function') ? '<button type="button" id="fvh-export-excel" class="btn btn-outline" style="padding:6px 10px;font-size:11.5px;">' + icon('excel', 13) + '<span>Excel</span></button>' : '') +
@@ -35888,16 +36598,17 @@
               '</div>' +
               copyFormHtml +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
-                '<div style="display:flex;gap:4px;">' +
+                '<div style="display:flex;gap:4px;flex-wrap:wrap;">' +
                   '<button type="button" class="btn ' + (m.inspectorTab === 'table' ? 'btn-dark-blue' : 'btn-outline') + '" id="fvh-tab-table" style="padding:5px 10px;font-size:11px;">Full Table Data (' + (inspectorBot ? (inspectorBot.rows || []).length : 0) + ')</button>' +
                   '<button type="button" class="btn ' + (m.inspectorTab === 'diff' ? 'btn-dark-blue' : 'btn-outline') + '" id="fvh-tab-diff" style="padding:5px 10px;font-size:11px;">Changes &amp; Deleted Data' + (totalDiffBadgeCount > 0 ? (' (' + totalDiffBadgeCount + ')') : '') + '</button>' +
+                  (m.inspectorTab === 'table' && inspectorBot ? '<button type="button" id="fvh-toggle-wrap" class="btn ' + (m.previewWrapText ? 'btn-dark-blue' : 'btn-outline') + '" style="padding:5px 10px;font-size:11px;">Wrap Cells</button>' : '') +
                 '</div>' +
                 (m.inspectorTab === 'table' && inspectorBot
                   ? '<input id="fvh-snap-search" class="form-input" placeholder="Search rows, customer, rominbalce, paid, date..." style="max-width:290px;padding:5px 10px;font-size:11.5px;" value="' + esc(m.previewSearch || '') + '" />'
                   : '') +
               '</div>' +
             '</div>' +
-            '<div style="flex:1 1 auto;min-height:0;display:flex;flex-direction:column;padding:12px 14px;overflow:hidden;">' +
+            '<div style="flex:1 1 auto;min-height:240px;display:flex;flex-direction:column;padding:12px 14px;overflow:auto;-webkit-overflow-scrolling:touch;">' +
               inspectorBodyHtml +
             '</div>' +
           '</div>' +
@@ -35908,6 +36619,14 @@
       document.getElementById('m-bg').onclick = closeModal;
       document.getElementById('m-card').onclick = function (e) { e.stopPropagation(); };
       document.getElementById('fvh-close').onclick = closeModal;
+      var expandBtn = document.getElementById('fvh-toggle-expand');
+      if (expandBtn) expandBtn.onclick = function () { m.previewExpanded = !m.previewExpanded; renderFileHistoryModal(m); };
+      var togTimelineBtn = document.getElementById('fvh-toggle-timeline');
+      if (togTimelineBtn) togTimelineBtn.onclick = function () { m.timelineCollapsed = !m.timelineCollapsed; renderFileHistoryModal(m); };
+      var togWrapBtn = document.getElementById('fvh-toggle-wrap');
+      if (togWrapBtn) togWrapBtn.onclick = function () { m.previewWrapText = !m.previewWrapText; renderFileHistoryModal(m); };
+      var fbLiveBtn = document.getElementById('fvh-fallback-live');
+      if (fbLiveBtn) fbLiveBtn.onclick = function () { m.selectedSnapId = '__LIVE__'; m.inspectorTab = 'table'; renderFileHistoryModal(m); };
       document.getElementById('fvh-file-sel').onchange = function (e) {
         m.botId = e.target.value;
         m.selectedSnapId = null;
@@ -43325,7 +44044,13 @@
         if (state.dashReportFolder && state.dashReportFolder !== 'all' && typeof canUserAccessFolder === 'function' && !canUserAccessFolder(state.dashReportFolder)) {
           state.dashReportFolder = 'all';
         }
-        if (isAccessUnlocked() && !isCurrentUserRevoked()) renderApp(true);
+        if (isAccessUnlocked() && !isCurrentUserRevoked()) {
+          if (typeof emitUserHomepageArrivalIfApplicable === 'function') emitUserHomepageArrivalIfApplicable();
+          renderApp(true);
+        }
+      }
+      if (isAccessUnlocked() && !isCurrentUserRevoked() && typeof emitUserHomepageArrivalIfApplicable === 'function') {
+        emitUserHomepageArrivalIfApplicable();
       }
     }
     if (isLikelyTelegramEnvironment() && isAppOnline()) {

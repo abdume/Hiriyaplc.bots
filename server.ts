@@ -342,6 +342,7 @@ interface TrackedUserRecord {
   telegramId: string;
   telegramUsername: string;
   telegramFullName?: string;
+  ruleId?: string;
   ip: string;
   blocked: boolean;
   blockExpiresAt: number | null;
@@ -358,6 +359,14 @@ interface TrackedUserRecord {
   lastSeen: string;
   lastAction?: string;
   lastBotName?: string;
+  lastOpenedAt?: string;
+  lastOpenedBotId?: string;
+  lastOpenedBotName?: string;
+  lastChangedAt?: string;
+  lastChangedBotId?: string;
+  lastChangedBotName?: string;
+  lastChangeAction?: string;
+  lastChangeSummary?: string;
   homepageSeenAt?: string;
   homepageRuleId?: string;
   homepageRuleUpdatedAt?: string;
@@ -377,6 +386,7 @@ interface ActivityLogRecord {
   telegramUsername?: string;
   telegramFullName?: string;
   platform?: string;
+  ruleId?: string;
   botId?: string;
   botName?: string;
   summary: string;
@@ -1832,11 +1842,14 @@ function upsertServerTrackedUser(input: {
   deviceLabel?: string;
   telegramId?: string;
   telegramUsername?: string;
+  ruleId?: string;
   platform?: string;
   source?: string;
   ip?: string;
   action?: string;
+  botId?: string;
   botName?: string;
+  summary?: string;
   deltaSeconds?: number;
   timestamp?: string;
 }): { user: TrackedUserRecord; isNew: boolean } {
@@ -1845,6 +1858,7 @@ function upsertServerTrackedUser(input: {
   const devId = String(input.deviceId || '').trim();
   const tgId = String(input.telegramId || '').trim();
   const tgUser = String(input.telegramUsername || '').trim();
+  const ruleId = String(input.ruleId || '').trim();
   const primaryId = actorRaw || (tgId ? `tg_${tgId}` : devId ? `dev_${devId}` : '');
   const fallbackLabel = input.label || actorRaw || (tgUser ? `${tgUser} (${tgId})` : tgId || input.deviceLabel || devId || 'Unknown User');
 
@@ -1855,6 +1869,11 @@ function upsertServerTrackedUser(input: {
         (u.telegramId && normKey(u.telegramId) === normKey(tgId)) ||
         matchesIdentity(u.id, primaryId) ||
         matchesIdentity(u.actor, actorRaw),
+    );
+  }
+  if (!existing && ruleId) {
+    existing = activityStore.users.find(
+      (u) => (u.ruleId && u.ruleId === ruleId) || (u.homepageRuleId && u.homepageRuleId === ruleId),
     );
   }
   if (!existing && primaryId) {
@@ -1890,6 +1909,7 @@ function upsertServerTrackedUser(input: {
       deviceLabel: input.deviceLabel || '',
       telegramId: tgId,
       telegramUsername: tgUser,
+      ruleId: ruleId || undefined,
       ip: input.ip || '',
       blocked: false,
       blockExpiresAt: null,
@@ -1915,6 +1935,7 @@ function upsertServerTrackedUser(input: {
   if (input.deviceLabel) existing.deviceLabel = input.deviceLabel;
   if (tgId) existing.telegramId = tgId;
   if (tgUser) existing.telegramUsername = tgUser;
+  if (ruleId) existing.ruleId = ruleId;
   if (input.platform && existing.role !== 'admin' && existing.role !== 'cyber_security_manager') {
     existing.platform = input.platform;
   }
@@ -1938,12 +1959,30 @@ function upsertServerTrackedUser(input: {
     existing.activeSeconds = (existing.activeSeconds || 0) + Math.round(delta);
   }
 
+  const actUp = String(input.action || '').toUpperCase();
   if (input.action) existing.lastAction = input.action;
   if (input.botName) existing.lastBotName = input.botName;
-  if (input.action === 'OPEN') existing.opens = (existing.opens || 0) + 1;
-  else if (input.action === 'ADD') existing.adds = (existing.adds || 0) + 1;
-  else if (input.action === 'EDIT') existing.edits = (existing.edits || 0) + 1;
-  else if (input.action === 'DELETE') existing.deletes = (existing.deletes || 0) + 1;
+  if (actUp === 'OPEN') {
+    existing.opens = (existing.opens || 0) + 1;
+    const prevOpenMs = existing.lastOpenedAt ? Date.parse(existing.lastOpenedAt) || 0 : 0;
+    if (seenMs >= prevOpenMs) {
+      existing.lastOpenedAt = nowIso;
+      if (input.botId) existing.lastOpenedBotId = input.botId;
+      if (input.botName) existing.lastOpenedBotName = input.botName;
+    }
+  } else if (actUp === 'ADD' || actUp === 'EDIT' || actUp === 'DELETE') {
+    if (actUp === 'ADD') existing.adds = (existing.adds || 0) + 1;
+    else if (actUp === 'EDIT') existing.edits = (existing.edits || 0) + 1;
+    else if (actUp === 'DELETE') existing.deletes = (existing.deletes || 0) + 1;
+    const prevChMs = existing.lastChangedAt ? Date.parse(existing.lastChangedAt) || 0 : 0;
+    if (seenMs >= prevChMs) {
+      existing.lastChangedAt = nowIso;
+      if (input.botId) existing.lastChangedBotId = input.botId;
+      if (input.botName) existing.lastChangedBotName = input.botName;
+      existing.lastChangeAction = actUp;
+      if (input.summary) existing.lastChangeSummary = input.summary.slice(0, 240);
+    }
+  }
 
   // Enforce any active block on actor / deviceId / telegramId
   const blk = getBlockStatusForIdentity({
@@ -2066,7 +2105,10 @@ function upsertServerHomepageReceipt(receipt: UserHomepageReceipt, trackedUser?:
     const tuPrevMs = trackedUser.homepageSeenAt ? Date.parse(trackedUser.homepageSeenAt) || 0 : 0;
     if (nextMs >= tuPrevMs) {
       trackedUser.homepageSeenAt = receipt.seenAt;
-      if (receipt.ruleId) trackedUser.homepageRuleId = receipt.ruleId;
+      if (receipt.ruleId) {
+        trackedUser.homepageRuleId = receipt.ruleId;
+        trackedUser.ruleId = receipt.ruleId;
+      }
       if (receipt.ruleUpdatedAt) trackedUser.homepageRuleUpdatedAt = receipt.ruleUpdatedAt;
       trackedUser.homepageFolders = receipt.folders;
       trackedUser.homepageTables = receipt.tables;
@@ -2315,6 +2357,7 @@ async function startServer(): Promise<void> {
       platform,
       source,
     });
+    const ruleIdBody = String((hpReceipt && hpReceipt.ruleId) || body.ruleId || '').trim();
     if (actor || deviceId || telegramId) {
       const up = upsertServerTrackedUser({
         actor,
@@ -2323,6 +2366,7 @@ async function startServer(): Promise<void> {
         deviceLabel: customDeviceLabel || uaInfo.deviceLabel,
         telegramId,
         telegramUsername,
+        ruleId: ruleIdBody || undefined,
         platform,
         source,
         ip,
@@ -2434,6 +2478,7 @@ async function startServer(): Promise<void> {
       const ts = String(e.timestamp || new Date().toISOString());
       const botId = String(e.botId || '');
       const botName = String(e.botName || 'Workspace');
+      const ruleId = String(e.ruleId || body.ruleId || '').trim();
       const summary = String(e.summary || '');
       const changeReport = sanitizeChangeReport(e.changeReport || body.changeReport);
 
@@ -2451,6 +2496,7 @@ async function startServer(): Promise<void> {
           telegramUsername,
           telegramFullName,
           platform,
+          ruleId: ruleId || undefined,
           botId,
           botName,
           summary,
@@ -2492,11 +2538,14 @@ async function startServer(): Promise<void> {
           deviceLabel,
           telegramId,
           telegramUsername,
+          ruleId: ruleId || undefined,
           platform,
           source,
           ip: isTgSource ? '' : ip,
           action,
+          botId,
           botName,
+          summary,
           timestamp: ts,
         });
         changed = true;
