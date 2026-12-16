@@ -5892,6 +5892,31 @@
       trySpeechSynthesisFallback();
     }
 
+    var _tbLastSurfaceTransitionAt = Date.now();
+    var _tbDesktopOpenCleanUntil = Date.now() + 550;
+
+    function markDesktopSurfaceTransition(graceMs) {
+      var now = Date.now();
+      _tbLastSurfaceTransitionAt = now;
+      var until = now + (typeof graceMs === 'number' ? graceMs : 520);
+      if (!_tbDesktopOpenCleanUntil || until > _tbDesktopOpenCleanUntil) {
+        _tbDesktopOpenCleanUntil = until;
+      }
+    }
+
+    function isRecentSurfaceTransitionGuard() {
+      var now = Date.now();
+      return now < (_tbDesktopOpenCleanUntil || 0) || (now - (_tbLastSurfaceTransitionAt || 0) < 520);
+    }
+
+    function blurActiveElementSafe() {
+      try {
+        if (document.activeElement && typeof document.activeElement.blur === 'function') {
+          document.activeElement.blur();
+        }
+      } catch (eBlur) {}
+    }
+
     function dismissBrandSplash(fromUserGesture) {
       if (_dailyVoiceCtrl.splashDismissed) return;
       _dailyVoiceCtrl.splashDismissed = true;
@@ -5901,7 +5926,9 @@
       }
       if (fromUserGesture) {
         unlockAudioCtxSync();
+        markDesktopSurfaceTransition(520);
       }
+      blurActiveElementSafe();
       var root = document.getElementById('splash-root');
       if (root) {
         var scr = root.querySelector ? root.querySelector('.tb-splash-screen') : null;
@@ -5965,6 +5992,7 @@
       var splashEl = document.getElementById('tb-splash-screen');
       var enterBtn = document.getElementById('splash-enter-btn');
       var handleSplashTap = function (e) {
+        if (e && typeof e.preventDefault === 'function') e.preventDefault();
         if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
         dismissBrandSplash(true);
       };
@@ -17718,7 +17746,9 @@
       };
 
       document.querySelectorAll('[data-folder]').forEach(function (btn) {
-        btn.onclick = function () {
+        btn.onclick = function (e) {
+          if (e && e.isTrusted === false) return;
+          if (typeof isRecentSurfaceTransitionGuard === 'function' && isRecentSurfaceTransitionGuard()) return;
           var nextF = btn.getAttribute('data-folder');
           if (!nextF || nextF === 'all') {
             closeFocusedFolder();
@@ -17905,8 +17935,15 @@
           openModal('rename_item', { kind: 'folder', folderName: state.selectedFolder });
         }
       };
+      var handleUserAddFolderTrigger = function (e) {
+        if (e && e.isTrusted === false) return;
+        if (typeof isRecentSurfaceTransitionGuard === 'function' && isRecentSurfaceTransitionGuard()) return;
+        if (e && typeof e.preventDefault === 'function') e.preventDefault();
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        openModal('add_folder', { fromUserAction: true });
+      };
       var addFldBtn = document.getElementById('btn-add-folder');
-      if (addFldBtn) addFldBtn.onclick = function () { openModal('add_folder'); };
+      if (addFldBtn) addFldBtn.onclick = handleUserAddFolderTrigger;
       document.querySelectorAll('[data-send-assigned-folder]').forEach(function (btn) {
         btn.onclick = function (e) {
           if (e && e.stopPropagation) e.stopPropagation();
@@ -17927,12 +17964,14 @@
       });
       document.querySelectorAll('[data-folder-menu-act]').forEach(function (item) {
         item.onclick = function (e) {
+          if (e && e.isTrusted === false) return;
           e.stopPropagation();
           var act = item.getAttribute('data-folder-menu-act');
           var fn = item.getAttribute('data-folder-name');
           state.activeFolderMenuId = null;
           if (!fn || !canUserAccessFolder(fn)) return;
           if (act === 'open') {
+            if (typeof isRecentSurfaceTransitionGuard === 'function' && isRecentSurfaceTransitionGuard()) return;
             state.folderUnlockError = '';
             state.confirmDeleteFolder = '';
             state.selectedFolder = fn;
@@ -18043,7 +18082,7 @@
       var offBannerSync = document.getElementById('btn-offline-banner-sync');
       if (offBannerSync) offBannerSync.onclick = function () { syncAllNow('manual'); };
       var sbAddFld = document.getElementById('sb-btn-add-folder');
-      if (sbAddFld) sbAddFld.onclick = function () { openModal('add_folder'); };
+      if (sbAddFld) sbAddFld.onclick = handleUserAddFolderTrigger;
     }
 
     function buildBlankRowForBot(bot) {
@@ -23585,11 +23624,15 @@
       var drSignoutBtn = document.getElementById('drawer-signout');
       if (drSignoutBtn) drSignoutBtn.onclick = handleDrawerAuthAction;
       document.querySelectorAll('[data-nav]').forEach(function (btn) {
-        btn.onclick = function () {
+        btn.onclick = function (e) {
+          if (e && e.isTrusted === false) return;
           var v = btn.getAttribute('data-nav');
           state.drawerOpen = false; renderDrawer();
           if (v === 'new_table') createInstantBot(false);
-          else if (v === 'add_folder') openModal('add_folder');
+          else if (v === 'add_folder') {
+            if (typeof isRecentSurfaceTransitionGuard === 'function' && isRecentSurfaceTransitionGuard()) return;
+            openModal('add_folder', { fromUserAction: true });
+          }
           else if (v === 'all_bots') { closeFocusedFolder(); state.activeBotId = null; renderApp(); }
           else if (v === 'cyber_control') openModal('cyber_control', { tab: 'control' });
           else if (v === 'notifications') openModal('notifications', { tab: 'inbox' });
@@ -23893,17 +23936,32 @@
           }
         }
 
-        clearLockoutCountdownTimer();
-        state.lockError = '';
-        state.lockShake = false;
-        stopDailyVoicePlayback(false);
-        var unlockFmt = markAppOpenedNow(null, 'unlock');
-        unlockAppSession();
-        renderApp();
-        var unlockedUser = getActiveGreetingUser();
-        showToast(unlockedUser
-          ? ('እንኳን ደህና መጡ, ' + unlockedUser.displayName + '! · Hiriya Salt Production PLC')
-          : 'እንኳን ደህና መጡ · Hiriya Salt Production PLC');
+        if (window._tbUnlockSubmitting) return;
+        window._tbUnlockSubmitting = true;
+        try {
+          clearLockoutCountdownTimer();
+          blurActiveElementSafe();
+          state.lockError = '';
+          state.lockShake = false;
+          stopDailyVoicePlayback(false);
+          state.selectedFolder = 'all';
+          state.dashReportFolder = 'all';
+          state.activeBotId = null;
+          state.drawerOpen = false;
+          state.activeFolderMenuId = null;
+          state.activeCardMenuId = null;
+          if (state.modal && state.modal.type !== 'supabase') state.modal = null;
+          markDesktopSurfaceTransition(580);
+          var unlockFmt = markAppOpenedNow(null, 'unlock');
+          unlockAppSession();
+          renderApp();
+          var unlockedUser = getActiveGreetingUser();
+          showToast(unlockedUser
+            ? ('እንኳን ደህና መጡ, ' + unlockedUser.displayName + '! · Hiriya Salt Production PLC')
+            : 'እንኳን ደህና መጡ · Hiriya Salt Production PLC');
+        } finally {
+          setTimeout(function () { window._tbUnlockSubmitting = false; }, 120);
+        }
 
         setTimeout(function () {
           try {
@@ -24191,9 +24249,14 @@
           showToast('Admin / Cyber Control PIN required.');
           return;
         }
-        if (type === 'add_folder' && !hasUserPermission('addFile')) {
-          showToast('Permission denied: Add File');
-          return;
+        if (type === 'add_folder') {
+          if (!hasUserPermission('addFile')) {
+            showToast('Permission denied: Add File');
+            return;
+          }
+          if (!opt.fromUserAction || (typeof isRecentSurfaceTransitionGuard === 'function' && isRecentSurfaceTransitionGuard())) {
+            return;
+          }
         }
         if (type === 'folder_add_column') {
           var facF = opt.folder || state.selectedFolder || '';
@@ -31328,10 +31391,16 @@
     }
 
     function scheduleStartupOneDriveResumeFlush() {
-      var hasQueued = Object.keys(_odState.queuedBots || {}).length > 0 ||
-        Object.keys(_odState.queuedFolders || {}).length > 0 ||
-        Boolean(_odState.queuedFullWorkspace);
-      if (!hasQueued) return;
+      var hasQueuedBots = Object.keys(_odState.queuedBots || {}).length > 0;
+      if (!hasQueuedBots) {
+        if (Object.keys(_odState.queuedFolders || {}).length > 0 || _odState.queuedFullWorkspace) {
+          _odState.queuedFolders = {};
+          _odState.queuedFullWorkspace = false;
+          persistOneDriveQueueMeta();
+          refreshOneDriveUiWidgets();
+        }
+        return;
+      }
       if (_odStartupFlushTimer) clearTimeout(_odStartupFlushTimer);
       _odStartupFlushTimer = setTimeout(function () {
         _odStartupFlushTimer = null;
@@ -32506,6 +32575,13 @@
       var botIds = Object.keys(_odState.queuedBots || {});
       var folderNames = Object.keys(_odState.queuedFolders || {});
       var needWorkspace = Boolean(_odState.queuedFullWorkspace);
+      if (reason === 'startup_resume' && !botIds.length) {
+        _odState.queuedFolders = {};
+        _odState.queuedFullWorkspace = false;
+        persistOneDriveQueueMeta();
+        refreshOneDriveUiWidgets();
+        return true;
+      }
       if (!botIds.length && !folderNames.length && !needWorkspace) return true;
 
       _odSyncWorkerPromise = (async function () {
