@@ -65,50 +65,159 @@ function parseNumericValue(raw: unknown): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+
 function evaluateSimpleFormula(
-  rawExpr: string,
-  row: BotRow,
-  columns: ColumnDef[],
+  rawExpr: string, row: BotRow, columns: ColumnDef[],
+  rows: BotRow[] = [row], rowIndex = Math.max(0, rows.indexOf(row)), depth = 0,
 ): string | number {
-  const trimmed = rawExpr.trim();
-  if (!trimmed.startsWith('=')) return rawExpr;
-  let expr = trimmed.slice(1).trim();
-  if (!expr) return '';
+  void rowIndex;
+  if (depth > 20) return rawExpr;
+  const source = rawExpr.trim();
+  if (!source.startsWith('=')) return rawExpr;
+  const colLetters = (n: number) => {
+    let out = '';
+    while (n > 0) { const r = (n - 1) % 26; out = String.fromCharCode(65 + r) + out; n = Math.floor((n - 1) / 26); }
+    return out;
+  };
+  const colNumber = (s: string) => s.toUpperCase().split('').reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0);
+  const colMap = new Map(columns.map((c, i) => [colLetters(i + 1), c]));
+  const num = (v: unknown): number => {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    return parseNumericValue(v);
+  };
+  const cell = (ref: string): unknown => {
+    const m = ref.match(/^\$?([A-Z]+)\$?(\d+)$/i);
+    if (!m) return 0;
+    const target = rows[Number(m[2]) - 1];
+    const col = colMap.get(m[1].toUpperCase());
+    if (!target || !col) return 0;
+    const value = target[col.id];
+    return typeof value === 'string' && value.trim().startsWith('=')
+      ? evaluateSimpleFormula(value, target, columns, rows, Number(m[2]) - 1, depth + 1) : value ?? 0;
+  };
+  const flatten = (v: any): any[] => Array.isArray(v) ? v.flatMap(flatten) : [v];
+  const criteria = (v: any, c: any): boolean => {
+    const m = String(c ?? '').match(/^(>=|<=|<>|>|<|=)(.*)$/);
+    if (!m) return String(v).toLowerCase() === String(c ?? '').toLowerCase();
+    const rhs = m[2].replace(/^"|"$/g, '');
+    const a = num(v), b = Number(rhs);
+    return m[1] === '>' ? a > b : m[1] === '<' ? a < b : m[1] === '>=' ? a >= b :
+      m[1] === '<=' ? a <= b : m[1] === '<>' ? String(v) !== rhs : String(v) === rhs || a === b;
+  };
 
-  // Replace {Column Name} tokens with row values
-  expr = expr.replace(/\{([^}]+)\}/g, (_, colName: string) => {
-    const targetName = colName.trim().toLowerCase();
-    const matchedCol = columns.find((c) => c.name.trim().toLowerCase() === targetName);
-    if (!matchedCol) return '0';
-    return String(parseNumericValue(row[matchedCol.id]));
-  });
-
-  // Safe arithmetic evaluation only on numeric/operator expressions
-  if (/^[0-9+\-*/().\s]+$/.test(expr)) {
-    try {
-      const fn = new Function(`"use strict"; return (${expr});`);
-      const res = fn();
-      if (typeof res === 'number' && Number.isFinite(res)) {
-        return res;
-      }
-    } catch {
-      return rawExpr;
+  const tokens = source.slice(1).match(/\s*(\$?[A-Z]+\$?\d+|\{[^}]+\}|\d+(?:\.\d+)?|"(?:[^"]|"")*"|<=|>=|<>|[A-Za-z_][A-Za-z0-9_.]*|[()+\-*/^,:<>=])\s*/gi) || [];
+  let pos = 0;
+  const peek = () => tokens[pos]?.trim() || '';
+  const pop = () => tokens[pos++]?.trim() || '';
+  type V = any;
+  const primary = (): V => {
+    const t = pop();
+    if (!t) return 0;
+    if (t === '(') { const v = compare(); if (peek() === ')') pop(); return v; }
+    if (t.startsWith('"')) return t.slice(1, -1).replace(/""/g, '"');
+    if (/^\d/.test(t)) return Number(t);
+    if (t.startsWith('{')) {
+      const c = columns.find(x => x.name.toLowerCase() === t.slice(1, -1).trim().toLowerCase());
+      return c ? row[c.id] ?? 0 : 0;
     }
-  }
-  return rawExpr;
+    if (/^\$?[A-Z]+\$?\d+$/i.test(t)) return cell(t);
+    if (/^[A-Za-z_]/.test(t)) {
+      const name = t.toUpperCase();
+      if (name === 'TRUE') return true;
+      if (name === 'FALSE') return false;
+      if (peek() !== '(') {
+        const c = columns.find(x => x.name.toLowerCase() === t.toLowerCase());
+        return c ? row[c.id] ?? 0 : 0;
+      }
+      pop();
+      const args: V[] = [];
+      while (peek() && peek() !== ')') { args.push(compare()); if (peek() === ',') pop(); else break; }
+      if (peek() === ')') pop();
+      const vals = flatten(args[0] ?? 0);
+      if (name === 'IF') return args[0] ? args[1] ?? false : args[2] ?? false;
+      if (name === 'SUM') return vals.reduce((a, v) => a + num(v), 0);
+      if (name === 'AVERAGE') return vals.length ? vals.reduce((a, v) => a + num(v), 0) / vals.length : 0;
+      if (name === 'COUNTIF') return vals.filter(v => criteria(v, args[1])).length;
+      if (name === 'SUMIF') {
+        const tests = flatten(args[0] ?? 0), sums = flatten(args[2] ?? args[0] ?? 0);
+        return tests.reduce((a, v, i) => a + (criteria(v, args[1]) ? num(sums[i]) : 0), 0);
+      }
+      if (name === 'SUMIFS') {
+        const sums = flatten(args[0] ?? 0);
+        return sums.reduce((total, v, i) => {
+          for (let j = 1; j + 1 < args.length; j += 2) if (!criteria(flatten(args[j])[i], args[j + 1])) return total;
+          return total + num(v);
+        }, 0);
+      }
+      if (name === 'FILTER') {
+        const data = flatten(args[0] ?? 0), include = flatten(args[1] ?? 0);
+        const result = data.filter((_, i) => Boolean(include[i]));
+        return result.length ? result.join(', ') : args[2] ?? '';
+      }
+      return 0;
+    }
+    return 0;
+  };
+  const range = (): V => {
+    const startPos = pos, first = primary();
+    if (peek() !== ':') return first;
+    pop(); const end = pop();
+    const a = tokens[startPos]?.trim().match(/^\$?([A-Z]+)\$?(\d+)$/i);
+    const b = end.match(/^\$?([A-Z]+)\$?(\d+)$/i);
+    if (!a || !b) return first;
+    const out: V[] = [];
+    for (let r = Math.min(+a[2], +b[2]); r <= Math.max(+a[2], +b[2]); r++)
+      for (let c = Math.min(colNumber(a[1]), colNumber(b[1])); c <= Math.max(colNumber(a[1]), colNumber(b[1])); c++)
+        out.push(cell(`${colLetters(c)}${r}`));
+    return out;
+  };
+  const power = (): V => { let v = range(); while (peek() === '^') { pop(); v = num(v) ** num(range()); } return v; };
+  const product = (): V => { let v = power(); while (peek() === '*' || peek() === '/') { const op = pop(), b = num(power()); v = op === '*' ? num(v) * b : b ? num(v) / b : 0; } return v; };
+  const sum = (): V => { let v = product(); while (peek() === '+' || peek() === '-') { const op = pop(), b = num(product()); v = op === '+' ? num(v) + b : num(v) - b; } return v; };
+  const compare = (): V => {
+    const a = sum(), op = peek();
+    if (['=', '<>', '>', '<', '>=', '<='].includes(op)) {
+      pop(); const b = sum();
+      const test = (left: any, right: any): boolean =>
+        op === '=' ? String(left) === String(right) || (left !== '' && right !== '' && Number.isFinite(Number(left)) && Number.isFinite(Number(right)) && Number(left) === Number(right)) : op === '<>' ? String(left) !== String(right) :
+        op === '>' ? num(left) > num(right) : op === '<' ? num(left) < num(right) : op === '>=' ? num(left) >= num(right) : num(left) <= num(right);
+      if (Array.isArray(a)) return a.map((v, i) => test(v, Array.isArray(b) ? b[i] : b));
+      if (Array.isArray(b)) return b.map(v => test(a, v));
+      return test(a, b);
+    }
+    return a;
+  };
+  try { const v = compare(); return Array.isArray(v) ? v.join(', ') : typeof v === 'number' && Number.isFinite(v) ? v : String(v ?? ''); }
+  catch { return rawExpr; }
 }
+
+function shiftFormulaReferences(formula: string, rowDelta: number, colDelta: number): string {
+  return formula.replace(/(\$?)([A-Z]{1,3})(\$?)(\d+)/gi, (_m, cl, letters, rl, row) => {
+    const col = letters.toUpperCase().split('').reduce((n: number, c: string) => n * 26 + c.charCodeAt(0) - 64, 0);
+    const nextCol = cl ? col : Math.max(1, col + colDelta);
+    const nextRow = rl ? Number(row) : Math.max(1, Number(row) + rowDelta);
+    let name = '', n = nextCol;
+    while (n) { const r = (n - 1) % 26; name = String.fromCharCode(65 + r) + name; n = Math.floor((n - 1) / 26); }
+    return `${cl}${name}${rl}${nextRow}`;
+  });
+}
+
+void shiftFormulaReferences;
 
 function formatPreparedCellValue(
   val: unknown,
   meta: PreparedColumnMeta,
   row?: BotRow,
   columns?: ColumnDef[],
+  rows?: BotRow[],
+  rowIndex?: number,
 ): string {
   if (val === undefined || val === null || val === '') return '—';
 
   let resolvedVal: unknown = val;
   if (typeof val === 'string' && val.trim().startsWith('=') && row && columns) {
-    resolvedVal = evaluateSimpleFormula(val, row, columns);
+    resolvedVal = evaluateSimpleFormula(val, row, columns, rows, rowIndex);
   }
 
   if (meta.isNumeric || (meta.isFormula && typeof resolvedVal === 'number')) {
@@ -224,6 +333,7 @@ const InlineCellInput: React.FC<InlineCellInputProps> = React.memo(
 interface TableRowProps {
   row: BotRow;
   rowIndex: number;
+  allRows: BotRow[];
   columns: ColumnDef[];
   columnMetas: PreparedColumnMeta[];
   isSelected: boolean;
@@ -234,12 +344,14 @@ interface TableRowProps {
   onCommitInlineCell: (rowId: string, colId: string, rawVal: string) => void;
   onCancelInlineEdit: () => void;
   onToggleCheckboxCell: (rowId: string, colId: string) => void;
+  onFillFormula: (sourceRowId: string, sourceColId: string, targetRowId: string, targetColId: string) => void;
 }
 
 const MemoTableRow: React.FC<TableRowProps> = React.memo(
   ({
     row,
     rowIndex,
+    allRows,
     columns,
     columnMetas,
     isSelected,
@@ -250,9 +362,11 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
     onCommitInlineCell,
     onCancelInlineEdit,
     onToggleCheckboxCell,
+    onFillFormula,
   }) => {
     return (
       <tr
+        style={row._fillColor ? { backgroundColor: String(row._fillColor) } : undefined}
         className={`border-b border-gray-200 hover:bg-blue-50/40 ${
           isSelected
             ? 'bg-blue-50/90'
@@ -310,10 +424,24 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
               onDoubleClick={() => {
                 if (!meta.isDate) onOpenWritePadCell(row.id, col.id);
               }}
-              className={`border-r border-gray-200 text-gray-800 ${
+              draggable={typeof cellValue === 'string' && cellValue.trim().startsWith('=')}
+              onDragStart={(e) => {
+                if (typeof cellValue !== 'string' || !cellValue.trim().startsWith('=')) { e.preventDefault(); return; }
+                e.dataTransfer.setData('application/x-tablebot-formula', JSON.stringify({ rowId: row.id, colId: col.id }));
+                e.dataTransfer.effectAllowed = 'copy';
+              }}
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                try {
+                  const source = JSON.parse(e.dataTransfer.getData('application/x-tablebot-formula')) as { rowId: string; colId: string };
+                  if (source.rowId && source.colId) onFillFormula(source.rowId, source.colId, row.id, col.id);
+                } catch { /* ignore unrelated drops */ }
+              }}
+              className={`${columns[0]?.id === col.id ? 'sticky left-12 z-10 bg-white' : ''} border-r border-gray-200 text-gray-800 ${
                 isEditing ? 'p-0 bg-blue-50' : 'px-3 py-2 cursor-text'
               }`}
-              style={isEditing ? { textAlign: col.style.align || 'left', backgroundColor: '#EFF6FF' } : meta.cellStyle}
+              style={isEditing ? { textAlign: col.style.align || 'left', backgroundColor: '#EFF6FF' } : (columns[0]?.id === col.id ? { ...meta.cellStyle, backgroundColor: row._fillColor ? String(row._fillColor) : '#FFFFFF' } : meta.cellStyle)}
             >
               {isEditing ? (
                 <InlineCellInput
@@ -333,7 +461,7 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                     }`}
                     style={meta.spanStyle}
                   >
-                    {formatPreparedCellValue(cellValue, meta, row, columns)}
+                    {formatPreparedCellValue(cellValue, meta, row, columns, allRows, rowIndex)}
                   </span>
                   {meta.isDate && (
                     <Calendar
@@ -349,6 +477,26 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
       </tr>
     );
   },
+  (prev, next) => {
+    const hasFormula = prev.columns.some((column) => {
+      const value = prev.row[column.id];
+      return typeof value === 'string' && value.trim().startsWith('=');
+    });
+    return prev.row === next.row &&
+      prev.rowIndex === next.rowIndex &&
+      prev.columns === next.columns &&
+      prev.columnMetas === next.columnMetas &&
+      prev.isSelected === next.isSelected &&
+      prev.editingColId === next.editingColId &&
+      prev.onToggleRowSelect === next.onToggleRowSelect &&
+      prev.onActivateCell === next.onActivateCell &&
+      prev.onOpenWritePadCell === next.onOpenWritePadCell &&
+      prev.onCommitInlineCell === next.onCommitInlineCell &&
+      prev.onCancelInlineEdit === next.onCancelInlineEdit &&
+      prev.onToggleCheckboxCell === next.onToggleCheckboxCell &&
+      prev.onFillFormula === next.onFillFormula &&
+      (prev.allRows === next.allRows || !hasFormula);
+  },
 );
 
 interface WritePadOverlayProps {
@@ -356,12 +504,13 @@ interface WritePadOverlayProps {
   rowIndex: number;
   initialValue: string;
   isNumeric: boolean;
+  columns: ColumnDef[];
   onSave: (value: string) => void;
   onClose: () => void;
 }
 
 const WritePadOverlay: React.FC<WritePadOverlayProps> = React.memo(
-  ({ colName, rowIndex, initialValue, isNumeric, onSave, onClose }) => {
+  ({ colName, rowIndex, initialValue, isNumeric, columns, onSave, onClose }) => {
     const [draft, setDraft] = useState(initialValue);
 
     useEffect(() => {
@@ -404,10 +553,28 @@ const WritePadOverlay: React.FC<WritePadOverlayProps> = React.memo(
           </div>
 
           <div className="p-4 space-y-3">
+            <div className="flex flex-wrap gap-1.5 items-center">
+              <span className="text-[10px] font-bold uppercase text-slate-500 mr-1">fx references</span>
+              {columns.map((column, index) => {
+                const letters = (() => {
+                  let n = index + 1, out = '';
+                  while (n > 0) { const rem = (n - 1) % 26; out = String.fromCharCode(65 + rem) + out; n = Math.floor((n - 1) / 26); }
+                  return out;
+                })();
+                return (
+                  <button key={column.id} type="button"
+                    onClick={() => setDraft((current) => `${current || '='}${current && !current.endsWith('=') ? '' : ''}${letters}${rowIndex + 1}`)}
+                    className="px-2 py-1 rounded-md border border-blue-100 bg-blue-50 text-[10px] font-semibold text-blue-800 hover:bg-blue-100"
+                    title={`Insert ${letters}${rowIndex + 1} (${column.name})`}>
+                    {letters} · {column.name}
+                  </button>
+                );
+              })}
+            </div>
             {isNumeric ? (
               <input
-                type="number"
-                step="any"
+                type="text"
+                inputMode="decimal"
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -992,6 +1159,34 @@ export const TableView: React.FC<TableViewProps> = React.memo(
       [colMetaById, rowIndexById, onUpdateBot],
     );
 
+    const handleFillFormula = useCallback((sourceRowId: string, sourceColId: string, targetRowId: string, targetColId: string) => {
+      const current = botRef.current;
+      const sourceRowIndex = rowIndexById.get(sourceRowId);
+      const targetRowIndex = rowIndexById.get(targetRowId);
+      const sourceColIndex = current.columns.findIndex(c => c.id === sourceColId);
+      const targetColIndex = current.columns.findIndex(c => c.id === targetColId);
+      if (sourceRowIndex === undefined || targetRowIndex === undefined || sourceColIndex < 0 || targetColIndex < 0) return;
+      const formula = current.rows[sourceRowIndex]?.[sourceColId];
+      if (typeof formula !== 'string' || !formula.trim().startsWith('=')) return;
+      // Fill only in a straight line, matching spreadsheet fill-down/fill-right behavior.
+      if (sourceRowIndex !== targetRowIndex && sourceColIndex !== targetColIndex) return;
+      const nextRows = current.rows.slice();
+      const step = sourceRowIndex !== targetRowIndex
+        ? (targetRowIndex > sourceRowIndex ? 1 : -1)
+        : (targetColIndex > sourceColIndex ? 1 : -1);
+      const count = Math.abs(targetRowIndex - sourceRowIndex) + Math.abs(targetColIndex - sourceColIndex);
+      for (let offset = 1; offset <= count; offset++) {
+        const r = sourceRowIndex + (sourceRowIndex !== targetRowIndex ? step * offset : 0);
+        const c = sourceColIndex + (sourceColIndex !== targetColIndex ? step * offset : 0);
+        const row = nextRows[r];
+        const col = current.columns[c];
+        if (!row || !col) continue;
+        const shifted = shiftFormulaReferences(formula, r - sourceRowIndex, c - sourceColIndex);
+        nextRows[r] = { ...row, [col.id]: shifted };
+      }
+      onUpdateBot({ ...current, rows: nextRows, updatedAt: new Date().toISOString() });
+    }, [rowIndexById, onUpdateBot]);
+
     const handleActivateCell = useCallback(
       (rowId: string, colId: string) => {
         const currentBot = botRef.current;
@@ -1306,13 +1501,33 @@ export const TableView: React.FC<TableViewProps> = React.memo(
             {/* Right Action Icons */}
             <div className="flex items-center gap-1">
               {selectedRowIds.size > 0 ? (
-                <button
-                  onClick={handleDeleteSelectedRows}
+                <div className="flex items-center gap-2">
+                  <label className="flex items-center gap-1 text-[11px] text-white" title="Set selected row fill color">
+                    <span className="hidden sm:inline">Row color</span>
+                    <input type="color" defaultValue="#FFF2CC" onChange={(e) => {
+                      const current = botRef.current;
+                      const color = e.target.value;
+                      const nextRows = current.rows.map((r) => selectedRowIds.has(r.id) ? ({ ...r, _fillColor: color } as BotRow) : r);
+                      onUpdateBot({ ...current, rows: nextRows, updatedAt: new Date().toISOString() });
+                    }} className="w-7 h-7 rounded cursor-pointer border-0 bg-transparent" />
+                  </label>
+                  <button onClick={() => {
+                    const current = botRef.current;
+                    const nextRows = current.rows.map((r) => {
+                      if (!selectedRowIds.has(r.id)) return r;
+                      const { _fillColor, ...rest } = r as BotRow & { _fillColor?: string };
+                      return rest as BotRow;
+                    });
+                    onUpdateBot({ ...current, rows: nextRows, updatedAt: new Date().toISOString() });
+                  }} className="px-2 py-1 bg-white/15 hover:bg-white/25 text-white rounded-md text-xs">Clear color</button>
+                  <button
+                    onClick={handleDeleteSelectedRows}
                   className="px-2.5 py-1 bg-red-600 hover:bg-red-700 text-white rounded-md text-xs font-semibold flex items-center gap-1.5 transition shadow-xs"
                 >
                   <Trash2 size={15} />
                   <span>Delete ({selectedRowIds.size})</span>
-                </button>
+                  </button>
+                </div>
               ) : null}
 
               {onOpenReports && (
@@ -1405,7 +1620,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                     key={meta.col.id}
                     onClick={() => onOpenColumnProperties(meta.col)}
                     style={meta.widthStyle}
-                    className="border-r border-b border-gray-300 px-3 py-3 text-left font-bold text-gray-800 hover:bg-blue-50/70 transition cursor-pointer group"
+                    className={`${bot.columns[0]?.id === meta.col.id ? 'sticky left-12 z-40 bg-[#F8FAFC]' : ''} border-r border-b border-gray-300 px-3 py-3 text-left font-bold text-gray-800 hover:bg-blue-50/70 transition cursor-pointer group`}
                     title="Tap to Edit Column Properties"
                   >
                     <div className="flex items-center justify-between gap-1">
@@ -1427,7 +1642,8 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                 <MemoTableRow
                   key={row.id}
                   row={row}
-                  rowIndex={rowIndex}
+                  rowIndex={rowIndexById.get(row.id) ?? rowIndex}
+                  allRows={bot.rows}
                   columns={bot.columns}
                   columnMetas={columnMetas}
                   isSelected={selectedRowIds.has(row.id)}
@@ -1440,6 +1656,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                   onCommitInlineCell={handleCommitInlineCell}
                   onCancelInlineEdit={handleCancelInlineEdit}
                   onToggleCheckboxCell={handleToggleCheckboxCell}
+                  onFillFormula={handleFillFormula}
                 />
               ))}
             </tbody>
@@ -1630,6 +1847,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
             rowIndex={writePadTarget.rowIndex}
             initialValue={writePadTarget.initialValue}
             isNumeric={writePadMeta.isNumeric}
+            columns={bot.columns}
             onSave={handleWritePadSave}
             onClose={handleWritePadClose}
           />
