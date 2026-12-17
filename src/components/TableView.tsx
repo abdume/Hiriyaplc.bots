@@ -3314,8 +3314,29 @@ export const TableView: React.FC<TableViewProps> = React.memo(
               </button>
             </div>
 
-            {/* ALWAYS-VISIBLE Row Fill Color Block at Top of Context Menu */}
-            <div className="p-2.5 bg-slate-50/60 border-b border-slate-200 space-y-2">
+            {/* 1. Select Cell & Show Toolbar */}
+            <div className="py-1 border-b border-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  handleToggleRowSelect(rowContextMenu.rowId, true);
+                  if (rowContextMenu.colId) {
+                    setActiveCell({
+                      rowId: rowContextMenu.rowId,
+                      colId: rowContextMenu.colId,
+                    });
+                  }
+                  setRowContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 hover:bg-blue-50 flex items-center gap-2 text-left font-medium text-slate-700"
+              >
+                <CheckSquare size={14} className="text-[#1976D2]" />
+                <span>Select Cell &amp; Show Toolbar</span>
+              </button>
+            </div>
+
+            {/* 2. Row Fill Color (Right below "Select Cell & Show Toolbar") */}
+            <div className="p-2.5 bg-slate-50/80 border-b border-slate-200 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold uppercase tracking-wide text-slate-600 flex items-center gap-1">
                   <PaintBucket size={12} className="text-[#1976D2]" />
@@ -3387,26 +3408,8 @@ export const TableView: React.FC<TableViewProps> = React.memo(
               </div>
             </div>
 
-            {/* Cell & Row Actions */}
+            {/* 3. Cell & Row Editing Actions */}
             <div className="py-1 border-b border-slate-100">
-              <button
-                type="button"
-                onClick={() => {
-                  handleToggleRowSelect(rowContextMenu.rowId, true);
-                  if (rowContextMenu.colId) {
-                    setActiveCell({
-                      rowId: rowContextMenu.rowId,
-                      colId: rowContextMenu.colId,
-                    });
-                  }
-                  setRowContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 hover:bg-blue-50 flex items-center gap-2 text-left font-medium text-slate-700"
-              >
-                <CheckSquare size={14} className="text-[#1976D2]" />
-                <span>Select Cell &amp; Show Toolbar</span>
-              </button>
-
               {rowContextMenu.colId && (
                 <>
                   <button
