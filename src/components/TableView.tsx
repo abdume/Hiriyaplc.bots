@@ -900,7 +900,7 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
           style={{
             backgroundColor: fillBg ? fillBg : isSelected ? '#DBEAFE' : '#F8FAFC',
           }}
-          className="sticky left-0 z-30 w-[56px] min-w-[56px] max-w-[56px] border-r border-gray-300 text-center font-bold text-gray-500 py-2.5 px-1 whitespace-nowrap"
+          className="sticky left-0 z-20 w-[56px] min-w-[56px] max-w-[56px] border-r border-gray-300 text-center font-bold text-gray-500 py-2.5 px-1 whitespace-nowrap"
         >
           <div className="flex items-center justify-center gap-1">
             <input
@@ -971,7 +971,7 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                 }}
                 className={`${
                   isStickyCol
-                    ? 'sticky left-[56px] z-20 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
+                    ? 'sticky left-[56px] z-10 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
                     : ''
                 } ${
                   isFormulaPicking ? 'hover:ring-2 hover:ring-inset hover:ring-amber-400 cursor-crosshair' : ''
@@ -1041,7 +1041,7 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
               }}
               className={`relative group ${
                 isStickyCol
-                  ? 'sticky left-[56px] z-20 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
+                  ? 'sticky left-[56px] z-10 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
                   : ''
               } ${
                 isFillTarget ? 'ring-2 ring-inset ring-[#1976D2]' : ''
@@ -2962,7 +2962,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
             <thead>
               <tr className="bg-[#F8FAFC] border-b border-gray-300 text-gray-700 select-none">
                 {/* Frozen Left Row Number Header */}
-                <th className="sticky left-0 top-0 z-40 bg-[#F1F5F9] w-[56px] min-w-[56px] max-w-[56px] border-r border-b border-gray-300 text-center font-bold text-gray-500 py-3">
+                <th className="sticky left-0 top-0 z-30 bg-[#F1F5F9] w-[56px] min-w-[56px] max-w-[56px] border-r border-b border-gray-300 text-center font-bold text-gray-500 py-3">
                   <input
                     type="checkbox"
                     checked={
@@ -2985,7 +2985,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                       style={meta.widthStyle}
                       className={`${
                         isStickyHeader
-                          ? 'sticky left-[56px] top-0 z-40 bg-[#F8FAFC] shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
+                          ? 'sticky left-[56px] top-0 z-30 bg-[#F8FAFC] shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
                           : 'sticky top-0 z-20 bg-[#F8FAFC]'
                       } border-r border-b border-gray-300 px-3 py-3 text-left font-bold text-gray-800 hover:bg-blue-50 transition cursor-pointer group`}
                       title="Tap to Edit Column Properties"
