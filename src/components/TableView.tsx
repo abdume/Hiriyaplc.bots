@@ -945,7 +945,7 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
           backgroundColor: rowBaseOpaqueBg,
           ...(isSelected ? { boxShadow: 'inset 3px 0 0 #1976D2' } : undefined),
         }}
-        className="border-b border-gray-200 hover:bg-blue-50/40"
+        className="hover:bg-[#F8FAFC]"
       >
         {/* Frozen Row Number Column (1, 2, 3...) */}
         <td
@@ -962,7 +962,7 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
           style={{
             backgroundColor: fillBg ? fillBg : isSelected ? '#DBEAFE' : '#F8FAFC',
           }}
-          className="sticky left-0 z-20 w-12 min-w-[48px] max-w-[48px] border-r border-gray-300 text-center font-bold text-gray-500 py-2.5 px-1 whitespace-nowrap"
+          className="sticky left-0 z-[25] w-12 min-w-[48px] max-w-[48px] border-r border-b border-gray-300 text-center font-bold text-gray-500 py-2.5 px-1 whitespace-nowrap"
         >
           <div className="flex items-center justify-center gap-1">
             <input
@@ -992,18 +992,22 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
             isFillTarget = colIdx >= minC && colIdx <= maxC;
           }
 
+          const hasOpaqueColBg =
+            Boolean(col.style.bgColor) &&
+            col.style.bgColor !== '#FFFFFF' &&
+            col.style.bgColor !== 'transparent' &&
+            !/^rgba\(/i.test(col.style.bgColor);
+
           const stickyCellBg = isEditing
             ? '#EFF6FF'
             : isFillTarget
             ? '#DBEAFE'
             : fillBg
             ? fillBg
-            : col.style.bgColor && col.style.bgColor !== '#FFFFFF'
+            : hasOpaqueColBg
             ? col.style.bgColor
             : isSelected
             ? '#EFF6FF'
-            : rowIndex % 2 === 1
-            ? '#F9FAFB'
             : '#FFFFFF';
 
           const regularCellBg = isEditing
@@ -1012,8 +1016,15 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
             ? '#DBEAFE'
             : fillBg
             ? fillBg
-            : col.style.bgColor && col.style.bgColor !== '#FFFFFF'
+            : hasOpaqueColBg
             ? col.style.bgColor
+            : undefined;
+
+          const stickySizeStyle = isStickyCol
+            ? {
+                minWidth: meta.widthStyle.minWidth,
+                maxWidth: `${Math.round(220 * col.widthMultiplier)}px`,
+              }
             : undefined;
 
           if (meta.isCheckbox) {
@@ -1040,13 +1051,14 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                 }}
                 className={`${
                   isStickyCol
-                    ? 'sticky left-12 z-10 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
+                    ? 'sticky left-12 z-20 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
                     : ''
                 } ${
                   isFormulaPicking ? 'hover:ring-2 hover:ring-inset hover:ring-amber-400 cursor-crosshair' : ''
-                } border-r border-gray-200 px-3 py-2 text-gray-800`}
+                } border-r border-b border-gray-200 px-3 py-2 text-gray-800`}
                 style={{
                   ...meta.cellStyle,
+                  ...stickySizeStyle,
                   backgroundColor: isStickyCol ? stickyCellBg : regularCellBg,
                 }}
               >
@@ -1120,20 +1132,25 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
               }}
               className={`relative group ${
                 isStickyCol
-                  ? 'sticky left-12 z-10 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
+                  ? 'sticky left-12 z-20 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
                   : ''
               } ${
                 isFillTarget ? 'ring-2 ring-inset ring-[#1976D2]' : ''
               } ${
                 isFormulaPicking ? 'hover:ring-2 hover:ring-inset hover:ring-amber-400 cursor-crosshair' : ''
-              } border-r border-gray-200 text-gray-800 ${
+              } border-r border-b border-gray-200 text-gray-800 ${
                 isEditing ? 'p-0' : 'px-3 py-2 cursor-text'
               }`}
               style={
                 isEditing
-                  ? { textAlign: col.style.align || 'left', backgroundColor: '#EFF6FF' }
+                  ? {
+                      textAlign: col.style.align || 'left',
+                      backgroundColor: '#EFF6FF',
+                      ...stickySizeStyle,
+                    }
                   : {
                       ...meta.cellStyle,
+                      ...stickySizeStyle,
                       backgroundColor: isStickyCol ? stickyCellBg : regularCellBg,
                     }
               }
@@ -1148,7 +1165,14 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                   onOpenWritePad={(draft) => onOpenWritePadCell(row.id, col.id, draft)}
                 />
               ) : (
-                <div className="flex items-center justify-between gap-1.5">
+                <div
+                  className="flex items-center justify-between gap-1.5 min-w-0"
+                  style={
+                    isStickyCol
+                      ? { maxWidth: `${Math.round(210 * col.widthMultiplier)}px` }
+                      : undefined
+                  }
+                >
                   <span
                     className={`flex-1 truncate ${
                       meta.isAmount ? 'cell-amount-highlight text-sm' : ''
@@ -2033,8 +2057,8 @@ export const TableView: React.FC<TableViewProps> = React.memo(
     }, [bot.columns]);
 
     const stickyColId = useMemo(() => {
-      return bot.columns[0]?.id || null;
-    }, [bot.columns]);
+      return columnMetas[0]?.col.id || null;
+    }, [columnMetas]);
 
     const colMetaById = useMemo(() => {
       const map = new Map<string, PreparedColumnMeta>();
@@ -2739,9 +2763,9 @@ export const TableView: React.FC<TableViewProps> = React.memo(
     }, [formulaPickTarget, bot.rows, bot.columns]);
 
     return (
-      <div className="min-h-screen flex flex-col bg-[#F4F6F9] select-none">
+      <div className="h-[100dvh] flex flex-col bg-[#F4F6F9] select-none pb-14">
         {/* Top App Bar (Deep royal blue #0D47A1) */}
-        <header className="sticky top-0 z-40 bg-[#0D47A1] text-white shadow-md">
+        <header className="shrink-0 z-40 bg-[#0D47A1] text-white shadow-md">
           <div className="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between">
             <div className="flex items-center gap-3">
               <button
@@ -3013,13 +3037,13 @@ export const TableView: React.FC<TableViewProps> = React.memo(
         </header>
 
         {/* Main Table Spreadsheet Container */}
-        <div className="flex-1 overflow-x-auto overflow-y-auto pb-20 relative">
-          <table className="w-full border-collapse text-xs sm:text-sm bg-white">
+        <div className="flex-1 min-h-0 overflow-auto overscroll-contain [-webkit-overflow-scrolling:touch] pb-6 relative">
+          <table className="min-w-full w-max border-separate border-spacing-0 text-xs sm:text-sm bg-white">
             {/* Sticky Column Headers */}
             <thead>
-              <tr className="bg-[#F8FAFC] border-b border-gray-300 text-gray-700 select-none">
+              <tr className="bg-[#F8FAFC] text-gray-700 select-none">
                 {/* Frozen Left Row Number Header */}
-                <th className="sticky left-0 top-0 z-30 bg-[#F1F5F9] w-12 min-w-[48px] max-w-[48px] border-r border-b border-gray-300 text-center font-bold text-gray-500 py-3">
+                <th className="sticky left-0 top-0 z-40 bg-[#F1F5F9] w-12 min-w-[48px] max-w-[48px] border-r border-b border-gray-300 text-center font-bold text-gray-500 py-3">
                   <input
                     type="checkbox"
                     checked={
@@ -3039,7 +3063,14 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                     <th
                       key={meta.col.id}
                       onClick={() => onOpenColumnProperties(meta.col)}
-                      style={meta.widthStyle}
+                      style={
+                        isStickyHeader
+                          ? {
+                              ...meta.widthStyle,
+                              maxWidth: `${Math.round(220 * meta.col.widthMultiplier)}px`,
+                            }
+                          : meta.widthStyle
+                      }
                       className={`${
                         isStickyHeader
                           ? 'sticky left-12 top-0 z-30 bg-[#F8FAFC] shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
@@ -3047,7 +3078,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                       } border-r border-b border-gray-300 px-3 py-3 text-left font-bold text-gray-800 hover:bg-blue-50 transition cursor-pointer group`}
                       title="Tap to Edit Column Properties"
                     >
-                      <div className="flex items-center justify-between gap-1">
+                      <div className="flex items-center justify-between gap-1 min-w-0">
                         <span className="truncate group-hover:text-[#0D47A1]">
                           <span className="text-[10px] font-mono text-gray-400 mr-1">
                             {letter}
@@ -3129,7 +3160,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
         </div>
 
         {/* Sticky Summary Footer (Σ): Automatically calculates and displays live sum of numeric columns */}
-        <footer className="sticky bottom-14 z-30 bg-[#0D47A1] text-white shadow-lg border-t border-blue-900">
+        <footer className="shrink-0 z-30 bg-[#0D47A1] text-white shadow-lg border-t border-blue-900">
           <div className="px-4 py-2.5 flex items-center justify-between text-xs sm:text-sm font-semibold overflow-x-auto">
             <div className="flex items-center gap-2 shrink-0">
               <span className="text-base font-bold text-amber-300">Σ Live Totals:</span>
