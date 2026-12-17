@@ -70,14 +70,12 @@ interface PreparedColumnMeta {
 }
 
 const ROW_FILL_PRESETS = [
-  { label: 'Warm Yellow', hex: '#FFF2CC' },
-  { label: 'Mint Green', hex: '#DCFCE7' },
-  { label: 'Sky Blue', hex: '#DBEAFE' },
-  { label: 'Soft Purple', hex: '#EDE9FE' },
-  { label: 'Soft Rose', hex: '#FEE2E2' },
-  { label: 'Peach', hex: '#FFEDD5' },
-  { label: 'Aqua', hex: '#CCFBF1' },
-  { label: 'Light Slate', hex: '#F1F5F9' },
+  { label: 'Warm Yellow', hex: '#FFF9C4' },
+  { label: 'Light Green', hex: '#DCEDC8' },
+  { label: 'Sky Blue', hex: '#BBDEFB' },
+  { label: 'Soft Red', hex: '#FFCDD2' },
+  { label: 'Soft Purple', hex: '#F3E5F5' },
+  { label: 'Light Gray', hex: '#F5F5F5' },
 ];
 
 const QUICK_FX_FUNCTIONS = [
@@ -884,6 +882,35 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
     onOpenRowContextMenu,
     onStartFillDrag,
   }) => {
+    const longPressTimerRef = useRef<number | null>(null);
+    const longPressTriggeredRef = useRef(false);
+    const touchOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+    const clearLongPress = useCallback(() => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      touchOriginRef.current = null;
+    }, []);
+
+    useEffect(() => clearLongPress, [clearLongPress]);
+
+    const startLongPress = (
+      colId: string | null,
+      clientX: number,
+      clientY: number,
+    ) => {
+      clearLongPress();
+      longPressTriggeredRef.current = false;
+      touchOriginRef.current = { x: clientX, y: clientY };
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressTimerRef.current = null;
+        longPressTriggeredRef.current = true;
+        onOpenRowContextMenu(row.id, colId, rowIndex, clientX, clientY);
+      }, 480);
+    };
+
     const fillBg = row._fillColor ? String(row._fillColor) : undefined;
     const rowBaseOpaqueBg = fillBg
       ? fillBg
@@ -897,8 +924,23 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
       <tr
         onContextMenu={(e) => {
           e.preventDefault();
+          clearLongPress();
           onOpenRowContextMenu(row.id, null, rowIndex, e.clientX, e.clientY);
         }}
+        onTouchMove={(e) => {
+          const origin = touchOriginRef.current;
+          const touch = e.touches[0];
+          if (origin && touch) {
+            if (
+              Math.abs(touch.clientX - origin.x) > 10 ||
+              Math.abs(touch.clientY - origin.y) > 10
+            ) {
+              clearLongPress();
+            }
+          }
+        }}
+        onTouchEnd={clearLongPress}
+        onTouchCancel={clearLongPress}
         style={{
           backgroundColor: rowBaseOpaqueBg,
           ...(isSelected ? { boxShadow: 'inset 3px 0 0 #1976D2' } : undefined),
@@ -910,7 +952,12 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
+            clearLongPress();
             onOpenRowContextMenu(row.id, null, rowIndex, e.clientX, e.clientY);
+          }}
+          onTouchStart={(e) => {
+            const touch = e.touches[0];
+            if (touch) startLongPress(null, touch.clientX, touch.clientY);
           }}
           style={{
             backgroundColor: fillBg ? fillBg : isSelected ? '#DBEAFE' : '#F8FAFC',
@@ -963,7 +1010,9 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
             ? '#EFF6FF'
             : isFillTarget
             ? '#DBEAFE'
-            : col.style.bgColor && col.style.bgColor !== '#FFFFFF' && !fillBg
+            : fillBg
+            ? fillBg
+            : col.style.bgColor && col.style.bgColor !== '#FFFFFF'
             ? col.style.bgColor
             : undefined;
 
@@ -982,7 +1031,12 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                 onContextMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
+                  clearLongPress();
                   onOpenRowContextMenu(row.id, col.id, rowIndex, e.clientX, e.clientY);
+                }}
+                onTouchStart={(e) => {
+                  const touch = e.touches[0];
+                  if (touch) startLongPress(col.id, touch.clientX, touch.clientY);
                 }}
                 className={`${
                   isStickyCol
@@ -1016,6 +1070,10 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
               data-cell-row-idx={rowIndex}
               data-cell-col-idx={colIdx}
               onClick={() => {
+                if (longPressTriggeredRef.current) {
+                  longPressTriggeredRef.current = false;
+                  return;
+                }
                 if (!isEditing) onActivateCell(row.id, col.id, rowIndex, colIdx);
               }}
               onDoubleClick={() => {
@@ -1026,7 +1084,13 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
               onContextMenu={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
+                clearLongPress();
                 onOpenRowContextMenu(row.id, col.id, rowIndex, e.clientX, e.clientY);
+              }}
+              onTouchStart={(e) => {
+                if (isEditing) return;
+                const touch = e.touches[0];
+                if (touch) startLongPress(col.id, touch.clientX, touch.clientY);
               }}
               draggable={isFormulaCell && !isEditing}
               onDragStart={(e) => {
@@ -1877,7 +1941,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
     const [confirmClearAll, setConfirmClearAll] = useState(false);
     const [isEditingTitle, setIsEditingTitle] = useState(false);
     const [titleValue, setTitleValue] = useState(bot.name);
-    const [customRowColor, setCustomRowColor] = useState('#FFF2CC');
+    const [customRowColor, setCustomRowColor] = useState('#FFF9C4');
     const [copiedCell, setCopiedCell] = useState<{
       value: string;
       sourceRowIdx: number;
@@ -1889,6 +1953,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
     botRef.current = bot;
     const fillDragRef = useRef(fillDragState);
     fillDragRef.current = fillDragState;
+    const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
     // Reset transient selection/editors when switching to a different bot table
     useEffect(() => {
@@ -1906,17 +1971,25 @@ export const TableView: React.FC<TableViewProps> = React.memo(
       setTitleValue(bot.name);
     }, [bot.id]);
 
-    // Close row context menu on outside click / Escape
+    // Close row context menu only on outside pointerdown or Escape (prevents mobile long-press ghost click from closing immediately)
     useEffect(() => {
       if (!rowContextMenu) return;
-      const closeMenu = () => setRowContextMenu(null);
+      const onPointerDown = (e: PointerEvent) => {
+        if (
+          contextMenuRef.current &&
+          contextMenuRef.current.contains(e.target as Node)
+        ) {
+          return;
+        }
+        setRowContextMenu(null);
+      };
       const onKey = (e: KeyboardEvent) => {
         if (e.key === 'Escape') setRowContextMenu(null);
       };
-      window.addEventListener('click', closeMenu);
+      window.addEventListener('pointerdown', onPointerDown);
       window.addEventListener('keydown', onKey);
       return () => {
-        window.removeEventListener('click', closeMenu);
+        window.removeEventListener('pointerdown', onPointerDown);
         window.removeEventListener('keydown', onKey);
       };
     }, [rowContextMenu]);
@@ -2435,8 +2508,10 @@ export const TableView: React.FC<TableViewProps> = React.memo(
       ) => {
         const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
         const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
-        const clampedX = Math.max(8, Math.min(clientX, vw - 275));
-        const clampedY = Math.max(8, Math.min(clientY, vh - 460));
+        const menuW = Math.min(272, vw - 16);
+        const clampedX = Math.max(8, Math.min(clientX, vw - menuW - 8));
+        const maxMenuH = Math.min(440, vh - 24);
+        const clampedY = Math.max(12, Math.min(clientY, vh - maxMenuH - 12));
         const row = botRef.current.rows[rowIndex];
         if (row && row._fillColor) {
           setCustomRowColor(String(row._fillColor));
@@ -3217,11 +3292,13 @@ export const TableView: React.FC<TableViewProps> = React.memo(
         {/* Row Fill Color & Action Context Menu */}
         {rowContextMenu && (
           <div
+            ref={contextMenuRef}
             style={{ left: rowContextMenu.x, top: rowContextMenu.y }}
             onClick={(e) => e.stopPropagation()}
-            className="fixed z-50 w-64 max-h-[85vh] overflow-y-auto bg-white rounded-xl shadow-2xl border border-slate-200 text-xs text-slate-800"
+            onPointerDown={(e) => e.stopPropagation()}
+            className="fixed z-50 w-[272px] max-w-[calc(100vw-16px)] max-h-[82vh] overflow-y-auto bg-white rounded-xl shadow-2xl border border-slate-200 text-xs text-slate-800"
           >
-            <div className="bg-slate-50 px-3 py-2 border-b border-slate-200 flex items-center justify-between">
+            <div className="bg-slate-50 px-3 py-2 border-b border-slate-200 flex items-center justify-between sticky top-0 z-10">
               <span className="font-bold text-slate-700">
                 {contextTargetIds.size > 1
                   ? `${contextTargetIds.size} Selected Rows`
@@ -3230,11 +3307,84 @@ export const TableView: React.FC<TableViewProps> = React.memo(
               <button
                 type="button"
                 onClick={() => setRowContextMenu(null)}
-                className="text-slate-400 hover:text-slate-700"
+                className="p-0.5 text-slate-400 hover:text-slate-700"
                 aria-label="Close menu"
               >
                 <X size={14} />
               </button>
+            </div>
+
+            {/* ALWAYS-VISIBLE Row Fill Color Block at Top of Context Menu */}
+            <div className="p-2.5 bg-slate-50/60 border-b border-slate-200 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wide text-slate-600 flex items-center gap-1">
+                  <PaintBucket size={12} className="text-[#1976D2]" />
+                  <span>Row Fill Color</span>
+                </span>
+                {contextRow?._fillColor && (
+                  <span className="text-[10px] font-mono text-slate-500">
+                    {String(contextRow._fillColor)}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-6 gap-1.5">
+                {ROW_FILL_PRESETS.map((swatch) => {
+                  const isCurrent =
+                    contextRow?._fillColor &&
+                    String(contextRow._fillColor).toLowerCase() ===
+                      swatch.hex.toLowerCase();
+                  return (
+                    <button
+                      key={swatch.hex}
+                      type="button"
+                      onClick={() => {
+                        applyRowFillColor(contextTargetIds, swatch.hex);
+                        setRowContextMenu(null);
+                      }}
+                      style={{ backgroundColor: swatch.hex }}
+                      className={`h-7 w-full rounded-md border transition active:scale-95 ${
+                        isCurrent
+                          ? 'border-[#0D47A1] ring-2 ring-[#1976D2]'
+                          : 'border-slate-300'
+                      }`}
+                      title={swatch.label}
+                      aria-label={`Set row fill color ${swatch.label}`}
+                    />
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-1.5 pt-0.5">
+                <label className="flex-1 flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 cursor-pointer">
+                  <input
+                    type="color"
+                    value={customRowColor}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setCustomRowColor(val);
+                      applyRowFillColor(contextTargetIds, val);
+                    }}
+                    className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent p-0 shrink-0"
+                    aria-label="Custom row fill color"
+                  />
+                  <span className="text-[11px] font-semibold text-slate-700 truncate">
+                    Custom ({customRowColor.toUpperCase()})
+                  </span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    applyRowFillColor(contextTargetIds, null);
+                    setRowContextMenu(null);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-semibold flex items-center gap-1 shrink-0"
+                  title="Clear Color"
+                >
+                  <RotateCcw size={12} />
+                  <span>Clear Color</span>
+                </button>
+              </div>
             </div>
 
             {/* Cell & Row Actions */}
@@ -3355,7 +3505,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                     className="w-full px-3 py-1.5 hover:bg-blue-50 flex items-center gap-2 text-left font-medium text-[#0D47A1]"
                   >
                     <FileEdit size={14} className="text-[#0D47A1]" />
-                    <span>Fill / Edit Formula (fx)</span>
+                    <span>Fill</span>
                   </button>
                 </>
               )}
@@ -3429,79 +3579,6 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                   )}
                 </>
               )}
-            </div>
-
-            {/* Row Fill Color Controls (Context Menu ONLY) */}
-            <div className="p-2.5 border-b border-slate-100 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
-                  <PaintBucket size={11} />
-                  <span>Row Fill Color</span>
-                </span>
-                {contextRow?._fillColor && (
-                  <span className="text-[10px] font-mono text-slate-500">
-                    {String(contextRow._fillColor)}
-                  </span>
-                )}
-              </div>
-
-              <div className="grid grid-cols-8 gap-1.5">
-                {ROW_FILL_PRESETS.map((swatch) => {
-                  const isCurrent =
-                    contextRow?._fillColor &&
-                    String(contextRow._fillColor).toLowerCase() ===
-                      swatch.hex.toLowerCase();
-                  return (
-                    <button
-                      key={swatch.hex}
-                      type="button"
-                      onClick={() => {
-                        applyRowFillColor(contextTargetIds, swatch.hex);
-                        setRowContextMenu(null);
-                      }}
-                      style={{ backgroundColor: swatch.hex }}
-                      className={`w-6 h-6 rounded-md border transition hover:scale-110 ${
-                        isCurrent
-                          ? 'border-[#0D47A1] ring-2 ring-[#1976D2]'
-                          : 'border-slate-300'
-                      }`}
-                      title={swatch.label}
-                      aria-label={`Set row fill color ${swatch.label}`}
-                    />
-                  );
-                })}
-              </div>
-
-              <div className="flex items-center gap-1.5 pt-0.5">
-                <label className="flex-1 flex items-center gap-1.5 px-2 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 cursor-pointer">
-                  <input
-                    type="color"
-                    value={customRowColor}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setCustomRowColor(val);
-                      applyRowFillColor(contextTargetIds, val);
-                    }}
-                    className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent p-0"
-                    aria-label="Custom row fill color"
-                  />
-                  <span className="text-[11px] font-semibold text-slate-700">
-                    Custom ({customRowColor.toUpperCase()})
-                  </span>
-                </label>
-                <button
-                  type="button"
-                  onClick={() => {
-                    applyRowFillColor(contextTargetIds, null);
-                    setRowContextMenu(null);
-                  }}
-                  className="px-2 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-600 font-semibold flex items-center gap-1"
-                  title="Clear Color"
-                >
-                  <RotateCcw size={12} />
-                  <span>Clear Color</span>
-                </button>
-              </div>
             </div>
 
             {/* Duplicate / Delete Row */}
