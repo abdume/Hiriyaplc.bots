@@ -506,17 +506,41 @@ export default function App() {
       ...updatedBot,
       updatedAt: updatedBot.updatedAt || new Date().toISOString(),
     };
-    const nextBots = botsRef.current.map((b) => (b.id === withTimestamp.id ? withTimestamp : b));
+    const preview = filterPreviewBotRef.current;
+    let botToPersist = withTimestamp;
+    let nextPreview: BotTable | null = null;
+
+    if (preview && preview.id === withTimestamp.id) {
+      const baseBot = botsRef.current.find((b) => b.id === withTimestamp.id);
+      if (baseBot) {
+        const updatedById = new Map(withTimestamp.rows.map((r) => [r.id, r]));
+        const deletedFromPreview = new Set(
+          preview.rows.filter((r) => !updatedById.has(r.id)).map((r) => r.id),
+        );
+        const existingIds = new Set(baseBot.rows.map((r) => r.id));
+        const mergedExisting = baseBot.rows
+          .filter((r) => !deletedFromPreview.has(r.id))
+          .map((r) => updatedById.get(r.id) ?? r);
+        const addedRows = withTimestamp.rows.filter((r) => !existingIds.has(r.id));
+
+        botToPersist = {
+          ...withTimestamp,
+          rows: [...mergedExisting, ...addedRows],
+        };
+        nextPreview = withTimestamp;
+      }
+    }
+
+    const nextBots = botsRef.current.map((b) => (b.id === botToPersist.id ? botToPersist : b));
     botsRef.current = nextBots;
     setBots(nextBots);
 
-    const preview = filterPreviewBotRef.current;
-    if (preview && preview.id === withTimestamp.id) {
-      setFilterPreviewBot(null);
+    if (preview && preview.id === botToPersist.id) {
+      setFilterPreviewBot(nextPreview);
     }
 
     scheduleLocalPersist();
-    scheduleRemoteBotSync(withTimestamp);
+    scheduleRemoteBotSync(botToPersist);
   }, [scheduleLocalPersist, scheduleRemoteBotSync]);
 
   const handleCreateBot = (newBot: BotTable) => {
