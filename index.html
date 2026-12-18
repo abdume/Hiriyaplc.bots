@@ -18177,6 +18177,20 @@
           openModal('customer_ledger', { folder: targetFld });
         };
       });
+      document.querySelectorAll('[data-dash-bot-stmt]').forEach(function (tblPill) {
+        tblPill.onclick = function () {
+          var targetBid = tblPill.getAttribute('data-dash-bot-stmt') || '';
+          var targetFld = tblPill.getAttribute('data-folder') || 'all';
+          if (!targetBid) return;
+          if (typeof hasUserPermission === 'function' && !hasUserPermission('statementShow', targetBid)) return;
+          if (targetFld && targetFld !== 'all' && isFolderLocked(targetFld) && !isFolderUnlocked(targetFld)) {
+            state.selectedFolder = targetFld;
+            renderDashboard();
+            return;
+          }
+          openModal('customer_ledger', { folder: targetFld || 'all', botId: targetBid });
+        };
+      });
       document.querySelectorAll('[data-dash-weekly-seller]').forEach(function (wkCard) {
         wkCard.onclick = function () {
           var sellerKey = wkCard.getAttribute('data-dash-weekly-seller') || '';
@@ -30170,17 +30184,17 @@
           };
           var dateCandidates = [];
           allDateCols.forEach(function (c) {
-            var rv = row[c.id];
+            var rv = typeof readRowDateStrSafe === 'function' ? readRowDateStrSafe(row, c, bot) : row[c.id];
             if (rv === undefined || rv === null || String(rv).trim() === '') return;
             var mObj = parseFlexibleDateMeta(rv, fallbackIso, c, preferEth);
             if (!mObj.parsedFromString) return;
             var isSec = isSecondaryDateCol(c);
-            var isExplicitEntry = (c.autoInsertDate !== true || row._dateEdited === true);
+            var isExplicitEntry = (c.autoInsertDate !== true || row._dateEdited === true || isFormulaCol(c) || isCellFormulaValue(row[c.id]));
             var prio = (!isSec ? 50 : 20) + (isExplicitEntry ? 10 : 0) + (isEthiopianCol(c) ? 2 : 0);
             dateCandidates.push(buildDateEntry(mObj, c, fallbackIso, prio));
           });
           textDateCols.forEach(function (c) {
-            var rv = row[c.id];
+            var rv = typeof readRowDateStrSafe === 'function' ? readRowDateStrSafe(row, c, bot) : row[c.id];
             if (rv === undefined || rv === null || String(rv).trim() === '') return;
             var mObj = parseFlexibleDateMeta(rv, fallbackIso, c, preferEth);
             if (!mObj.parsedFromString) return;
@@ -30346,8 +30360,8 @@
               });
             });
           } else if (paidVal > 0) {
-            var repPayDateStr = repPayDateCol && row[repPayDateCol.id] !== undefined && row[repPayDateCol.id] !== null
-              ? String(row[repPayDateCol.id]).trim()
+            var repPayDateStr = repPayDateCol
+              ? (typeof readRowDateStrSafe === 'function' ? readRowDateStrSafe(row, repPayDateCol, bot) : String(row[repPayDateCol.id] || '').trim())
               : '';
             if (repPayDateStr) {
               var payDateTokensRep = repPayDateStr.split(/[\n;|,]+/).map(function (p) { return p.trim(); }).filter(function (p) { return p && hasExplicitDatePattern(p); });
@@ -30368,7 +30382,7 @@
                   }
                 }
               }
-            } else if (hasRealDate && (!repPayDateCol || row._ledgerKind === 'payment' || isColOnlyRep)) {
+            } else if (hasRealDate && (!repPayDateCol || row._ledgerKind === 'payment' || isColOnlyRep || (primaryEntry && primaryEntry.meta && primaryEntry.meta.parsedFromString))) {
               paymentEvents.push({
                 amount: roundEtb2(paidVal),
                 dateStr: primaryEntry.dt || '',
@@ -37839,9 +37853,9 @@
         [/^customer/i, /^client/i, /^buyer/i, /^name$/i, /\bname\b/i, /^username$/i, /^user$/i, /^account/i, /ስም|ደንበኛ/i]
       );
       var typeCol = findCol(['type', 'tx type', 'transaction type', 'entry type'], [/\btype\b/i]);
-      var balNameRe = /running\s*bal|remaining\s*bal|reaming\s*bal|outstanding|romain|r[aeo]m[aeio]+n\w*[\s_.-]*bal\w*|romin\w*bal\w*|remin\w*bal\w*|reaming\w*bal\w*|\br[\s./_-]*bal(?:ance)?\b|\bbalance\b|bal\s*ce|balnce|\bremain(?:ing)?\b|\brom[aeio]*n\w*|\brem[aeio]*n\w*|\bowed\b|\bunpaid\b|ቀሪ/i;
+      var balNameRe = /running\s*bal|remaining\s*bal|reaming\s*bal|outstanding|romain|r[aeo]m[aeio]+n\w*[\s_.-]*bal\w*|rom[aeio]*b[aei]*l\w*|rem[aeio]*b[aei]*l\w*|romin\w*bal\w*|remin\w*bal\w*|reaming\w*bal\w*|\br[\s./_-]*bal(?:ance)?\b|\bbalance\b|bal\s*ce|balnce|\bremain(?:ing)?\b|\brom[aeio]*n\w*|\brem[aeio]*n\w*|\bowed\b|\bunpaid\b|ቀሪ/i;
       var balCol = findCol(
-        ['running balance', 'outstanding balance', 'remaining balance', 'romainbalce', 'rominbalce', 'reminbalce', 'remingbalce', 'romingbalce', 'reamingbalce', 'reaming balance', 'romain balance', 'remain', 'remaining', 'balance', 'due', 'owed', 'unpaid'],
+        ['running balance', 'outstanding balance', 'remaining balance', 'romainbalce', 'rominbalce', 'reminbalce', 'remingbalce', 'romingbalce', 'reamingbalce', 'romibalce', 'reaming balance', 'romain balance', 'remain', 'remaining', 'balance', 'due', 'owed', 'unpaid'],
         [balNameRe],
         null,
         true
@@ -37855,7 +37869,33 @@
       });
       if (custCol) exclBal[custCol.id] = true;
 
-      var payDateCol = findCol(
+      var looksLikeNumericNotDateCol = function (c) {
+        if (!c) return false;
+        if (c.type === 'amount' || c.type === 'number' || isFormulaCol(c)) return true;
+        if (c.type === 'date') return false;
+        var rowsSample = Array.isArray(bot && bot.rows) ? bot.rows : [];
+        var seenVals = 0;
+        var bareNumVals = 0;
+        for (var si = 0; si < rowsSample.length && seenVals < 12; si++) {
+          var sr = rowsSample[si];
+          if (!sr) continue;
+          var sv = sr[c.id];
+          if (sv === undefined || sv === null || String(sv).trim() === '') continue;
+          var st = String(sv).trim();
+          seenVals++;
+          if (/^-?[\d,]+(?:\.\d+)?$/.test(st) && parseFloat(st.replace(/,/g, '')) < 25000) bareNumVals++;
+        }
+        return seenVals > 0 && bareNumVals === seenVals;
+      };
+      var findDateColSafe = function (exactNames, fuzzyPatterns, excludeMap) {
+        var dateExcl = Object.assign({}, excludeMap || {});
+        cols.forEach(function (c) {
+          if (looksLikeNumericNotDateCol(c)) dateExcl[c.id] = true;
+        });
+        return findCol(exactNames, fuzzyPatterns, dateExcl, false);
+      };
+
+      var payDateCol = findDateColSafe(
         ['payment date', 'paid date', 'paid data', 'pay date', 'pay data', 'date paid', 'deposit date', 'የክፍያ ቀን'],
         [/pay(?:ment)?\s*(?:date|data)|paid\s*(?:date|data)|date\s*(?:of\s*)?paid|date\s*of\s*payment|deposit\s*date|paid\s*(?:ec|gc|day)|(?:የ)?ክፍያ\s*ቀን/i],
         exclBal
@@ -37864,15 +37904,15 @@
       if (payDateCol) exclForPayAmt[payDateCol.id] = true;
 
       var payAmtCol = findCol(
-        ['paid amount', 'payment amount', 'amount paid', 'paid', 'payment', 'received', 'deposit', 'የተከፈለ'],
-        [/paid\s*(?:amt|amount|birr|etb)?|payment\s*(?:amt|amount|birr|etb)?|\bpay\s*(?:amt|amount|birr|etb)\b|\bpaid\b|\bpayment\b|\bpay\b|\breceived\b|\bdeposit\b|የተከፈለ|ክፍያ|ከፈለ/i],
+        ['paid amount', 'payment amount', 'amount paid', 'paid data', 'pay data', 'paid', 'payment', 'received', 'deposit', 'የተከፈለ'],
+        [/paid\s*(?:amt|amount|birr|etb|data)?|payment\s*(?:amt|amount|birr|etb)?|\bpay\s*(?:amt|amount|birr|etb|data)\b|\bpaid\b|\bpayment\b|\bpay\b|\breceived\b|\bdeposit\b|የተከፈለ|ክፍያ|ከፈለ/i],
         exclForPayAmt,
         true
       );
       var exclPayBal = Object.assign({}, exclForPayAmt);
       if (payAmtCol) exclPayBal[payAmtCol.id] = true;
 
-      var saleDateCol = findCol(
+      var saleDateCol = findDateColSafe(
         ['sale date', 'credit date', 'invoice date'],
         [/sale\s*date|credit\s*date|invoice\s*date/i],
         exclPayBal
@@ -38277,11 +38317,12 @@
 
     function resolveLedgerRowMeta(row, det, bot, origIdx, fallbackCustomerName) {
       if (!row || !det) return null;
+      if (typeof isExcelSummaryRow === 'function' && isExcelSummaryRow(row, bot, det.custCol)) return null;
       var custRaw = det.custCol ? normalizeCustomerLabel(row[det.custCol.id]) : '';
       if (!custRaw && fallbackCustomerName) custRaw = normalizeCustomerLabel(fallbackCustomerName);
       var typeRaw = det.typeCol ? String(row[det.typeCol.id] || '').trim() : '';
-      var sDateRaw = det.saleDateCol ? String(row[det.saleDateCol.id] || '').trim() : (det.genericDateCol ? String(row[det.genericDateCol.id] || '').trim() : '');
-      var pDateRaw = det.payDateCol ? String(row[det.payDateCol.id] || '').trim() : '';
+      var sDateRaw = det.saleDateCol ? readRowDateStrSafe(row, det.saleDateCol, bot) : (det.genericDateCol ? readRowDateStrSafe(row, det.genericDateCol, bot) : '');
+      var pDateRaw = det.payDateCol ? readRowDateStrSafe(row, det.payDateCol, bot) : '';
       var activeSaleCol = det.saleAmtCol || det.genericTotalCol;
       var sAmt = activeSaleCol ? readLedgerNumericCell(row, activeSaleCol, bot) : 0;
       var pAmt = det.payAmtCol ? readLedgerNumericCell(row, det.payAmtCol, bot) : 0;
@@ -38986,15 +39027,32 @@
       return Object.assign({ ok: true, dateStr: storedDateStr, amount: amtNum }, res);
     }
 
+    function readRowDateStrSafe(row, col, bot) {
+      if (!row || !col) return '';
+      var raw = row[col.id];
+      if ((typeof isFormulaCol === 'function' && isFormulaCol(col)) || (typeof isCellFormulaValue === 'function' && isCellFormulaValue(raw))) {
+        if (typeof evalFormulaTextResult === 'function') {
+          var ftxt = evalFormulaTextResult(row, col, bot, 0);
+          if (ftxt !== null && ftxt !== undefined && String(ftxt).trim() !== '') return String(ftxt).trim();
+        }
+        if (typeof formatCell === 'function') {
+          var formatted = formatCell(raw, col, row, bot);
+          if (formatted && (typeof isCellFormulaValue !== 'function' || !isCellFormulaValue(formatted))) return String(formatted).trim();
+        }
+      }
+      return (raw === undefined || raw === null) ? '' : String(raw).trim();
+    }
+
     function extractLedgerEntriesFromRow(row, det, bot, origIdx, fallbackCustomerName) {
       var out = [];
       if (!row || !det) return out;
+      if (typeof isExcelSummaryRow === 'function' && isExcelSummaryRow(row, bot, det.custCol)) return out;
       var custRaw = det.custCol ? normalizeCustomerLabel(row[det.custCol.id]) : '';
       var typeRaw = det.typeCol ? String(row[det.typeCol.id] || '').trim() : '';
       var noteRaw = det.noteCol ? String(row[det.noteCol.id] || '').trim() : '';
 
-      var sDateRaw = det.saleDateCol ? String(row[det.saleDateCol.id] || '').trim() : (det.genericDateCol ? String(row[det.genericDateCol.id] || '').trim() : '');
-      var pDateRaw = det.payDateCol ? String(row[det.payDateCol.id] || '').trim() : '';
+      var sDateRaw = det.saleDateCol ? readRowDateStrSafe(row, det.saleDateCol, bot) : (det.genericDateCol ? readRowDateStrSafe(row, det.genericDateCol, bot) : '');
+      var pDateRaw = det.payDateCol ? readRowDateStrSafe(row, det.payDateCol, bot) : '';
 
       var activeSaleCol = det.saleAmtCol || det.genericTotalCol;
       var sAmt = activeSaleCol ? readLedgerNumericCell(row, activeSaleCol, bot) : 0;
@@ -42447,7 +42505,7 @@
       var looksStockOrProd = /\b(?:stock|inventory|produced|production|lomi)\b|የተመረተ/i.test(nm) && !/\b(?:sale|sales|credit|ledger|statement|order)\b|ሽያጭ/i.test(nm);
       if (!looksStockOrProd) return false;
       det = det || detectLedgerColumns(bot);
-      if (det && (det.payAmtCol || det.saleAmtCol || det.priceCol)) return false;
+      if (det && (det.payAmtCol || det.saleAmtCol || det.priceCol || det.balCol)) return false;
       return true;
     }
 
@@ -42560,6 +42618,7 @@
         for (var i = 0; i < rows.length; i++) {
           var r = rows[i];
           if (!r) continue;
+          if (typeof isExcelSummaryRow === 'function' && isExcelSummaryRow(r, bot, det.custCol)) continue;
           var rawB = r[det.balCol.id];
           var hasBalVal = isFormulaCol(det.balCol)
             ? !isNaN(getRowColNumeric(r, det.balCol, bot, 0))
@@ -42588,6 +42647,7 @@
         for (var j = 0; j < rows.length; j++) {
           var row = rows[j];
           if (!row) continue;
+          if (typeof isExcelSummaryRow === 'function' && isExcelSummaryRow(row, bot, det.custCol)) continue;
           var sV = activeSaleCol ? readLedgerNumericCell(row, activeSaleCol, bot) : 0;
           if (sV === 0 && row._ledgerKind !== 'payment' && det.hasProductPriceCols) {
             var pc = computeRowProductCredit(row, det, bot);
@@ -42674,6 +42734,7 @@
         for (var i = 0; i < rows.length; i++) {
           var row = rows[i];
           if (!row) continue;
+          if (typeof isExcelSummaryRow === 'function' && isExcelSummaryRow(row, bot, det.custCol)) continue;
           var cVal = activeSaleCol ? readLedgerNumericCell(row, activeSaleCol, bot) : 0;
           if (cVal === 0 && row._ledgerKind !== 'payment' && det.hasProductPriceCols) {
             var pCalc = computeRowProductCredit(row, det, bot);
@@ -42714,7 +42775,7 @@
       if (isDailyPaidAuxiliaryBot({ name: raw })) return false;
       if (/\b(?:backup|old|archive|copy|test|temp|draft|summary|collect|collection)\b/i.test(raw)) return false;
       var norm = raw.toLowerCase().replace(/[\s_\-]+/g, '');
-      return /^(?:sis[ae][yi]{0,2}sale(?:s|main|table|ledger|customerledger)?|sis[ae][yi]{0,2}(?:main|ledger))$/.test(norm) ||
+      return /^(?:sis[ae][yi]{0,2}sale(?:s|main|table|ledger|customerledger)?|sis[ae][yi]{0,2}(?:sel|main|ledger))$/.test(norm) ||
         /^sis[ae][yi]?i?\s*(?:sales?|main)\s*(?:table|ledger)?$/i.test(raw);
     }
 
@@ -42722,7 +42783,7 @@
       var raw = String(botName || '').trim();
       if (!raw) return false;
       var norm = raw.toLowerCase().replace(/[\s_\-]+/g, '');
-      return /^sis[ae][yi]{0,2}sales?$/.test(norm);
+      return /^sis[ae][yi]{0,2}(?:sales?|sel)$/.test(norm);
     }
 
     function getSisayiMainTargetBots(includeLocked, onlyFolderName, requiredPerm) {
@@ -42832,7 +42893,8 @@
           hasLockedBots: false,
           totalCredit: 0,
           totalPaid: 0,
-          remainingBalance: 0
+          remainingBalance: 0,
+          botSummaries: []
         };
       }
       var mfLower = cleanF.toLowerCase();
@@ -42842,24 +42904,13 @@
       var unlockedBots = allFolderBots.filter(function (b) { return isBotUnlocked(b); });
       var targetBots = includeLocked ? allFolderBots : unlockedBots;
       var effectiveTargetBots = targetBots.filter(function (b) { return !isDailyPaidAuxiliaryBot(b); });
-      var sisayiMainLockedOnly = false;
-      if (isSisayiFolderName(cleanF)) {
-        var sisayiMainScoped = getSisayiMainTargetBots(includeLocked, cleanF);
-        if (sisayiMainScoped) {
-          if (sisayiMainScoped.active.length > 0) {
-            effectiveTargetBots = sisayiMainScoped.active;
-          } else if (sisayiMainScoped.isLockedOnly) {
-            effectiveTargetBots = [];
-            sisayiMainLockedOnly = true;
-          }
-        }
-      }
-      var isLockedOnly = (allFolderBots.length > 0 && unlockedBots.length === 0) || sisayiMainLockedOnly;
+      var isLockedOnly = (allFolderBots.length > 0 && unlockedBots.length === 0);
       var hasLockedBots = allFolderBots.length > unlockedBots.length || (isFolderLocked(cleanF) && !isFolderUnlocked(cleanF));
       var totalCredit = 0;
       var totalPaid = 0;
       var totalRemaining = 0;
       var supportedCount = 0;
+      var botSummaries = [];
       effectiveTargetBots.forEach(function (b) {
         var bs = computeBotRominbalceSummary(b, calMode, includeLocked);
         if (bs.supported) {
@@ -42867,6 +42918,15 @@
           totalCredit = roundEtb2(totalCredit + bs.credit);
           totalPaid = roundEtb2(totalPaid + bs.paid);
           totalRemaining = roundEtb2(totalRemaining + bs.remaining);
+          botSummaries.push({
+            botId: b.id,
+            botName: b.name || 'Table',
+            folder: cleanF,
+            credit: bs.credit,
+            paid: bs.paid,
+            remaining: bs.remaining,
+            txCount: bs.txCount
+          });
         }
       });
       return {
@@ -42878,7 +42938,8 @@
         hasLockedBots: hasLockedBots,
         totalCredit: totalCredit,
         totalPaid: totalPaid,
-        remainingBalance: totalRemaining
+        remainingBalance: totalRemaining,
+        botSummaries: botSummaries
       };
     }
 
@@ -43101,15 +43162,20 @@
           var typeRaw = det.typeCol ? String(r[det.typeCol.id] || '').trim() : '';
           var isPurePayRowWk = Boolean(isCollectionBot || r._ledgerKind === 'payment' || /^payment/i.test(typeRaw));
 
-          // 1) 1-Week Paid Income (የሳምንት ገቢ) calculation — strictly requires real payment date in the 7-day window
+          // 1) 1-Week Paid Income (የሳምንት ገቢ) calculation — real payments from main table in the 7-day window
           var pAmtRowDirect = effectivePayCol ? readLedgerNumericCell(r, effectivePayCol, bot) : 0;
-          var pDateCellRaw = det.payDateCol ? String(r[det.payDateCol.id] || '').trim() : '';
+          var pDateCellRaw = det.payDateCol ? readRowDateStrSafe(r, det.payDateCol, bot) : '';
+          var sDateCellRaw = saleDateCol ? readRowDateStrSafe(r, saleDateCol, bot) : '';
+          if (!sDateCellRaw && det.genericDateCol && (!det.payDateCol || det.genericDateCol.id !== det.payDateCol.id)) {
+            sDateCellRaw = readRowDateStrSafe(r, det.genericDateCol, bot);
+          }
           var hasPayHist = Array.isArray(r._paymentHistory) && r._paymentHistory.length > 0 && typeof getNormalizedRowPaymentHistory === 'function';
           var rawHistArr = hasPayHist ? r._paymentHistory.filter(function (x) { return x && Number(x.amount) > 0; }) : [];
+          var hasNonSeedHist = rawHistArr.some(function (x) { return x && !/^ph_seed_/.test(String(x.id || '')) && (String(x.dateStr || '').trim() !== '' || Boolean(x.isoAt)); });
           var hasExplicitHistDate = rawHistArr.some(function (x) { return x && !x.autoFallbackDate && String(x.dateStr || '').trim() !== ''; });
           var usePayHistBranch = Boolean(
             hasPayHist &&
-            (!det.payDateCol || isPurePayRowWk || pDateCellRaw !== '' || (rawHistArr.length > 1 && hasExplicitHistDate))
+            (!det.payDateCol || isPurePayRowWk || pDateCellRaw !== '' || hasNonSeedHist || (sDateCellRaw !== '') || (rawHistArr.length > 1 && hasExplicitHistDate))
           );
 
           if (usePayHistBranch) {
@@ -43118,15 +43184,25 @@
               var pe = payHist[phi];
               if (!pe || !(pe.amount > 0)) continue;
               var rawMatch = rawHistArr[phi] || null;
-              if (rawMatch && rawMatch.autoFallbackDate && !pDateCellRaw && !isPurePayRowWk) continue;
-              var peDateStrEff = (rawHistArr.length === 1 && det.payDateCol && pDateCellRaw)
-                ? pDateCellRaw
-                : ((rawMatch && !rawMatch.autoFallbackDate)
-                  ? (String(rawMatch.dateStr || '').trim() || pDateCellRaw)
-                  : (pDateCellRaw || (det.payDateCol && !isPurePayRowWk ? '' : String(pe.dateStr || '').trim())));
-              if (!peDateStrEff && payDateCol) continue;
-              var peFbIso = (!payDateCol && isPurePayRowWk && pe.isoAt) ? pe.isoAt : '';
-              var dmPayH = parseFlexibleDateMeta(peDateStrEff, peFbIso, payDateCol, useEth);
+              var isSeedAutoFallback = Boolean(rawMatch && /^ph_seed_/.test(String(rawMatch.id || '')) && rawMatch.autoFallbackDate);
+              if (isSeedAutoFallback && !pDateCellRaw && !sDateCellRaw && !isPurePayRowWk) continue;
+              var isRealWritePadEntry = Boolean(rawMatch && !/^ph_seed_/.test(String(rawMatch.id || '')));
+              var peDateStrEff = '';
+              if (rawHistArr.length === 1 && det.payDateCol && pDateCellRaw) {
+                peDateStrEff = pDateCellRaw;
+              } else if (rawMatch && !rawMatch.autoFallbackDate) {
+                peDateStrEff = String(rawMatch.dateStr || '').trim() || pDateCellRaw || sDateCellRaw;
+              } else if (isSeedAutoFallback) {
+                peDateStrEff = pDateCellRaw || sDateCellRaw || '';
+              } else if (isRealWritePadEntry) {
+                peDateStrEff = String((rawMatch && rawMatch.dateStr) || pe.dateStr || '').trim() || pDateCellRaw || sDateCellRaw;
+              } else {
+                peDateStrEff = pDateCellRaw || sDateCellRaw || String(pe.dateStr || '').trim();
+              }
+              var peFbIso = ((!peDateStrEff && pe.isoAt) && (isPurePayRowWk || isRealWritePadEntry)) ? pe.isoAt : '';
+              if (!peDateStrEff && !peFbIso) continue;
+              var peDateCol = (pDateCellRaw || (rawMatch && !isSeedAutoFallback)) ? (payDateCol || saleDateCol) : (saleDateCol || payDateCol);
+              var dmPayH = parseFlexibleDateMeta(peDateStrEff, peFbIso, peDateCol, useEth);
               if (!dmPayH || (!dmPayH.parsedFromString && !peFbIso)) continue;
               var peUtcMs = Date.UTC(dmPayH.gy, dmPayH.gm - 1, dmPayH.gd);
               var peDayDiff = Math.round((todayUtcMs - peUtcMs) / 86400000);
@@ -43145,23 +43221,19 @@
               }
             }
             if (pAmtRow > 0) {
-              var rawPayDateEff = '';
-              if (det.payDateCol && !isPurePayRowWk) {
-                // Dedicated Paid Date column exists: never fall back to Sale Date or _updatedAt
-                rawPayDateEff = pDateCellRaw;
-              } else {
-                rawPayDateEff = pDateCellRaw ||
-                  (payDateCol ? String(r[payDateCol.id] || '').trim() : '') ||
-                  (det.genericDateCol ? String(r[det.genericDateCol.id] || '').trim() : '') ||
-                  (det.saleDateCol ? String(r[det.saleDateCol.id] || '').trim() : '');
-              }
+              var rawPayDateEff = pDateCellRaw ||
+                sDateCellRaw ||
+                (payDateCol ? readRowDateStrSafe(r, payDateCol, bot) : '') ||
+                (det.genericDateCol ? readRowDateStrSafe(r, det.genericDateCol, bot) : '') ||
+                (det.saleDateCol ? readRowDateStrSafe(r, det.saleDateCol, bot) : '');
+              var payDateColEff = pDateCellRaw ? payDateCol : (saleDateCol || det.genericDateCol || payDateCol);
               var payFbIso = (!payDateCol && isPurePayRowWk && !isExcelRowWk && (r._createdAt || r._updatedAt)) ? (r._createdAt || r._updatedAt) : '';
               if (rawPayDateEff) {
                 var payTokens = rawPayDateEff.split(/[\n;|,]+/).map(function (t) { return t.trim(); }).filter(function (t) {
                   return t && (typeof hasExplicitDatePattern !== 'function' || hasExplicitDatePattern(t));
                 });
                 if (payTokens.length <= 1) {
-                  var dmPayRow1 = parseFlexibleDateMeta(payTokens[0] || rawPayDateEff, payFbIso, payDateCol, useEth);
+                  var dmPayRow1 = parseFlexibleDateMeta(payTokens[0] || rawPayDateEff, payFbIso, payDateColEff, useEth);
                   if (dmPayRow1 && (dmPayRow1.parsedFromString || payFbIso)) {
                     var payUtcMs1 = Date.UTC(dmPayRow1.gy, dmPayRow1.gm - 1, dmPayRow1.gd);
                     var payDayDiff1 = Math.round((todayUtcMs - payUtcMs1) / 86400000);
@@ -43176,7 +43248,7 @@
                   for (var pti = 0; pti < payTokens.length; pti++) {
                     var partAmtWk = (pti === payTokens.length - 1) ? remPartWk : eachPartWk;
                     remPartWk = roundEtb2(remPartWk - partAmtWk);
-                    var dmPayRowN = parseFlexibleDateMeta(payTokens[pti], '', payDateCol, useEth);
+                    var dmPayRowN = parseFlexibleDateMeta(payTokens[pti], '', payDateColEff, useEth);
                     if (dmPayRowN && dmPayRowN.parsedFromString) {
                       var payUtcMsN = Date.UTC(dmPayRowN.gy, dmPayRowN.gm - 1, dmPayRowN.gd);
                       var payDayDiffN = Math.round((todayUtcMs - payUtcMsN) / 86400000);
@@ -43188,7 +43260,7 @@
                   }
                 }
               } else if (payFbIso) {
-                var dmPayFb = parseFlexibleDateMeta('', payFbIso, payDateCol, useEth);
+                var dmPayFb = parseFlexibleDateMeta('', payFbIso, payDateColEff, useEth);
                 if (dmPayFb) {
                   var payUtcMsFb = Date.UTC(dmPayFb.gy, dmPayFb.gm - 1, dmPayFb.gd);
                   var payDayDiffFb = Math.round((todayUtcMs - payUtcMsFb) / 86400000);
@@ -43240,7 +43312,7 @@
 
           if (rowQty <= 0 && sAmt <= 0) continue;
 
-          var rawDateStr = saleDateCol ? String(r[saleDateCol.id] || '').trim() : '';
+          var rawDateStr = sDateCellRaw || (saleDateCol ? readRowDateStrSafe(r, saleDateCol, bot) : '');
           var fbIso = (!saleDateCol && !isExcelRowWk && (r._updatedAt || r._createdAt)) ? (r._updatedAt || r._createdAt) : '';
           var dMeta = parseFlexibleDateMeta(rawDateStr, fbIso, saleDateCol, useEth);
           if (!dMeta || (!dMeta.parsedFromString && !fbIso)) continue;
@@ -43378,11 +43450,9 @@
             return acc + (item.supportedCount || 0);
           }, 0);
           if (statementTables.length > 0 || anyBalanceTablesCount > 0) {
-            var isSisayiScopeDash = !isAllScope && isSisayiFolderName(scopeFld);
-            var sisayiMainDash = isSisayiScopeDash ? getSisayiMainTargetBots(false, scopeFld) : null;
             var ledgerData = buildCustomerLedgerData({
               folder: scopeFld,
-              botId: (sisayiMainDash && sisayiMainDash.active.length === 1) ? sisayiMainDash.active[0].id : 'all',
+              botId: 'all',
               includeAllCustomerTables: true,
               excludeCollectionOnly: true,
               includeLocked: false,
@@ -43413,9 +43483,9 @@
             allFoldersSummary,
             false
           );
-          sisayiInfo = computeSisayiMainRemainingBalance(calMode, false) || computeMatchedFoldersRemainingBalance(
+          sisayiInfo = computeMatchedFoldersRemainingBalance(
             'Sisayisale',
-            ['sisaisale', 'sisaisales', 'sisayisale', 'sisayisales', 'sisaysale', 'sisaysales', 'sisayesale', 'sisaesale', 'sisaisel', 'sisai', 'sisayi'],
+            SISAYI_FOLDER_NORM_LIST,
             /(?:sis[ae][yi]?|ሲሳይ)/i,
             calMode,
             allFoldersSummary,
@@ -43514,7 +43584,18 @@
         if (a.isLockedOnly !== b.isLockedOnly) return a.isLockedOnly ? 1 : -1;
         return Math.abs(b.remainingBalance || 0) - Math.abs(a.remainingBalance || 0);
       });
-      var folderBreakdownHtml = (isAllScope && activeFolderPills.length > 0)
+      var saleTableRominbalceList = [];
+      (allFoldersSummary || []).forEach(function (f) {
+        if (!f || f.isLockedOnly || !Array.isArray(f.botSummaries)) return;
+        if (!isAllScope && normalizeFolderName(f.folder).toLowerCase() !== String(scopeFld).trim().toLowerCase()) return;
+        f.botSummaries.forEach(function (bs) {
+          saleTableRominbalceList.push(bs);
+        });
+      });
+      saleTableRominbalceList.sort(function (a, b) {
+        return Math.abs(b.remaining || 0) - Math.abs(a.remaining || 0);
+      });
+      var folderPillsStripHtml = (isAllScope && activeFolderPills.length > 0)
         ? ('<div style="margin-top:11px;padding-top:10px;border-top:1px dashed #CBD5E1;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">' +
             '<span style="font-size:12px;font-weight:800;color:#475569;margin-right:3px;">All Folders Rominbalce &middot; የሁሉም ፎልደር ቀሪ:</span>' +
             activeFolderPills.map(function (f) {
@@ -43526,13 +43607,26 @@
                 '</button>';
               }
               var valStr = formatEtbAmount(f.remainingBalance);
-              return '<button type="button" class="ledger-stmt-col-pill" data-dash-folder-stmt="' + esc(f.folder) + '" style="cursor:pointer;border-color:#CBD5E1;background:#F8FAFC;font-size:12px;padding:5px 10px;" title="Open ' + esc(f.folder) + ' Statement">' +
-                '<span style="font-weight:700;color:#334155;">📁 ' + esc(f.folder) + ' (ቀሪ):</span>' +
+              return '<button type="button" class="ledger-stmt-col-pill" data-dash-folder-stmt="' + esc(f.folder) + '" style="cursor:pointer;border-color:#CBD5E1;background:#F8FAFC;font-size:12px;padding:5px 10px;" title="Open ' + esc(f.folder) + ' Statement (' + f.supportedCount + ' sale table(s))">' +
+                '<span style="font-weight:700;color:#334155;">📁 ' + esc(f.folder) + ' (' + f.supportedCount + ' tbl · ቀሪ):</span>' +
                 '<strong class="mono" style="color:' + (f.remainingBalance > 0 ? '#B45309' : '#047857') + ';">' + esc(valStr) + '</strong>' +
               '</button>';
             }).join('') +
           '</div>')
         : '';
+      var tablePillsStripHtml = saleTableRominbalceList.length > 0
+        ? ('<div style="margin-top:9px;padding-top:9px;border-top:1px dashed #E2E8F0;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+            '<span style="font-size:11.5px;font-weight:800;color:#475569;margin-right:3px;">' + (isAllScope ? ('All Sale Tables Rominbalce (' + saleTableRominbalceList.length + ') &middot; የሁሉም ሠንጠረዥ ቀሪ:') : (esc(scopeFld) + ' Sale Tables Rominbalce (' + saleTableRominbalceList.length + '):')) + '</span>' +
+            saleTableRominbalceList.map(function (tb) {
+              var tbValStr = formatEtbAmount(tb.remaining);
+              return '<button type="button" class="ledger-stmt-col-pill" data-dash-bot-stmt="' + esc(tb.botId) + '" data-folder="' + esc(tb.folder) + '" style="cursor:pointer;border-color:#E2E8F0;background:#FFFFFF;font-size:11.5px;padding:4px 9px;" title="Open ' + esc(tb.botName) + ' (' + esc(tb.folder) + ') Statement">' +
+                '<span style="font-weight:700;color:#1E293B;">' + esc(tb.botName) + (isAllScope ? (' <span style="color:#64748B;font-weight:600;">[' + esc(tb.folder) + ']</span>') : '') + ':</span>' +
+                '<strong class="mono" style="color:' + (tb.remaining > 0 ? '#B45309' : '#047857') + ';">' + esc(tbValStr) + '</strong>' +
+              '</button>';
+            }).join('') +
+          '</div>')
+        : '';
+      var folderBreakdownHtml = folderPillsStripHtml + tablePillsStripHtml;
 
       var renderWeeklySellerCard = function (wkData, variantCls, badgeTxt, shortIncomeName, accentBorder, accentText) {
         var isLockedCard = Boolean(wkData && wkData.isLockedOnly);
