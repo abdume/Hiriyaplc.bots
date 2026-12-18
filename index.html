@@ -11645,10 +11645,31 @@
       return val !== undefined && val !== null && String(val).trim().charAt(0) === '=';
     }
 
+    function cleanNumericStringForParse(val) {
+      var s = String(val === undefined || val === null ? '' : val).trim();
+      if (!s) return '';
+      var isParenNeg = /^\(([^)]+)\)$/.test(s);
+      if (isParenNeg) s = '-' + s.slice(1, -1);
+      s = s
+        .replace(/\u00A0/g, ' ')
+        .replace(/\b(?:ETB|USD|EUR|GBP|CAD|AUD|BIRR|BR)\b\.?/gi, '')
+        .replace(/[\u1265\u122D$€£¥,]/g, '')
+        .replace(/\s+/g, '');
+      s = s.replace(/[^0-9.-]/g, '');
+      var neg = s.charAt(0) === '-';
+      var body = s.replace(/-/g, '');
+      var dotIdx = body.indexOf('.');
+      if (dotIdx !== -1) {
+        body = body.slice(0, dotIdx + 1) + body.slice(dotIdx + 1).replace(/\./g, '');
+      }
+      var res = (neg ? '-' : '') + body;
+      return res;
+    }
+
     function parseNumSafe(val) {
       if (typeof val === 'number') return isFinite(val) ? val : NaN;
       if (val === undefined || val === null || val === '' || typeof val === 'boolean') return NaN;
-      var s = String(val).replace(/[^0-9.-]/g, '');
+      var s = cleanNumericStringForParse(val);
       if (!s || s === '-' || s === '.' || s === '-.') return NaN;
       var n = parseFloat(s);
       return isFinite(n) ? n : NaN;
@@ -12694,19 +12715,46 @@
       };
     }
 
+    function getTodayCalendarText(calKind) {
+      var meta = getTodayDualDateMeta();
+      var k = String(calKind || 'ec').trim().toLowerCase();
+      if (k === 'gc' || k === 'gregorian') {
+        return String(meta.gd).padStart(2, '0') + '/' + String(meta.gm).padStart(2, '0') + '/' + String(meta.gy);
+      }
+      var ec = meta.ec;
+      return String(ec.day).padStart(2, '0') + '/' + String(ec.month).padStart(2, '0') + '/' + String(ec.year);
+    }
+
     function getTodayDualCalendarText() {
-      return formatDualCalendarDate(getTodayDualDateMeta(), true);
+      return getTodayCalendarText('ec');
+    }
+
+    function getTodayExprCalendarKind(expr, bot, col) {
+      var trimmed = String(expr || '').trim();
+      if (!trimmed) return null;
+      var mFn = trimmed.match(/^TODAY\s*\(([\s\S]*)\)$/i);
+      if (mFn) {
+        var arg = unwrapFormulaOuterQuotes(String(mFn[1] || '').trim()).trim().toUpperCase();
+        if (!arg) {
+          if (col && (col.todayCalendar === 'gc' || col.calendarType === 'gregorian')) return 'gc';
+          return 'ec';
+        }
+        if (arg === 'EC' || arg === 'ETHIOPIAN') return 'ec';
+        if (arg === 'GC' || arg === 'GREGORIAN') return 'gc';
+        return null;
+      }
+      if (/^TODAY_EC\s*\(\s*\)$/i.test(trimmed) || /^TODAY_EC$/i.test(trimmed)) return 'ec';
+      if (/^TODAY_GC\s*\(\s*\)$/i.test(trimmed) || /^TODAY_GC$/i.test(trimmed)) return 'gc';
+      if (/^TODAY$/i.test(trimmed)) {
+        if (bot && matchBotColumnsByName('TODAY', bot, col).length > 0) return null;
+        if (col && (col.todayCalendar === 'gc' || col.calendarType === 'gregorian')) return 'gc';
+        return 'ec';
+      }
+      return null;
     }
 
     function isStandaloneTodayExpr(expr, bot, col) {
-      var trimmed = String(expr || '').trim();
-      if (!trimmed) return false;
-      if (/^TODAY\s*\(\s*\)$/i.test(trimmed)) return true;
-      if (/^TODAY$/i.test(trimmed)) {
-        if (bot && matchBotColumnsByName('TODAY', bot, col).length > 0) return false;
-        return true;
-      }
-      return false;
+      return getTodayExprCalendarKind(expr, bot, col) !== null;
     }
 
     function resolveFormulaDateOperand(tokExpr, ctx) {
@@ -12872,7 +12920,7 @@
     }
 
     var _BUILTIN_FORMULA_FN_MAP = {
-      SUMIF: true, SUMIFS: true, COUNTIF: true, FILTER: true, ABS: true, TODAY: true,
+      SUMIF: true, SUMIFS: true, COUNTIF: true, FILTER: true, ABS: true, TODAY: true, TODAY_EC: true, TODAY_GC: true,
       SUM: true, AVG: true, AVERAGE: true, MIN: true, MAX: true,
       COUNT: true, COUNTA: true, ROUND: true, IF: true
     };
@@ -13126,8 +13174,18 @@
                 if (bot && !resolveFormulaRangeOrCol(fArgs[0], bot, null).valid) return 'COUNTIF column "' + fArgs[0] + '" not found.';
               } else if (fnUp === 'FILTER') {
                 if (fArgs.length < 2) return 'FILTER requires at least 2 arguments: FILTER(target_col, condition, [row_range]).';
-              } else if (fnUp === 'TODAY') {
-                if (fArgs.length > 0) return 'TODAY() takes no arguments.';
+              } else if (fnUp === 'TODAY' || fnUp === 'TODAY_EC' || fnUp === 'TODAY_GC') {
+                if (fnUp === 'TODAY') {
+                  if (fArgs.length > 1) return 'TODAY() takes at most 1 calendar option ("EC" or "GC").';
+                  if (fArgs.length === 1) {
+                    var tCalArg = unwrapFormulaOuterQuotes(String(fArgs[0] || '').trim()).trim().toUpperCase();
+                    if (tCalArg !== 'EC' && tCalArg !== 'GC' && tCalArg !== 'ETHIOPIAN' && tCalArg !== 'GREGORIAN') {
+                      return 'TODAY() calendar option must be "EC" or "GC".';
+                    }
+                  }
+                } else if (fArgs.length > 0) {
+                  return fnUp + '() takes no arguments.';
+                }
               } else if (fnUp === 'ABS') {
                 if (fArgs.length < 1 || fArgs.length > 2) return 'ABS() requires 1 expression or 2 dates: ABS(Amount - Paid) or ABS(20/02/2019 - 20/04/2019).';
                 var absChk = evalAbsSmart(inner, { bot: bot, row: (bot && bot.rows && bot.rows[0]) || null, rowIdx: 0, col: col, depth: 0 });
@@ -13160,8 +13218,8 @@
         }
         var outClean = out
           .replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '1')
-          .replace(/\bTODAY\b/gi, function (tokT) {
-            return (bot && matchBotColumnsByName('TODAY', bot, col).length > 0) ? tokT : '1';
+          .replace(/\b(?:TODAY_EC|TODAY_GC|TODAY)\b/gi, function (tokT) {
+            return (bot && matchBotColumnsByName(tokT, bot, col).length > 0) ? tokT : '1';
           })
           .replace(/(\{[^}]+\}|[A-Za-z0-9_\u00C0-\uFFFF ]+?)\[\s*\d+(?:\s*(?::|-|\.\.)\s*(?:\d+|last|end|last_data|lastdata))?\s*\]/gi, '1')
           .replace(/(^|[^A-Za-z0-9_\u00C0-\uFFFF{$])\$?[A-Za-z]{1,3}\$?\d+(?:\s*:\s*\$?[A-Za-z]{1,3}\$?\d+)?(?=$|[^A-Za-z0-9_\u00C0-\uFFFF])/g, '$11');
@@ -13201,8 +13259,9 @@
       var rIdx = getRow1BasedIndexFromList(row, bot.rows);
       var fCtx = { bot: bot, row: row, rowIdx: rIdx, col: col, depth: d };
 
-      if (isStandaloneTodayExpr(expr, bot, col)) {
-        return getTodayDualCalendarText();
+      var todayKind = getTodayExprCalendarKind(expr, bot, col);
+      if (todayKind) {
+        return getTodayCalendarText(todayKind);
       }
 
       if (isQuotedFormulaLiteral(expr)) {
@@ -13306,7 +13365,7 @@
 
       // Blank-row guard for column-level formulas referencing row values (does not suppress cell-level '=' overrides or standalone summary/TODAY formulas)
       var isAggregateOrConstColFormula = isStandaloneTodayExpr(expr, bot, col) ||
-        /^(?:TODAY|SUM|SUMIF|SUMIFS|COUNTIF|FILTER|AVG|AVERAGE|MIN|MAX|COUNT|COUNTA)\s*\(/i.test(expr);
+        /^(?:TODAY|TODAY_EC|TODAY_GC|SUM|SUMIF|SUMIFS|COUNTIF|FILTER|AVG|AVERAGE|MIN|MAX|COUNT|COUNTA)\s*\(/i.test(expr);
       if (rawStr.charAt(0) !== '=' && bot && bot.columns && row) {
         var strippedNoFns = replaceTopLevelFormulaCalls(expr, { bot: bot, row: row, rowIdx: -1, col: col, depth: 99 });
         // Check if expression has direct row-level column refs outside aggregate functions
@@ -13371,8 +13430,13 @@
     function formatNumericValue(num, col) {
       var sym = col && col.currency && col.currency !== 'None' ? col.currency : '';
       var dec = (col && col.decimals !== undefined) ? col.decimals : (col && (col.type === 'amount' || isFormulaCol(col)) ? 2 : 0);
-      if (col && !isFormulaCol(col) && col.type !== 'amount' && col.type !== 'number' && !Number.isInteger(num) && dec === 0) {
-        dec = 2;
+      if (typeof num === 'number' && isFinite(num) && dec === 0) {
+        var cleanFrac = Math.round(num * 1e6) / 1e6;
+        if (!Number.isInteger(cleanFrac)) {
+          num = cleanFrac;
+          var fracPart = String(cleanFrac).split('.')[1] || '';
+          dec = Math.max(1, Math.min(4, fracPart.length || 2));
+        }
       }
       var numStr = (col && col.thousandSeparator)
         ? num.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec })
@@ -13454,8 +13518,9 @@
         return base;
       };
 
-      if (mode === 'TODAY') {
-        return 'TODAY()';
+      if (mode === 'TODAY' || mode === 'TODAY_EC' || mode === 'TODAY_GC') {
+        var calPref = String(opts.todayCal || (mode === 'TODAY_GC' ? 'gc' : 'ec')).trim().toLowerCase();
+        return calPref === 'gc' ? 'TODAY("GC")' : 'TODAY("EC")';
       }
 
       if (mode === 'MULTIPLY' || mode === 'DIVIDE') {
@@ -13470,9 +13535,11 @@
         if (customAbs) return 'ABS(' + customAbs + ')';
         var aLeft = sumColName ? fmtRef(sumColName) : (critColName ? fmtRef(critColName) : '0');
         if (absRightRaw && absRightRaw !== '__NONE__') {
-          var aRight = absRightRaw === '__TODAY__'
-            ? 'TODAY()'
-            : (hasExplicitDatePattern(absRightRaw) ? absRightRaw : (/^[0-9.+-]+$/.test(absRightRaw) ? absRightRaw : fmtRef(absRightRaw)));
+          var aRight = (absRightRaw === '__TODAY__' || absRightRaw === '__TODAY_EC__')
+            ? 'TODAY("EC")'
+            : (absRightRaw === '__TODAY_GC__'
+                ? 'TODAY("GC")'
+                : (hasExplicitDatePattern(absRightRaw) ? absRightRaw : (/^[0-9.+-]+$/.test(absRightRaw) ? absRightRaw : fmtRef(absRightRaw))));
           return 'ABS(' + aLeft + ' - ' + aRight + ')';
         }
         return 'ABS(' + aLeft + ')';
@@ -15886,7 +15953,10 @@
       state._pendingScrollToRowId = null;
       state.selectedRowIds = {};
       state.editingCell = null;
+      state.tableSearchOpen = false;
       state.tableSearchQuery = '';
+      if (!state.tableWindowByBot) state.tableWindowByBot = {};
+      state.tableWindowByBot[bid] = { start: 0, size: 150, showAll: true, userPaged: false, userExplicitShowAll: true };
       renderApp();
       var targetBot = getActiveBot();
       if (targetBot) {
@@ -18401,12 +18471,8 @@
         var sNum = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim();
         if (sNum === '') return '';
         if (sNum.charAt(0) === '=') return sNum;
-        var isParenNeg = /^\(([^)]+)\)$/.test(sNum);
-        var cleanedNum = sNum.replace(/^\(([^)]+)\)$/, '-$1').replace(/[^0-9.-]/g, '');
-        if (!cleanedNum || cleanedNum === '-' || cleanedNum === '.') return '';
-        var num = parseFloat(cleanedNum);
-        if (isNaN(num)) return '';
-        return isParenNeg && num > 0 ? -num : num;
+        var num = parseNumSafe(sNum);
+        return isNaN(num) ? '' : num;
       }
       if (col.type === 'date') {
         var sDate = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim();
@@ -19486,19 +19552,16 @@
       var selectedCellsMeta = getSelectedCellsMeta();
 
       var DEFAULT_WIN_SIZE = 150;
+      var SYNC_ROW_CAP = 1200;
       var totalVisRows = visibleRows.length;
       if (!state.tableWindowByBot) state.tableWindowByBot = {};
       var tblWin = state.tableWindowByBot[bot.id];
       if (!tblWin) {
-        var autoPagedLarge = totalVisRows > 300;
-        tblWin = { start: 0, size: DEFAULT_WIN_SIZE, showAll: !autoPagedLarge, userPaged: autoPagedLarge, userExplicitShowAll: false };
+        tblWin = { start: 0, size: DEFAULT_WIN_SIZE, showAll: true, userPaged: false, userExplicitShowAll: true };
         state.tableWindowByBot[bot.id] = tblWin;
-      } else if (totalVisRows > 300 && !tblWin.userExplicitShowAll && tblWin.userPaged !== true) {
-        tblWin.userPaged = true;
-        tblWin.showAll = false;
-        tblWin.size = Math.max(DEFAULT_WIN_SIZE, tblWin.size || DEFAULT_WIN_SIZE);
       } else if (tblWin.userPaged !== true && tblWin.showAll !== true) {
         tblWin.showAll = true;
+        tblWin.userExplicitShowAll = true;
       }
       var focusTargetRowId = pendingScrollRowId || preferAnchorRowId || (state.editingCell && state.editingCell.rowId) || null;
       var focusTargetIdx = -1;
@@ -19524,8 +19587,8 @@
         winEnd = Math.min(totalVisRows, winStart + winSize);
       } else {
         tblWin.start = 0;
-        if (totalVisRows > DEFAULT_WIN_SIZE) {
-          var syncEnd = Math.min(totalVisRows, Math.max(DEFAULT_WIN_SIZE, focusTargetIdx >= 0 ? Math.min(totalVisRows, focusTargetIdx + 60) : DEFAULT_WIN_SIZE));
+        if (totalVisRows > SYNC_ROW_CAP) {
+          var syncEnd = Math.min(totalVisRows, Math.max(SYNC_ROW_CAP, focusTargetIdx >= 0 ? Math.min(totalVisRows, focusTargetIdx + 120) : SYNC_ROW_CAP));
           winEnd = syncEnd;
           if (syncEnd < totalVisRows) {
             progressiveRowsJob = { startIdx: syncEnd, total: totalVisRows };
@@ -20389,7 +20452,7 @@
             refreshWinBannerDom(visibleRows.length, visibleRows.length, false);
             return;
           }
-          var endStep = Math.min(visibleRows.length, progCursor + 80);
+          var endStep = Math.min(visibleRows.length, progCursor + 300);
           var parts = new Array(endStep - progCursor);
           for (var pi = progCursor; pi < endStep; pi++) {
             parts[pi - progCursor] = renderTableRowHtml(bot, visibleRows[pi], pi, null, preRowCtx);
@@ -20461,7 +20524,7 @@
           if (tbodyEl) {
             var twSearch = state.tableWindowByBot && state.tableWindowByBot[bot.id];
             var isPagedS = Boolean(twSearch && twSearch.userPaged === true && twSearch.showAll === false && visibleRows.length > 150 && !trimQ);
-            var initialCap = isPagedS ? Math.min(visibleRows.length, twSearch.size || 150) : Math.min(visibleRows.length, 150);
+            var initialCap = isPagedS ? Math.min(visibleRows.length, twSearch.size || 150) : Math.min(visibleRows.length, 1200);
             if (visibleRows.length === 0 && trimQ) {
               tbodyEl.innerHTML = '<tr class="tbl-empty-search-row"><td colspan="' + (bot.columns.length + 2) + '" style="text-align:center;padding:22px 16px;color:#64748B;background:#F8FAFC;font-size:13px;">' +
                 'No rows matching <strong>"' + esc(trimQ) + '"</strong> across ' + bot.rows.length + ' row(s). ' +
@@ -20930,7 +20993,7 @@
             if (String(raw || '').trim() === '') {
               parsed = '';
             } else {
-              var num = parseFloat(raw.replace(/[^0-9.-]/g, ''));
+              var num = parseNumSafe(raw);
               parsed = isNaN(num) ? '' : num;
             }
           } else if (isEffDateEdit) {
@@ -23300,7 +23363,8 @@
                 '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="filter">=FILTER(...)</button>' +
                 '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="sumfilter">=SUM(FILTER(...))</button>' +
                 '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="abs">=ABS(...)</button>' +
-                '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="today">=TODAY</button>' +
+                '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="today_ec">=TODAY (EC)</button>' +
+                '<button type="button" class="tb-pad-fx-chip" data-fx-tmpl="today_gc">=TODAY (GC)</button>' +
               '</div>' +
               '<div class="tb-pad-fx-col-bar">' +
                 '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">' +
@@ -23320,7 +23384,7 @@
                 '</div>' +
               '</div>' +
               '<div class="tb-fb-grid">' +
-                '<div><label class="tb-fb-lbl">Function</label><select id="pad-fx-mode" class="tb-fb-inp"><option value="sumif">SUMIF</option><option value="sumifs">SUMIFS</option><option value="sum">SUM</option><option value="average">AVERAGE</option><option value="countif">COUNTIF</option><option value="if">IF</option><option value="multiply">Multiply (*)</option><option value="divide">Divide (/)</option><option value="abs">ABS</option><option value="today">TODAY (EC &amp; GC)</option><option value="sumfilter">SUM(FILTER)</option><option value="filter">FILTER</option></select></div>' +
+                '<div><label class="tb-fb-lbl">Function</label><select id="pad-fx-mode" class="tb-fb-inp"><option value="sumif">SUMIF</option><option value="sumifs">SUMIFS</option><option value="sum">SUM</option><option value="average">AVERAGE</option><option value="countif">COUNTIF</option><option value="if">IF</option><option value="multiply">Multiply (*)</option><option value="divide">Divide (/)</option><option value="abs">ABS</option><option value="today_ec">TODAY (EC: ' + esc(typeof getTodayCalendarText === 'function' ? getTodayCalendarText('ec') : '') + ')</option><option value="today_gc">TODAY (GC: ' + esc(typeof getTodayCalendarText === 'function' ? getTodayCalendarText('gc') : '') + ')</option><option value="sumfilter">SUM(FILTER)</option><option value="filter">FILTER</option></select></div>' +
                 '<div><label class="tb-fb-lbl">Row Range</label><input id="pad-fx-range" class="tb-fb-inp mono" value="' + esc(fxDefRange) + '" placeholder="e.g. 200:300 or blank = all" /></div>' +
                 '<div><label class="tb-fb-lbl">Criteria Column</label><select id="pad-fx-crit-col" class="tb-fb-inp">' +
                   (bot.columns || []).map(function (c) { return '<option value="' + esc(c.name) + '"' + (c.id === fxCritColDef.id ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
@@ -23437,7 +23501,7 @@
             } else if (editColNorm.type === 'amount' || editColNorm.type === 'number') {
               if (String(rawDraft || '').trim() === '') draftParsed = '';
               else {
-                var dn = parseFloat(String(rawDraft).replace(/[^0-9.-]/g, ''));
+                var dn = parseNumSafe(rawDraft);
                 draftParsed = isNaN(dn) ? '' : dn;
               }
             }
@@ -25204,7 +25268,10 @@
           state.activeBotId = bid;
           state.selectedRowIds = {};
           state.editingCell = null;
+          state.tableSearchOpen = false;
           state.tableSearchQuery = '';
+          if (!state.tableWindowByBot) state.tableWindowByBot = {};
+          state.tableWindowByBot[bid] = { start: 0, size: 150, showAll: true, userPaged: false, userExplicitShowAll: true };
           var targetBot = getActiveBot();
           if (targetBot) {
             recordAudit('OPEN', targetBot, 'Opened table "' + targetBot.name + '"', { source: 'Browser' });
@@ -27320,7 +27387,7 @@
                 '<div class="tb-fb-box">' +
                   '<div style="font-size:10.5px;font-weight:800;color:#5B21B6;text-transform:uppercase;">Quick SUMIF / ABS / FILTER Builder</div>' +
                   '<div class="tb-fb-grid">' +
-                    '<div><label class="tb-fb-lbl">Function</label><select id="fac-fb-mode" class="tb-fb-inp"><option value="sumif">SUMIF</option><option value="abs">ABS</option><option value="today">TODAY (EC &amp; GC)</option><option value="sumfilter">SUM(FILTER)</option><option value="filter">FILTER</option></select></div>' +
+                    '<div><label class="tb-fb-lbl">Function</label><select id="fac-fb-mode" class="tb-fb-inp"><option value="sumif">SUMIF</option><option value="abs">ABS</option><option value="today_ec">TODAY (EC Calendar)</option><option value="today_gc">TODAY (GC Calendar)</option><option value="sumfilter">SUM(FILTER)</option><option value="filter">FILTER</option></select></div>' +
                     '<div><label class="tb-fb-lbl">Row Range (Optional)</label><input id="fac-fb-range" class="tb-fb-inp mono" placeholder="All or 200:300" /></div>' +
                     '<div><label class="tb-fb-lbl">Criteria Column</label><select id="fac-fb-crit-col" class="tb-fb-inp">' +
                       availColNames.map(function (cn) { return '<option value="' + esc(cn) + '"' + (cn === facCritDefName ? ' selected' : '') + '>' + esc(cn) + '</option>'; }).join('') +
@@ -27333,7 +27400,8 @@
                   '</div>' +
                 '</div>' +
                 '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
-                  '<button type="button" class="btn btn-outline fac-fpreset" data-fexpr="TODAY()" style="padding:3px 8px;font-size:10.5px;">=TODAY (EC &amp; GC)</button>' +
+                  '<button type="button" class="btn btn-outline fac-fpreset" data-fexpr=\'TODAY("EC")\' style="padding:3px 8px;font-size:10.5px;">=TODAY (EC: ' + esc(typeof getTodayCalendarText === 'function' ? getTodayCalendarText('ec') : '') + ')</button>' +
+                  '<button type="button" class="btn btn-outline fac-fpreset" data-fexpr=\'TODAY("GC")\' style="padding:3px 8px;font-size:10.5px;">=TODAY (GC: ' + esc(typeof getTodayCalendarText === 'function' ? getTodayCalendarText('gc') : '') + ')</button>' +
                   '<button type="button" class="btn btn-outline fac-fpreset" data-fexpr="SUM_ALL" style="padding:3px 8px;font-size:10.5px;">SUM_ALL (Number + Amount)</button>' +
                   availColNames.map(function (cn) {
                     return '<button type="button" class="btn btn-outline fac-fchip" data-cname="' + esc(cn) + '" style="padding:3px 8px;font-size:10.5px;">+ ' + esc(cn) + '</button>';
@@ -28289,7 +28357,8 @@
             '<button type="button" class="tb-formula-op-btn" id="col-fclear" style="font-size:11px;color:#B91C1C;border-color:#FECACA;">Clear</button>' +
           '</div>' +
           '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
-            '<button type="button" class="btn btn-outline col-fpreset" data-fexpr="TODAY()" style="padding:3px 8px;font-size:10.5px;">=TODAY (EC &amp; GC)</button>' +
+            '<button type="button" class="btn btn-outline col-fpreset" data-fexpr=\'TODAY("EC")\' data-today-cal="ec" style="padding:3px 8px;font-size:10.5px;">=TODAY (EC: ' + esc(typeof getTodayCalendarText === 'function' ? getTodayCalendarText('ec') : '') + ')</button>' +
+            '<button type="button" class="btn btn-outline col-fpreset" data-fexpr=\'TODAY("GC")\' data-today-cal="gc" style="padding:3px 8px;font-size:10.5px;">=TODAY (GC: ' + esc(typeof getTodayCalendarText === 'function' ? getTodayCalendarText('gc') : '') + ')</button>' +
             '<button type="button" class="btn btn-outline col-fpreset" data-fexpr="SUM_ALL" style="padding:3px 8px;font-size:10.5px;">SUM_ALL (Number + Amount)</button>' +
             colChips +
           '</div>' +
@@ -28305,7 +28374,19 @@
             '</div>' +
             '<div class="tb-fb-grid">' +
               (fbMode === 'today'
-                ? '<div style="grid-column:span 2;font-size:11.5px;color:#4C1D95;background:#EDE9FE;border-radius:8px;padding:8px 10px;">Outputs today&rsquo;s Ethiopian Calendar (EC) and Gregorian Calendar (GC) date side-by-side: <strong class="mono">' + esc(typeof getTodayDualCalendarText === 'function' ? getTodayDualCalendarText() : '') + '</strong></div>'
+                ? (function () {
+                    var inferredTodayCal = m.fbTodayCal || ((typeof getTodayExprCalendarKind === 'function' ? getTodayExprCalendarKind(d.formulaExpr || '', bot, d) : null) || d.todayCalendar || 'ec');
+                    m.fbTodayCal = inferredTodayCal === 'gc' ? 'gc' : 'ec';
+                    var ecTxtPrev = typeof getTodayCalendarText === 'function' ? getTodayCalendarText('ec') : '';
+                    var gcTxtPrev = typeof getTodayCalendarText === 'function' ? getTodayCalendarText('gc') : '';
+                    return '<div style="grid-column:span 2;display:flex;flex-direction:column;gap:8px;background:#EDE9FE;border-radius:8px;padding:9px 10px;">' +
+                      '<div style="font-size:11px;font-weight:800;color:#4C1D95;">Choose TODAY Calendar Option:</div>' +
+                      '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">' +
+                        '<button type="button" data-fb-today-cal="ec" class="btn ' + (m.fbTodayCal === 'ec' ? 'btn-primary' : 'btn-outline') + '" style="padding:7px 8px;font-size:11.5px;justify-content:center;background:' + (m.fbTodayCal === 'ec' ? '' : '#fff') + ';">EC Calendar (<span class="mono">' + esc(ecTxtPrev) + '</span>)</button>' +
+                        '<button type="button" data-fb-today-cal="gc" class="btn ' + (m.fbTodayCal === 'gc' ? 'btn-primary' : 'btn-outline') + '" style="padding:7px 8px;font-size:11.5px;justify-content:center;background:' + (m.fbTodayCal === 'gc' ? '' : '#fff') + ';">GC Calendar (<span class="mono">' + esc(gcTxtPrev) + '</span>)</button>' +
+                      '</div>' +
+                    '</div>';
+                  })()
                 : (fbMode !== 'abs'
                   ? '<div><label class="tb-fb-lbl">Criteria Column</label><select id="col-fb-crit-col" class="tb-fb-inp">' +
                       bot.columns.map(function (c) { return '<option value="' + esc(c.name) + '"' + (c.name === fbCritDef ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
@@ -28330,7 +28411,8 @@
               (fbMode === 'abs'
                 ? '<div><label class="tb-fb-lbl">Minus / Compare With (Optional)</label><select id="col-fb-abs-right" class="tb-fb-inp">' +
                     '<option value="__NONE__"' + (fbAbsRightDef === '__NONE__' ? ' selected' : '') + '>None (Single Value / Date)</option>' +
-                    '<option value="__TODAY__"' + (fbAbsRightDef === '__TODAY__' ? ' selected' : '') + '>TODAY() (EC &amp; GC)</option>' +
+                    '<option value="__TODAY_EC__"' + (fbAbsRightDef === '__TODAY_EC__' || fbAbsRightDef === '__TODAY__' ? ' selected' : '') + '>TODAY (EC: ' + esc(typeof getTodayCalendarText === 'function' ? getTodayCalendarText('ec') : '') + ')</option>' +
+                    '<option value="__TODAY_GC__"' + (fbAbsRightDef === '__TODAY_GC__' ? ' selected' : '') + '>TODAY (GC: ' + esc(typeof getTodayCalendarText === 'function' ? getTodayCalendarText('gc') : '') + ')</option>' +
                     bot.columns.map(function (c) { return '<option value="' + esc(c.name) + '"' + (fbAbsRightDef === c.name ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
                     '<option value="__CUSTOM__"' + (fbAbsRightDef === '__CUSTOM__' ? ' selected' : '') + '>Custom Date / Number...</option>' +
                   '</select></div>' +
@@ -28685,6 +28767,7 @@
           sumColName: m.fbSumCol || '',
           absRight: effAbsRight,
           rangeSpec: m.fbRange || '',
+          todayCal: m.fbTodayCal || d.todayCalendar || 'ec',
           wrapAbs: Boolean(m.fbWrapAbs)
         });
       };
@@ -28692,6 +28775,16 @@
         tbBtn.onclick = function () {
           syncFbState();
           m.fbMode = tbBtn.getAttribute('data-fb-mode') || 'sumif';
+          renderColumnModal(m);
+        };
+      });
+      document.querySelectorAll('[data-fb-today-cal]').forEach(function (tcBtn) {
+        tcBtn.onclick = function () {
+          syncFbState();
+          var pickedCal = tcBtn.getAttribute('data-fb-today-cal') === 'gc' ? 'gc' : 'ec';
+          m.fbTodayCal = pickedCal;
+          d.todayCalendar = pickedCal;
+          d.formulaExpr = pickedCal === 'gc' ? 'TODAY("GC")' : 'TODAY("EC")';
           renderColumnModal(m);
         };
       });
@@ -28898,6 +28991,11 @@
       document.querySelectorAll('.col-fpreset').forEach(function (b) {
         b.onclick = function () {
           d.formulaExpr = b.getAttribute('data-fexpr') || '';
+          var calAttr = b.getAttribute('data-today-cal');
+          if (calAttr) {
+            d.todayCalendar = calAttr === 'gc' ? 'gc' : 'ec';
+            m.fbTodayCal = d.todayCalendar;
+          }
           if (fExprInp) {
             fExprInp.value = d.formulaExpr;
             syncColFormulaBoxUI();
@@ -29048,6 +29146,8 @@
           var fBoxNow = document.getElementById('col-formula-expr');
           if (fBoxNow) d.formulaExpr = fBoxNow.value;
           d.formulaExpr = String(d.formulaExpr || '').trim().replace(/^=+/, '').trim();
+          var inferredCalSave = (typeof getTodayExprCalendarKind === 'function') ? getTodayExprCalendarKind(d.formulaExpr, bot, d) : null;
+          if (inferredCalSave) d.todayCalendar = inferredCalSave;
           if (d.decimals === undefined) d.decimals = 2;
         }
         var prevColSnapshot = Object.assign({}, origCol);
