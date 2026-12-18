@@ -37,6 +37,10 @@ import {
   RotateCcw,
   Scissors,
   ClipboardPaste,
+  Upload,
+  FileSpreadsheet,
+  Loader2,
+  AlertTriangle,
 } from 'lucide-react';
 import { BotTable, ColumnDef, BotRow } from '../types';
 
@@ -713,6 +717,155 @@ function shiftFormulaReferences(formula: string, rowDelta: number, colDelta: num
     .join('');
 }
 
+interface ParsedSeriesNumber {
+  value: number;
+  isNumericType: boolean;
+  decimals: number;
+  zeroPadWidth: number;
+}
+
+interface ParsedSeriesDate {
+  order: 'dmy' | 'ymd';
+  sep: '/' | '-';
+  padDay: boolean;
+  padMonth: boolean;
+  timeSuffix: string;
+  utcMs: number;
+}
+
+function parseSeriesNumber(raw: unknown): ParsedSeriesNumber | null {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return null;
+    const str = String(raw);
+    const dotIdx = str.indexOf('.');
+    return {
+      value: raw,
+      isNumericType: true,
+      decimals: dotIdx >= 0 ? str.length - dotIdx - 1 : 0,
+      zeroPadWidth: 0,
+    };
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.replace(/\u00A0/g, ' ').trim();
+  if (!trimmed || trimmed.startsWith('=')) return null;
+  const m = trimmed.match(/^(-?)(\d+)(?:\.(\d+))?$/);
+  if (!m) return null;
+  const intPart = m[2];
+  const fracPart = m[3] || '';
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) return null;
+  const zeroPadWidth = !fracPart && !m[1] && intPart.length > 1 && intPart.startsWith('0')
+    ? intPart.length
+    : 0;
+  return {
+    value: n,
+    isNumericType: false,
+    decimals: fracPart.length,
+    zeroPadWidth,
+  };
+}
+
+function formatSeriesNumber(
+  val: number,
+  template: ParsedSeriesNumber,
+  stepDecimals: number,
+  targetIsNumericCol: boolean,
+): string | number {
+  const clean = Math.round(val * 1e10) / 1e10;
+  const normalized = clean === 0 ? 0 : clean;
+  if (template.isNumericType || targetIsNumericCol) {
+    return normalized;
+  }
+  if (template.zeroPadWidth > 0 && Number.isInteger(normalized) && normalized >= 0) {
+    return String(normalized).padStart(template.zeroPadWidth, '0');
+  }
+  const dec = Math.max(template.decimals, stepDecimals);
+  if (dec > 0) {
+    return normalized.toFixed(dec);
+  }
+  return String(normalized);
+}
+
+function parseSeriesDate(raw: unknown): ParsedSeriesDate | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.replace(/\u00A0/g, ' ').trim();
+  if (!trimmed || trimmed.startsWith('=')) return null;
+
+  const dmyMatch = trimmed.match(
+    /^(\d{1,2})([\/\-])(\d{1,2})\2(\d{4})((?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?)?)$/,
+  );
+  if (dmyMatch) {
+    const day = Number(dmyMatch[1]);
+    const sep = dmyMatch[2] as '/' | '-';
+    const month = Number(dmyMatch[3]);
+    const year = Number(dmyMatch[4]);
+    const utcMs = Date.UTC(year, month - 1, day);
+    const check = new Date(utcMs);
+    if (
+      check.getUTCFullYear() === year &&
+      check.getUTCMonth() === month - 1 &&
+      check.getUTCDate() === day
+    ) {
+      return {
+        order: 'dmy',
+        sep,
+        padDay: dmyMatch[1].length >= 2,
+        padMonth: dmyMatch[3].length >= 2,
+        timeSuffix: dmyMatch[5] || '',
+        utcMs,
+      };
+    }
+    return null;
+  }
+
+  const ymdMatch = trimmed.match(
+    /^(\d{4})([\/\-])(\d{1,2})\2(\d{1,2})((?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?)?)$/,
+  );
+  if (ymdMatch) {
+    const year = Number(ymdMatch[1]);
+    const sep = ymdMatch[2] as '/' | '-';
+    const month = Number(ymdMatch[3]);
+    const day = Number(ymdMatch[4]);
+    const utcMs = Date.UTC(year, month - 1, day);
+    const check = new Date(utcMs);
+    if (
+      check.getUTCFullYear() === year &&
+      check.getUTCMonth() === month - 1 &&
+      check.getUTCDate() === day
+    ) {
+      return {
+        order: 'ymd',
+        sep,
+        padDay: ymdMatch[4].length >= 2,
+        padMonth: ymdMatch[3].length >= 2,
+        timeSuffix: ymdMatch[5] || '',
+        utcMs,
+      };
+    }
+  }
+  return null;
+}
+
+function formatSeriesDate(template: ParsedSeriesDate, dayOffset: number): string {
+  const dt = new Date(template.utcMs + Math.round(dayOffset) * 86400000);
+  const y = String(dt.getUTCFullYear());
+  const mRaw = String(dt.getUTCMonth() + 1);
+  const dRaw = String(dt.getUTCDate());
+  const m = template.padMonth ? mRaw.padStart(2, '0') : mRaw;
+  const d = template.padDay ? dRaw.padStart(2, '0') : dRaw;
+  const datePart =
+    template.order === 'dmy'
+      ? `${d}${template.sep}${m}${template.sep}${y}`
+      : `${y}${template.sep}${m}${template.sep}${d}`;
+  return template.timeSuffix ? `${datePart}${template.timeSuffix}` : datePart;
+}
+
+function countDecimalPlaces(n: number): number {
+  const s = String(Math.round(n * 1e10) / 1e10);
+  const dot = s.indexOf('.');
+  return dot >= 0 ? s.length - dot - 1 : 0;
+}
+
 function formatPreparedCellValue(
   val: unknown,
   meta: PreparedColumnMeta,
@@ -794,6 +947,1088 @@ function hasAnyFormulaInRows(rows: BotRow[], cols: ColumnDef[]): boolean {
   }
   return false;
 }
+
+interface ParsedSheetData {
+  name: string;
+  grid: string[][];
+  colCount: number;
+  rowCount: number;
+  formulaCount: number;
+}
+
+interface ParsedWorkbookData {
+  fileName: string;
+  fileType: 'xlsx' | 'csv' | 'tsv' | 'xls';
+  sheets: ParsedSheetData[];
+}
+
+interface GlobalXlsxSheetCell {
+  t?: string;
+  v?: unknown;
+  w?: string;
+  f?: string;
+  z?: string;
+}
+
+interface GlobalXlsxWorkbook {
+  SheetNames: string[];
+  Sheets: Record<string, Record<string, unknown>>;
+  Workbook?: { WBProps?: { date1904?: boolean } };
+}
+
+interface GlobalXlsxLib {
+  read: (data: Uint8Array, opts?: Record<string, unknown>) => GlobalXlsxWorkbook;
+  utils: {
+    decode_range: (ref: string) => { s: { r: number; c: number }; e: { r: number; c: number } };
+    encode_cell: (addr: { r: number; c: number }) => string;
+  };
+}
+
+const BUILTIN_DATE_FMT_IDS = new Set<number>([
+  14, 15, 16, 17, 18, 19, 20, 21, 22,
+  27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+  45, 46, 47,
+  50, 51, 52, 53, 54, 55, 56, 57, 58,
+]);
+
+function yieldToMainThread(): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, 0));
+}
+
+function getXmlChildrenByLocalName(parent: Element | Document, localName: string): Element[] {
+  const out: Element[] = [];
+  const children = parent.childNodes;
+  for (let i = 0; i < children.length; i++) {
+    const node = children[i];
+    if (node.nodeType === 1) {
+      const el = node as Element;
+      if (el.localName === localName) out.push(el);
+    }
+  }
+  return out;
+}
+
+function getFirstXmlChildByLocalName(parent: Element | Document, localName: string): Element | null {
+  const children = parent.childNodes;
+  for (let i = 0; i < children.length; i++) {
+    const node = children[i];
+    if (node.nodeType === 1) {
+      const el = node as Element;
+      if (el.localName === localName) return el;
+    }
+  }
+  return null;
+}
+
+function parseXmlBytes(bytes: Uint8Array): Document {
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const xmlText = decoder.decode(bytes);
+  return new DOMParser().parseFromString(xmlText, 'application/xml');
+}
+
+function extractXmlPreservedText(container: Element): string {
+  // Rich text runs (<r><t>...</t></r>) or direct <t> elements; skip phonetic <rPh> nodes
+  const directT = getFirstXmlChildByLocalName(container, 't');
+  if (directT) {
+    return directT.textContent ?? '';
+  }
+  const runs = getXmlChildrenByLocalName(container, 'r');
+  if (runs.length > 0) {
+    let out = '';
+    for (let i = 0; i < runs.length; i++) {
+      const tNode = getFirstXmlChildByLocalName(runs[i], 't');
+      if (tNode && tNode.textContent !== null) {
+        out += tNode.textContent;
+      }
+    }
+    return out;
+  }
+  return '';
+}
+
+function isExcelDateNumFmt(numFmtId: number, formatCode?: string): boolean {
+  if (BUILTIN_DATE_FMT_IDS.has(numFmtId)) return true;
+  if (!formatCode) return false;
+  // Strip quoted literals, escaped chars, and bracketed locale/color tokens before inspecting
+  const cleaned = formatCode
+    .replace(/"[^"]*"/g, '')
+    .replace(/\\./g, '')
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/_.?/g, '')
+    .trim();
+  if (!cleaned) return false;
+  const lower = cleaned.toLowerCase();
+  if (lower === 'general' || lower === '@') return false;
+  // Must contain at least one date/time token and not just numeric placeholders
+  return /[ydhs]|m{2,}|m[\/\-:]|[\/\-:]m/.test(lower);
+}
+
+function formatExcelSerialDate(
+  serial: number,
+  date1904: boolean,
+  formatCode?: string,
+  numFmtId?: number,
+): string {
+  if (!Number.isFinite(serial)) return String(serial);
+  const pad2 = (n: number) => (n < 10 ? `0${n}` : String(n));
+  const isTimeOnly =
+    serial >= 0 &&
+    serial < 1 &&
+    ((numFmtId !== undefined && numFmtId >= 18 && numFmtId <= 21) ||
+      (numFmtId !== undefined && numFmtId >= 45 && numFmtId <= 47) ||
+      (Boolean(formatCode) && !/[yd]/i.test(formatCode!.replace(/"[^"]*"/g, '').replace(/\[[^\]]*\]/g, ''))));
+
+  if (isTimeOnly) {
+    const totalSeconds = Math.round(serial * 86400);
+    const hh = Math.floor(totalSeconds / 3600) % 24;
+    const mm = Math.floor((totalSeconds % 3600) / 60);
+    const ss = totalSeconds % 60;
+    return ss > 0 ? `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}` : `${pad2(hh)}:${pad2(mm)}`;
+  }
+
+  let wholeDays = Math.floor(serial);
+  let fracDay = serial - wholeDays;
+  if (fracDay < 0) {
+    wholeDays -= 1;
+    fracDay += 1;
+  }
+
+  const baseMs = date1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30);
+  // Excel's 1900 leap-year bug treats serial 60 as 1900-02-29; serials < 60 are off by 1 day from 1899-12-30
+  const adjustedDays = !date1904 && wholeDays > 0 && wholeDays < 60 ? wholeDays + 1 : wholeDays;
+  const totalSeconds = Math.round(fracDay * 86400);
+  const carryDays = totalSeconds >= 86400 ? 1 : 0;
+  const secsInDay = totalSeconds % 86400;
+  const dt = new Date(baseMs + (adjustedDays + carryDays) * 86400000);
+  const datePart = `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
+  if (secsInDay === 0) return datePart;
+  const hh = Math.floor(secsInDay / 3600);
+  const mm = Math.floor((secsInDay % 3600) / 60);
+  const ss = secsInDay % 60;
+  return ss > 0
+    ? `${datePart} ${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`
+    : `${datePart} ${pad2(hh)}:${pad2(mm)}`;
+}
+
+function parseCellCoord(ref: string): { rowIdx: number; colIdx: number } | null {
+  const m = ref.match(/^\$?([A-Za-z]{1,4})\$?(\d+)$/);
+  if (!m) return null;
+  const colIdx = lettersToColIndex(m[1]) - 1;
+  const rowIdx = Number(m[2]) - 1;
+  if (colIdx < 0 || rowIdx < 0) return null;
+  return { rowIdx, colIdx };
+}
+
+function normalizeZipPath(path: string): string {
+  const raw = path.replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts = raw.split('/');
+  const resolved: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p || p === '.') continue;
+    if (p === '..') resolved.pop();
+    else resolved.push(p);
+  }
+  return resolved.join('/');
+}
+
+async function inflateDeflateRaw(payload: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('Your browser does not support built-in XLSX decompression. Please save as .csv or update your browser.');
+  }
+  // Copy slice into a standard ArrayBuffer for strict BlobPart typing
+  const copy = new Uint8Array(payload.byteLength);
+  copy.set(payload);
+  const ds = new DecompressionStream('deflate-raw');
+  const stream = new Blob([copy.buffer]).stream().pipeThrough(ds);
+  const ab = await new Response(stream).arrayBuffer();
+  return new Uint8Array(ab);
+}
+
+async function unzipXlsxEntries(buffer: ArrayBuffer): Promise<Map<string, Uint8Array>> {
+  const view = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+  const len = bytes.byteLength;
+  if (len < 22) {
+    throw new Error('Invalid Excel (.xlsx) file: file is too small or corrupted.');
+  }
+
+  // Locate End of Central Directory (EOCD) signature 0x06054b50
+  const maxCommentLen = 65535;
+  const minOffset = Math.max(0, len - 22 - maxCommentLen);
+  let eocdOffset = -1;
+  for (let i = len - 22; i >= minOffset; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error('Invalid Excel (.xlsx) file: ZIP directory not found.');
+  }
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  if (cdOffset + 4 > len) {
+    throw new Error('Invalid Excel (.xlsx) file: corrupted central directory offset.');
+  }
+
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const rawEntries: Array<{
+    name: string;
+    method: number;
+    compSize: number;
+    localOffset: number;
+  }> = [];
+
+  let ptr = cdOffset;
+  for (let i = 0; i < totalEntries; i++) {
+    if (ptr + 46 > len || view.getUint32(ptr, true) !== 0x02014b50) break;
+    const method = view.getUint16(ptr + 10, true);
+    const compSize = view.getUint32(ptr + 20, true);
+    const nameLen = view.getUint16(ptr + 28, true);
+    const extraLen = view.getUint16(ptr + 30, true);
+    const commentLen = view.getUint16(ptr + 32, true);
+    const localOffset = view.getUint32(ptr + 42, true);
+    const nameBytes = bytes.subarray(ptr + 46, ptr + 46 + nameLen);
+    const name = normalizeZipPath(decoder.decode(nameBytes));
+    rawEntries.push({ name, method, compSize, localOffset });
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+
+  const entryMap = new Map<string, Uint8Array>();
+  for (let i = 0; i < rawEntries.length; i++) {
+    const entry = rawEntries[i];
+    if (!entry.name || entry.name.endsWith('/')) continue;
+    // Only inflate XML/rels files needed for workbook fidelity (keeps huge media-heavy files fast)
+    const lowerName = entry.name.toLowerCase();
+    if (!lowerName.endsWith('.xml') && !lowerName.endsWith('.rels')) continue;
+    if (entry.localOffset + 30 > len) continue;
+    if (view.getUint32(entry.localOffset, true) !== 0x04034b50) continue;
+
+    const lNameLen = view.getUint16(entry.localOffset + 26, true);
+    const lExtraLen = view.getUint16(entry.localOffset + 28, true);
+    const dataStart = entry.localOffset + 30 + lNameLen + lExtraLen;
+    const dataEnd = dataStart + entry.compSize;
+    if (dataEnd > len) continue;
+    const payload = bytes.subarray(dataStart, dataEnd);
+
+    let unpacked: Uint8Array;
+    if (entry.method === 0) {
+      unpacked = payload.slice();
+    } else if (entry.method === 8) {
+      unpacked = await inflateDeflateRaw(payload);
+    } else {
+      continue;
+    }
+    entryMap.set(entry.name, unpacked);
+    entryMap.set(lowerName, unpacked);
+  }
+
+  return entryMap;
+}
+
+function getZipEntry(entries: Map<string, Uint8Array>, path: string): Uint8Array | undefined {
+  const norm = normalizeZipPath(path);
+  return entries.get(norm) || entries.get(norm.toLowerCase());
+}
+
+async function parseXlsxFileLossless(
+  file: File,
+  onProgress?: (label: string) => void,
+): Promise<ParsedWorkbookData> {
+  onProgress?.('Reading Excel archive...');
+  const buffer = await file.arrayBuffer();
+  const entries = await unzipXlsxEntries(buffer);
+
+  const wbBytes = getZipEntry(entries, 'xl/workbook.xml');
+  if (!wbBytes) {
+    throw new Error('Could not find xl/workbook.xml inside this Excel file.');
+  }
+  const wbDoc = parseXmlBytes(wbBytes);
+  const wbPropsEl = getFirstXmlChildByLocalName(wbDoc.documentElement, 'workbookPr');
+  const date1904 =
+    wbPropsEl?.getAttribute('date1904') === '1' ||
+    wbPropsEl?.getAttribute('date1904') === 'true';
+
+  // Parse workbook relationships (rId -> target path)
+  const relsBytes = getZipEntry(entries, 'xl/_rels/workbook.xml.rels');
+  const relMap = new Map<string, string>();
+  if (relsBytes) {
+    const relsDoc = parseXmlBytes(relsBytes);
+    const relNodes = getXmlChildrenByLocalName(relsDoc.documentElement, 'Relationship');
+    for (let i = 0; i < relNodes.length; i++) {
+      const id = relNodes[i].getAttribute('Id') || '';
+      const target = relNodes[i].getAttribute('Target') || '';
+      if (id && target) {
+        const cleanTarget = target.startsWith('/') ? target.slice(1) : `xl/${target}`;
+        relMap.set(id, normalizeZipPath(cleanTarget));
+      }
+    }
+  }
+
+  // Parse sharedStrings.xml with exact whitespace & Amharic/Unicode preservation
+  onProgress?.('Reading shared text & Unicode...');
+  const sharedStrings: string[] = [];
+  const ssBytes = getZipEntry(entries, 'xl/sharedStrings.xml');
+  if (ssBytes) {
+    const ssDoc = parseXmlBytes(ssBytes);
+    const siNodes = getXmlChildrenByLocalName(ssDoc.documentElement, 'si');
+    for (let i = 0; i < siNodes.length; i++) {
+      sharedStrings.push(extractXmlPreservedText(siNodes[i]));
+      if (i > 0 && i % 4000 === 0) {
+        await yieldToMainThread();
+      }
+    }
+  }
+
+  // Parse styles.xml to detect date-formatted cell style indexes accurately
+  const customNumFmts = new Map<number, string>();
+  const cellXfDateInfo: Array<{ isDate: boolean; numFmtId: number; fmtCode?: string }> = [];
+  const stylesBytes = getZipEntry(entries, 'xl/styles.xml');
+  if (stylesBytes) {
+    const stDoc = parseXmlBytes(stylesBytes);
+    const numFmtsEl = getFirstXmlChildByLocalName(stDoc.documentElement, 'numFmts');
+    if (numFmtsEl) {
+      const fmts = getXmlChildrenByLocalName(numFmtsEl, 'numFmt');
+      for (let i = 0; i < fmts.length; i++) {
+        const id = Number(fmts[i].getAttribute('numFmtId'));
+        const code = fmts[i].getAttribute('formatCode') || '';
+        if (Number.isFinite(id)) customNumFmts.set(id, code);
+      }
+    }
+    const cellXfsEl = getFirstXmlChildByLocalName(stDoc.documentElement, 'cellXfs');
+    if (cellXfsEl) {
+      const xfs = getXmlChildrenByLocalName(cellXfsEl, 'xf');
+      for (let i = 0; i < xfs.length; i++) {
+        const numFmtId = Number(xfs[i].getAttribute('numFmtId') || '0');
+        const fmtCode = customNumFmts.get(numFmtId);
+        cellXfDateInfo.push({
+          isDate: isExcelDateNumFmt(numFmtId, fmtCode),
+          numFmtId,
+          fmtCode,
+        });
+      }
+    }
+  }
+
+  // Locate sheets in exact workbook order
+  const sheetsContainer = getFirstXmlChildByLocalName(wbDoc.documentElement, 'sheets');
+  const sheetEls = sheetsContainer ? getXmlChildrenByLocalName(sheetsContainer, 'sheet') : [];
+  const sheets: ParsedSheetData[] = [];
+
+  for (let sIdx = 0; sIdx < sheetEls.length; sIdx++) {
+    const sEl = sheetEls[sIdx];
+    const sheetName = sEl.getAttribute('name') || `Sheet${sIdx + 1}`;
+    const rId =
+      sEl.getAttribute('r:id') ||
+      sEl.getAttributeNS(
+        'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+        'id',
+      ) ||
+      '';
+    const sheetPath = relMap.get(rId) || `xl/worksheets/sheet${sIdx + 1}.xml`;
+    const sheetBytes = getZipEntry(entries, sheetPath);
+    if (!sheetBytes) continue;
+
+    onProgress?.(`Parsing "${sheetName}"...`);
+    const sheetDoc = parseXmlBytes(sheetBytes);
+    const dimEl = getFirstXmlChildByLocalName(sheetDoc.documentElement, 'dimension');
+    const dimRef = dimEl?.getAttribute('ref') || '';
+    let maxRowIdx = -1;
+    let maxColIdx = -1;
+    if (dimRef.includes(':')) {
+      const endPart = dimRef.split(':')[1];
+      const endCoord = parseCellCoord(endPart);
+      if (endCoord) {
+        maxRowIdx = Math.max(maxRowIdx, endCoord.rowIdx);
+        maxColIdx = Math.max(maxColIdx, endCoord.colIdx);
+      }
+    } else if (dimRef) {
+      const singleCoord = parseCellCoord(dimRef);
+      if (singleCoord) {
+        maxRowIdx = Math.max(maxRowIdx, singleCoord.rowIdx);
+        maxColIdx = Math.max(maxColIdx, singleCoord.colIdx);
+      }
+    }
+
+    const sheetDataEl = getFirstXmlChildByLocalName(sheetDoc.documentElement, 'sheetData');
+    const rowEls = sheetDataEl ? getXmlChildrenByLocalName(sheetDataEl, 'row') : [];
+    const rowMap = new Map<number, string[]>();
+    const sharedFormulas = new Map<string, { formula: string; rowIdx: number; colIdx: number }>();
+    let formulaCount = 0;
+    let lastRowCursor = -1;
+
+    for (let r = 0; r < rowEls.length; r++) {
+      const rowEl = rowEls[r];
+      const rAttr = rowEl.getAttribute('r');
+      const rowIdx = rAttr ? Number(rAttr) - 1 : lastRowCursor + 1;
+      if (rowIdx < 0) continue;
+      lastRowCursor = rowIdx;
+      if (rowIdx > maxRowIdx) maxRowIdx = rowIdx;
+
+      const cellEls = getXmlChildrenByLocalName(rowEl, 'c');
+      const rowArr: string[] = [];
+      let lastColCursor = -1;
+
+      for (let c = 0; c < cellEls.length; c++) {
+        const cEl = cellEls[c];
+        const cRef = cEl.getAttribute('r');
+        const coord = cRef ? parseCellCoord(cRef) : null;
+        const colIdx = coord ? coord.colIdx : lastColCursor + 1;
+        if (colIdx < 0) continue;
+        lastColCursor = colIdx;
+        if (colIdx > maxColIdx) maxColIdx = colIdx;
+
+        const fEl = getFirstXmlChildByLocalName(cEl, 'f');
+        const vEl = getFirstXmlChildByLocalName(cEl, 'v');
+        const isEl = getFirstXmlChildByLocalName(cEl, 'is');
+        const cellType = cEl.getAttribute('t') || '';
+        const styleIdxRaw = cEl.getAttribute('s');
+        const styleInfo = styleIdxRaw !== null ? cellXfDateInfo[Number(styleIdxRaw)] : undefined;
+
+        let cellValue = '';
+        if (fEl) {
+          const fText = fEl.textContent ?? '';
+          const fType = fEl.getAttribute('t') || '';
+          const si = fEl.getAttribute('si');
+          if (fText) {
+            const cleanF = fText.startsWith('=') ? fText.slice(1) : fText;
+            if (fType === 'shared' && si !== null) {
+              sharedFormulas.set(si, { formula: `=${cleanF}`, rowIdx, colIdx });
+            }
+            cellValue = `=${cleanF}`;
+            formulaCount++;
+          } else if (fType === 'shared' && si !== null) {
+            const master = sharedFormulas.get(si);
+            if (master) {
+              cellValue = shiftFormulaReferences(
+                master.formula,
+                rowIdx - master.rowIdx,
+                colIdx - master.colIdx,
+              );
+              formulaCount++;
+            } else if (vEl && vEl.textContent !== null) {
+              cellValue = vEl.textContent;
+            }
+          } else if (vEl && vEl.textContent !== null) {
+            cellValue = vEl.textContent;
+          }
+        } else if (cellType === 's') {
+          const ssIdx = Number(vEl?.textContent ?? '');
+          cellValue = Number.isFinite(ssIdx) && ssIdx >= 0 && ssIdx < sharedStrings.length
+            ? sharedStrings[ssIdx]
+            : '';
+        } else if (cellType === 'inlineStr') {
+          cellValue = isEl ? extractXmlPreservedText(isEl) : '';
+        } else if (cellType === 'str' || cellType === 'e') {
+          cellValue = vEl?.textContent ?? '';
+        } else if (cellType === 'b') {
+          const rawBool = (vEl?.textContent ?? '').trim();
+          cellValue = rawBool === '1' || rawBool.toLowerCase() === 'true' ? 'TRUE' : 'FALSE';
+        } else if (vEl && vEl.textContent !== null) {
+          const rawV = vEl.textContent;
+          if (styleInfo && styleInfo.isDate && /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(rawV.trim())) {
+            cellValue = formatExcelSerialDate(
+              Number(rawV),
+              date1904,
+              styleInfo.fmtCode,
+              styleInfo.numFmtId,
+            );
+          } else {
+            // Preserve raw string representation from Excel without mutating formatting or precision
+            cellValue = rawV;
+          }
+        }
+
+        if (rowArr.length <= colIdx) {
+          for (let pad = rowArr.length; pad < colIdx; pad++) rowArr.push('');
+        }
+        rowArr[colIdx] = cellValue;
+      }
+
+      rowMap.set(rowIdx, rowArr);
+      if (r > 0 && r % 800 === 0) {
+        onProgress?.(`Parsing "${sheetName}" (${r.toLocaleString()} rows)...`);
+        await yieldToMainThread();
+      }
+    }
+
+    const colCount = Math.max(0, maxColIdx + 1);
+    const rowCount = Math.max(0, maxRowIdx + 1);
+    const grid: string[][] = new Array(rowCount);
+    for (let r = 0; r < rowCount; r++) {
+      const existing = rowMap.get(r);
+      if (existing) {
+        if (existing.length < colCount) {
+          const padded = existing.slice();
+          while (padded.length < colCount) padded.push('');
+          grid[r] = padded;
+        } else {
+          grid[r] = existing;
+        }
+      } else {
+        grid[r] = new Array<string>(colCount).fill('');
+      }
+      if (r > 0 && r % 1500 === 0) {
+        await yieldToMainThread();
+      }
+    }
+
+    sheets.push({ name: sheetName, grid, colCount, rowCount, formulaCount });
+  }
+
+  if (sheets.length === 0) {
+    throw new Error('No readable worksheets were found inside this Excel file.');
+  }
+
+  return { fileName: file.name, fileType: 'xlsx', sheets };
+}
+
+function detectCsvDelimiter(sampleText: string): string {
+  const candidates = [',', '\t', ';'];
+  const counts = [0, 0, 0];
+  let inQuotes = false;
+  let lines = 0;
+  for (let i = 0; i < sampleText.length && lines < 10; i++) {
+    const ch = sampleText[i];
+    if (ch === '"') {
+      if (inQuotes && sampleText[i + 1] === '"') i++;
+      else inQuotes = !inQuotes;
+    } else if (!inQuotes) {
+      if (ch === '\n') lines++;
+      else {
+        const idx = candidates.indexOf(ch);
+        if (idx >= 0) counts[idx]++;
+      }
+    }
+  }
+  let bestIdx = 0;
+  for (let i = 1; i < counts.length; i++) {
+    if (counts[i] > counts[bestIdx]) bestIdx = i;
+  }
+  return candidates[bestIdx];
+}
+
+async function parseDelimitedFileLossless(
+  file: File,
+  forceTab: boolean,
+  onProgress?: (label: string) => void,
+): Promise<ParsedWorkbookData> {
+  onProgress?.('Reading file text...');
+  const buf = await file.arrayBuffer();
+  let text = new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(buf));
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1); // strip UTF-8 BOM without touching spaces
+
+  const delimiter = forceTab ? '\t' : detectCsvDelimiter(text.slice(0, 16384));
+  const rawRows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  let maxCols = 0;
+  let formulaCount = 0;
+  const textLen = text.length;
+
+  for (let i = 0; i < textLen; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      if (field === '') {
+        inQuotes = true;
+      } else {
+        field += ch;
+      }
+    } else if (ch === delimiter) {
+      if (field.trim().startsWith('=')) formulaCount++;
+      row.push(field);
+      field = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      if (field.trim().startsWith('=')) formulaCount++;
+      row.push(field);
+      field = '';
+      if (row.length > maxCols) maxCols = row.length;
+      rawRows.push(row);
+      row = [];
+      if (rawRows.length % 1500 === 0) {
+        onProgress?.(`Parsing rows (${rawRows.length.toLocaleString()})...`);
+        await yieldToMainThread();
+      }
+    } else {
+      field += ch;
+    }
+  }
+
+  // Push trailing row if file doesn't end with a newline
+  if (field !== '' || row.length > 0) {
+    if (field.trim().startsWith('=')) formulaCount++;
+    row.push(field);
+    if (row.length > maxCols) maxCols = row.length;
+    rawRows.push(row);
+  }
+
+  // Pad every row to exact maxCols so no empty trailing column is dropped
+  for (let r = 0; r < rawRows.length; r++) {
+    while (rawRows[r].length < maxCols) rawRows[r].push('');
+  }
+
+  const sheetName = file.name.replace(/\.[^.]+$/, '') || 'Imported';
+  return {
+    fileName: file.name,
+    fileType: forceTab ? 'tsv' : 'csv',
+    sheets: [
+      {
+        name: sheetName,
+        grid: rawRows,
+        colCount: maxCols,
+        rowCount: rawRows.length,
+        formulaCount,
+      },
+    ],
+  };
+}
+
+async function parseWithGlobalXlsxIfAvailable(
+  file: File,
+  onProgress?: (label: string) => void,
+): Promise<ParsedWorkbookData> {
+  const xlsx = (window as unknown as { XLSX?: GlobalXlsxLib }).XLSX;
+  if (!xlsx || !xlsx.utils) {
+    throw new Error(
+      'Legacy .xls/.ods files require Excel (.xlsx) or CSV format in this view. Please re-save the file as .xlsx or .csv and try again.',
+    );
+  }
+  onProgress?.('Reading workbook...');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const wb = xlsx.read(bytes, {
+    type: 'array',
+    raw: true,
+    cellFormula: true,
+    cellDates: false,
+    cellText: true,
+  });
+  const date1904 = Boolean(wb.Workbook?.WBProps?.date1904);
+  const sheets: ParsedSheetData[] = [];
+
+  for (let si = 0; si < wb.SheetNames.length; si++) {
+    const name = wb.SheetNames[si];
+    const ws = wb.Sheets[name];
+    if (!ws) continue;
+    const ref = typeof ws['!ref'] === 'string' ? ws['!ref'] : 'A1';
+    const range = xlsx.utils.decode_range(ref);
+    const colCount = Math.max(0, range.e.c + 1);
+    const rowCount = Math.max(0, range.e.r + 1);
+    const grid: string[][] = new Array(rowCount);
+    let formulaCount = 0;
+
+    for (let r = 0; r < rowCount; r++) {
+      const rowArr = new Array<string>(colCount);
+      for (let c = 0; c < colCount; c++) {
+        const addr = xlsx.utils.encode_cell({ r, c });
+        const cellObj = ws[addr] as GlobalXlsxSheetCell | undefined;
+        if (!cellObj) {
+          rowArr[c] = '';
+          continue;
+        }
+        if (typeof cellObj.f === 'string' && cellObj.f.length > 0) {
+          rowArr[c] = cellObj.f.startsWith('=') ? cellObj.f : `=${cellObj.f}`;
+          formulaCount++;
+        } else if (cellObj.t === 's' || cellObj.t === 'str' || cellObj.t === 'e') {
+          rowArr[c] = cellObj.v !== undefined && cellObj.v !== null ? String(cellObj.v) : '';
+        } else if (cellObj.t === 'b') {
+          rowArr[c] = cellObj.v ? 'TRUE' : 'FALSE';
+        } else if (cellObj.t === 'n' && typeof cellObj.v === 'number') {
+          if (typeof cellObj.z === 'string' && isExcelDateNumFmt(-1, cellObj.z)) {
+            rowArr[c] = formatExcelSerialDate(cellObj.v, date1904, cellObj.z);
+          } else {
+            rowArr[c] = typeof cellObj.w === 'string' ? cellObj.w : String(cellObj.v);
+          }
+        } else if (typeof cellObj.w === 'string') {
+          rowArr[c] = cellObj.w;
+        } else if (cellObj.v !== undefined && cellObj.v !== null) {
+          rowArr[c] = String(cellObj.v);
+        } else {
+          rowArr[c] = '';
+        }
+      }
+      grid[r] = rowArr;
+      if (r > 0 && r % 800 === 0) {
+        onProgress?.(`Parsing "${name}" (${r.toLocaleString()} rows)...`);
+        await yieldToMainThread();
+      }
+    }
+    sheets.push({ name, grid, colCount, rowCount, formulaCount });
+  }
+
+  if (sheets.length === 0) {
+    throw new Error('No worksheets found in this workbook.');
+  }
+  return { fileName: file.name, fileType: 'xls', sheets };
+}
+
+function shiftExcelFormulaForHeaderOffset(formula: string): string {
+  // Shift Excel row references > 1 down by 1 when row 1 is used as table headers, preserving $ locks & string/brace literals
+  const segments = formula.match(/"(?:[^"]|"")*"|\{[^}]+\}|[^"{]+/g) || [formula];
+  return segments
+    .map((seg) => {
+      if (seg.startsWith('"') || seg.startsWith('{')) return seg;
+      return seg.replace(
+        /(^|[^A-Za-z0-9_$])(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(])/gi,
+        (_m, prefix: string, colLock: string, letters: string, rowLock: string, rowStr: string) => {
+          const rowNum = Number(rowStr);
+          const nextRow = rowNum > 1 ? rowNum - 1 : 1;
+          return `${prefix}${colLock}${letters}${rowLock}${nextRow}`;
+        },
+      );
+    })
+    .join('');
+}
+
+function makeImportedColumnDef(id: string, exactName: string): ColumnDef {
+  return {
+    id,
+    name: exactName,
+    type: 'text',
+    widthMultiplier: 1.0,
+    currency: 'None',
+    thousandSeparator: false,
+    decimals: 2,
+    style: {
+      bold: false,
+      italic: false,
+      align: 'left',
+      color: '#1E293B',
+      bgColor: '#FFFFFF',
+    },
+    includeInGraph: false,
+  };
+}
+
+interface ExcelImportModalProps {
+  workbook: ParsedWorkbookData;
+  existingColCount: number;
+  existingRowCount: number;
+  isImporting: boolean;
+  progress: { done: number; total: number; label: string } | null;
+  errorMsg: string | null;
+  onConfirm: (opts: {
+    sheetIndex: number;
+    mode: 'replace' | 'append';
+    firstRowIsHeader: boolean;
+  }) => void;
+  onClose: () => void;
+}
+
+const ExcelImportModal: React.FC<ExcelImportModalProps> = React.memo(
+  ({
+    workbook,
+    existingColCount,
+    existingRowCount,
+    isImporting,
+    progress,
+    errorMsg,
+    onConfirm,
+    onClose,
+  }) => {
+    const [sheetIndex, setSheetIndex] = useState(0);
+    const [mode, setMode] = useState<'replace' | 'append'>('replace');
+    const [firstRowIsHeader, setFirstRowIsHeader] = useState(true);
+
+    const activeSheet = workbook.sheets[sheetIndex] || workbook.sheets[0];
+    const dataRowCount = activeSheet
+      ? Math.max(0, firstRowIsHeader ? activeSheet.rowCount - 1 : activeSheet.rowCount)
+      : 0;
+    const headerRow =
+      activeSheet && firstRowIsHeader && activeSheet.grid.length > 0
+        ? activeSheet.grid[0]
+        : null;
+    const previewRows = activeSheet
+      ? activeSheet.grid.slice(firstRowIsHeader ? 1 : 0, firstRowIsHeader ? 6 : 5)
+      : [];
+    const previewColLimit = Math.min(activeSheet?.colCount || 0, 8);
+
+    const estimatedBytes = useMemo(() => {
+      if (!activeSheet) return 0;
+      let total = 0;
+      const maxSample = Math.min(activeSheet.rowCount, 400);
+      for (let r = 0; r < maxSample; r++) {
+        const row = activeSheet.grid[r];
+        if (!row) continue;
+        for (let c = 0; c < row.length; c++) {
+          total += (row[c]?.length || 0) + 18;
+        }
+        total += 40;
+      }
+      if (maxSample === 0) return 0;
+      return Math.round((total / maxSample) * activeSheet.rowCount);
+    }, [activeSheet]);
+
+    const isLargePayload = estimatedBytes > 4 * 1024 * 1024;
+    const progressPct =
+      progress && progress.total > 0
+        ? Math.min(100, Math.round((progress.done / progress.total) * 100))
+        : 0;
+
+    return (
+      <div
+        className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+        onClick={() => {
+          if (!isImporting) onClose();
+        }}
+      >
+        <div
+          className="w-full max-w-2xl bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="bg-[#0D47A1] text-white px-4 py-3 flex items-center justify-between">
+            <div className="flex items-center gap-2 min-w-0">
+              <FileSpreadsheet size={19} className="text-emerald-300 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-sm font-bold truncate">Import Excel / File</div>
+                <div className="text-[11px] text-blue-100 truncate">{workbook.fileName}</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={isImporting}
+              onClick={onClose}
+              className="p-1.5 rounded-full hover:bg-white/15 disabled:opacity-40 transition"
+              aria-label="Close import modal"
+            >
+              <X size={18} />
+            </button>
+          </div>
+
+          <div className="p-4 space-y-3.5 max-h-[82vh] overflow-y-auto text-xs text-slate-800">
+            {/* Sheet Selector & Summary */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl p-3">
+              <div className="space-y-0.5">
+                <div className="font-bold text-slate-900">
+                  {activeSheet?.colCount.toLocaleString() || 0} columns ×{' '}
+                  {dataRowCount.toLocaleString()} data rows
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Exact order &amp; text preserved
+                  {activeSheet && activeSheet.formulaCount > 0
+                    ? ` • ${activeSheet.formulaCount.toLocaleString()} live formulas (=)`
+                    : ''}
+                  {estimatedBytes > 0
+                    ? ` • ~${(estimatedBytes / (1024 * 1024)).toFixed(2)} MB`
+                    : ''}
+                </div>
+              </div>
+              {workbook.sheets.length > 1 && (
+                <label className="flex items-center gap-1.5 font-semibold text-slate-700">
+                  <span>Sheet:</span>
+                  <select
+                    disabled={isImporting}
+                    value={sheetIndex}
+                    onChange={(e) => setSheetIndex(Number(e.target.value))}
+                    className="px-2 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold outline-none focus:border-[#1976D2]"
+                  >
+                    {workbook.sheets.map((s, idx) => (
+                      <option key={`${s.name}_${idx}`} value={idx}>
+                        {s.name} ({s.rowCount}r × {s.colCount}c)
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+
+            {/* Import Mode & Header Row */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label
+                className={`flex items-start gap-2 p-2.5 rounded-xl border cursor-pointer transition ${
+                  mode === 'replace'
+                    ? 'border-[#1976D2] bg-blue-50/70'
+                    : 'border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="excel-import-mode"
+                  checked={mode === 'replace'}
+                  disabled={isImporting}
+                  onChange={() => setMode('replace')}
+                  className="mt-0.5 accent-[#1976D2]"
+                />
+                <div>
+                  <div className="font-bold text-slate-900">Replace Table (Exact 1:1)</div>
+                  <div className="text-[11px] text-slate-500">
+                    Keep every column &amp; row exactly as in file (replaces {existingRowCount}{' '}
+                    rows, {existingColCount} cols).
+                  </div>
+                </div>
+              </label>
+
+              <label
+                className={`flex items-start gap-2 p-2.5 rounded-xl border cursor-pointer transition ${
+                  mode === 'append'
+                    ? 'border-[#1976D2] bg-blue-50/70'
+                    : 'border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="excel-import-mode"
+                  checked={mode === 'append'}
+                  disabled={isImporting}
+                  onChange={() => setMode('append')}
+                  className="mt-0.5 accent-[#1976D2]"
+                />
+                <div>
+                  <div className="font-bold text-slate-900">Append Rows</div>
+                  <div className="text-[11px] text-slate-500">
+                    Keep existing table rows and append all {dataRowCount.toLocaleString()} new
+                    rows in order.
+                  </div>
+                </div>
+              </label>
+            </div>
+
+            <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={firstRowIsHeader}
+                disabled={isImporting}
+                onChange={(e) => setFirstRowIsHeader(e.target.checked)}
+                className="rounded accent-[#1976D2]"
+              />
+              <span>Row 1 contains column headers (uncheck to import Row 1 as data)</span>
+            </label>
+
+            {isLargePayload && (
+              <div className="flex items-start gap-2 p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900">
+                <AlertTriangle size={15} className="text-amber-600 shrink-0 mt-0.5" />
+                <div className="text-[11px] leading-snug">
+                  Large file (~{(estimatedBytes / (1024 * 1024)).toFixed(1)} MB). All{' '}
+                  {dataRowCount.toLocaleString()} rows will be imported without truncation and
+                  sent to the table state/sync. Browser localStorage typically caps around 5 MB,
+                  so consider syncing with Supabase if you reload later.
+                </div>
+              </div>
+            )}
+
+            {errorMsg && (
+              <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 font-medium text-[11px]">
+                {errorMsg}
+              </div>
+            )}
+
+            {/* Preview Table */}
+            {activeSheet && previewColLimit > 0 && (
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="bg-slate-100 px-3 py-1.5 text-[11px] font-bold text-slate-600 flex items-center justify-between">
+                  <span>Preview (first {previewRows.length} rows)</span>
+                  {activeSheet.colCount > previewColLimit && (
+                    <span className="font-normal text-slate-500">
+                      Showing {previewColLimit} of {activeSheet.colCount} columns (all will import)
+                    </span>
+                  )}
+                </div>
+                <div className="overflow-x-auto max-h-44">
+                  <table className="w-full border-collapse text-[11px]">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200">
+                        <th className="px-2 py-1 text-left font-mono text-slate-400 border-r border-slate-200 w-8">
+                          #
+                        </th>
+                        {Array.from({ length: previewColLimit }).map((_, ci) => (
+                          <th
+                            key={ci}
+                            className="px-2 py-1 text-left font-bold text-slate-700 border-r border-slate-200 whitespace-pre max-w-[160px] truncate"
+                          >
+                            <span className="font-mono text-[10px] text-slate-400 mr-1">
+                              {colIndexToLetters(ci + 1)}
+                            </span>
+                            {headerRow ? headerRow[ci] ?? '' : ''}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {previewRows.map((pRow, ri) => (
+                        <tr key={ri} className="border-b border-slate-100 last:border-b-0">
+                          <td className="px-2 py-1 font-mono text-slate-400 border-r border-slate-100">
+                            {ri + 1}
+                          </td>
+                          {Array.from({ length: previewColLimit }).map((_, ci) => (
+                            <td
+                              key={ci}
+                              className="px-2 py-1 text-slate-800 border-r border-slate-100 whitespace-pre max-w-[160px] truncate"
+                            >
+                              {pRow[ci] ?? ''}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Chunked Import Progress */}
+            {isImporting && progress && (
+              <div className="space-y-1.5 bg-blue-50 border border-blue-200 rounded-xl p-3">
+                <div className="flex items-center justify-between text-[11px] font-bold text-[#0D47A1]">
+                  <span className="flex items-center gap-1.5">
+                    <Loader2 size={13} className="animate-spin" />
+                    <span>{progress.label}</span>
+                  </span>
+                  <span className="font-mono">{progressPct}%</span>
+                </div>
+                <div className="h-2 bg-blue-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-[#1976D2] transition-all duration-150"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isImporting}
+                onClick={onClose}
+                className="px-3.5 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold disabled:opacity-40 transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isImporting || !activeSheet || activeSheet.colCount === 0}
+                onClick={() => onConfirm({ sheetIndex, mode, firstRowIsHeader })}
+                className="px-4 py-2 rounded-lg bg-[#1976D2] hover:bg-[#0D47A1] text-white font-bold flex items-center gap-1.5 disabled:opacity-40 transition shadow-xs"
+              >
+                {isImporting ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <Check size={14} />
+                )}
+                <span>
+                  Import All {dataRowCount.toLocaleString()} Rows
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  },
+);
 
 interface InlineCellInputProps {
   initialValue: string;
@@ -1116,9 +2351,19 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                 const touch = e.touches[0];
                 if (touch) startLongPress(col.id, touch.clientX, touch.clientY);
               }}
-              draggable={isFormulaCell && !isEditing}
+              draggable={
+                !isEditing &&
+                cellValue !== undefined &&
+                cellValue !== null &&
+                String(cellValue).trim() !== ''
+              }
               onDragStart={(e) => {
-                if (!isFormulaCell || isEditing) {
+                const canDragFill =
+                  !isEditing &&
+                  cellValue !== undefined &&
+                  cellValue !== null &&
+                  String(cellValue).trim() !== '';
+                if (!canDragFill) {
                   e.preventDefault();
                   return;
                 }
@@ -1175,7 +2420,7 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                   <span
                     className={`flex-1 truncate ${
                       meta.isAmount ? 'cell-amount-highlight text-sm' : ''
-                    }`}
+                    } ${!meta.isNumeric && !isFormulaCell ? 'whitespace-pre' : ''}`}
                     style={meta.spanStyle}
                   >
                     {formatPreparedCellValue(cellValue, meta, row, columns, allRows, rowIndex)}
@@ -1197,24 +2442,36 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                 </div>
               )}
 
-              {/* Drag Fill Handle for Formula Cells */}
-              {isFormulaCell && !isEditing && !isFormulaPicking && (
-                <button
-                  type="button"
-                  draggable={false}
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    e.preventDefault();
-                    onStartFillDrag(row.id, col.id, rowIndex, colIdx);
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                  className={`touch-none absolute bottom-0 right-0 w-3 h-3 bg-[#1976D2] border border-white rounded-tl-[3px] cursor-crosshair transition-opacity ${
-                    isActive ? 'opacity-100' : 'opacity-45 group-hover:opacity-100'
-                  }`}
-                  title="Drag down or right to fill formula (auto-shifts relative refs)"
-                  aria-label="Drag to fill formula"
-                />
-              )}
+              {/* Drag Fill Handle for Formulas, Number Series, Date Series, and Copy-Fill */}
+              {!isEditing &&
+                !isFormulaPicking &&
+                cellValue !== undefined &&
+                cellValue !== null &&
+                String(cellValue).trim() !== '' && (
+                  <button
+                    type="button"
+                    draggable={false}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      onStartFillDrag(row.id, col.id, rowIndex, colIdx);
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    className={`touch-none absolute bottom-0 right-0 w-3.5 h-3.5 bg-[#1976D2] border border-white rounded-tl-[3px] cursor-crosshair transition-opacity ${
+                      isActive
+                        ? 'opacity-100'
+                        : isFormulaCell
+                        ? 'opacity-45 group-hover:opacity-100'
+                        : 'opacity-0 group-hover:opacity-85'
+                    }`}
+                    title={
+                      isFormulaCell
+                        ? 'Drag down or right to fill formula (auto-shifts relative refs)'
+                        : 'Drag down or right to auto-fill series (numbers, dates, or copy)'
+                    }
+                    aria-label={isFormulaCell ? 'Drag to fill formula' : 'Drag to auto-fill series'}
+                  />
+                )}
             </td>
           );
         })}
@@ -1969,6 +3226,24 @@ export const TableView: React.FC<TableViewProps> = React.memo(
       sourceRowIdx: number;
       sourceColIdx: number;
     } | null>(null);
+    const [parsedWorkbook, setParsedWorkbook] = useState<ParsedWorkbookData | null>(null);
+    const [isParsingFile, setIsParsingFile] = useState(false);
+    const [parseStatusLabel, setParseStatusLabel] = useState('');
+    const [isImportingRows, setIsImportingRows] = useState(false);
+    const [importProgress, setImportProgress] = useState<{
+      done: number;
+      total: number;
+      label: string;
+    } | null>(null);
+    const [importError, setImportError] = useState<string | null>(null);
+    const [importNotice, setImportNotice] = useState<{
+      tone: 'success' | 'warning' | 'error';
+      text: string;
+    } | null>(null);
+    const [virtualViewport, setVirtualViewport] = useState<{
+      scrollTop: number;
+      viewportH: number;
+    }>({ scrollTop: 0, viewportH: 720 });
 
     const rowSeqRef = useRef(0);
     const botRef = useRef(bot);
@@ -1977,6 +3252,8 @@ export const TableView: React.FC<TableViewProps> = React.memo(
     fillDragRef.current = fillDragState;
     const contextMenuRef = useRef<HTMLDivElement | null>(null);
     const tableScrollContainerRef = useRef<HTMLDivElement | null>(null);
+    const fileInputRef = useRef<HTMLInputElement | null>(null);
+    const scrollRafRef = useRef<number | null>(null);
 
     // Reset transient selection/editors when switching to a different bot table
     useEffect(() => {
@@ -1992,7 +3269,261 @@ export const TableView: React.FC<TableViewProps> = React.memo(
       setConfirmClearAll(false);
       setIsEditingTitle(false);
       setTitleValue(bot.name);
+      setParsedWorkbook(null);
+      setImportError(null);
+      setImportProgress(null);
+      setImportNotice(null);
+      setVirtualViewport({ scrollTop: 0, viewportH: 720 });
     }, [bot.id]);
+
+    useEffect(() => {
+      if (!importNotice || importNotice.tone === 'error') return;
+      const t = window.setTimeout(() => setImportNotice(null), 6500);
+      return () => window.clearTimeout(t);
+    }, [importNotice]);
+
+    useEffect(() => {
+      return () => {
+        if (scrollRafRef.current !== null) {
+          window.cancelAnimationFrame(scrollRafRef.current);
+        }
+      };
+    }, []);
+
+    const handleTriggerExcelImport = useCallback(() => {
+      setShowMoreMenu(false);
+      setImportError(null);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+        fileInputRef.current.click();
+      }
+    }, []);
+
+    const handleExcelFileSelected = useCallback(
+      async (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const lower = file.name.toLowerCase();
+        setIsParsingFile(true);
+        setImportError(null);
+        setImportNotice(null);
+        setParseStatusLabel(`Opening ${file.name}...`);
+
+        try {
+          let parsed: ParsedWorkbookData;
+          if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm')) {
+            parsed = await parseXlsxFileLossless(file, (lbl) => setParseStatusLabel(lbl));
+          } else if (lower.endsWith('.tsv')) {
+            parsed = await parseDelimitedFileLossless(file, true, (lbl) =>
+              setParseStatusLabel(lbl),
+            );
+          } else if (lower.endsWith('.csv') || lower.endsWith('.txt')) {
+            parsed = await parseDelimitedFileLossless(file, false, (lbl) =>
+              setParseStatusLabel(lbl),
+            );
+          } else if (
+            lower.endsWith('.xls') ||
+            lower.endsWith('.xlsb') ||
+            lower.endsWith('.ods')
+          ) {
+            parsed = await parseWithGlobalXlsxIfAvailable(file, (lbl) =>
+              setParseStatusLabel(lbl),
+            );
+          } else {
+            throw new Error(
+              'Unsupported file format. Please choose an Excel (.xlsx / .xlsm), .csv, or .tsv file.',
+            );
+          }
+          setParsedWorkbook(parsed);
+        } catch (err) {
+          const msg =
+            err instanceof Error ? err.message : 'Failed to read the selected Excel file.';
+          setImportNotice({ tone: 'error', text: msg });
+        } finally {
+          setIsParsingFile(false);
+          setParseStatusLabel('');
+        }
+      },
+      [],
+    );
+
+    const handleConfirmExcelImport = useCallback(
+      async (opts: {
+        sheetIndex: number;
+        mode: 'replace' | 'append';
+        firstRowIsHeader: boolean;
+      }) => {
+        if (!parsedWorkbook) return;
+        const sheet = parsedWorkbook.sheets[opts.sheetIndex] || parsedWorkbook.sheets[0];
+        if (!sheet || sheet.colCount === 0) {
+          setImportError('The selected sheet has no columns to import.');
+          return;
+        }
+
+        setIsImportingRows(true);
+        setImportError(null);
+        const startRow = opts.firstRowIsHeader ? 1 : 0;
+        const totalDataRows = Math.max(0, sheet.rowCount - startRow);
+        setImportProgress({
+          done: 0,
+          total: totalDataRows,
+          label: `Preparing ${sheet.colCount.toLocaleString()} columns & ${totalDataRows.toLocaleString()} rows...`,
+        });
+
+        try {
+          const currentBot = botRef.current;
+          const stamp = Date.now();
+          let nextColumns: ColumnDef[];
+          let baseRows: BotRow[];
+          let appendRowOffset = 0;
+
+          if (opts.mode === 'replace') {
+            nextColumns = new Array<ColumnDef>(sheet.colCount);
+            const headerRow = opts.firstRowIsHeader && sheet.grid.length > 0 ? sheet.grid[0] : null;
+            for (let c = 0; c < sheet.colCount; c++) {
+              // Preserve exact header text verbatim without renaming or dropping empty columns
+              const exactHeader = headerRow ? headerRow[c] ?? '' : '';
+              nextColumns[c] = makeImportedColumnDef(`col_imp_${stamp}_${c}`, exactHeader);
+            }
+            baseRows = [];
+          } else {
+            nextColumns = currentBot.columns.slice();
+            const headerRow = opts.firstRowIsHeader && sheet.grid.length > 0 ? sheet.grid[0] : null;
+            for (let c = nextColumns.length; c < sheet.colCount; c++) {
+              const exactHeader = headerRow ? headerRow[c] ?? '' : '';
+              nextColumns.push(makeImportedColumnDef(`col_imp_${stamp}_${c}`, exactHeader));
+            }
+            baseRows = currentBot.rows.slice();
+            appendRowOffset = baseRows.length;
+          }
+
+          const importedRows: BotRow[] = new Array<BotRow>(totalDataRows);
+          const CHUNK_SIZE = 500;
+          const colCount = sheet.colCount;
+          const colIds = nextColumns.map((col) => col.id);
+
+          for (let i = 0; i < totalDataRows; i += CHUNK_SIZE) {
+            const end = Math.min(totalDataRows, i + CHUNK_SIZE);
+            for (let idx = i; idx < end; idx++) {
+              const sourceRow = sheet.grid[startRow + idx];
+              rowSeqRef.current += 1;
+              const nextRow: BotRow = {
+                id: `xlr_${stamp}_${idx}_${rowSeqRef.current}`,
+              };
+              for (let c = 0; c < colCount; c++) {
+                const rawCell = sourceRow ? sourceRow[c] ?? '' : '';
+                if (rawCell.trim().startsWith('=')) {
+                  let expr = rawCell.trim();
+                  if (opts.mode === 'replace') {
+                    if (opts.firstRowIsHeader) {
+                      expr = shiftExcelFormulaForHeaderOffset(expr);
+                    }
+                  } else {
+                    const rowDelta = appendRowOffset - (opts.firstRowIsHeader ? 1 : 0);
+                    if (rowDelta !== 0) {
+                      expr = shiftFormulaReferences(expr, rowDelta, 0);
+                    }
+                  }
+                  nextRow[colIds[c]] = expr;
+                } else {
+                  // Keep exact text, leading zeros, Amharic/Unicode, dates, and whitespace untouched
+                  nextRow[colIds[c]] = rawCell;
+                }
+              }
+              importedRows[idx] = nextRow;
+            }
+            setImportProgress({
+              done: end,
+              total: totalDataRows,
+              label: `Importing rows (${end.toLocaleString()} / ${totalDataRows.toLocaleString()})...`,
+            });
+            await yieldToMainThread();
+          }
+
+          const nextRows = baseRows.length > 0 ? baseRows.concat(importedRows) : importedRows;
+          const updatedBot: BotTable = {
+            ...currentBot,
+            columns: nextColumns,
+            rows: nextRows,
+            updatedAt: new Date().toISOString(),
+          };
+
+          // Measure payload safely without failing the import if browser storage warns later
+          let payloadBytes = 0;
+          try {
+            payloadBytes = JSON.stringify(updatedBot).length;
+          } catch {
+            payloadBytes = 0;
+          }
+
+          setSelectedRowIds(new Set());
+          setEditingCell(null);
+          setActiveCell(null);
+          setWritePadTarget(null);
+          setFormulaPickTarget(null);
+          setDatePickerTarget(null);
+
+          // Defer state commit by one animation frame so the progress UI paints cleanly first
+          await new Promise<void>((resolve) => {
+            window.requestAnimationFrame(() => resolve());
+          });
+
+          try {
+            onUpdateBot(updatedBot);
+          } catch (persistErr) {
+            const pMsg =
+              persistErr instanceof Error
+                ? persistErr.message
+                : 'Persistence warning while saving imported table.';
+            setImportNotice({
+              tone: 'warning',
+              text: `Imported ${totalDataRows.toLocaleString()} rows (${sheet.colCount} cols), but storage reported: ${pMsg}`,
+            });
+            setParsedWorkbook(null);
+            return;
+          }
+
+          setParsedWorkbook(null);
+          if (payloadBytes > 4 * 1024 * 1024) {
+            setImportNotice({
+              tone: 'warning',
+              text: `Imported all ${totalDataRows.toLocaleString()} rows × ${sheet.colCount} cols (~${(
+                payloadBytes /
+                (1024 * 1024)
+              ).toFixed(1)} MB). Sync with Supabase to avoid browser localStorage quota limits.`,
+            });
+          } else {
+            setImportNotice({
+              tone: 'success',
+              text: `Imported ${totalDataRows.toLocaleString()} rows × ${sheet.colCount} columns exactly from "${sheet.name}".`,
+            });
+          }
+        } catch (err) {
+          setImportError(
+            err instanceof Error ? err.message : 'Failed to import Excel rows.',
+          );
+        } finally {
+          setIsImportingRows(false);
+          setImportProgress(null);
+        }
+      },
+      [parsedWorkbook, onUpdateBot],
+    );
+
+    const handleTableScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+      const target = e.currentTarget;
+      const nextTop = target.scrollTop;
+      const nextH = target.clientHeight;
+      if (scrollRafRef.current !== null) return;
+      scrollRafRef.current = window.requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        setVirtualViewport((prev) =>
+          Math.abs(prev.scrollTop - nextTop) < 16 && Math.abs(prev.viewportH - nextH) < 16
+            ? prev
+            : { scrollTop: nextTop, viewportH: nextH },
+        );
+      });
+    }, []);
 
     // Close row context menu only on outside pointerdown or Escape (prevents mobile long-press ghost click from closing immediately)
     useEffect(() => {
@@ -2256,30 +3787,127 @@ export const TableView: React.FC<TableViewProps> = React.memo(
         ) {
           return;
         }
-        const formula = current.rows[sourceRowIndex]?.[sourceColId];
-        if (typeof formula !== 'string' || !formula.trim().startsWith('=')) return;
         if (sourceRowIndex === targetRowIndex && sourceColIndex === targetColIndex) return;
+
+        const sourceVal = current.rows[sourceRowIndex]?.[sourceColId];
+        if (sourceVal === undefined || sourceVal === null || String(sourceVal).trim() === '') {
+          return;
+        }
+
+        const isFormula = typeof sourceVal === 'string' && sourceVal.trim().startsWith('=');
+        const parsedDate = !isFormula ? parseSeriesDate(sourceVal) : null;
+        const parsedNum = !isFormula && !parsedDate ? parseSeriesNumber(sourceVal) : null;
 
         const minR = Math.min(sourceRowIndex, targetRowIndex);
         const maxR = Math.max(sourceRowIndex, targetRowIndex);
         const minC = Math.min(sourceColIndex, targetColIndex);
         const maxC = Math.max(sourceColIndex, targetColIndex);
 
+        const dragDown = targetRowIndex >= sourceRowIndex;
+        const dragRight = targetColIndex >= sourceColIndex;
+
+        // Detect 2-cell pattern step along row and column axes
+        let numRowStep = 1;
+        let numColStep = 1;
+        let numRowStepDecimals = 0;
+        let numColStepDecimals = 0;
+        if (parsedNum) {
+          const adjRowIdx = dragDown ? sourceRowIndex - 1 : sourceRowIndex + 1;
+          const adjRowNum =
+            adjRowIdx >= 0 && adjRowIdx < current.rows.length
+              ? parseSeriesNumber(current.rows[adjRowIdx]?.[sourceColId])
+              : null;
+          if (adjRowNum) {
+            const rawStep = dragDown
+              ? parsedNum.value - adjRowNum.value
+              : adjRowNum.value - parsedNum.value;
+            numRowStep = Math.round(rawStep * 1e10) / 1e10;
+            numRowStepDecimals = Math.max(adjRowNum.decimals, countDecimalPlaces(numRowStep));
+          }
+
+          const adjColIdx = dragRight ? sourceColIndex - 1 : sourceColIndex + 1;
+          const adjCol =
+            adjColIdx >= 0 && adjColIdx < current.columns.length
+              ? current.columns[adjColIdx]
+              : undefined;
+          const adjColNum = adjCol
+            ? parseSeriesNumber(current.rows[sourceRowIndex]?.[adjCol.id])
+            : null;
+          if (adjColNum) {
+            const rawStep = dragRight
+              ? parsedNum.value - adjColNum.value
+              : adjColNum.value - parsedNum.value;
+            numColStep = Math.round(rawStep * 1e10) / 1e10;
+            numColStepDecimals = Math.max(adjColNum.decimals, countDecimalPlaces(numColStep));
+          }
+        }
+
+        let dateRowDayStep = 1;
+        let dateColDayStep = 1;
+        if (parsedDate) {
+          const adjRowIdx = dragDown ? sourceRowIndex - 1 : sourceRowIndex + 1;
+          const adjRowDate =
+            adjRowIdx >= 0 && adjRowIdx < current.rows.length
+              ? parseSeriesDate(current.rows[adjRowIdx]?.[sourceColId])
+              : null;
+          if (adjRowDate) {
+            const diffDays = dragDown
+              ? Math.round((parsedDate.utcMs - adjRowDate.utcMs) / 86400000)
+              : Math.round((adjRowDate.utcMs - parsedDate.utcMs) / 86400000);
+            if (Number.isFinite(diffDays)) dateRowDayStep = diffDays;
+          }
+
+          const adjColIdx = dragRight ? sourceColIndex - 1 : sourceColIndex + 1;
+          const adjCol =
+            adjColIdx >= 0 && adjColIdx < current.columns.length
+              ? current.columns[adjColIdx]
+              : undefined;
+          const adjColDate = adjCol
+            ? parseSeriesDate(current.rows[sourceRowIndex]?.[adjCol.id])
+            : null;
+          if (adjColDate) {
+            const diffDays = dragRight
+              ? Math.round((parsedDate.utcMs - adjColDate.utcMs) / 86400000)
+              : Math.round((adjColDate.utcMs - parsedDate.utcMs) / 86400000);
+            if (Number.isFinite(diffDays)) dateColDayStep = diffDays;
+          }
+        }
+
         const nextRows = current.rows.slice();
         for (let r = minR; r <= maxR; r++) {
           const baseRow = nextRows[r];
           if (!baseRow) continue;
           let updatedRow: BotRow | null = null;
+          const dr = r - sourceRowIndex;
           for (let c = minC; c <= maxC; c++) {
             if (r === sourceRowIndex && c === sourceColIndex) continue;
             const col = current.columns[c];
             if (!col) continue;
-            const shifted = shiftFormulaReferences(
-              formula,
-              r - sourceRowIndex,
-              c - sourceColIndex,
-            );
-            updatedRow = { ...(updatedRow || baseRow), [col.id]: shifted };
+            const dc = c - sourceColIndex;
+
+            let nextCellVal: unknown;
+            if (isFormula) {
+              nextCellVal = shiftFormulaReferences(sourceVal, dr, dc);
+            } else if (parsedDate) {
+              const dayOffset = dr * dateRowDayStep + dc * dateColDayStep;
+              nextCellVal = formatSeriesDate(parsedDate, dayOffset);
+            } else if (parsedNum) {
+              const nextVal = parsedNum.value + dr * numRowStep + dc * numColStep;
+              const targetIsNumericCol = col.type === 'number' || col.type === 'amount';
+              const stepDec = Math.max(
+                dr !== 0 ? numRowStepDecimals : 0,
+                dc !== 0 ? numColStepDecimals : 0,
+              );
+              nextCellVal = formatSeriesNumber(
+                nextVal,
+                parsedNum,
+                stepDec,
+                targetIsNumericCol,
+              );
+            } else {
+              nextCellVal = sourceVal;
+            }
+            updatedRow = { ...(updatedRow || baseRow), [col.id]: nextCellVal };
           }
           if (updatedRow) {
             nextRows[r] = updatedRow;
@@ -2796,6 +4424,18 @@ export const TableView: React.FC<TableViewProps> = React.memo(
         : undefined;
     const contextIsFormula =
       typeof contextCellVal === 'string' && contextCellVal.trim().startsWith('=');
+    const contextIsSeries =
+      !contextIsFormula &&
+      (parseSeriesDate(contextCellVal) !== null || parseSeriesNumber(contextCellVal) !== null);
+    const contextCanFill =
+      contextCellVal !== undefined &&
+      contextCellVal !== null &&
+      String(contextCellVal).trim() !== '';
+    const contextFillLabel = contextIsFormula
+      ? 'Formula'
+      : contextIsSeries
+      ? 'Series'
+      : 'Cell';
     const contextColIdx =
       rowContextMenu && rowContextMenu.colId
         ? colIndexById.get(rowContextMenu.colId) ?? -1
@@ -2931,6 +4571,21 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                   <span className="hidden sm:inline">Reports</span>
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={handleTriggerExcelImport}
+                disabled={isParsingFile || isImportingRows}
+                className="p-2 rounded-full hover:bg-white/10 disabled:opacity-50 transition"
+                title="Import Excel (.xlsx / .csv / .tsv)"
+                aria-label="Import Excel file"
+              >
+                {isParsingFile ? (
+                  <Loader2 size={19} className="animate-spin" />
+                ) : (
+                  <Upload size={19} />
+                )}
+              </button>
 
               <button
                 onClick={() => setIsSearchVisible((v) => !v)}
@@ -3090,9 +4745,56 @@ export const TableView: React.FC<TableViewProps> = React.memo(
           )}
         </header>
 
+        {/* Hidden File Input for Lossless Excel / CSV / TSV Import */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".xlsx,.xlsm,.csv,.tsv,.txt,.xls,.xlsb,.ods"
+          onChange={handleExcelFileSelected}
+          className="hidden"
+          aria-hidden="true"
+        />
+
+        {/* File Parsing Banner */}
+        {isParsingFile && (
+          <div className="shrink-0 bg-blue-50 border-b border-blue-200 px-4 py-2 flex items-center gap-2 text-xs font-semibold text-[#0D47A1]">
+            <Loader2 size={14} className="animate-spin shrink-0" />
+            <span className="truncate">{parseStatusLabel || 'Reading Excel file...'}</span>
+          </div>
+        )}
+
+        {/* Import Result / Warning Notice */}
+        {importNotice && (
+          <div
+            className={`shrink-0 px-4 py-2 border-b text-xs font-medium flex items-center justify-between gap-2 ${
+              importNotice.tone === 'error'
+                ? 'bg-red-50 border-red-200 text-red-700'
+                : importNotice.tone === 'warning'
+                ? 'bg-amber-50 border-amber-300 text-amber-900'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            }`}
+          >
+            <span className="flex items-center gap-1.5 min-w-0">
+              {importNotice.tone === 'warning' && (
+                <AlertTriangle size={14} className="text-amber-600 shrink-0" />
+              )}
+              <span className="truncate">{importNotice.text}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setImportNotice(null)}
+              className="p-0.5 rounded hover:bg-black/5 shrink-0"
+              aria-label="Dismiss notice"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
         {/* Main Table Spreadsheet Container */}
         <div
           ref={tableScrollContainerRef}
+          onScroll={handleTableScroll}
           className="flex-1 min-h-0 overflow-auto overscroll-contain [-webkit-overflow-scrolling:touch] pb-6 relative"
         >
           <table className="min-w-full w-max border-separate border-spacing-0 text-xs sm:text-sm bg-white">
@@ -3140,49 +4842,85 @@ export const TableView: React.FC<TableViewProps> = React.memo(
               </tr>
             </thead>
 
-            {/* Memoized Table Body — only affected rows re-render */}
+            {/* Memoized Table Body — windowed for large tables (>200 rows) so mobile scrolling stays smooth */}
             <tbody>
-              {visibleRows.map((row, visibleIdx) => {
-                const canonicalRowIdx = rowIndexById.get(row.id) ?? visibleIdx;
-                let fillColRange: string | null = null;
-                if (fillDragState) {
-                  const minR = Math.min(fillDragState.sourceRowIdx, fillDragState.targetRowIdx);
-                  const maxR = Math.max(fillDragState.sourceRowIdx, fillDragState.targetRowIdx);
-                  if (canonicalRowIdx >= minR && canonicalRowIdx <= maxR) {
-                    const minC = Math.min(fillDragState.sourceColIdx, fillDragState.targetColIdx);
-                    const maxC = Math.max(fillDragState.sourceColIdx, fillDragState.targetColIdx);
-                    fillColRange = `${minC}:${maxC}`;
-                  }
-                }
+              {(() => {
+                const VIRTUAL_THRESHOLD = 200;
+                const EST_ROW_H = 40;
+                const OVERSCAN = 60;
+                const useWindow = visibleRows.length > VIRTUAL_THRESHOLD;
+                const startIdx = useWindow
+                  ? Math.max(0, Math.floor(virtualViewport.scrollTop / EST_ROW_H) - OVERSCAN)
+                  : 0;
+                const endIdx = useWindow
+                  ? Math.min(
+                      visibleRows.length,
+                      Math.ceil((virtualViewport.scrollTop + virtualViewport.viewportH) / EST_ROW_H) +
+                        OVERSCAN,
+                    )
+                  : visibleRows.length;
+                const topPad = useWindow ? startIdx * EST_ROW_H : 0;
+                const bottomPad = useWindow ? (visibleRows.length - endIdx) * EST_ROW_H : 0;
+                const renderedRows = useWindow ? visibleRows.slice(startIdx, endIdx) : visibleRows;
+                const colSpan = columnMetas.length + 1;
+
                 return (
-                  <MemoTableRow
-                    key={row.id}
-                    row={row}
-                    rowIndex={canonicalRowIdx}
-                    allRows={bot.rows}
-                    columns={bot.columns}
-                    columnMetas={columnMetas}
-                    isSelected={selectedRowIds.has(row.id)}
-                    editingColId={
-                      editingCell && editingCell.rowId === row.id ? editingCell.colId : null
-                    }
-                    activeColId={
-                      activeCell && activeCell.rowId === row.id ? activeCell.colId : null
-                    }
-                    fillColRange={fillColRange}
-                    isFormulaPicking={Boolean(formulaPickTarget)}
-                    onToggleRowSelect={handleToggleRowSelect}
-                    onActivateCell={handleActivateCell}
-                    onOpenWritePadCell={handleOpenWritePadCell}
-                    onCommitInlineCell={handleCommitInlineCell}
-                    onCancelInlineEdit={handleCancelInlineEdit}
-                    onToggleCheckboxCell={handleToggleCheckboxCell}
-                    onFillFormula={handleFillFormula}
-                    onOpenRowContextMenu={handleOpenRowContextMenu}
-                    onStartFillDrag={handleStartFillDrag}
-                  />
+                  <>
+                    {topPad > 0 && (
+                      <tr aria-hidden="true" style={{ height: `${topPad}px` }}>
+                        <td colSpan={colSpan} className="p-0 border-0" />
+                      </tr>
+                    )}
+                    {renderedRows.map((row, sliceIdx) => {
+                      const visibleIdx = startIdx + sliceIdx;
+                      const canonicalRowIdx = rowIndexById.get(row.id) ?? visibleIdx;
+                      let fillColRange: string | null = null;
+                      if (fillDragState) {
+                        const minR = Math.min(fillDragState.sourceRowIdx, fillDragState.targetRowIdx);
+                        const maxR = Math.max(fillDragState.sourceRowIdx, fillDragState.targetRowIdx);
+                        if (canonicalRowIdx >= minR && canonicalRowIdx <= maxR) {
+                          const minC = Math.min(fillDragState.sourceColIdx, fillDragState.targetColIdx);
+                          const maxC = Math.max(fillDragState.sourceColIdx, fillDragState.targetColIdx);
+                          fillColRange = `${minC}:${maxC}`;
+                        }
+                      }
+                      return (
+                        <MemoTableRow
+                          key={row.id}
+                          row={row}
+                          rowIndex={canonicalRowIdx}
+                          allRows={bot.rows}
+                          columns={bot.columns}
+                          columnMetas={columnMetas}
+                          isSelected={selectedRowIds.has(row.id)}
+                          editingColId={
+                            editingCell && editingCell.rowId === row.id ? editingCell.colId : null
+                          }
+                          activeColId={
+                            activeCell && activeCell.rowId === row.id ? activeCell.colId : null
+                          }
+                          fillColRange={fillColRange}
+                          isFormulaPicking={Boolean(formulaPickTarget)}
+                          onToggleRowSelect={handleToggleRowSelect}
+                          onActivateCell={handleActivateCell}
+                          onOpenWritePadCell={handleOpenWritePadCell}
+                          onCommitInlineCell={handleCommitInlineCell}
+                          onCancelInlineEdit={handleCancelInlineEdit}
+                          onToggleCheckboxCell={handleToggleCheckboxCell}
+                          onFillFormula={handleFillFormula}
+                          onOpenRowContextMenu={handleOpenRowContextMenu}
+                          onStartFillDrag={handleStartFillDrag}
+                        />
+                      );
+                    })}
+                    {bottomPad > 0 && (
+                      <tr aria-hidden="true" style={{ height: `${bottomPad}px` }}>
+                        <td colSpan={colSpan} className="p-0 border-0" />
+                      </tr>
+                    )}
+                  </>
                 );
-              })}
+              })()}
             </tbody>
           </table>
 
@@ -3321,6 +5059,15 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                     <span>Daily/Weekly/Monthly Reports</span>
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  onClick={handleTriggerExcelImport}
+                  className="w-full px-3 py-2 text-xs font-medium text-gray-700 hover:bg-blue-50 hover:text-[#0D47A1] flex items-center gap-2 text-left"
+                >
+                  <FileSpreadsheet size={16} className="text-emerald-600" />
+                  <span>Import Excel / CSV</span>
+                </button>
 
                 <button
                   onClick={() => {
@@ -3588,7 +5335,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                 </>
               )}
 
-              {contextIsFormula && rowContextMenu.colId && (
+              {contextCanFill && rowContextMenu.colId && (
                 <>
                   {rowContextMenu.rowIndex + 1 < bot.rows.length && (
                     <button
@@ -3608,7 +5355,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                       className="w-full px-3 py-1.5 hover:bg-blue-50 flex items-center gap-2 text-left font-medium text-[#0D47A1]"
                     >
                       <ArrowDown size={14} />
-                      <span>Fill Formula Down 1 Row</span>
+                      <span>Fill {contextFillLabel} Down 1 Row</span>
                     </button>
                   )}
 
@@ -3630,7 +5377,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                       className="w-full px-3 py-1.5 hover:bg-blue-50 flex items-center gap-2 text-left font-medium text-[#0D47A1]"
                     >
                       <ArrowDown size={14} />
-                      <span>Fill Formula Down to Bottom</span>
+                      <span>Fill {contextFillLabel} Down to Bottom</span>
                     </button>
                   )}
 
@@ -3652,7 +5399,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                       className="w-full px-3 py-1.5 hover:bg-blue-50 flex items-center gap-2 text-left font-medium text-[#0D47A1]"
                     >
                       <ArrowRight size={14} />
-                      <span>Fill Formula Right 1 Col</span>
+                      <span>Fill {contextFillLabel} Right 1 Col</span>
                     </button>
                   )}
                 </>
@@ -3717,6 +5464,25 @@ export const TableView: React.FC<TableViewProps> = React.memo(
             initialValue={datePickerTarget.initialValue}
             onSave={handleDatePickerSave}
             onClose={handleDatePickerClose}
+          />
+        )}
+
+        {/* Lossless Excel / File Import Modal */}
+        {parsedWorkbook && (
+          <ExcelImportModal
+            workbook={parsedWorkbook}
+            existingColCount={bot.columns.length}
+            existingRowCount={bot.rows.length}
+            isImporting={isImportingRows}
+            progress={importProgress}
+            errorMsg={importError}
+            onConfirm={handleConfirmExcelImport}
+            onClose={() => {
+              if (!isImportingRows) {
+                setParsedWorkbook(null);
+                setImportError(null);
+              }
+            }}
           />
         )}
       </div>
