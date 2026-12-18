@@ -108,13 +108,37 @@ function lettersToColIndex(letters: string): number {
     .reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0);
 }
 
+function cleanNumericInputString(raw: string): string {
+  let s = raw.replace(/\u00A0/g, ' ').trim();
+  if (!s) return '';
+  let negative = false;
+  if (/^\(.*\)$/.test(s)) {
+    negative = true;
+    s = s.slice(1, -1).trim();
+  }
+  // Strip currency codes/symbols cleanly (avoid leaving stray dots from "Br.")
+  s = s
+    .replace(/^(?:ETB|USD|EUR|GBP|CAD|AUD|Birr|ብር|Br\.?|\$|€|£|¥)+\s*/i, '')
+    .replace(/\s*(?:ETB|USD|EUR|GBP|CAD|AUD|Birr|ብር|Br\.?|\$|€|£|¥)+$/i, '')
+    .replace(/,/g, '')
+    .trim();
+  if (negative && s && !s.startsWith('-')) {
+    s = `-${s}`;
+  }
+  return s;
+}
+
 function parseNumericValue(raw: unknown): number {
   if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
   if (raw === undefined || raw === null || raw === '') return 0;
   if (typeof raw === 'boolean') return raw ? 1 : 0;
-  const s = String(raw).trim();
+  const s = String(raw).replace(/\u00A0/g, ' ').trim();
   if (!s || s.startsWith('=')) return 0;
-  const parsed = parseFloat(s.replace(/[^0-9.-]/g, ''));
+  const cleaned = cleanNumericInputString(s);
+  if (!cleaned) return 0;
+  const numMatch = cleaned.match(/^-?\d+(?:\.\d+)?/) || cleaned.match(/-?\d+(?:\.\d+)?/);
+  if (!numMatch) return 0;
+  const parsed = Number(numMatch[0]);
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
@@ -122,9 +146,9 @@ function parseStrictNumeric(raw: unknown): number | null {
   if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
   if (typeof raw === 'boolean') return raw ? 1 : 0;
   if (raw === undefined || raw === null) return null;
-  const s = String(raw).trim();
+  const s = String(raw).replace(/\u00A0/g, ' ').trim();
   if (!s || s.startsWith('=')) return null;
-  const cleaned = s.replace(/[$£€,\s]/g, '').replace(/^ETB\s*/i, '');
+  const cleaned = cleanNumericInputString(s);
   if (!/^-?\d+(?:\.\d+)?$/.test(cleaned)) return null;
   const n = Number(cleaned);
   return Number.isFinite(n) ? n : null;
@@ -308,12 +332,16 @@ function evaluateSimpleFormula(
     return fn(a, b);
   };
 
+  const normalizedBody = source
+    .slice(1)
+    .replace(/\u00A0/g, ' ')
+    .replace(/[×＊]/g, '*')
+    .replace(/[÷／]/g, '/');
+
   const tokens =
-    source
-      .slice(1)
-      .match(
-        /\s*(\$?[A-Z]+\$?\d+|\{[^}]+\}|(?:\d+(?:\.\d+)?|\.\d+)|"(?:[^"]|"")*"|<=|>=|<>|\$?[A-Za-z_][A-Za-z0-9_.]*|[()+\-*/^,:<>=])\s*/gi,
-      ) || [];
+    normalizedBody.match(
+      /\s*(\$?[A-Z]+\$?\d+|\{[^}]+\}|(?:\d+(?:\.\d+)?|\.\d+)|"(?:[^"]|"")*"|<=|>=|<>|\$?[A-Za-z_][A-Za-z0-9_.]*|[()+\-*/^%,:<>=])\s*/gi,
+    ) || [];
   let pos = 0;
   const peek = () => tokens[pos]?.trim() || '';
   const pop = () => tokens[pos++]?.trim() || '';
@@ -543,6 +571,15 @@ function evaluateSimpleFormula(
     return first;
   };
 
+  const postfix = (): unknown => {
+    let v = range();
+    while (peek() === '%') {
+      pop();
+      v = Array.isArray(v) ? v.map((x) => num(x) / 100) : num(v) / 100;
+    }
+    return v;
+  };
+
   const unary = (): unknown => {
     const t = peek();
     if (t === '-' || t === '+') {
@@ -554,7 +591,7 @@ function evaluateSimpleFormula(
           : -num(v)
         : v;
     }
-    return range();
+    return postfix();
   };
 
   const power = (): unknown => {
@@ -633,7 +670,11 @@ function evaluateSimpleFormula(
   try {
     const v = compare();
     if (Array.isArray(v)) return v.join(', ');
-    if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+    if (typeof v === 'number') {
+      if (!Number.isFinite(v)) return 0;
+      const clean = Math.round(v * 1e10) / 1e10;
+      return clean === 0 ? 0 : clean;
+    }
     if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
     return v === undefined || v === null ? '' : String(v);
   } catch {
@@ -733,10 +774,7 @@ function computeAllColumnSums(
         const evaluated = evaluateSimpleFormula(raw, row, allColumns, rows, r);
         val = typeof evaluated === 'number' ? evaluated : parseNumericValue(evaluated);
       } else {
-        val =
-          typeof raw === 'number'
-            ? raw
-            : parseFloat(String(raw).replace(/[^0-9.-]/g, ''));
+        val = parseNumericValue(raw);
       }
       if (!Number.isNaN(val) && Number.isFinite(val)) {
         sums[colId] += val;
@@ -804,8 +842,9 @@ const InlineCellInput: React.FC<InlineCellInputProps> = React.memo(
         />
         <button
           type="button"
-          onMouseDown={(e) => {
+          onPointerDown={(e) => {
             e.preventDefault();
+            e.stopPropagation();
             committedRef.current = true;
             onOpenWritePad(draft);
           }}
@@ -826,7 +865,6 @@ interface TableRowProps {
   allRows: BotRow[];
   columns: ColumnDef[];
   columnMetas: PreparedColumnMeta[];
-  stickyColId: string | null;
   isSelected: boolean;
   editingColId: string | null;
   activeColId: string | null;
@@ -866,7 +904,6 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
     allRows,
     columns,
     columnMetas,
-    stickyColId,
     isSelected,
     editingColId,
     activeColId,
@@ -982,7 +1019,6 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
           const col = meta.col;
           const cellValue = row[col.id];
           const isEditing = editingColId === col.id;
-          const isStickyCol = stickyColId === col.id;
           const isFormulaCell =
             typeof cellValue === 'string' && cellValue.trim().startsWith('=');
           const isActive = activeColId === col.id;
@@ -998,18 +1034,6 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
             col.style.bgColor !== 'transparent' &&
             !/^rgba\(/i.test(col.style.bgColor);
 
-          const stickyCellBg = isEditing
-            ? '#EFF6FF'
-            : isFillTarget
-            ? '#DBEAFE'
-            : fillBg
-            ? fillBg
-            : hasOpaqueColBg
-            ? col.style.bgColor
-            : isSelected
-            ? '#EFF6FF'
-            : '#FFFFFF';
-
           const regularCellBg = isEditing
             ? '#EFF6FF'
             : isFillTarget
@@ -1018,13 +1042,6 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
             ? fillBg
             : hasOpaqueColBg
             ? col.style.bgColor
-            : undefined;
-
-          const stickySizeStyle = isStickyCol
-            ? {
-                minWidth: meta.widthStyle.minWidth,
-                maxWidth: `${Math.round(220 * col.widthMultiplier)}px`,
-              }
             : undefined;
 
           if (meta.isCheckbox) {
@@ -1050,16 +1067,11 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                   if (touch) startLongPress(col.id, touch.clientX, touch.clientY);
                 }}
                 className={`${
-                  isStickyCol
-                    ? 'sticky left-12 z-20 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
-                    : ''
-                } ${
                   isFormulaPicking ? 'hover:ring-2 hover:ring-inset hover:ring-amber-400 cursor-crosshair' : ''
                 } border-r border-b border-gray-200 px-3 py-2 text-gray-800`}
                 style={{
                   ...meta.cellStyle,
-                  ...stickySizeStyle,
-                  backgroundColor: isStickyCol ? stickyCellBg : regularCellBg,
+                  backgroundColor: regularCellBg,
                 }}
               >
                 <div className="flex items-center justify-center py-1">
@@ -1131,10 +1143,6 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                 }
               }}
               className={`relative group ${
-                isStickyCol
-                  ? 'sticky left-12 z-20 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
-                  : ''
-              } ${
                 isFillTarget ? 'ring-2 ring-inset ring-[#1976D2]' : ''
               } ${
                 isFormulaPicking ? 'hover:ring-2 hover:ring-inset hover:ring-amber-400 cursor-crosshair' : ''
@@ -1146,12 +1154,10 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                   ? {
                       textAlign: col.style.align || 'left',
                       backgroundColor: '#EFF6FF',
-                      ...stickySizeStyle,
                     }
                   : {
                       ...meta.cellStyle,
-                      ...stickySizeStyle,
-                      backgroundColor: isStickyCol ? stickyCellBg : regularCellBg,
+                      backgroundColor: regularCellBg,
                     }
               }
             >
@@ -1165,14 +1171,7 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                   onOpenWritePad={(draft) => onOpenWritePadCell(row.id, col.id, draft)}
                 />
               ) : (
-                <div
-                  className="flex items-center justify-between gap-1.5 min-w-0"
-                  style={
-                    isStickyCol
-                      ? { maxWidth: `${Math.round(210 * col.widthMultiplier)}px` }
-                      : undefined
-                  }
-                >
+                <div className="flex items-center justify-between gap-1.5 min-w-0">
                   <span
                     className={`flex-1 truncate ${
                       meta.isAmount ? 'cell-amount-highlight text-sm' : ''
@@ -1232,7 +1231,6 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
       prev.rowIndex === next.rowIndex &&
       prev.columns === next.columns &&
       prev.columnMetas === next.columnMetas &&
-      prev.stickyColId === next.stickyColId &&
       prev.isSelected === next.isSelected &&
       prev.editingColId === next.editingColId &&
       prev.activeColId === next.activeColId &&
@@ -1978,6 +1976,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
     const fillDragRef = useRef(fillDragState);
     fillDragRef.current = fillDragState;
     const contextMenuRef = useRef<HTMLDivElement | null>(null);
+    const tableScrollContainerRef = useRef<HTMLDivElement | null>(null);
 
     // Reset transient selection/editors when switching to a different bot table
     useEffect(() => {
@@ -2055,10 +2054,6 @@ export const TableView: React.FC<TableViewProps> = React.memo(
         };
       });
     }, [bot.columns]);
-
-    const stickyColId = useMemo(() => {
-      return columnMetas[0]?.col.id || null;
-    }, [columnMetas]);
 
     const colMetaById = useMemo(() => {
       const map = new Map<string, PreparedColumnMeta>();
@@ -2175,15 +2170,15 @@ export const TableView: React.FC<TableViewProps> = React.memo(
         if (typeof rawVal === 'boolean') {
           parsedVal = rawVal;
         } else {
-          const trimmed = rawVal.trim();
+          const trimmed = rawVal.replace(/\u00A0/g, ' ').trim();
           if (trimmed.startsWith('=')) {
             parsedVal = trimmed;
           } else if (meta && meta.isNumeric) {
             if (trimmed === '') {
               parsedVal = 0;
             } else {
-              const cleanNum = parseFloat(trimmed.replace(/[^0-9.-]/g, ''));
-              parsedVal = Number.isNaN(cleanNum) ? 0 : cleanNum;
+              const strictNum = parseStrictNumeric(trimmed);
+              parsedVal = strictNum !== null ? strictNum : parseNumericValue(trimmed);
             }
           } else {
             parsedVal = rawVal;
@@ -2263,35 +2258,32 @@ export const TableView: React.FC<TableViewProps> = React.memo(
         }
         const formula = current.rows[sourceRowIndex]?.[sourceColId];
         if (typeof formula !== 'string' || !formula.trim().startsWith('=')) return;
-        // Fill only in a straight line, matching spreadsheet fill-down / fill-right behavior.
-        if (sourceRowIndex !== targetRowIndex && sourceColIndex !== targetColIndex) return;
         if (sourceRowIndex === targetRowIndex && sourceColIndex === targetColIndex) return;
 
-        const nextRows = current.rows.slice();
-        const step =
-          sourceRowIndex !== targetRowIndex
-            ? targetRowIndex > sourceRowIndex
-              ? 1
-              : -1
-            : targetColIndex > sourceColIndex
-            ? 1
-            : -1;
-        const count =
-          Math.abs(targetRowIndex - sourceRowIndex) +
-          Math.abs(targetColIndex - sourceColIndex);
+        const minR = Math.min(sourceRowIndex, targetRowIndex);
+        const maxR = Math.max(sourceRowIndex, targetRowIndex);
+        const minC = Math.min(sourceColIndex, targetColIndex);
+        const maxC = Math.max(sourceColIndex, targetColIndex);
 
-        for (let offset = 1; offset <= count; offset++) {
-          const r = sourceRowIndex + (sourceRowIndex !== targetRowIndex ? step * offset : 0);
-          const c = sourceColIndex + (sourceColIndex !== targetColIndex ? step * offset : 0);
-          const row = nextRows[r];
-          const col = current.columns[c];
-          if (!row || !col) continue;
-          const shifted = shiftFormulaReferences(
-            formula,
-            r - sourceRowIndex,
-            c - sourceColIndex,
-          );
-          nextRows[r] = { ...row, [col.id]: shifted };
+        const nextRows = current.rows.slice();
+        for (let r = minR; r <= maxR; r++) {
+          const baseRow = nextRows[r];
+          if (!baseRow) continue;
+          let updatedRow: BotRow | null = null;
+          for (let c = minC; c <= maxC; c++) {
+            if (r === sourceRowIndex && c === sourceColIndex) continue;
+            const col = current.columns[c];
+            if (!col) continue;
+            const shifted = shiftFormulaReferences(
+              formula,
+              r - sourceRowIndex,
+              c - sourceColIndex,
+            );
+            updatedRow = { ...(updatedRow || baseRow), [col.id]: shifted };
+          }
+          if (updatedRow) {
+            nextRows[r] = updatedRow;
+          }
         }
         onUpdateBot({
           ...current,
@@ -2302,11 +2294,23 @@ export const TableView: React.FC<TableViewProps> = React.memo(
       [rowIndexById, onUpdateBot],
     );
 
-    // Handle pointer fill-handle drag across cells
+    // Handle pointer fill-handle drag across cells (down, right, or 2D) with smooth edge auto-scroll
     useEffect(() => {
       if (!fillDragState) return;
-      const onPointerMove = (e: PointerEvent) => {
-        const el = document.elementFromPoint(e.clientX, e.clientY);
+      let latestX: number | null = null;
+      let latestY: number | null = null;
+      let rafId = 0;
+
+      const updateTargetFromPoint = (clientX: number, clientY: number) => {
+        const container = tableScrollContainerRef.current;
+        let sampleX = clientX;
+        let sampleY = clientY;
+        if (container) {
+          const rect = container.getBoundingClientRect();
+          sampleX = Math.max(rect.left + 52, Math.min(clientX, rect.right - 6));
+          sampleY = Math.max(rect.top + 44, Math.min(clientY, rect.bottom - 6));
+        }
+        const el = document.elementFromPoint(sampleX, sampleY);
         const td = el?.closest('td[data-cell-row-idx]') as HTMLElement | null;
         if (!td) return;
         const rIdx = Number(td.getAttribute('data-cell-row-idx'));
@@ -2315,13 +2319,54 @@ export const TableView: React.FC<TableViewProps> = React.memo(
 
         setFillDragState((prev) => {
           if (!prev) return null;
-          const dRow = Math.abs(rIdx - prev.sourceRowIdx);
-          const dCol = Math.abs(cIdx - prev.sourceColIdx);
-          const snapRow = dRow >= dCol ? rIdx : prev.sourceRowIdx;
-          const snapCol = dRow >= dCol ? prev.sourceColIdx : cIdx;
-          if (snapRow === prev.targetRowIdx && snapCol === prev.targetColIdx) return prev;
-          return { ...prev, targetRowIdx: snapRow, targetColIdx: snapCol };
+          if (rIdx === prev.targetRowIdx && cIdx === prev.targetColIdx) return prev;
+          return { ...prev, targetRowIdx: rIdx, targetColIdx: cIdx };
         });
+      };
+
+      const stepAutoScroll = () => {
+        const container = tableScrollContainerRef.current;
+        if (container && latestX !== null && latestY !== null) {
+          const rect = container.getBoundingClientRect();
+          const edge = 48;
+          let dx = 0;
+          let dy = 0;
+
+          if (latestY > rect.bottom - edge) {
+            const dist = latestY - (rect.bottom - edge);
+            dy = Math.min(20, Math.max(4, Math.round(dist / 3)));
+          } else if (latestY < rect.top + edge && container.scrollTop > 0) {
+            const dist = rect.top + edge - latestY;
+            dy = -Math.min(20, Math.max(4, Math.round(dist / 3)));
+          }
+
+          if (latestX > rect.right - edge) {
+            const dist = latestX - (rect.right - edge);
+            dx = Math.min(20, Math.max(4, Math.round(dist / 3)));
+          } else if (latestX < rect.left + 96 && container.scrollLeft > 0) {
+            const dist = rect.left + 96 - latestX;
+            dx = -Math.min(20, Math.max(4, Math.round(dist / 3)));
+          }
+
+          if (dx !== 0 || dy !== 0) {
+            if (dx !== 0) container.scrollLeft += dx;
+            if (dy !== 0) container.scrollTop += dy;
+            updateTargetFromPoint(latestX, latestY);
+          }
+        }
+        rafId = window.requestAnimationFrame(stepAutoScroll);
+      };
+
+      rafId = window.requestAnimationFrame(stepAutoScroll);
+
+      const onPointerMove = (e: PointerEvent) => {
+        latestX = e.clientX;
+        latestY = e.clientY;
+        updateTargetFromPoint(e.clientX, e.clientY);
+      };
+
+      const onTouchMove = (e: TouchEvent) => {
+        if (e.cancelable) e.preventDefault();
       };
 
       const onPointerUp = () => {
@@ -2339,11 +2384,20 @@ export const TableView: React.FC<TableViewProps> = React.memo(
         );
       };
 
+      const onPointerCancel = () => {
+        setFillDragState(null);
+      };
+
       window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('touchmove', onTouchMove, { passive: false });
       window.addEventListener('pointerup', onPointerUp, { once: true });
+      window.addEventListener('pointercancel', onPointerCancel, { once: true });
       return () => {
+        window.cancelAnimationFrame(rafId);
         window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('touchmove', onTouchMove);
         window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerCancel);
       };
     }, [Boolean(fillDragState), handleFillFormula]);
 
@@ -3037,7 +3091,10 @@ export const TableView: React.FC<TableViewProps> = React.memo(
         </header>
 
         {/* Main Table Spreadsheet Container */}
-        <div className="flex-1 min-h-0 overflow-auto overscroll-contain [-webkit-overflow-scrolling:touch] pb-6 relative">
+        <div
+          ref={tableScrollContainerRef}
+          className="flex-1 min-h-0 overflow-auto overscroll-contain [-webkit-overflow-scrolling:touch] pb-6 relative"
+        >
           <table className="min-w-full w-max border-separate border-spacing-0 text-xs sm:text-sm bg-white">
             {/* Sticky Column Headers */}
             <thead>
@@ -3057,25 +3114,13 @@ export const TableView: React.FC<TableViewProps> = React.memo(
 
                 {/* Data Column Headers (Tap to open Edit Column Properties) */}
                 {columnMetas.map((meta, colIdx) => {
-                  const isStickyHeader = stickyColId === meta.col.id;
                   const letter = colIndexToLetters(colIdx + 1);
                   return (
                     <th
                       key={meta.col.id}
                       onClick={() => onOpenColumnProperties(meta.col)}
-                      style={
-                        isStickyHeader
-                          ? {
-                              ...meta.widthStyle,
-                              maxWidth: `${Math.round(220 * meta.col.widthMultiplier)}px`,
-                            }
-                          : meta.widthStyle
-                      }
-                      className={`${
-                        isStickyHeader
-                          ? 'sticky left-12 top-0 z-30 bg-[#F8FAFC] shadow-[2px_0_5px_-2px_rgba(15,23,42,0.12)]'
-                          : 'sticky top-0 z-20 bg-[#F8FAFC]'
-                      } border-r border-b border-gray-300 px-3 py-3 text-left font-bold text-gray-800 hover:bg-blue-50 transition cursor-pointer group`}
+                      style={meta.widthStyle}
+                      className="sticky top-0 z-20 bg-[#F8FAFC] border-r border-b border-gray-300 px-3 py-3 text-left font-bold text-gray-800 hover:bg-blue-50 transition cursor-pointer group"
                       title="Tap to Edit Column Properties"
                     >
                       <div className="flex items-center justify-between gap-1 min-w-0">
@@ -3117,7 +3162,6 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                     allRows={bot.rows}
                     columns={bot.columns}
                     columnMetas={columnMetas}
-                    stickyColId={stickyColId}
                     isSelected={selectedRowIds.has(row.id)}
                     editingColId={
                       editingCell && editingCell.rowId === row.id ? editingCell.colId : null
