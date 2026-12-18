@@ -3101,6 +3101,7 @@
     } catch (eOdEarly) {}
 
     var STORAGE_BOTS = 'tablebot_data_bots';
+    var STORAGE_BOTS_OVERFLOW = 'tablebot_data_bots_overflow_ts';
     var STORAGE_ONEDRIVE_CFG = 'tablebot_onedrive_cfg_v1';
     var STORAGE_ONEDRIVE_QUEUE = 'tablebot_onedrive_queue_v1';
     var STORAGE_SB_URL = 'tablebot_supabase_url';
@@ -8522,8 +8523,20 @@
       return str;
     }
 
+    function sanitizeUserTextPreserveSpaces(v, maxLen) {
+      var str = String(v === undefined || v === null ? '' : v)
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+        .replace(/[<>]/g, '');
+      var cap = typeof maxLen === 'number' && maxLen > 0 ? maxLen : 4000;
+      if (str.length > cap) str = str.slice(0, cap);
+      return str;
+    }
+
     function sanitizeNumericInput(v) {
       if (v === '' || v === undefined || v === null) return '';
+      if (typeof v === 'string' && v.trim().charAt(0) === '=') {
+        return v.trim().slice(0, 500);
+      }
       var n = typeof v === 'number' ? v : parseFloat(String(v).replace(/[^0-9.\-]/g, ''));
       return (typeof n === 'number' && !isNaN(n) && isFinite(n)) ? n : '';
     }
@@ -8588,20 +8601,30 @@
       return changed;
     }
 
-    function sanitizeRowForSave(row, cols) {
+    function sanitizeRowForSave(row, cols, preserveLossless) {
       if (!row || typeof row !== 'object') return row;
       var listCols = Array.isArray(cols) ? cols : [];
+      var isLossless = Boolean(preserveLossless || row._losslessExcel);
       for (var ci = 0; ci < listCols.length; ci++) {
         var c = listCols[ci];
         if (!c || !c.id) continue;
         var val = row[c.id];
         if (val === undefined || val === null) continue;
-        if (c.type === 'number' || c.type === 'amount') {
+        if (typeof val === 'string' && val.trim().charAt(0) === '=') {
+          row[c.id] = val.trim().slice(0, 500);
+        } else if (c.type === 'number' || c.type === 'amount') {
+          if (isLossless && typeof val === 'string') {
+            var trimL = val.trim();
+            if (/^0\d+/.test(trimL) || trimL !== val || !/^-?(?:[$€£¥₹]|ETB|Birr|USD|EUR)?\s*[0-9,]+(?:\.[0-9]+)?\s*(?:ETB|Birr|USD|EUR)?$/i.test(trimL)) {
+              row[c.id] = sanitizeUserTextPreserveSpaces(val, 2000);
+              continue;
+            }
+          }
           row[c.id] = sanitizeNumericInput(val);
         } else if (c.type === 'checkbox') {
           row[c.id] = Boolean(val);
         } else if (typeof val === 'string') {
-          row[c.id] = sanitizeUserText(val, 2000);
+          row[c.id] = isLossless ? sanitizeUserTextPreserveSpaces(val, 4000) : sanitizeUserText(val, 2000);
         }
       }
       return row;
@@ -8609,18 +8632,23 @@
 
     function sanitizeBotForSave(bot) {
       if (!bot || typeof bot !== 'object') return bot;
+      var isLosslessBot = Boolean(bot._losslessExcel);
       bot.name = sanitizeUserText(bot.name, 120) || 'Untitled Table';
       bot.folder = sanitizeUserText(normalizeFolderName(bot.folder), 80) || 'General';
       if (bot.description !== undefined) bot.description = sanitizeUserText(bot.description, 400);
       var cols = Array.isArray(bot.columns) ? bot.columns : [];
       cols.forEach(function (c) {
         if (!c || typeof c !== 'object') return;
-        c.name = sanitizeUserText(c.name, 80) || 'Column';
+        if (isLosslessBot) {
+          c.name = sanitizeUserTextPreserveSpaces(c.name, 160);
+        } else {
+          c.name = sanitizeUserText(c.name, 80) || 'Column';
+        }
       });
-      healMisclassifiedDateColumns(bot);
+      if (!isLosslessBot) healMisclassifiedDateColumns(bot);
       var rows = Array.isArray(bot.rows) ? bot.rows : [];
       for (var ri = 0; ri < rows.length; ri++) {
-        sanitizeRowForSave(rows[ri], cols);
+        sanitizeRowForSave(rows[ri], cols, isLosslessBot);
       }
       return bot;
     }
@@ -9084,9 +9112,17 @@
     async function hydrateOfflineCacheFromIdb() {
       try {
         await listOfflineSyncItems();
-        var cachedBots = (!state.bots || state.bots.length === 0) ? await idbGetKv(STORAGE_BOTS) : null;
-        if ((!state.bots || state.bots.length === 0) && Array.isArray(cachedBots) && cachedBots.length > 0) {
-          state.bots = cachedBots.map(sanitizeBotForSave);
+        var hasOverflowFlag = false;
+        try { hasOverflowFlag = Boolean(localStorage.getItem(STORAGE_BOTS_OVERFLOW)); } catch (eOv) {}
+        var shouldPreferIdbBots = hasOverflowFlag || !state.bots || state.bots.length === 0;
+        var cachedBots = shouldPreferIdbBots ? await idbGetKv(STORAGE_BOTS) : null;
+        if (shouldPreferIdbBots && Array.isArray(cachedBots) && cachedBots.length > 0) {
+          var tombIdb = (typeof loadDeletedTombstonesRaw === 'function') ? loadDeletedTombstonesRaw() : null;
+          state.bots = cachedBots
+            .filter(function (b) {
+              return b && b.id !== SECURITY_BOT_ID && b.id !== NOTIFICATION_BOT_ID && b.id !== ACTIVITY_BOT_ID && (!tombIdb || !isBotTombstonedWith(b, tombIdb));
+            })
+            .map(sanitizeBotForSave);
           saveBotsLocal({ defer: true });
           purgeTombstonedDataFromState();
           renderApp(true);
@@ -9172,7 +9208,12 @@
         else clearTimeout(_saveBotsTimer);
         _saveBotsTimer = null;
       }
-      try { localStorage.setItem(STORAGE_BOTS, JSON.stringify(state.bots)); } catch (e) {}
+      try {
+        localStorage.setItem(STORAGE_BOTS, JSON.stringify(state.bots));
+        try { localStorage.removeItem(STORAGE_BOTS_OVERFLOW); } catch (eRm) {}
+      } catch (e) {
+        try { localStorage.setItem(STORAGE_BOTS_OVERFLOW, String(Date.now())); } catch (eOvSet) {}
+      }
       idbPutKv(STORAGE_BOTS, state.bots);
     }
     function saveBotsLocal(opts) {
@@ -11832,6 +11873,223 @@
         }
         return next;
       }).join('');
+    }
+
+    // Smart Series Auto-Fill Helpers (Number + DD/MM/YYYY + ISO Date Series)
+    function parseSeriesNumber(rawVal) {
+      if (rawVal === undefined || rawVal === null || typeof rawVal === 'boolean') return null;
+      if (typeof rawVal === 'number') {
+        if (!isFinite(rawVal)) return null;
+        var sNum = String(rawVal);
+        var dotIdxN = sNum.indexOf('.');
+        return {
+          num: rawVal,
+          padLen: 0,
+          decLen: dotIdxN >= 0 ? (sNum.length - dotIdxN - 1) : 0,
+          isNumericPrimitive: true
+        };
+      }
+      var s = String(rawVal).trim();
+      if (!s || s.charAt(0) === '=') return null;
+      if (!/^-?\d+(?:\.\d+)?$/.test(s)) return null;
+      var num = Number(s);
+      if (!isFinite(num)) return null;
+      var neg = s.charAt(0) === '-';
+      var body = neg ? s.slice(1) : s;
+      var parts = body.split('.');
+      var intPart = parts[0] || '';
+      var decPart = parts[1] || '';
+      var padLen = (intPart.length > 1 && intPart.charAt(0) === '0') ? intPart.length : 0;
+      return {
+        num: num,
+        padLen: padLen,
+        decLen: decPart.length,
+        isNumericPrimitive: false
+      };
+    }
+
+    function formatSeriesNumber(num, padLen, decLen, returnPrimitiveIfPossible) {
+      var safeDec = Math.max(0, Math.min(10, Number(decLen) || 0));
+      var rounded = safeDec > 0 ? Number(num.toFixed(safeDec)) : Math.round(num * 1e9) / 1e9;
+      if (safeDec === 0 && !Number.isInteger(rounded)) {
+        var frac = String(rounded).split('.')[1] || '';
+        safeDec = Math.min(6, frac.length);
+      }
+      if (padLen > 0 && safeDec === 0 && Number.isInteger(rounded)) {
+        var sign = rounded < 0 ? '-' : '';
+        var digits = String(Math.abs(rounded));
+        while (digits.length < padLen) digits = '0' + digits;
+        return sign + digits;
+      }
+      if (returnPrimitiveIfPossible && safeDec === 0) return rounded;
+      if (safeDec > 0) return returnPrimitiveIfPossible ? Number(rounded.toFixed(safeDec)) : rounded.toFixed(safeDec);
+      return String(rounded);
+    }
+
+    function parseSeriesDate(rawVal) {
+      if (rawVal === undefined || rawVal === null || typeof rawVal !== 'string') return null;
+      var s = rawVal.trim();
+      if (!s || s.charAt(0) === '=') return null;
+      var mDmy = s.match(/^(\d{1,2})([\/\-])(\d{1,2})\2(\d{4})((?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM|EC|E\.C\.|GC|G\.C\.))?|\s*(?:EC|E\.C\.|GC|G\.C\.))?)$/i);
+      if (mDmy) {
+        var d = parseInt(mDmy[1], 10);
+        var sep = mDmy[2];
+        var mo = parseInt(mDmy[3], 10);
+        var yr = parseInt(mDmy[4], 10);
+        var suffix = mDmy[5] || '';
+        if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && yr >= 1900 && yr <= 2999) {
+          var checkUtc = new Date(Date.UTC(yr, mo - 1, d));
+          if (checkUtc.getUTCFullYear() === yr && checkUtc.getUTCMonth() === mo - 1 && checkUtc.getUTCDate() === d) {
+            return {
+              kind: 'dmy',
+              year: yr,
+              month: mo,
+              day: d,
+              sep: sep,
+              padD: mDmy[1].length >= 2,
+              padM: mDmy[3].length >= 2,
+              suffix: suffix,
+              utcMs: Date.UTC(yr, mo - 1, d)
+            };
+          }
+        }
+      }
+      var mIso = s.match(/^(\d{4})([\/\-])(\d{1,2})\2(\d{1,2})((?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?(?:\s*(?:AM|PM|EC|E\.C\.|GC|G\.C\.))?|\s*(?:EC|E\.C\.|GC|G\.C\.))?)$/i);
+      if (mIso) {
+        var yrI = parseInt(mIso[1], 10);
+        var sepI = mIso[2];
+        var moI = parseInt(mIso[3], 10);
+        var dI = parseInt(mIso[4], 10);
+        var suffixI = mIso[5] || '';
+        if (moI >= 1 && moI <= 12 && dI >= 1 && dI <= 31 && yrI >= 1900 && yrI <= 2999) {
+          var checkIso = new Date(Date.UTC(yrI, moI - 1, dI));
+          if (checkIso.getUTCFullYear() === yrI && checkIso.getUTCMonth() === moI - 1 && checkIso.getUTCDate() === dI) {
+            return {
+              kind: 'iso',
+              year: yrI,
+              month: moI,
+              day: dI,
+              sep: sepI,
+              padD: mIso[4].length >= 2,
+              padM: mIso[3].length >= 2,
+              suffix: suffixI,
+              utcMs: Date.UTC(yrI, moI - 1, dI)
+            };
+          }
+        }
+      }
+      return null;
+    }
+
+    function formatSeriesDate(parsedDate, addDays) {
+      var nextUtc = new Date(Date.UTC(parsedDate.year, parsedDate.month - 1, parsedDate.day + (Number(addDays) || 0)));
+      var y = String(nextUtc.getUTCFullYear());
+      var mNum = nextUtc.getUTCMonth() + 1;
+      var dNum = nextUtc.getUTCDate();
+      var mStr = parsedDate.padM ? String(mNum).padStart(2, '0') : String(mNum);
+      var dStr = parsedDate.padD ? String(dNum).padStart(2, '0') : String(dNum);
+      var sep = parsedDate.sep || '/';
+      if (parsedDate.kind === 'iso') {
+        return y + sep + mStr + sep + dStr + (parsedDate.suffix || '');
+      }
+      return dStr + sep + mStr + sep + y + (parsedDate.suffix || '');
+    }
+
+    function computeSmartSeriesPlan(sourceValues, axis) {
+      var vals = Array.isArray(sourceValues) ? sourceValues : [];
+      var n = vals.length;
+      if (n === 0) return { kind: 'literal', values: [''] };
+      if (n === 1) {
+        var raw0 = vals[0];
+        var str0 = raw0 === undefined || raw0 === null ? '' : String(raw0).trim();
+        if (str0.charAt(0) === '=') {
+          return { kind: 'formula', values: [str0] };
+        }
+        var dt0 = parseSeriesDate(str0);
+        if (dt0) {
+          return { kind: 'date', last: dt0, stepDays: 1 };
+        }
+        var num0 = parseSeriesNumber(raw0);
+        if (num0) {
+          return { kind: 'number', last: num0, step: 1 };
+        }
+        var pref0 = str0.match(/^(.*?)(\d+)$/);
+        if (pref0 && str0 !== '') {
+          return {
+            kind: 'prefix',
+            prefix: pref0[1],
+            lastNum: parseInt(pref0[2], 10),
+            padLen: pref0[2].length,
+            step: 1
+          };
+        }
+        return { kind: 'literal', values: [raw0] };
+      }
+
+      // 2+ source cells: check uniform / 2-cell date series
+      var parsedDates = vals.map(function (v) { return typeof v === 'string' ? parseSeriesDate(v) : null; });
+      if (parsedDates.every(Boolean)) {
+        var dayDiff = Math.round((parsedDates[n - 1].utcMs - parsedDates[n - 2].utcMs) / 86400000);
+        return { kind: 'date', last: parsedDates[n - 1], stepDays: dayDiff };
+      }
+
+      // Check numeric series (e.g., 1, 2 or 10, 20 or 5.5, 6.0)
+      var parsedNums = vals.map(parseSeriesNumber);
+      if (parsedNums.every(Boolean)) {
+        var lastN = parsedNums[n - 1];
+        var prevN = parsedNums[n - 2];
+        var numStep = Number((lastN.num - prevN.num).toFixed(8));
+        var maxDec = parsedNums.reduce(function (mx, pn) { return Math.max(mx, pn.decLen); }, 0);
+        var padLen = parsedNums.reduce(function (mx, pn) { return (pn.padLen > 0 ? Math.max(mx, pn.padLen) : mx); }, 0);
+        var allPrim = parsedNums.every(function (pn) { return pn.isNumericPrimitive; });
+        return {
+          kind: 'number',
+          last: { num: lastN.num, padLen: padLen, decLen: maxDec, isNumericPrimitive: allPrim },
+          step: numStep
+        };
+      }
+
+      // Cycle through source formulas/literals with index mod N
+      return { kind: 'cycle', values: vals };
+    }
+
+    function generateSmartSeriesCell(plan, stepAfterLast, totalDeltaR, totalDeltaC, axis, targetCol, srcBlockLen) {
+      if (!plan) return '';
+      if (plan.kind === 'date') {
+        var dateTxt = formatSeriesDate(plan.last, plan.stepDays * stepAfterLast);
+        return dateTxt;
+      }
+      if (plan.kind === 'number') {
+        var nextNum = plan.last.num + (plan.step * stepAfterLast);
+        var stepDec = 0;
+        var sStr = String(plan.step);
+        if (sStr.indexOf('.') >= 0) stepDec = sStr.split('.')[1].length;
+        var outDec = Math.max(plan.last.decLen || 0, stepDec);
+        var formatted = formatSeriesNumber(nextNum, plan.last.padLen, outDec, false);
+        if (targetCol && (targetCol.type === 'number' || targetCol.type === 'amount') && plan.last.padLen === 0) {
+          return Number(Number(nextNum).toFixed(outDec));
+        }
+        return plan.last.isNumericPrimitive ? Number(Number(nextNum).toFixed(outDec)) : formatted;
+      }
+      if (plan.kind === 'prefix') {
+        var nNext = Math.max(0, plan.lastNum + (plan.step * stepAfterLast));
+        var dStr = String(nNext);
+        while (dStr.length < plan.padLen) dStr = '0' + dStr;
+        return plan.prefix + dStr;
+      }
+      if (plan.kind === 'formula') {
+        var rawF = plan.values[0];
+        return shiftFormulaReferences(rawF, axis === 'down' ? totalDeltaR : 0, axis === 'right' ? totalDeltaC : 0);
+      }
+      var list = plan.values || [''];
+      var len = Math.max(1, list.length);
+      var pickIdx = (stepAfterLast - 1) % len;
+      var chosenRaw = list[pickIdx];
+      if (typeof chosenRaw === 'string' && chosenRaw.trim().charAt(0) === '=') {
+        var multiShift = (Math.floor((stepAfterLast - 1) / len) + 1) * len;
+        return shiftFormulaReferences(chosenRaw, axis === 'down' ? multiShift : 0, axis === 'right' ? multiShift : 0);
+      }
+      return chosenRaw;
     }
 
     function matchBotColumnsByName(rawName, bot, preferNotCol) {
@@ -16112,7 +16370,7 @@
       if (opts.editedRow) {
         updated.name = sanitizeUserText(updated.name, 120) || 'Untitled Table';
         updated.folder = sanitizeUserText(normalizeFolderName(updated.folder), 80) || 'General';
-        sanitizeRowForSave(opts.editedRow, updated.columns);
+        sanitizeRowForSave(opts.editedRow, updated.columns, Boolean(updated._losslessExcel));
       } else {
         sanitizeBotForSave(updated);
       }
@@ -18500,8 +18758,9 @@
       return rawVal !== undefined && rawVal !== null ? String(rawVal) : '';
     }
 
-    function parseClipboardOrFileTextToMatrix(rawText, delimiterMode) {
+    function parseClipboardOrFileTextToMatrix(rawText, delimiterMode, opts) {
       var mode = delimiterMode || 'auto';
+      var preserveLossless = Boolean(opts && opts.preserveLossless);
       var text = String(rawText === undefined || rawText === null ? '' : rawText).replace(/\uFEFF/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       var trimmed = text.trim();
       if (!trimmed) return { matrix: [], rowCount: 0, colCount: 0, detectedDelimiter: 'none' };
@@ -18551,7 +18810,7 @@
             }
           } else if (parsedJson && typeof parsedJson === 'object') {
             if (Array.isArray(parsedJson.rows) && parsedJson.rows.length > 0) {
-              return parseClipboardOrFileTextToMatrix(JSON.stringify(parsedJson.rows), 'auto');
+              return parseClipboardOrFileTextToMatrix(JSON.stringify(parsedJson.rows), 'auto', opts);
             }
             Object.keys(parsedJson).forEach(function (k) {
               var val = parsedJson[k];
@@ -18570,7 +18829,10 @@
       }
 
       var lines = text.split('\n');
-      while (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+      if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+      if (!preserveLossless) {
+        while (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+      }
       var nonEmptyLines = lines.filter(function (l) { return l.trim() !== ''; });
       if (nonEmptyLines.length === 0) return { matrix: [], rowCount: 0, colCount: 0, detectedDelimiter: 'none' };
 
@@ -18602,7 +18864,7 @@
 
       var matrixOut = [];
       if (chosenSep) {
-        var parsedRows = parseCsvTextFallback(lines.join('\n'), chosenSep);
+        var parsedRows = parseCsvTextFallback(lines.join('\n'), chosenSep, { preserveLossless: preserveLossless });
         var maxC = parsedRows.reduce(function (mx, r) { return Math.max(mx, r.length); }, 1);
         matrixOut = parsedRows.map(function (r) {
           var copyR = r.slice();
@@ -18610,14 +18872,15 @@
           return copyR;
         });
       } else {
-        matrixOut = nonEmptyLines.map(function (l) { return [l]; });
+        matrixOut = (preserveLossless ? lines : nonEmptyLines).map(function (l) { return [l]; });
       }
       var colCnt = matrixOut.length > 0 ? matrixOut[0].length : 0;
       var delimName = chosenSep === '\t' ? 'tab' : chosenSep === ',' ? 'comma' : chosenSep === ';' ? 'semicolon' : chosenSep === '|' ? 'pipe' : 'line';
       return { matrix: matrixOut, rowCount: matrixOut.length, colCount: colCnt, detectedDelimiter: delimName };
     }
 
-    function parseAnyPhoneDataFile(file, onDone) {
+    function parseAnyPhoneDataFile(file, onDone, opts) {
+      var preserveLossless = !(opts && opts.preserveLossless === false);
       var donePromise = new Promise(function (resolve) {
         var finish = function (res) {
           var out = res || { sheets: [], error: 'Unsupported file' };
@@ -18639,11 +18902,57 @@
         readerArr.onload = function (ev) {
           var buf = ev.target.result;
           sdkWait.then(function () {
+            if (window.XLSX && needsXlsx) {
+              try {
+                var wb = window.XLSX.read(new Uint8Array(buf), { type: 'array', cellFormula: true, cellText: true, cellNF: true, cellDates: false });
+                var xlSheets = [];
+                wb.SheetNames.forEach(function (sname) {
+                  var ws = wb.Sheets[sname];
+                  var aoa = decodeXlsxSheetLossless(ws, 0, preserveLossless);
+                  if (aoa.length > 0) {
+                    var strAoa = aoa.map(function (rowArr) {
+                      return rowArr.map(function (val) {
+                        return val === undefined || val === null ? '' : String(val);
+                      });
+                    });
+                    var maxC = strAoa.reduce(function (mx, r) { return Math.max(mx, r.length); }, 1);
+                    strAoa = strAoa.map(function (r) { while (r.length < maxC) r.push(''); return r; });
+                    xlSheets.push({ name: sname, rawMatrix: strAoa, rowCount: strAoa.length, colCount: maxC });
+                  }
+                });
+                finish({ sheets: xlSheets, rawText: '', error: xlSheets.length ? null : 'Workbook has no readable rows.' });
+                return;
+              } catch (errXl) {}
+            }
+            if (!window.XLSX && /\.(xlsx|xlsm)$/i.test(lower) && isXlsxZipBytes(buf)) {
+              parseXlsxZipFallbackAsync(buf, fileName).then(function (zipSheets) {
+                if (zipSheets && zipSheets.length > 0) {
+                  var mappedZip = zipSheets.map(function (sh) {
+                    var strM = (sh.aoa || []).map(function (rowArr) {
+                      return rowArr.map(function (v) { return v === undefined || v === null ? '' : String(v); });
+                    });
+                    var mxC = strM.reduce(function (mx, r) { return Math.max(mx, r.length); }, 1);
+                    strM = strM.map(function (r) { while (r.length < mxC) r.push(''); return r; });
+                    return { name: sh.name, rawMatrix: strM, rowCount: strM.length, colCount: mxC };
+                  });
+                  finish({ sheets: mappedZip, rawText: '', error: null });
+                } else {
+                  finish({ sheets: [], error: 'Workbook has no readable rows.' });
+                }
+              }).catch(function () {
+                finish({ sheets: [], error: 'Could not read Excel archive "' + fileName + '".' });
+              });
+              return;
+            }
             var textReader = new FileReader();
             textReader.onerror = function () {
               try {
-                var sheetsBinOnly = parseExcelArrayBufferToSheets(fileName, buf, '');
-                finish({ sheets: sheetsBinOnly, error: sheetsBinOnly.length ? null : 'Could not parse "' + fileName + '".' });
+                var sheetsBinOnly = parseExcelArrayBufferToSheets(fileName, buf, '', { preserveLossless: preserveLossless });
+                var mappedBin = sheetsBinOnly.map(function (sh) {
+                  var rawM = [sh.headers].concat(sh.rows.map(function (r) { return r.map(function (c) { return c === undefined || c === null ? '' : String(c); }); }));
+                  return { name: sh.name, rawMatrix: rawM, rowCount: rawM.length, colCount: sh.headers.length };
+                });
+                finish({ sheets: mappedBin, error: mappedBin.length ? null : 'Could not parse "' + fileName + '".' });
               } catch (errB) {
                 finish({ sheets: [], error: errB && errB.message ? errB.message : 'Unsupported file format' });
               }
@@ -18651,29 +18960,7 @@
             textReader.onload = function (tev) {
               var rawTxt = tev.target.result || '';
               try {
-                if (window.XLSX && needsXlsx) {
-                  var wb = window.XLSX.read(new Uint8Array(buf), { type: 'array', cellDates: true });
-                  var xlSheets = [];
-                  wb.SheetNames.forEach(function (sname) {
-                    var ws = wb.Sheets[sname];
-                    var aoa = window.XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
-                    aoa = aoa.filter(function (r) { return Array.isArray(r) && r.some(function (c) { return c !== '' && c !== null && c !== undefined; }); });
-                    if (aoa.length > 0) {
-                      var strAoa = aoa.map(function (rowArr) {
-                        return rowArr.map(function (val) {
-                          if (val instanceof Date && !isNaN(val.getTime())) return val.toISOString().slice(0, 16).replace('T', ' ');
-                          return val === undefined || val === null ? '' : String(val);
-                        });
-                      });
-                      var maxC = strAoa.reduce(function (mx, r) { return Math.max(mx, r.length); }, 1);
-                      strAoa = strAoa.map(function (r) { while (r.length < maxC) r.push(''); return r; });
-                      xlSheets.push({ name: sname, rawMatrix: strAoa, rowCount: strAoa.length, colCount: maxC });
-                    }
-                  });
-                  finish({ sheets: xlSheets, rawText: rawTxt, error: xlSheets.length ? null : 'Workbook has no readable rows.' });
-                  return;
-                }
-                var parsedText = parseClipboardOrFileTextToMatrix(rawTxt, 'auto');
+                var parsedText = parseClipboardOrFileTextToMatrix(rawTxt, 'auto', { preserveLossless: preserveLossless });
                 if (parsedText.matrix.length > 0) {
                   finish({
                     sheets: [{
@@ -18689,7 +18976,7 @@
                   return;
                 }
                 if (window.XLSX) {
-                  var fallbackSheets = parseExcelArrayBufferToSheets(fileName, buf, rawTxt);
+                  var fallbackSheets = parseExcelArrayBufferToSheets(fileName, buf, rawTxt, { preserveLossless: preserveLossless });
                   var mapped = fallbackSheets.map(function (sh) {
                     var rawM = [sh.headers].concat(sh.rows.map(function (r) { return r.map(function (c) { return c === undefined || c === null ? '' : String(c); }); }));
                     return { name: sh.name, rawMatrix: rawM, rowCount: rawM.length, colCount: sh.headers.length };
@@ -19489,7 +19776,7 @@
           : Math.round(135 * mult);
         html += '<th data-edit-col="' + esc(col.id) + '" style="min-width:' + minW + 'px;" title="Tap to Edit Column Properties">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">' +
-            '<span class="th-col-lbl">' + esc(col.name) + '</span>' +
+            '<span class="th-col-lbl">' + (col.name === '' ? '&nbsp;' : esc(col.name)) + '</span>' +
           '</div></th>';
       });
       var addColMinW = isFitDesktop ? 92 : 124;
@@ -22268,7 +22555,7 @@
               var shiftedFr = (typeof rawSrc === 'string' && rawSrc.trim().charAt(0) === '=' && typeof shiftFormulaReferences === 'function')
                 ? shiftFormulaReferences(rawSrc, 0, cc - srcC)
                 : rawSrc;
-              var nextFr = parseCellValueForCol(shiftedFr, targetC);
+              var nextFr = (typeof shiftedFr === 'string' && shiftedFr.trim().charAt(0) === '=') ? shiftedFr.trim() : parseCellValueForCol(shiftedFr, targetC);
               rObj[targetC.id] = nextFr;
               rObj._actor = getCurrentActor();
               rObj._updatedAt = nowIso;
@@ -22289,30 +22576,86 @@
         var fillSeriesBtn = document.getElementById('ftb-fill-series');
         if (fillSeriesBtn) fillSeriesBtn.onclick = function () {
           if (!guardWriteAction('Fill Series', 'editRow', bot)) return;
+          if (!selectedCellsMeta || selectedCellsMeta.length === 0) return;
           var nowIso = new Date().toISOString();
-          var firstMeta = selectedCellsMeta[0];
-          var firstRaw = firstMeta ? String(firstMeta.row[firstMeta.col.id] !== undefined && firstMeta.row[firstMeta.col.id] !== null ? firstMeta.row[firstMeta.col.id] : '').trim() : '';
-          var numOnly = /^-?\d+(\.\d+)?$/.test(firstRaw) ? parseFloat(firstRaw) : null;
-          var prefixMatch = firstRaw.match(/^(.*?)(\d+)$/);
-          selectedCellsMeta.forEach(function (m, idx2) {
-            var nextVal;
-            if (numOnly !== null) {
-              nextVal = numOnly + idx2;
-            } else if (prefixMatch) {
-              nextVal = prefixMatch[1] + (parseInt(prefixMatch[2], 10) + idx2);
-            } else {
-              nextVal = idx2 + 1;
+          var actorS = getCurrentActor();
+          var updatedCntS = 0;
+          if (selBounds && selBounds.maxR === selBounds.minR && selBounds.maxC > selBounds.minC) {
+            var rowS = visibleRows[selBounds.minR];
+            if (rowS) {
+              var seedValsH = [];
+              for (var cs = selBounds.minC; cs <= selBounds.maxC; cs++) {
+                var colS = bot.columns[cs];
+                if (!colS) break;
+                var vS = rowS[colS.id];
+                var hasVS = vS !== undefined && vS !== null && String(vS).trim() !== '';
+                if (seedValsH.length === 0) seedValsH.push(hasVS ? vS : 1);
+                else if (hasVS && seedValsH.length < 2) seedValsH.push(vS);
+                else break;
+              }
+              var planH = computeSmartSeriesPlan(seedValsH, 'right');
+              for (var cs2 = selBounds.minC + seedValsH.length; cs2 <= selBounds.maxC; cs2++) {
+                var targetColH = bot.columns[cs2];
+                if (!targetColH) continue;
+                var nextH = generateSmartSeriesCell(planH, cs2 - (selBounds.minC + seedValsH.length - 1), 0, cs2 - selBounds.minC, 'right', targetColH, seedValsH.length);
+                if (typeof parseSeriesDate === 'function' && typeof nextH === 'string' && parseSeriesDate(nextH)) {
+                  rowS[targetColH.id] = nextH;
+                } else if (typeof nextH === 'string' && nextH.trim().charAt(0) === '=') {
+                  rowS[targetColH.id] = nextH.trim();
+                } else {
+                  rowS[targetColH.id] = targetColH.type === 'text' ? String(nextH) : parseCellValueForCol(nextH, targetColH);
+                }
+                rowS._actor = actorS;
+                rowS._updatedAt = nowIso;
+                if (targetColH.type === 'date' && String(rowS[targetColH.id] || '').trim() !== '') rowS._dateEdited = true;
+                updatedCntS++;
+              }
             }
-            var parsed = parseCellValueForCol(nextVal, m.col);
-            m.row[m.col.id] = parsed;
-            m.row._actor = getCurrentActor();
-            m.row._updatedAt = nowIso;
-          });
+          } else if (selBounds) {
+            for (var cS = selBounds.minC; cS <= selBounds.maxC; cS++) {
+              var colObjS = bot.columns[cS];
+              if (!colObjS) continue;
+              var seedValsV = [];
+              for (var rS = selBounds.minR; rS <= selBounds.maxR; rS++) {
+                var rObjS = visibleRows[rS];
+                if (!rObjS) break;
+                var vV = rObjS[colObjS.id];
+                var hasVV = vV !== undefined && vV !== null && String(vV).trim() !== '';
+                if (seedValsV.length === 0) seedValsV.push(hasVV ? vV : 1);
+                else if (hasVV && seedValsV.length < 2) seedValsV.push(vV);
+                else break;
+              }
+              if (seedValsV.length === 1 && visibleRows[selBounds.minR] && String(visibleRows[selBounds.minR][colObjS.id] || '').trim() === '') {
+                visibleRows[selBounds.minR][colObjS.id] = colObjS.type === 'text' ? '1' : 1;
+                visibleRows[selBounds.minR]._actor = actorS;
+                visibleRows[selBounds.minR]._updatedAt = nowIso;
+                updatedCntS++;
+              }
+              var planV = computeSmartSeriesPlan(seedValsV, 'down');
+              for (var rS2 = selBounds.minR + seedValsV.length; rS2 <= selBounds.maxR; rS2++) {
+                var destRS = visibleRows[rS2];
+                if (!destRS) continue;
+                var nextV = generateSmartSeriesCell(planV, rS2 - (selBounds.minR + seedValsV.length - 1), rS2 - selBounds.minR, 0, 'down', colObjS, seedValsV.length);
+                if (typeof parseSeriesDate === 'function' && typeof nextV === 'string' && parseSeriesDate(nextV)) {
+                  destRS[colObjS.id] = nextV;
+                } else if (typeof nextV === 'string' && nextV.trim().charAt(0) === '=') {
+                  destRS[colObjS.id] = nextV.trim();
+                } else {
+                  destRS[colObjS.id] = colObjS.type === 'text' ? String(nextV) : parseCellValueForCol(nextV, colObjS);
+                }
+                destRS._actor = actorS;
+                destRS._updatedAt = nowIso;
+                if (colObjS.type === 'date' && String(destRS[colObjS.id] || '').trim() !== '') destRS._dateEdited = true;
+                updatedCntS++;
+              }
+            }
+          }
+          if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
           bot.updatedAt = nowIso;
           state.toolbarSubMode = null;
-          updateBot(bot, 'EDIT', 'Filled series across ' + selectedCellsMeta.length + ' cell(s)', { permission: 'editRow' });
+          updateBot(bot, 'EDIT', 'Filled smart series across ' + Math.max(updatedCntS, selectedCellsMeta.length) + ' cell(s)', { permission: 'editRow' });
           renderTableView(bot);
-          showToast('Filled series (' + selectedCellsMeta.length + ' cells)');
+          showToast('Filled smart series (' + Math.max(updatedCntS, selectedCellsMeta.length) + ' cells)');
         };
 
         // Bulk Edit Sub-Panel Handlers
@@ -22399,6 +22742,127 @@
       var tblWrapElDrag = document.querySelector('.table-wrap');
       var dragCellEls = null;
 
+      var executeSmartDragFill = function (srcMinR, srcMaxR, srcMinC, srcMaxC, targetMaxR, targetMaxC) {
+        if (!guardWriteAction('Auto-Fill Series', 'editRow', bot)) return 0;
+        var hasDown = targetMaxR > srcMaxR;
+        var hasRight = targetMaxC > srcMaxC;
+        if (!hasDown && !hasRight) return 0;
+        var nowIso = new Date().toISOString();
+        var actorF = getCurrentActor();
+        var isUnfiltered = visibleRows === bot.rows;
+        var filledCnt = 0;
+
+        var assignFilledCell = function (rowObj, colObj, val) {
+          if (!rowObj || !colObj) return;
+          var prevV = rowObj[colObj.id];
+          var nextV = val;
+          if (typeof val === 'string' && val.trim().charAt(0) === '=') {
+            nextV = val.trim();
+          } else if (typeof parseSeriesDate === 'function' && typeof val === 'string' && parseSeriesDate(val)) {
+            nextV = val;
+          } else if (colObj.type === 'text') {
+            nextV = val === undefined || val === null ? '' : String(val);
+          } else if (colObj.type === 'number' || colObj.type === 'amount') {
+            if (typeof val === 'string' && /^0\d+$/.test(val.trim())) nextV = val.trim();
+            else nextV = parseCellValueForCol(val, colObj);
+          } else {
+            nextV = parseCellValueForCol(val, colObj);
+          }
+          rowObj[colObj.id] = nextV;
+          rowObj._actor = actorF;
+          rowObj._updatedAt = nowIso;
+          if (colObj.type === 'date' && String(nextV || '').trim() !== '') rowObj._dateEdited = true;
+          if (typeof syncRowPaymentHistoryOnEdit === 'function') {
+            syncRowPaymentHistoryOnEdit(bot, rowObj, colObj, prevV, nextV, nowIso);
+          }
+          filledCnt++;
+        };
+
+        if (hasDown) {
+          var srcH = Math.max(1, srcMaxR - srcMinR + 1);
+          for (var cc = srcMinC; cc <= srcMaxC; cc++) {
+            var colD = bot.columns[cc];
+            if (!colD) continue;
+            var srcValsDown = [];
+            for (var sr = srcMinR; sr <= srcMaxR; sr++) {
+              srcValsDown.push(visibleRows[sr] ? visibleRows[sr][colD.id] : '');
+            }
+            var planDown = computeSmartSeriesPlan(srcValsDown, 'down');
+            var lastSrcRowObj = visibleRows[srcMaxR];
+            var lastSrcBotIdx = isUnfiltered ? srcMaxR : bot.rows.indexOf(lastSrcRowObj);
+            for (var tr = srcMaxR + 1; tr <= targetMaxR; tr++) {
+              var destRow = visibleRows[tr];
+              if (!destRow) continue;
+              var stepDown = tr - srcMaxR;
+              var srcPickOffset = (stepDown - 1) % srcH;
+              var pickedSrcRowIdx = srcMinR + srcPickOffset;
+              var pickedSrcRowObj = visibleRows[pickedSrcRowIdx];
+              var pickedSrcBotIdx = isUnfiltered ? pickedSrcRowIdx : bot.rows.indexOf(pickedSrcRowObj);
+              var destBotIdx = isUnfiltered ? tr : bot.rows.indexOf(destRow);
+              var rDeltaFormula = (pickedSrcBotIdx >= 0 && destBotIdx >= 0) ? (destBotIdx - pickedSrcBotIdx) : (tr - pickedSrcRowIdx);
+              var nextValD;
+              if (planDown.kind === 'formula') {
+                nextValD = shiftFormulaReferences(planDown.values[0], tr - srcMinR, 0);
+                if (lastSrcBotIdx >= 0 && destBotIdx >= 0 && (tr - srcMinR) !== (destBotIdx - (isUnfiltered ? srcMinR : bot.rows.indexOf(visibleRows[srcMinR])))) {
+                  var baseBotIdx0 = bot.rows.indexOf(visibleRows[srcMinR]);
+                  if (baseBotIdx0 >= 0) nextValD = shiftFormulaReferences(planDown.values[0], destBotIdx - baseBotIdx0, 0);
+                }
+              } else if (planDown.kind === 'cycle') {
+                var rawCyc = planDown.values[srcPickOffset];
+                nextValD = (typeof rawCyc === 'string' && rawCyc.trim().charAt(0) === '=')
+                  ? shiftFormulaReferences(rawCyc, rDeltaFormula, 0)
+                  : rawCyc;
+              } else {
+                nextValD = generateSmartSeriesCell(planDown, stepDown, rDeltaFormula, 0, 'down', colD, srcH);
+              }
+              assignFilledCell(destRow, colD, nextValD);
+            }
+          }
+        }
+
+        if (hasRight) {
+          var srcW = Math.max(1, srcMaxC - srcMinC + 1);
+          var endRowR = hasDown ? targetMaxR : srcMaxR;
+          for (var rr = srcMinR; rr <= endRowR; rr++) {
+            var rObj = visibleRows[rr];
+            if (!rObj) continue;
+            var srcValsRight = [];
+            for (var sc = srcMinC; sc <= srcMaxC; sc++) {
+              var colSR = bot.columns[sc];
+              srcValsRight.push(colSR ? rObj[colSR.id] : '');
+            }
+            var planRight = computeSmartSeriesPlan(srcValsRight, 'right');
+            for (var tc = srcMaxC + 1; tc <= targetMaxC; tc++) {
+              var targetColR = bot.columns[tc];
+              if (!targetColR) continue;
+              var stepRight = tc - srcMaxC;
+              var srcColOffset = (stepRight - 1) % srcW;
+              var pickedSrcC = srcMinC + srcColOffset;
+              var cDeltaFormula = tc - pickedSrcC;
+              var nextValR;
+              if (planRight.kind === 'formula') {
+                nextValR = shiftFormulaReferences(planRight.values[0], 0, tc - srcMinC);
+              } else if (planRight.kind === 'cycle') {
+                var rawCycR = planRight.values[srcColOffset];
+                nextValR = (typeof rawCycR === 'string' && rawCycR.trim().charAt(0) === '=')
+                  ? shiftFormulaReferences(rawCycR, 0, cDeltaFormula)
+                  : rawCycR;
+              } else {
+                nextValR = generateSmartSeriesCell(planRight, stepRight, 0, cDeltaFormula, 'right', targetColR, srcW);
+              }
+              assignFilledCell(rObj, targetColR, nextValR);
+            }
+          }
+        }
+
+        if (filledCnt > 0) {
+          if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
+          bot.updatedAt = nowIso;
+          updateBot(bot, 'EDIT', 'Drag auto-filled ' + filledCnt + ' cell(s)', { permission: 'editRow' });
+        }
+        return filledCnt;
+      };
+
       var formatSelPreviewText = function (aR, aC, fR, fC) {
         var minR = Math.min(aR, fR), maxR = Math.max(aR, fR);
         var minC = Math.min(aC, fC), maxC = Math.max(aC, fC);
@@ -22411,10 +22875,10 @@
         return rowsN + '×' + colsN + ' (' + (rowsN * colsN) + ' cells)';
       };
 
-      var paintDragPreview = function (aR, aC, fR, fC) {
+      var paintDragPreview = function (aR, aC, fR, fC, isFillDragMode) {
         var minR = Math.min(aR, fR), maxR = Math.max(aR, fR);
         var minC = Math.min(aC, fC), maxC = Math.max(aC, fC);
-        var paintKey = aR + ':' + aC + ':' + fR + ':' + fC;
+        var paintKey = aR + ':' + aC + ':' + fR + ':' + fC + ':' + (isFillDragMode ? 'F' : 'S');
         if (dragCtx && dragCtx._lastPaintKey === paintKey) return;
         if (dragCtx) dragCtx._lastPaintKey = paintKey;
         if (!dragCellEls && sheetTableEl) {
@@ -22437,7 +22901,17 @@
         var infoEl = document.getElementById('ftb-sel-info');
         if (infoEl) infoEl.textContent = labelTxt;
         var hintEl = document.getElementById('tb-drag-hint');
-        if (hintEl) hintEl.textContent = labelTxt + ' — drag down/across, release for Copy / Cut / Paste';
+        if (hintEl) {
+          if (isFillDragMode && dragCtx) {
+            var addDown = Math.max(0, maxR - dragCtx.srcMaxR);
+            var addRight = Math.max(0, maxC - dragCtx.srcMaxC);
+            hintEl.textContent = (addDown > 0 || addRight > 0)
+              ? ('Smart Fill ' + (addDown > 0 ? '↓ ' + addDown + 'r ' : '') + (addRight > 0 ? '→ ' + addRight + 'c ' : '') + '· Release to Auto-Fill Series / Formula')
+              : ('Drag green handle ↓ down or → right to Auto-Fill Series / Formula');
+          } else {
+            hintEl.textContent = labelTxt + ' — drag down/across, release for Copy / Cut / Paste';
+          }
+        }
       };
 
       var resolveCellFromPoint = function (cx, cy) {
@@ -22497,10 +22971,16 @@
         return { r: bestR, c: bestC };
       };
 
-      var beginLiveRangeDrag = function (mode, aR, aC, fR, fC, startX, startY, startImmediate) {
+      var beginLiveRangeDrag = function (mode, aR, aC, fR, fC, startX, startY, startImmediate, fillOpts) {
         if (window._tbDragScrollTimer) { clearInterval(window._tbDragScrollTimer); window._tbDragScrollTimer = null; }
+        var isFillMode = Boolean(fillOpts && fillOpts.isFillDrag && hasUserPermission('editRow', bot));
         dragCtx = {
           mode: mode,
+          isFillDrag: isFillMode,
+          srcMinR: isFillMode ? fillOpts.minR : aR,
+          srcMaxR: isFillMode ? fillOpts.maxR : fR,
+          srcMinC: isFillMode ? fillOpts.minC : aC,
+          srcMaxC: isFillMode ? fillOpts.maxC : fC,
           anchorR: aR,
           anchorC: aC,
           focusR: fR,
@@ -22517,14 +22997,16 @@
             var hPill = document.createElement('div');
             hPill.id = 'tb-drag-hint';
             hPill.className = 'tb-drag-hint';
-            hPill.textContent = formatSelPreviewText(dragCtx.anchorR, dragCtx.anchorC, dragCtx.focusR, dragCtx.focusC) + ' — drag down/across, release for toolbar';
+            hPill.textContent = isFillMode
+              ? 'Drag green handle ↓ down or → right to Auto-Fill Series / Formula'
+              : (formatSelPreviewText(dragCtx.anchorR, dragCtx.anchorC, dragCtx.focusR, dragCtx.focusC) + ' — drag down/across, release for toolbar');
             document.body.appendChild(hPill);
           }
         };
 
         if (startImmediate) {
           showDragChrome();
-          paintDragPreview(aR, aC, fR, fC);
+          paintDragPreview(aR, aC, fR, fC, isFillMode);
         }
 
         var applyDragPoint = function (cx, cy) {
@@ -22533,14 +23015,16 @@
           dragCtx.lastY = cy;
           var cellPos = resolveCellFromPoint(cx, cy);
           if (!cellPos) return;
-          if (!dragCtx.moved && (cellPos.r !== dragCtx.anchorR || cellPos.c !== dragCtx.anchorC)) {
+          var targetR = dragCtx.isFillDrag ? Math.max(dragCtx.srcMaxR, cellPos.r) : cellPos.r;
+          var targetC = dragCtx.isFillDrag ? Math.max(dragCtx.srcMaxC, cellPos.c) : cellPos.c;
+          if (!dragCtx.moved && (targetR !== dragCtx.anchorR || targetC !== dragCtx.anchorC)) {
             dragCtx.moved = true;
             showDragChrome();
           }
-          if (dragCtx.moved && (cellPos.r !== dragCtx.focusR || cellPos.c !== dragCtx.focusC || (cellPos.r === dragCtx.anchorR && cellPos.c === dragCtx.anchorC))) {
-            dragCtx.focusR = cellPos.r;
-            dragCtx.focusC = cellPos.c;
-            paintDragPreview(dragCtx.anchorR, dragCtx.anchorC, dragCtx.focusR, dragCtx.focusC);
+          if (dragCtx.moved && (targetR !== dragCtx.focusR || targetC !== dragCtx.focusC || (targetR === dragCtx.anchorR && targetC === dragCtx.anchorC))) {
+            dragCtx.focusR = targetR;
+            dragCtx.focusC = targetC;
+            paintDragPreview(dragCtx.anchorR, dragCtx.anchorC, dragCtx.focusR, dragCtx.focusC, dragCtx.isFillDrag);
           }
         };
 
@@ -22558,7 +23042,11 @@
           var scrolled = false;
 
           if (cy > bottomThresh) {
-            var dyDown = Math.min(24, Math.max(8, Math.round((cy - bottomThresh) * 0.45)));
+            if (progCursor < visibleRows.length && typeof window._tbFlushAllTableRows === 'function') {
+              window._tbFlushAllTableRows();
+              dragCellEls = null;
+            }
+            var dyDown = Math.min(26, Math.max(8, Math.round((cy - bottomThresh) * 0.45)));
             if (tblWrapElDrag && tblWrapElDrag.scrollHeight > tblWrapElDrag.clientHeight + 2 && tblWrapElDrag.scrollTop < tblWrapElDrag.scrollHeight - tblWrapElDrag.clientHeight) {
               tblWrapElDrag.scrollTop += dyDown;
               scrolled = true;
@@ -22567,7 +23055,7 @@
               scrolled = true;
             }
           } else if (cy < topThresh) {
-            var dyUp = Math.min(24, Math.max(8, Math.round((topThresh - cy) * 0.45)));
+            var dyUp = Math.min(26, Math.max(8, Math.round((topThresh - cy) * 0.45)));
             if (tblWrapElDrag && tblWrapElDrag.scrollTop > 0) {
               tblWrapElDrag.scrollTop = Math.max(0, tblWrapElDrag.scrollTop - dyUp);
               scrolled = true;
@@ -22577,10 +23065,10 @@
             }
           }
           if (cx > rightThresh && tblWrapElDrag && tblWrapElDrag.scrollLeft < tblWrapElDrag.scrollWidth - tblWrapElDrag.clientWidth) {
-            tblWrapElDrag.scrollLeft += Math.min(22, Math.max(8, Math.round((cx - rightThresh) * 0.45)));
+            tblWrapElDrag.scrollLeft += Math.min(24, Math.max(8, Math.round((cx - rightThresh) * 0.45)));
             scrolled = true;
           } else if (cx < leftThresh && tblWrapElDrag && tblWrapElDrag.scrollLeft > 0) {
-            tblWrapElDrag.scrollLeft = Math.max(0, tblWrapElDrag.scrollLeft - Math.min(22, Math.max(8, Math.round((leftThresh - cx) * 0.45))));
+            tblWrapElDrag.scrollLeft = Math.max(0, tblWrapElDrag.scrollLeft - Math.min(24, Math.max(8, Math.round((leftThresh - cx) * 0.45))));
             scrolled = true;
           }
           if (scrolled) applyDragPoint(cx, cy);
@@ -22605,6 +23093,17 @@
 
           if (!ctx || !ctx.moved) return;
           window._tbSuppressCellClickUntil = Date.now() + (ctx.mode === 'touch' ? 320 : 120);
+          var didAutoFillCnt = 0;
+          if (ctx.isFillDrag && (ctx.focusR > ctx.srcMaxR || ctx.focusC > ctx.srcMaxC)) {
+            didAutoFillCnt = executeSmartDragFill(
+              ctx.srcMinR,
+              ctx.srcMaxR,
+              ctx.srcMinC,
+              ctx.srcMaxC,
+              Math.max(ctx.srcMaxR, ctx.focusR),
+              Math.max(ctx.srcMaxC, ctx.focusC)
+            );
+          }
           state.selectedRange = {
             botId: bot.id,
             anchorR: ctx.anchorR,
@@ -22615,6 +23114,9 @@
           state.extraCells = {};
           state.toolbarSubMode = null;
           renderTableView(bot);
+          if (didAutoFillCnt > 0) {
+            showToast('Auto-filled ' + didAutoFillCnt + ' cell(s)');
+          }
         };
 
         if (mode === 'touch') {
@@ -22675,16 +23177,24 @@
 
       var selHandleEl = document.getElementById('cell-sel-handle');
       if (selHandleEl && selBounds) {
+        var fillDragSpec = {
+          isFillDrag: true,
+          minR: selBounds.minR,
+          maxR: selBounds.maxR,
+          minC: selBounds.minC,
+          maxC: selBounds.maxC
+        };
+        selHandleEl.title = 'Drag down or right to Auto-Fill series / formulas';
         selHandleEl.onmousedown = function (e) {
           e.preventDefault();
           e.stopPropagation();
-          beginLiveRangeDrag('mouse', selBounds.minR, selBounds.minC, selBounds.maxR, selBounds.maxC, e.clientX, e.clientY, true);
+          beginLiveRangeDrag('mouse', selBounds.minR, selBounds.minC, selBounds.maxR, selBounds.maxC, e.clientX, e.clientY, true, fillDragSpec);
         };
         selHandleEl.ontouchstart = function (e) {
           if (!e.touches || !e.touches[0]) return;
           e.preventDefault();
           e.stopPropagation();
-          beginLiveRangeDrag('touch', selBounds.minR, selBounds.minC, selBounds.maxR, selBounds.maxC, e.touches[0].clientX, e.touches[0].clientY, true);
+          beginLiveRangeDrag('touch', selBounds.minR, selBounds.minC, selBounds.maxR, selBounds.maxC, e.touches[0].clientX, e.touches[0].clientY, true, fillDragSpec);
         };
       }
 
@@ -35145,13 +35655,17 @@
       }
     }
 
-    // Excel (.xlsx, .xls, .csv, .tsv) Parser + Pure-JS CSV Fallback
-    function parseCsvTextFallback(text, delimiter) {
+    // Excel (.xlsx, .xls, .csv, .tsv) Lossless Parser + Pure-JS CSV & ZIP/XML Fallback
+    function parseCsvTextFallback(text, delimiter, opts) {
+      var preserveLossless = Boolean(opts && opts.preserveLossless);
       var rows = [];
       var curRow = [];
       var curCell = '';
       var inQuotes = false;
       var sep = delimiter || (text.indexOf('\t') !== -1 && text.indexOf(',') === -1 ? '\t' : ',');
+      var pushVal = function (v) {
+        return preserveLossless ? String(v) : String(v).trim();
+      };
       for (var i = 0; i < text.length; i++) {
         var ch = text[i];
         var next = text[i + 1];
@@ -35161,28 +35675,410 @@
           else curCell += ch;
         } else {
           if (ch === '"') inQuotes = true;
-          else if (ch === sep) { curRow.push(curCell.trim()); curCell = ''; }
-          else if (ch === '\r' && next === '\n') { curRow.push(curCell.trim()); rows.push(curRow); curRow = []; curCell = ''; i++; }
-          else if (ch === '\n' || ch === '\r') { curRow.push(curCell.trim()); rows.push(curRow); curRow = []; curCell = ''; }
+          else if (ch === sep) { curRow.push(pushVal(curCell)); curCell = ''; }
+          else if (ch === '\r' && next === '\n') { curRow.push(pushVal(curCell)); rows.push(curRow); curRow = []; curCell = ''; i++; }
+          else if (ch === '\n' || ch === '\r') { curRow.push(pushVal(curCell)); rows.push(curRow); curRow = []; curCell = ''; }
           else curCell += ch;
         }
       }
       if (curCell.length > 0 || curRow.length > 0) {
-        curRow.push(curCell.trim());
+        curRow.push(pushVal(curCell));
         rows.push(curRow);
       }
+      if (preserveLossless) return rows;
       return rows.filter(function (r) { return r.some(function (c) { return c !== ''; }); });
     }
 
-    function inferExcelColType(headerName, sampleValues) {
+    function looksLikeExcelDateFmt(numFmt) {
+      var fmt = String(numFmt || '');
+      if (!fmt || fmt === 'General' || fmt === '@') return false;
+      var stripped = fmt.replace(/"[^"]*"/g, '').replace(/\[[^\]]*\]/g, '').toLowerCase();
+      return /[ymd]/.test(stripped) || (/[hs]/.test(stripped) && /[:]/.test(stripped));
+    }
+
+    function excelSerialToExactString(serial, numFmt) {
+      if (typeof serial !== 'number' || !isFinite(serial)) return String(serial === undefined || serial === null ? '' : serial);
+      var intDays = Math.floor(serial);
+      var fracDay = serial - intDays;
+      var adjDays = intDays > 59 ? intDays - 1 : intDays;
+      var msUtc = Date.UTC(1899, 11, 31) + adjDays * 86400000;
+      var d = new Date(msUtc);
+      if (isNaN(d.getTime())) return String(serial);
+      var yyyy = d.getUTCFullYear();
+      var mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+      var dd = String(d.getUTCDate()).padStart(2, '0');
+      var fmtLow = String(numFmt || '').replace(/"[^"]*"/g, '').replace(/\[[^\]]*\]/g, '').toLowerCase();
+      var datePart = '';
+      if (/^d+[\/.-]m+[\/.-]y+/.test(fmtLow) || /\bdd[\/.-]mm[\/.-]yy/.test(fmtLow)) {
+        datePart = dd + '/' + mm + '/' + yyyy;
+      } else if (/^m+[\/.-]d+[\/.-]y+/.test(fmtLow)) {
+        datePart = mm + '/' + dd + '/' + yyyy;
+      } else {
+        datePart = yyyy + '-' + mm + '-' + dd;
+      }
+      if (fracDay > 0.00001) {
+        var totalSecs = Math.round(fracDay * 86400);
+        var hh = String(Math.floor(totalSecs / 3600) % 24).padStart(2, '0');
+        var mi = String(Math.floor((totalSecs % 3600) / 60)).padStart(2, '0');
+        var ss = String(totalSecs % 60).padStart(2, '0');
+        if (intDays <= 0) return ss !== '00' ? (hh + ':' + mi + ':' + ss) : (hh + ':' + mi);
+        return datePart + ' ' + hh + ':' + mi + (ss !== '00' ? (':' + ss) : '');
+      }
+      return datePart;
+    }
+
+    function shiftExcelFormulaRowsForImport(formulaExpr, hdrRowIdx) {
+      var f = String(formulaExpr || '').trim();
+      if (!f) return '';
+      var body = f.charAt(0) === '=' ? f.slice(1) : f;
+      var headerExcelRow = (Number(hdrRowIdx) || 0) + 1;
+      if (headerExcelRow <= 0) return '=' + body;
+      var out = '';
+      var i = 0;
+      var quote = '';
+      while (i < body.length) {
+        var ch = body.charAt(i);
+        if (quote) {
+          out += ch;
+          if (ch === quote) quote = '';
+          i++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          out += ch;
+          i++;
+          continue;
+        }
+        var rest = body.slice(i);
+        var prevCh = i > 0 ? body.charAt(i - 1) : '';
+        if (!/[A-Za-z0-9_.]/.test(prevCh)) {
+          var mRef = rest.match(/^(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?=$|[^A-Za-z0-9_])/);
+          if (mRef) {
+            var rNum = parseInt(mRef[4], 10);
+            if (!isNaN(rNum) && rNum > headerExcelRow) {
+              rNum = rNum - headerExcelRow;
+            }
+            out += mRef[1] + mRef[2] + mRef[3] + String(rNum);
+            i += mRef[0].length;
+            continue;
+          }
+        }
+        out += ch;
+        i++;
+      }
+      return '=' + out;
+    }
+
+    function decodeXlsxSheetLossless(ws, hdrRowIdx, preserveLossless) {
+      if (!ws || !ws['!ref'] || !window.XLSX || !window.XLSX.utils) {
+        if (!ws || !window.XLSX || !window.XLSX.utils) return [];
+        var fbAoa = window.XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: true });
+        return Array.isArray(fbAoa) ? fbAoa : [];
+      }
+      var range = window.XLSX.utils.decode_range(ws['!ref']);
+      var rowCount = (range.e.r - range.s.r) + 1;
+      var colCount = (range.e.c - range.s.c) + 1;
+      if (rowCount <= 0 || colCount <= 0) return [];
+      var matrix = new Array(rowCount);
+      var encodeCell = window.XLSX.utils.encode_cell;
+      var hRowShift = preserveLossless ? 0 : (Number(hdrRowIdx) || 0);
+      for (var r = 0; r < rowCount; r++) {
+        var rowArr = new Array(colCount);
+        var absR = range.s.r + r;
+        for (var c = 0; c < colCount; c++) {
+          var addr = encodeCell({ r: absR, c: range.s.c + c });
+          var cell = ws[addr];
+          if (!cell) {
+            rowArr[c] = '';
+            continue;
+          }
+          if (cell.f) {
+            rowArr[c] = shiftExcelFormulaRowsForImport(cell.f, hRowShift);
+            continue;
+          }
+          if (cell.t === 'b') {
+            rowArr[c] = Boolean(cell.v);
+            continue;
+          }
+          if (cell.t === 'e') {
+            rowArr[c] = (cell.w !== undefined && cell.w !== null) ? String(cell.w) : '';
+            continue;
+          }
+          if (cell.t === 'd') {
+            if (cell.w && !/^#+$/.test(String(cell.w).trim())) {
+              rowArr[c] = String(cell.w);
+            } else if (cell.v instanceof Date && !isNaN(cell.v.getTime())) {
+              var yyD = cell.v.getUTCFullYear();
+              var mmD = String(cell.v.getUTCMonth() + 1).padStart(2, '0');
+              var ddD = String(cell.v.getUTCDate()).padStart(2, '0');
+              rowArr[c] = yyD + '-' + mmD + '-' + ddD;
+            } else {
+              rowArr[c] = '';
+            }
+            continue;
+          }
+          if (cell.t === 'n') {
+            if (looksLikeExcelDateFmt(cell.z)) {
+              if (cell.w && !/^#+$/.test(String(cell.w).trim())) {
+                rowArr[c] = String(cell.w);
+              } else {
+                rowArr[c] = excelSerialToExactString(cell.v, cell.z);
+              }
+            } else {
+              rowArr[c] = (typeof cell.v === 'number' && isFinite(cell.v)) ? cell.v : (cell.w !== undefined ? String(cell.w) : '');
+            }
+            continue;
+          }
+          if (cell.v !== undefined && cell.v !== null) {
+            rowArr[c] = String(cell.v);
+          } else if (cell.w !== undefined && cell.w !== null) {
+            rowArr[c] = String(cell.w);
+          } else {
+            rowArr[c] = '';
+          }
+        }
+        matrix[r] = rowArr;
+      }
+      if (!preserveLossless) {
+        return matrix.filter(function (rowA) {
+          return Array.isArray(rowA) && rowA.some(function (cVal) { return cVal !== '' && cVal !== null && cVal !== undefined; });
+        });
+      }
+      return matrix;
+    }
+
+    function isXlsxZipBytes(arrayBuf) {
+      if (!arrayBuf || arrayBuf.byteLength < 4) return false;
+      var u = new Uint8Array(arrayBuf, 0, 4);
+      return u[0] === 0x50 && u[1] === 0x4B && (u[2] === 0x03 || u[2] === 0x05);
+    }
+
+    function colRefToZeroIdxFast(ref) {
+      var m = String(ref || '').match(/^([A-Za-z]+)(\d+)$/);
+      if (!m) return { r: -1, c: -1 };
+      var ltrs = m[1].toUpperCase();
+      var c = 0;
+      for (var i = 0; i < ltrs.length; i++) c = c * 26 + (ltrs.charCodeAt(i) - 64);
+      return { r: parseInt(m[2], 10) - 1, c: c - 1 };
+    }
+
+    function parseXlsxZipFallbackAsync(arrayBuf, fileName) {
+      return (async function () {
+        var bytes = new Uint8Array(arrayBuf);
+        var dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        var eocdOffset = -1;
+        for (var p = bytes.length - 22; p >= Math.max(0, bytes.length - 65558); p--) {
+          if (dv.getUint32(p, true) === 0x06054b50) { eocdOffset = p; break; }
+        }
+        if (eocdOffset < 0) return [];
+        var cdSize = dv.getUint32(eocdOffset + 12, true);
+        var cdOffset = dv.getUint32(eocdOffset + 16, true);
+        var totalEntries = dv.getUint16(eocdOffset + 10, true);
+        var td = new TextDecoder('utf-8');
+        var entries = {};
+        var cursor = cdOffset;
+        for (var ei = 0; ei < totalEntries && cursor + 46 <= cdOffset + cdSize; ei++) {
+          if (dv.getUint32(cursor, true) !== 0x02014b50) break;
+          var compMethod = dv.getUint16(cursor + 10, true);
+          var compSize = dv.getUint32(cursor + 20, true);
+          var nameLen = dv.getUint16(cursor + 28, true);
+          var extraLen = dv.getUint16(cursor + 30, true);
+          var commentLen = dv.getUint16(cursor + 32, true);
+          var localHdrOffset = dv.getUint32(cursor + 42, true);
+          var entryName = td.decode(bytes.subarray(cursor + 46, cursor + 46 + nameLen));
+          entries[entryName] = { compMethod: compMethod, compSize: compSize, localHdrOffset: localHdrOffset };
+          cursor += 46 + nameLen + extraLen + commentLen;
+        }
+        var readZipEntryText = async function (pathKey) {
+          var meta = entries[pathKey];
+          if (!meta) return '';
+          var lh = meta.localHdrOffset;
+          if (dv.getUint32(lh, true) !== 0x04034b50) return '';
+          var lhNameLen = dv.getUint16(lh + 26, true);
+          var lhExtraLen = dv.getUint16(lh + 28, true);
+          var dataStart = lh + 30 + lhNameLen + lhExtraLen;
+          var sliceBytes = bytes.subarray(dataStart, dataStart + meta.compSize);
+          if (meta.compMethod === 0) return td.decode(sliceBytes);
+          if (meta.compMethod === 8 && typeof DecompressionStream === 'function') {
+            var ds = new DecompressionStream('deflate-raw');
+            var stream = new Blob([sliceBytes]).stream().pipeThrough(ds);
+            var outBuf = await new Response(stream).arrayBuffer();
+            return td.decode(new Uint8Array(outBuf));
+          }
+          return '';
+        };
+        var domP = typeof DOMParser === 'function' ? new DOMParser() : null;
+        if (!domP) return [];
+        var sstXml = await readZipEntryText('xl/sharedStrings.xml');
+        var sharedStrings = [];
+        if (sstXml) {
+          var sstDoc = domP.parseFromString(sstXml, 'application/xml');
+          var siNodes = sstDoc.getElementsByTagName('si');
+          for (var si = 0; si < siNodes.length; si++) {
+            var tNodes = siNodes[si].getElementsByTagName('t');
+            var txtS = '';
+            for (var ti = 0; ti < tNodes.length; ti++) txtS += (tNodes[ti].textContent || '');
+            sharedStrings.push(txtS);
+          }
+        }
+        var stylesXml = await readZipEntryText('xl/styles.xml');
+        var dateStyleIdxSet = {};
+        if (stylesXml) {
+          var stDoc = domP.parseFromString(stylesXml, 'application/xml');
+          var numFmtMap = { 14: 'mm-dd-yy', 15: 'd-mmm-yy', 16: 'd-mmm', 17: 'mmm-yy', 18: 'h:mm AM/PM', 19: 'h:mm:ss AM/PM', 20: 'h:mm', 21: 'h:mm:ss', 22: 'm/d/yy h:mm' };
+          var nfNodes = stDoc.getElementsByTagName('numFmt');
+          for (var nfi = 0; nfi < nfNodes.length; nfi++) {
+            var nfid = parseInt(nfNodes[nfi].getAttribute('numFmtId') || '', 10);
+            if (!isNaN(nfid)) numFmtMap[nfid] = nfNodes[nfi].getAttribute('formatCode') || '';
+          }
+          var cellXfs = stDoc.getElementsByTagName('cellXfs')[0];
+          if (cellXfs) {
+            var xfList = cellXfs.getElementsByTagName('xf');
+            for (var xfi = 0; xfi < xfList.length; xfi++) {
+              var nId = parseInt(xfList[xfi].getAttribute('numFmtId') || '', 10);
+              var fCode = numFmtMap[nId] || '';
+              if (fCode && looksLikeExcelDateFmt(fCode)) dateStyleIdxSet[xfi] = fCode;
+            }
+          }
+        }
+        var wbXml = await readZipEntryText('xl/workbook.xml');
+        var relsXml = await readZipEntryText('xl/_rels/workbook.xml.rels');
+        var relMap = {};
+        if (relsXml) {
+          var relDoc = domP.parseFromString(relsXml, 'application/xml');
+          var relNodes = relDoc.getElementsByTagName('Relationship');
+          for (var ri = 0; ri < relNodes.length; ri++) {
+            relMap[relNodes[ri].getAttribute('Id') || ''] = relNodes[ri].getAttribute('Target') || '';
+          }
+        }
+        var sheetDefs = [];
+        if (wbXml) {
+          var wbDoc = domP.parseFromString(wbXml, 'application/xml');
+          var shNodes = wbDoc.getElementsByTagName('sheet');
+          for (var shi = 0; shi < shNodes.length; shi++) {
+            var shName = shNodes[shi].getAttribute('name') || ('Sheet' + (shi + 1));
+            var rId = shNodes[shi].getAttribute('r:id') || shNodes[shi].getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id') || '';
+            var target = relMap[rId] || ('worksheets/sheet' + (shi + 1) + '.xml');
+            if (target.charAt(0) === '/') target = target.slice(1);
+            if (target.indexOf('xl/') !== 0) target = 'xl/' + target;
+            sheetDefs.push({ name: shName, path: target });
+          }
+        }
+        if (sheetDefs.length === 0) {
+          Object.keys(entries).sort().forEach(function (k) {
+            if (/^xl\/worksheets\/sheet\d+\.xml$/i.test(k)) sheetDefs.push({ name: k.replace(/^xl\/worksheets\/|\.xml$/gi, ''), path: k });
+          });
+        }
+        var outSheets = [];
+        for (var sdi = 0; sdi < sheetDefs.length; sdi++) {
+          var sd = sheetDefs[sdi];
+          var shXml = await readZipEntryText(sd.path);
+          if (!shXml) continue;
+          var shDoc = domP.parseFromString(shXml, 'application/xml');
+          var rowNodes = shDoc.getElementsByTagName('row');
+          var maxR = -1, maxC = -1;
+          var cellsList = [];
+          for (var rni = 0; rni < rowNodes.length; rni++) {
+            var rNode = rowNodes[rni];
+            var fallbackR = parseInt(rNode.getAttribute('r') || String(rni + 1), 10) - 1;
+            var cNodes = rNode.getElementsByTagName('c');
+            for (var cni = 0; cni < cNodes.length; cni++) {
+              var cNode = cNodes[cni];
+              var pos = colRefToZeroIdxFast(cNode.getAttribute('r') || '');
+              var rr = pos.r >= 0 ? pos.r : fallbackR;
+              var cc = pos.c >= 0 ? pos.c : cni;
+              if (rr > maxR) maxR = rr;
+              if (cc > maxC) maxC = cc;
+              var cType = cNode.getAttribute('t') || 'n';
+              var sAttr = parseInt(cNode.getAttribute('s') || '', 10);
+              var fEl = cNode.getElementsByTagName('f')[0];
+              var vEl = cNode.getElementsByTagName('v')[0];
+              var isEl = cNode.getElementsByTagName('is')[0];
+              var cellVal = '';
+              if (fEl && fEl.textContent) {
+                cellVal = shiftExcelFormulaRowsForImport(fEl.textContent, 0);
+              } else if (cType === 's' && vEl) {
+                var sIdx = parseInt(vEl.textContent || '0', 10);
+                cellVal = sharedStrings[sIdx] !== undefined ? sharedStrings[sIdx] : '';
+              } else if (cType === 'inlineStr' && isEl) {
+                var itNodes = isEl.getElementsByTagName('t');
+                for (var iti = 0; iti < itNodes.length; iti++) cellVal += (itNodes[iti].textContent || '');
+              } else if (cType === 'b' && vEl) {
+                cellVal = vEl.textContent === '1';
+              } else if (cType === 'str' || cType === 'e') {
+                cellVal = vEl ? (vEl.textContent || '') : '';
+              } else if (vEl && vEl.textContent !== undefined) {
+                var rawNum = Number(vEl.textContent);
+                if (!isNaN(sAttr) && dateStyleIdxSet[sAttr] && !isNaN(rawNum)) {
+                  cellVal = excelSerialToExactString(rawNum, dateStyleIdxSet[sAttr]);
+                } else {
+                  cellVal = !isNaN(rawNum) && vEl.textContent !== '' ? rawNum : vEl.textContent;
+                }
+              }
+              cellsList.push({ r: rr, c: cc, val: cellVal });
+            }
+          }
+          if (maxR >= 0 && maxC >= 0) {
+            var mat = new Array(maxR + 1);
+            for (var mr = 0; mr <= maxR; mr++) {
+              mat[mr] = new Array(maxC + 1);
+              for (var mc = 0; mc <= maxC; mc++) mat[mr][mc] = '';
+            }
+            for (var ci2 = 0; ci2 < cellsList.length; ci2++) {
+              var cl = cellsList[ci2];
+              if (cl.r >= 0 && cl.c >= 0) mat[cl.r][cl.c] = cl.val;
+            }
+            outSheets.push({ name: sd.name, aoa: mat, selected: true });
+          }
+        }
+        return outSheets;
+      })();
+    }
+
+    function inferExcelColType(headerName, sampleValues, preserveLossless) {
       var h = String(headerName || '').toLowerCase();
       var nonDateDomain = typeof isNonDateDomainColName === 'function' && isNonDateDomainColName(headerName);
+      var nonEmpty = sampleValues.filter(function (v) { return v !== '' && v !== null && v !== undefined; });
+      if (preserveLossless) {
+        if (nonEmpty.length === 0) return 'text';
+        var hasSpecialText = false;
+        var curHitsL = 0, cleanNumHitsL = 0, formulaHitsL = 0, boolHitsL = 0;
+        for (var li = 0; li < nonEmpty.length; li++) {
+          var lv = nonEmpty[li];
+          if (typeof lv === 'boolean') { boolHitsL++; continue; }
+          if (typeof lv === 'number') {
+            if (isFinite(lv)) cleanNumHitsL++;
+            else hasSpecialText = true;
+            continue;
+          }
+          var ls = String(lv);
+          var lsTrim = ls.trim();
+          if (lsTrim.charAt(0) === '=') { formulaHitsL++; continue; }
+          if (ls !== lsTrim) { hasSpecialText = true; break; }
+          if (/^[-+]?0\d+$/.test(lsTrim)) { hasSpecialText = true; break; }
+          if (/^(true|false)$/i.test(lsTrim)) { boolHitsL++; continue; }
+          if (/^-?\d+(?:\.\d+)?$/.test(lsTrim)) {
+            if (/\.\d*0$/.test(lsTrim)) { hasSpecialText = true; break; }
+            cleanNumHitsL++;
+            continue;
+          }
+          hasSpecialText = true;
+          break;
+        }
+        if (hasSpecialText) return 'text';
+        if (boolHitsL === nonEmpty.length) return 'checkbox';
+        if (cleanNumHitsL > 0 && cleanNumHitsL + formulaHitsL === nonEmpty.length) {
+          if (/amount|price|cost|total|paid|balance|romin|credit|debit|revenue|fee|usd|eur|etb|birr/i.test(h)) return 'amount';
+          return 'number';
+        }
+        return 'text';
+      }
       if (!nonDateDomain && (h.indexOf('date') !== -1 || h.indexOf('ቀን') !== -1 || (/\b(time|day)\b/i.test(h) && !/overdue|unpaid|count|num|age/i.test(h)))) return 'date';
       if (h.indexOf('paid') !== -1 || h.indexOf('check') !== -1 || h.indexOf('done') !== -1 || h.indexOf('active') !== -1) {
         var boolHits = sampleValues.filter(function (v) { return typeof v === 'boolean' || /^(true|false|yes|no)$/i.test(String(v).trim()); }).length;
         if (boolHits > 0 && boolHits >= Math.ceil(sampleValues.length / 2)) return 'checkbox';
       }
-      var nonEmpty = sampleValues.filter(function (v) { return v !== '' && v !== null && v !== undefined; });
       if (nonEmpty.length === 0) return (/amount|price|cost|total|balance|credit|debit|romin|paid/i.test(h)) ? 'amount' : (/miyaw|miyawa|mad\s*\d*|kuntal|\bkun\b|qty|quantity/i.test(h) ? 'number' : 'text');
       var curHits = 0, numHits = 0, dateHits = 0, boolHits2 = 0;
       nonEmpty.forEach(function (v) {
@@ -35204,33 +36100,46 @@
       return 'text';
     }
 
-    function parseExcelArrayBufferToSheets(fileName, arrayBuf, rawTextFallback) {
-      var sheets = [];
-      var lower = String(fileName || '').toLowerCase();
-      if (window.XLSX && /\.(xlsx|xls|ods|xlsm|xlsb)$/i.test(lower)) {
-        var wb = window.XLSX.read(new Uint8Array(arrayBuf), { type: 'array', cellDates: true });
-        wb.SheetNames.forEach(function (sname) {
-          var ws = wb.Sheets[sname];
-          var aoa = window.XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
-          aoa = aoa.filter(function (r) { return Array.isArray(r) && r.some(function (c) { return c !== '' && c !== null && c !== undefined; }); });
-          if (aoa.length > 0) sheets.push({ name: sname, aoa: aoa, selected: true });
-        });
-      } else if (window.XLSX && (lower.endsWith('.csv') || lower.endsWith('.tsv'))) {
-        try {
-          var wbCsv = window.XLSX.read(rawTextFallback, { type: 'string' });
-          var firstName = wbCsv.SheetNames[0] || fileName.replace(/\.(csv|tsv)$/i, '');
-          var aoaCsv = window.XLSX.utils.sheet_to_json(wbCsv.Sheets[firstName], { header: 1, defval: '' });
-          if (aoaCsv.length > 0) sheets.push({ name: firstName, aoa: aoaCsv, selected: true });
-        } catch (eCsv) {}
-      }
-      if (sheets.length === 0 && rawTextFallback) {
-        var parsedSmart = parseClipboardOrFileTextToMatrix(rawTextFallback, 'auto');
-        if (parsedSmart.matrix && parsedSmart.matrix.length > 0) {
-          sheets.push({ name: fileName.replace(/\.[^.]+$/, '') || 'Sheet1', aoa: parsedSmart.matrix, selected: true });
-        }
-      }
-      return sheets.map(function (sh) {
+    function buildExcelSheetsFromRawMatrices(rawSheets, preserveLossless) {
+      return (Array.isArray(rawSheets) ? rawSheets : []).map(function (sh) {
         var rawAoa = Array.isArray(sh.aoa) ? sh.aoa : [];
+        if (preserveLossless) {
+          var maxCols = 0;
+          for (var mi = 0; mi < rawAoa.length; mi++) {
+            if (Array.isArray(rawAoa[mi]) && rawAoa[mi].length > maxCols) maxCols = rawAoa[mi].length;
+          }
+          if (maxCols === 0) maxCols = 1;
+          var rawHdrL = Array.isArray(rawAoa[0]) ? rawAoa[0] : [];
+          var headersL = new Array(maxCols);
+          for (var hc = 0; hc < maxCols; hc++) {
+            var hv = rawHdrL[hc];
+            headersL[hc] = (hv === undefined || hv === null) ? '' : String(hv);
+          }
+          var bodyL = new Array(Math.max(0, rawAoa.length - 1));
+          for (var br = 1; br < rawAoa.length; br++) {
+            var srcR = Array.isArray(rawAoa[br]) ? rawAoa[br] : [];
+            var outR = new Array(maxCols);
+            for (var bc = 0; bc < maxCols; bc++) {
+              var cv = srcR[bc];
+              if (cv instanceof Date && !isNaN(cv.getTime())) {
+                var yyL = cv.getUTCFullYear();
+                var mmL = String(cv.getUTCMonth() + 1).padStart(2, '0');
+                var ddL = String(cv.getUTCDate()).padStart(2, '0');
+                outR[bc] = yyL + '-' + mmL + '-' + ddL;
+              } else {
+                outR[bc] = (cv === undefined || cv === null) ? '' : cv;
+              }
+            }
+            bodyL[br - 1] = outR;
+          }
+          var colTypesL = headersL.map(function (h, cIdx) {
+            var allVals = new Array(bodyL.length);
+            for (var ri = 0; ri < bodyL.length; ri++) allVals[ri] = bodyL[ri][cIdx];
+            return inferExcelColType(h, allVals, true);
+          });
+          return { name: sh.name, headers: headersL, colTypes: colTypesL, rows: bodyL, selected: true, lossless: true };
+        }
+
         var hdrRowIdx = 0;
         var dropFirstRowNumCol = false;
         if (rawAoa.length >= 3 && /^Hiriya Salt Production PLC/i.test(String(rawAoa[0] && rawAoa[0][0] || '').trim())) {
@@ -35279,10 +36188,61 @@
             var cellV = body[ri][idx];
             if (cellV !== '' && cellV !== null && cellV !== undefined) samples.push(cellV);
           }
-          return inferExcelColType(h, samples);
+          return inferExcelColType(h, samples, false);
         });
-        return { name: sh.name, headers: headers, colTypes: colTypes, rows: body, selected: true };
+        return { name: sh.name, headers: headers, colTypes: colTypes, rows: body, selected: true, lossless: false };
       });
+    }
+
+    function parseExcelArrayBufferToSheets(fileName, arrayBuf, rawTextFallback, opts) {
+      var preserveLossless = !(opts && opts.preserveLossless === false);
+      var sheets = [];
+      var lower = String(fileName || '').toLowerCase();
+      if (window.XLSX && /\.(xlsx|xls|ods|xlsm|xlsb)$/i.test(lower)) {
+        var wb = window.XLSX.read(new Uint8Array(arrayBuf), {
+          type: 'array',
+          cellFormula: true,
+          cellText: true,
+          cellNF: true,
+          cellDates: !preserveLossless
+        });
+        wb.SheetNames.forEach(function (sname) {
+          var ws = wb.Sheets[sname];
+          var aoa = preserveLossless
+            ? decodeXlsxSheetLossless(ws, 0, true)
+            : window.XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' }).filter(function (r) {
+                return Array.isArray(r) && r.some(function (c) { return c !== '' && c !== null && c !== undefined; });
+              });
+          if (aoa.length > 0) sheets.push({ name: sname, aoa: aoa, selected: true });
+        });
+      } else if (lower.endsWith('.csv') || lower.endsWith('.tsv')) {
+        if (rawTextFallback) {
+          var csvDelim = lower.endsWith('.tsv') ? '\t' : ',';
+          var parsedCsv = parseCsvTextFallback(rawTextFallback.replace(/\uFEFF/g, ''), csvDelim, { preserveLossless: preserveLossless });
+          if (parsedCsv.length > 0) {
+            sheets.push({ name: fileName.replace(/\.(csv|tsv)$/i, '') || 'Sheet1', aoa: parsedCsv, selected: true });
+          }
+        }
+      }
+      if (sheets.length === 0 && rawTextFallback) {
+        var parsedSmart = parseClipboardOrFileTextToMatrix(rawTextFallback, 'auto', { preserveLossless: preserveLossless });
+        if (parsedSmart.matrix && parsedSmart.matrix.length > 0) {
+          sheets.push({ name: fileName.replace(/\.[^.]+$/, '') || 'Sheet1', aoa: parsedSmart.matrix, selected: true });
+        }
+      }
+      return buildExcelSheetsFromRawMatrices(sheets, preserveLossless);
+    }
+
+    async function parseExcelArrayBufferToSheetsAsync(fileName, arrayBuf, rawTextFallback, opts) {
+      var preserveLossless = !(opts && opts.preserveLossless === false);
+      var lower = String(fileName || '').toLowerCase();
+      if (!window.XLSX && /\.(xlsx|xlsm)$/i.test(lower) && isXlsxZipBytes(arrayBuf)) {
+        var zipRaw = await parseXlsxZipFallbackAsync(arrayBuf, fileName);
+        if (zipRaw && zipRaw.length > 0) {
+          return buildExcelSheetsFromRawMatrices(zipRaw, preserveLossless);
+        }
+      }
+      return parseExcelArrayBufferToSheets(fileName, arrayBuf, rawTextFallback, opts);
     }
 
     function normalizeExcelCompareBase(name) {
@@ -35417,9 +36377,27 @@
       return str.toLowerCase();
     }
 
-    function convertExcelRawToColValue(raw, colType) {
+    function convertExcelRawToColValue(raw, colType, preserveLossless) {
+      if (raw === undefined || raw === null || raw === '') return '';
+      if (typeof raw === 'string' && raw.trim().charAt(0) === '=') {
+        return raw.trim();
+      }
+      if (preserveLossless) {
+        if (colType === 'checkbox') {
+          return raw === true || /^(true|yes|1)$/i.test(String(raw).trim());
+        }
+        if (typeof raw === 'number') return (isNaN(raw) || !isFinite(raw)) ? '' : raw;
+        var rawText = String(raw);
+        if (colType === 'amount' || colType === 'number') {
+          var rtTrim = rawText.trim();
+          if (rawText === rtTrim && /^-?\d+(?:\.\d+)?$/.test(rtTrim) && !/^-?0\d/.test(rtTrim) && !/\.\d*0$/.test(rtTrim)) {
+            var pnL = Number(rtTrim);
+            if (!isNaN(pnL) && isFinite(pnL)) return pnL;
+          }
+        }
+        return rawText;
+      }
       if (colType === 'amount' || colType === 'number') {
-        if (raw === undefined || raw === null) return '';
         if (typeof raw === 'number') return (isNaN(raw) || !isFinite(raw)) ? '' : raw;
         var s = String(raw).trim();
         if (s === '') return '';
@@ -35433,7 +36411,7 @@
       if (colType === 'checkbox') {
         return raw === true || /^(true|yes|1)$/i.test(String(raw).trim());
       }
-      return raw !== undefined && raw !== null ? String(raw) : '';
+      return String(raw);
     }
 
     function computeExcelDiffPlan(targetBot, chosenSheets) {
@@ -35557,7 +36535,7 @@
           (sh.headers || []).forEach(function (_, hIdx) {
             var col = colMap[hIdx];
             if (!col) return;
-            values[col.id] = convertExcelRawToColValue(arr[hIdx], col.type);
+            values[col.id] = convertExcelRawToColValue(arr[hIdx], col.type, Boolean(sh.lossless || targetBot._losslessExcel));
           });
           incomingEntries.push({
             values: values,
@@ -35706,6 +36684,7 @@
 
     function renderImportExcelModal(m) {
       if (!window.XLSX && isAppOnline()) ensureXlsxSdkLoaded(15000);
+      if (m.lossless === undefined) m.lossless = true;
       var isAdmXl = isFullWorkspaceAdmin();
       var folders = getAllFolders();
       if (isAdmXl && folders.indexOf('Imported Excel') === -1) folders.push('Imported Excel');
@@ -35757,7 +36736,7 @@
       }
 
       var matchCacheKey = (m.sheets.length > 0 && m.fileName)
-        ? (_appPerfRev + '::' + (m.fileName || '') + '::' + (m.targetFolder || '') + '::' + m.sheets.map(function (s) { return s.name + ':' + (s.rows ? s.rows.length : 0); }).join('|'))
+        ? (_appPerfRev + '::' + (m.fileName || '') + '::' + (m.targetFolder || '') + '::' + (m.lossless ? '1' : '0') + '::' + m.sheets.map(function (s) { return s.name + ':' + (s.rows ? s.rows.length : 0); }).join('|'))
         : '';
       var matchInfo = { bestMatch: null, folderMatches: [], allMatches: [] };
       if (matchCacheKey) {
@@ -35774,7 +36753,7 @@
       var chosenPreviewSheets = m.sheets.filter(function (s) { return s.selected; });
       var getCachedExcelDiffPlan = function (tBot, sheetsSubset) {
         if (!tBot || !sheetsSubset || !sheetsSubset.length) return null;
-        var dKey = tBot.id + '::' + Number(tBot._rev || 0) + '::' + (m.fileName || '') + '::' + sheetsSubset.map(function (s) { return s.name + ':' + (s.rows ? s.rows.length : 0); }).join('|');
+        var dKey = tBot.id + '::' + Number(tBot._rev || 0) + '::' + (m.fileName || '') + '::' + (m.lossless ? '1' : '0') + '::' + sheetsSubset.map(function (s) { return s.name + ':' + (s.rows ? s.rows.length : 0); }).join('|');
         if (m._diffCache && m._diffCache.key === dKey) return m._diffCache.plan;
         var computed = computeExcelDiffPlan(tBot, sheetsSubset);
         m._diffCache = { key: dKey, plan: computed };
@@ -35784,7 +36763,7 @@
         ? getCachedExcelDiffPlan(activeTargetBot, chosenPreviewSheets)
         : null;
 
-      var msgNote = m.statusMsg ? '<div style="padding:10px 12px;border-radius:10px;font-size:12px;background:' + (m.statusType === 'error' ? '#FEF2F2;color:#991B1B;border:1px solid #FECACA;' : '#ECFDF5;color:#065F46;border:1px solid #A7F3D0;') + '">' + esc(m.statusMsg) + '</div>' : '';
+      var msgNote = m.statusMsg ? '<div style="padding:10px 12px;border-radius:10px;font-size:12px;background:' + (m.statusType === 'error' ? '#FEF2F2;color:#991B1B;border:1px solid #FECACA;' : (m.statusType === 'info' ? '#EFF6FF;color:#1E3A8A;border:1px solid #BFDBFE;' : '#ECFDF5;color:#065F46;border:1px solid #A7F3D0;')) + '">' + esc(m.statusMsg) + '</div>' : '';
 
       var lockedTargetBot = m.lockedTargetBotId ? sortedBotsForPicker.find(function (b) { return b.id === m.lockedTargetBotId; }) : null;
       var promptTargetBot = (m.fromTableHeader && lockedTargetBot)
@@ -35882,10 +36861,10 @@
         var previewTheadHtml = showDiffRows
           ? ('<th style="padding:7px 10px;text-align:left;border-bottom:1px solid #BFDBFE;white-space:nowrap;">Action</th>' +
              firstSh.headers.map(function (h, hi) {
-               return '<th style="padding:7px 10px;text-align:left;border-bottom:1px solid #BFDBFE;white-space:nowrap;">' + esc(h) + ' <span style="font-size:9.5px;color:#1565C0;font-weight:600;">(' + esc(firstSh.colTypes[hi]) + ')</span></th>';
+               return '<th style="padding:7px 10px;text-align:left;border-bottom:1px solid #BFDBFE;white-space:nowrap;">' + (h !== '' ? esc(h) : '<em>(blank header)</em>') + ' <span style="font-size:9.5px;color:#1565C0;font-weight:600;">(' + esc(firstSh.colTypes[hi]) + ')</span></th>';
              }).join(''))
           : firstSh.headers.map(function (h, hi) {
-              return '<th style="padding:7px 10px;text-align:left;border-bottom:1px solid #BFDBFE;white-space:nowrap;">' + esc(h) + ' <span style="font-size:9.5px;color:#1565C0;font-weight:600;">(' + esc(firstSh.colTypes[hi]) + ')</span></th>';
+              return '<th style="padding:7px 10px;text-align:left;border-bottom:1px solid #BFDBFE;white-space:nowrap;">' + (h !== '' ? esc(h) : '<em>(blank header)</em>') + ' <span style="font-size:9.5px;color:#1565C0;font-weight:600;">(' + esc(firstSh.colTypes[hi]) + ')</span></th>';
             }).join('');
 
         var previewTbodyHtml = '';
@@ -35972,6 +36951,11 @@
               '</select>' +
             '</div>' +
           '</div>' +
+          '<label style="display:flex;align-items:flex-start;gap:8px;padding:8px 11px;border:1px solid #CBD5E1;border-radius:10px;background:#F8FAFC;cursor:pointer;font-size:12px;">' +
+            '<input type="checkbox" id="xl-lossless-chk" ' + (m.lossless ? 'checked' : '') + ' style="margin-top:2px;flex-shrink:0;" />' +
+            '<div><div style="font-weight:700;color:#0F172A;">Preserve Exact Columns, Rows, Text &amp; Formulas (Lossless Large Import)</div>' +
+            '<div style="font-size:10.5px;color:#64748B;">Keeps every column &amp; row in exact order, leading zeros, Amharic text, dates, spacing &amp; live <code>=</code> formulas</div></div>' +
+          '</label>' +
           (isTargetMode
             ? '<div><label class="field-label">' + (m.mode === 'replace_last' ? 'Last Excel Table to Remove &amp; Replace' : 'Target Existing Table') + '</label><select id="xl-target-bot" class="form-select">' +
                 (sortedBotsForPicker.length
@@ -35988,7 +36972,7 @@
           previewHtml +
           '<div style="display:flex;gap:10px;justify-content:flex-end;padding-top:4px;">' +
             '<button type="button" id="xl-cancel" class="btn btn-outline">Cancel</button>' +
-            '<button type="button" id="xl-import-go" class="btn btn-green" ' + (!m.sheets.length ? 'disabled style="opacity:0.5;cursor:not-allowed;"' : '') + '>' + icon('check', 15) + '<span>' + esc(actionBtnLabel) + '</span></button>' +
+            '<button type="button" id="xl-import-go" class="btn btn-green" ' + (!m.sheets.length ? 'disabled style="opacity:0.5;cursor:not-allowed;"' : '') + '>' + icon('check', 15) + '<span id="xl-import-go-lbl">' + esc(actionBtnLabel) + '</span></button>' +
           '</div>' +
         '</div></div></div>';
 
@@ -36023,6 +37007,23 @@
         }
       };
 
+      var parseLoadedBufferAndRender = async function (fName, buf, rawTxt, preserveModeChoice) {
+        m.sheets = await parseExcelArrayBufferToSheetsAsync(fName, buf, rawTxt || '', { preserveLossless: Boolean(m.lossless) });
+        m._diffCache = null;
+        if (!m.sheets.length) {
+          m.statusType = 'error'; m.statusMsg = 'Could not detect any rows or headers in "' + fName + '".';
+        } else {
+          applyMatchDetectionForLoadedFile(Boolean(preserveModeChoice));
+          var matchedBot = m.detectedMatchId ? state.bots.find(function (b) { return b.id === m.detectedMatchId; }) : null;
+          var totalParsedRows = m.sheets.reduce(function (acc, sh) { return acc + (sh.rows ? sh.rows.length : 0); }, 0);
+          m.statusType = 'success';
+          m.statusMsg = matchedBot
+            ? ('Loaded "' + fName + '" (' + totalParsedRows.toLocaleString() + ' rows) — target "' + matchedBot.name + '". Choose Insert New Only, Add/Update, or Replace below.')
+            : ('Loaded "' + fName + '" (' + m.sheets.length + ' sheet(s), ' + totalParsedRows.toLocaleString() + ' rows) ready for "' + m.targetFolder + '".');
+        }
+        renderImportExcelModal(m);
+      };
+
       var handleFile = function (file) {
         if (!file) return;
         m.fileName = file.name;
@@ -36037,24 +37038,24 @@
         readerArr.onload = function (ev) {
           var buf = ev.target.result;
           sdkPromise.then(function () {
+            if (needsXlsx && (window.XLSX || (/\.(xlsx|xlsm)$/i.test(file.name) && isXlsxZipBytes(buf)))) {
+              m._lastBuf = buf;
+              m._lastText = '';
+              parseLoadedBufferAndRender(file.name, buf, '', false).catch(function (err) {
+                m.statusType = 'error'; m.statusMsg = 'Excel parse failed: ' + (err && err.message ? err.message : 'Unsupported format');
+                renderImportExcelModal(m);
+              });
+              return;
+            }
             var textReader = new FileReader();
             textReader.onload = function (tev) {
-              try {
-                m.sheets = parseExcelArrayBufferToSheets(file.name, buf, tev.target.result || '');
-                if (!m.sheets.length) {
-                  m.statusType = 'error'; m.statusMsg = 'Could not detect any rows or headers in "' + file.name + '".';
-                } else {
-                  applyMatchDetectionForLoadedFile(false);
-                  var matchedBot = m.detectedMatchId ? state.bots.find(function (b) { return b.id === m.detectedMatchId; }) : null;
-                  m.statusType = 'success';
-                  m.statusMsg = matchedBot
-                    ? ('Loaded "' + file.name + '" — target "' + matchedBot.name + '". Choose Insert New Only, Add/Update, or Replace below.')
-                    : ('Loaded "' + file.name + '" — ' + m.sheets.length + ' sheet(s) ready to import into "' + m.targetFolder + '".');
-                }
-              } catch (err) {
+              var txtContent = tev.target.result || '';
+              m._lastBuf = buf;
+              m._lastText = txtContent;
+              parseLoadedBufferAndRender(file.name, buf, txtContent, false).catch(function (err) {
                 m.statusType = 'error'; m.statusMsg = 'Excel parse failed: ' + (err && err.message ? err.message : 'Unsupported format');
-              }
-              renderImportExcelModal(m);
+                renderImportExcelModal(m);
+              });
             };
             textReader.readAsText(file);
           });
@@ -36076,6 +37077,17 @@
         m.mode = e.target.value;
         renderImportExcelModal(m);
       };
+      var losslessChk = document.getElementById('xl-lossless-chk');
+      if (losslessChk) {
+        losslessChk.onchange = function (e) {
+          m.lossless = Boolean(e.target.checked);
+          if (m._lastBuf && m.fileName) {
+            parseLoadedBufferAndRender(m.fileName, m._lastBuf, m._lastText || '', true).catch(function () { renderImportExcelModal(m); });
+          } else {
+            renderImportExcelModal(m);
+          }
+        };
+      }
       var fInp = document.getElementById('xl-folder');
       if (fInp) {
         fInp.oninput = function (e) { m.targetFolder = e.target.value; };
@@ -36121,11 +37133,21 @@
           return;
         }
         var nowIso = new Date().toISOString();
+        var goBtnEl = document.getElementById('xl-import-go');
+        var goLblEl = document.getElementById('xl-import-go-lbl');
+        var yieldToUi = function (progressText) {
+          if (goLblEl && progressText) goLblEl.textContent = progressText;
+          return new Promise(function (r) { setTimeout(r, 0); });
+        };
+        if (goBtnEl) goBtnEl.disabled = true;
 
-        var createTablesFromChosenSheets = function (replacedOldBotName) {
+        var createTablesFromChosenSheets = async function (replacedOldBotName) {
           var createdNames = [];
-          chosen.forEach(function (sh, sIdx) {
+          var CHUNK_ROWS = 450;
+          for (var sIdx = 0; sIdx < chosen.length; sIdx++) {
+            var sh = chosen[sIdx];
             var baseTs = Date.now() + sIdx * 10;
+            var isLosslessSh = Boolean(sh.lossless || m.lossless);
             var cols = sh.headers.map(function (h, cIdx) {
               var tp = sh.colTypes[cIdx] || 'text';
               return {
@@ -36140,13 +37162,23 @@
                 includeInGraph: true
               };
             });
-            var rowsOut = sh.rows.map(function (arr, rIdx) {
-              var obj = { id: 'xlr_' + baseTs + '_' + rIdx, _actor: getCurrentActor() };
-              cols.forEach(function (col, cIdx) {
-                obj[col.id] = convertExcelRawToColValue(arr[cIdx], col.type);
-              });
-              return obj;
-            });
+            var totalShRows = sh.rows.length;
+            var rowsOut = new Array(totalShRows);
+            for (var rStart = 0; rStart < totalShRows; rStart += CHUNK_ROWS) {
+              var rEnd = Math.min(totalShRows, rStart + CHUNK_ROWS);
+              for (var rIdx = rStart; rIdx < rEnd; rIdx++) {
+                var arr = sh.rows[rIdx];
+                var obj = { id: 'xlr_' + baseTs + '_' + rIdx, _actor: getCurrentActor() };
+                for (var cIdx = 0; cIdx < cols.length; cIdx++) {
+                  var col = cols[cIdx];
+                  obj[col.id] = convertExcelRawToColValue(arr[cIdx], col.type, isLosslessSh);
+                }
+                rowsOut[rIdx] = obj;
+              }
+              if (rEnd < totalShRows) {
+                await yieldToUi('Importing "' + sh.name + '": ' + rEnd.toLocaleString() + ' / ' + totalShRows.toLocaleString() + ' rows...');
+              }
+            }
             var bName = chosen.length === 1 && /^sheet\s*1?$/i.test(String(sh.name || '').trim())
               ? m.fileName.replace(/\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i, '')
               : sh.name;
@@ -36164,6 +37196,7 @@
               webhookActive: false,
               botStatus: 'simulator',
               isFavorite: false,
+              _losslessExcel: isLosslessSh,
               isUpdatedExcel: isReplacement,
               excelUpdatedAt: isReplacement ? nowIso : undefined,
               excelImportedAt: nowIso,
@@ -36180,18 +37213,20 @@
             state.bots.unshift(nb);
             createdNames.push(nb.name);
             if (clearFolderTombstone(folderName, nb.id)) pushSharedSecurityState('excel_import_restore');
-            recordFolderSnapshot(nb, 'IMPORT_EXCEL', (isReplacement ? 'Updated Excel (replaced "' + replacedOldBotName + '") "' : 'Imported Excel sheet "') + sh.name + '" (' + rowsOut.length + ' rows)', true);
+            if (rowsOut.length <= 2500) {
+              recordFolderSnapshot(nb, 'IMPORT_EXCEL', (isReplacement ? 'Updated Excel (replaced "' + replacedOldBotName + '") "' : 'Imported Excel sheet "') + sh.name + '" (' + rowsOut.length + ' rows)', true);
+            }
             recordAudit('ADD', nb, (isReplacement ? 'Updated Excel (removed "' + replacedOldBotName + '"): "' : 'Imported Excel "') + m.fileName + '" -> ' + rowsOut.length + ' row(s)', { source: 'Excel Import' });
             pushBotToSupabase(nb);
             if (typeof scheduleOneDriveSyncForBot === 'function') scheduleOneDriveSyncForBot(nb, 'import_excel');
             state.activeBotId = nb.id;
-          });
+          }
           return createdNames;
         };
 
         if (m.mode === 'new') {
-          if (!guardWriteAction('Import New Excel Table', 'addFile', folderName)) return;
-          var createdNames = createTablesFromChosenSheets('');
+          if (!guardWriteAction('Import New Excel Table', 'addFile', folderName)) { if (goBtnEl) goBtnEl.disabled = false; return; }
+          var createdNames = await createTablesFromChosenSheets('');
           bumpAppPerfRev();
           saveBotsLocal();
           closeModal();
@@ -36201,17 +37236,17 @@
         }
 
         var targetBot = state.bots.find(function (b) { return b && b.id === m.targetBotId; });
-        if (!targetBot) { m.statusType = 'error'; m.statusMsg = 'Select a target table first.'; renderImportExcelModal(m); return; }
-        if (!canUserAccessBot(targetBot)) { showToast('Access denied for target table.'); return; }
+        if (!targetBot) { if (goBtnEl) goBtnEl.disabled = false; m.statusType = 'error'; m.statusMsg = 'Select a target table first.'; renderImportExcelModal(m); return; }
+        if (!canUserAccessBot(targetBot)) { if (goBtnEl) goBtnEl.disabled = false; showToast('Access denied for target table.'); return; }
 
         if (m.mode === 'replace_last') {
-          if (!guardWriteAction('Replace Excel Table', 'addFile', targetBot) || !guardWriteAction('Remove Old Excel Table', 'deleteRow', targetBot)) return;
+          if (!guardWriteAction('Replace Excel Table', 'addFile', targetBot) || !guardWriteAction('Remove Old Excel Table', 'deleteRow', targetBot)) { if (goBtnEl) goBtnEl.disabled = false; return; }
           var oldName = targetBot.name;
           if (!folderName || folderName === 'Imported Excel') {
             folderName = targetBot.folder || folderName || 'Imported Excel';
           }
           await archiveAndRemoveOldExcelBot(targetBot, m.fileName);
-          var repNames = createTablesFromChosenSheets(oldName);
+          var repNames = await createTablesFromChosenSheets(oldName);
           bumpAppPerfRev();
           saveBotsLocal();
           closeModal();
@@ -36221,10 +37256,10 @@
         }
 
         if (m.mode === 'update_smart' || m.mode === 'new_only') {
-          if (!guardWriteAction('Update Excel Table', 'insertData', targetBot)) return;
+          if (!guardWriteAction('Update Excel Table', 'insertData', targetBot)) { if (goBtnEl) goBtnEl.disabled = false; return; }
           var plan = getCachedExcelDiffPlan(targetBot, chosen) || computeExcelDiffPlan(targetBot, chosen);
           var allowUpdates = m.mode === 'update_smart' && hasUserPermission('editRow', targetBot);
-          if (plan.newCount > 0 && !guardWriteAction('Add Excel Rows', 'addRows', targetBot)) return;
+          if (plan.newCount > 0 && !guardWriteAction('Add Excel Rows', 'addRows', targetBot)) { if (goBtnEl) goBtnEl.disabled = false; return; }
           if (plan.newCount === 0 && (!allowUpdates || plan.updateCount === 0)) {
             targetBot.excelSourceFileName = m.fileName;
             targetBot.excelUpdatedAt = nowIso;
@@ -36236,7 +37271,9 @@
             return;
           }
 
-          recordFolderSnapshot(targetBot, 'BACKUP', 'Pre-Excel-Update backup (' + targetBot.rows.length + ' rows)', true);
+          if (targetBot.rows.length <= 2500) {
+            recordFolderSnapshot(targetBot, 'BACKUP', 'Pre-Excel-Update backup (' + targetBot.rows.length + ' rows)', true);
+          }
           if (hasUserPermission('addColumns', targetBot)) {
             plan.newColsToAdd.forEach(function (nc) {
               var cleanCol = Object.assign({}, nc);
@@ -36249,9 +37286,11 @@
           var updatedCnt = 0;
           var firstAffectedRowId = '';
           var baseStamp = Date.now();
-          plan.items.forEach(function (item, idx) {
+          var CHUNK_UPD = 450;
+          for (var pIdx = 0; pIdx < plan.items.length; pIdx++) {
+            var item = plan.items[pIdx];
             if (item.action === 'add') {
-              var nr = { id: 'xlr_' + baseStamp + '_' + idx, _actor: getCurrentActor(), _createdAt: nowIso, _updatedAt: nowIso };
+              var nr = { id: 'xlr_' + baseStamp + '_' + pIdx, _actor: getCurrentActor(), _createdAt: nowIso, _updatedAt: nowIso };
               targetBot.columns.forEach(function (c) {
                 if (item.values.hasOwnProperty(c.id)) nr[c.id] = item.values[c.id];
                 else if (c.type === 'amount' || c.type === 'number') nr[c.id] = '';
@@ -36273,8 +37312,12 @@
               if (!firstAffectedRowId && exRow.id) firstAffectedRowId = exRow.id;
               updatedCnt++;
             }
-          });
+            if ((pIdx + 1) % CHUNK_UPD === 0 && pIdx + 1 < plan.items.length) {
+              await yieldToUi('Updating rows: ' + (pIdx + 1).toLocaleString() + ' / ' + plan.items.length.toLocaleString() + '...');
+            }
+          }
 
+          if (m.lossless) targetBot._losslessExcel = true;
           targetBot.isUpdatedExcel = true;
           targetBot.excelUpdatedAt = nowIso;
           targetBot.excelSourceFileName = m.fileName;
@@ -36284,7 +37327,7 @@
           var summaryTxt = (allowUpdates ? 'Smart Excel update' : 'New-data-only Excel import') +
             ' from "' + m.fileName + '": +' + addedCnt + ' new, ' + updatedCnt + ' updated, ' + plan.unchangedCount + ' unchanged skipped';
           updateBot(targetBot, 'ADD', summaryTxt, { permission: 'insertData', skipSnapshot: true });
-          recordFolderSnapshot(targetBot, 'IMPORT_EXCEL', summaryTxt, true);
+          if (targetBot.rows.length <= 2500) recordFolderSnapshot(targetBot, 'IMPORT_EXCEL', summaryTxt, true);
           state.activeBotId = targetBot.id;
           if (firstAffectedRowId) state._pendingScrollToRowId = firstAffectedRowId;
           closeModal();
@@ -36294,19 +37337,22 @@
         }
 
         // Legacy full append mode ('merge')
-        if (!guardWriteAction('Merge Excel Rows', 'insertData', targetBot) || !guardWriteAction('Add Excel Rows', 'addRows', targetBot)) return;
+        if (!guardWriteAction('Merge Excel Rows', 'insertData', targetBot) || !guardWriteAction('Add Excel Rows', 'addRows', targetBot)) { if (goBtnEl) goBtnEl.disabled = false; return; }
         var canAddColsMerge = hasUserPermission('addColumns', targetBot);
-        recordFolderSnapshot(targetBot, 'BACKUP', 'Pre-Excel-Import backup (' + targetBot.rows.length + ' rows)', true);
+        if (targetBot.rows.length <= 2500) recordFolderSnapshot(targetBot, 'BACKUP', 'Pre-Excel-Import backup (' + targetBot.rows.length + ' rows)', true);
         var addedRowsTotal = 0;
-        chosen.forEach(function (sh, sIdx) {
+        var CHUNK_MERGE = 450;
+        for (var sIdxM = 0; sIdxM < chosen.length; sIdxM++) {
+          var shM = chosen[sIdxM];
+          var isLosslessM = Boolean(shM.lossless || m.lossless);
           var colMap = {};
-          sh.headers.forEach(function (h, hIdx) {
-            var normH = h.toLowerCase().trim();
-            var existingCol = targetBot.columns.find(function (c) { return c.name.toLowerCase().trim() === normH; });
+          shM.headers.forEach(function (h, hIdx) {
+            var normH = String(h || '').toLowerCase().trim();
+            var existingCol = targetBot.columns.find(function (c) { return String(c.name || '').toLowerCase().trim() === normH; });
             if (!existingCol && canAddColsMerge) {
-              var tp = sh.colTypes[hIdx] || 'text';
+              var tp = shM.colTypes[hIdx] || 'text';
               existingCol = {
-                id: 'col_xl_' + Date.now() + '_' + sIdx + '_' + hIdx,
+                id: 'col_xl_' + Date.now() + '_' + sIdxM + '_' + hIdx,
                 name: h,
                 type: tp,
                 widthMultiplier: 1.1,
@@ -36320,27 +37366,33 @@
             }
             if (existingCol) colMap[hIdx] = existingCol;
           });
-          sh.rows.forEach(function (arr, rIdx) {
-            var nr = { id: 'xlr_' + Date.now() + '_' + sIdx + '_' + rIdx, _actor: getCurrentActor(), _createdAt: nowIso, _updatedAt: nowIso };
+          var mStamp = Date.now();
+          for (var rIdxM = 0; rIdxM < shM.rows.length; rIdxM++) {
+            var arrM = shM.rows[rIdxM];
+            var nrM = { id: 'xlr_' + mStamp + '_' + sIdxM + '_' + rIdxM, _actor: getCurrentActor(), _createdAt: nowIso, _updatedAt: nowIso };
             targetBot.columns.forEach(function (c) {
-              if (c.type === 'amount' || c.type === 'number') nr[c.id] = '';
-              else if (c.type === 'checkbox') nr[c.id] = false;
-              else nr[c.id] = '';
+              if (c.type === 'amount' || c.type === 'number') nrM[c.id] = '';
+              else if (c.type === 'checkbox') nrM[c.id] = false;
+              else nrM[c.id] = '';
             });
-            sh.headers.forEach(function (_, hIdx) {
+            shM.headers.forEach(function (_, hIdx) {
               var c = colMap[hIdx];
-              if (c) nr[c.id] = convertExcelRawToColValue(arr[hIdx], c.type);
+              if (c) nrM[c.id] = convertExcelRawToColValue(arrM[hIdx], c.type, isLosslessM);
             });
-            targetBot.rows.push(nr);
+            targetBot.rows.push(nrM);
             addedRowsTotal++;
-          });
-        });
+            if ((rIdxM + 1) % CHUNK_MERGE === 0 && rIdxM + 1 < shM.rows.length) {
+              await yieldToUi('Appending "' + shM.name + '": ' + (rIdxM + 1).toLocaleString() + ' / ' + shM.rows.length.toLocaleString() + '...');
+            }
+          }
+        }
+        if (m.lossless) targetBot._losslessExcel = true;
         targetBot.isUpdatedExcel = true;
         targetBot.excelUpdatedAt = nowIso;
         targetBot.excelSourceFileName = m.fileName;
         targetBot.updatedAt = nowIso;
         updateBot(targetBot, 'ADD', 'Imported +' + addedRowsTotal + ' Excel rows from "' + m.fileName + '"', { permission: 'insertData', skipSnapshot: true });
-        recordFolderSnapshot(targetBot, 'IMPORT_EXCEL', 'Appended +' + addedRowsTotal + ' rows from "' + m.fileName + '"', true);
+        if (targetBot.rows.length <= 2500) recordFolderSnapshot(targetBot, 'IMPORT_EXCEL', 'Appended +' + addedRowsTotal + ' rows from "' + m.fileName + '"', true);
         state.activeBotId = targetBot.id;
         closeModal();
         renderApp();
