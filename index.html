@@ -10804,7 +10804,17 @@
         if (!shouldDropDeleted(rSOnly, true)) mergedRows.push(fastCloneRowObj(rSOnly));
       }
       merged.rows = mergedRows;
+      // Clear stale tombstones for rows that survived/were restored after deletion timestamp
+      for (var mri = 0; mri < mergedRows.length; mri++) {
+        var mr = mergedRows[mri];
+        if (mr && mr.id && tombMap[mr.id]) {
+          var mrTs = Date.parse(mr._updatedAt || mr._createdAt || '') || 0;
+          var tDelMs = Date.parse(tombMap[mr.id] || '') || 0;
+          if (mrTs >= tDelMs) delete tombMap[mr.id];
+        }
+      }
       if (Object.keys(tombMap).length > 0) merged._deletedRowIds = tombMap;
+      else delete merged._deletedRowIds;
       merged.updatedAt = new Date(Math.max(lt, rt, Date.now() ? 0 : 0)).toISOString();
       if (lt > 0 || rt > 0) merged.updatedAt = new Date(Math.max(lt, rt)).toISOString();
       merged._rev = Math.max(Number(localBot._rev) || 0, Number(remoteBot._rev) || 0) + (mergedRows.length !== pRows.length ? 1 : 0);
@@ -11784,10 +11794,22 @@
       var liveById = {};
       liveRows.forEach(function (r) { if (r && r.id) liveById[r.id] = r; });
 
+      var onlyRowIdMap = null;
+      if (opts.onlyRowIds) {
+        onlyRowIdMap = {};
+        if (Array.isArray(opts.onlyRowIds)) {
+          opts.onlyRowIds.forEach(function (rid) { if (rid) onlyRowIdMap[String(rid)] = true; });
+        } else if (typeof opts.onlyRowIds === 'object') {
+          Object.keys(opts.onlyRowIds).forEach(function (rid) { if (opts.onlyRowIds[rid]) onlyRowIdMap[rid] = true; });
+        }
+      }
+      var onlyClearedCells = (opts.onlyClearedCells && typeof opts.onlyClearedCells === 'object') ? opts.onlyClearedCells : null;
+
       var restoredMissingCount = 0;
       var restoredCellsCount = 0;
       var preservedNewerCount = 0;
       var liveNewerExtraRows = 0;
+      var restoredRowIds = [];
 
       // Count live rows not present in snapshot (added after snapshot) - always keep them!
       var snapById = {};
@@ -11796,21 +11818,72 @@
         if (lr && lr.id && !snapById[lr.id]) liveNewerExtraRows++;
       });
 
+      var computeInsertIndexForRow = function (snapIdx) {
+        // Anchor directly after closest preceding surviving neighbor from snapRows so row #157 returns to #157
+        for (var pi = snapIdx - 1; pi >= 0; pi--) {
+          var prevSr = snapRows[pi];
+          if (prevSr && prevSr.id) {
+            var prevLiveIdx = liveRows.findIndex(function (lr) { return lr && lr.id === prevSr.id; });
+            if (prevLiveIdx >= 0) return prevLiveIdx + 1;
+          }
+        }
+        // Or before closest following surviving neighbor
+        for (var ni = snapIdx + 1; ni < snapRows.length; ni++) {
+          var nextSr = snapRows[ni];
+          if (nextSr && nextSr.id) {
+            var nextLiveIdx = liveRows.findIndex(function (lr) { return lr && lr.id === nextSr.id; });
+            if (nextLiveIdx >= 0) return nextLiveIdx;
+          }
+        }
+        return Math.min(liveRows.length, Math.max(0, snapIdx));
+      };
+
+      // Build signature fallback for any legacy ID-less row so we never create duplicates
+      var legacyRowSigs = {};
+      liveRows.forEach(function (lr) {
+        if (!lr) return;
+        var sigParts = liveCols.map(function (c) { return String(lr[c.id] === undefined || lr[c.id] === null ? '' : lr[c.id]).trim(); });
+        legacyRowSigs[sigParts.join('\x1f')] = true;
+      });
+
       var tombMap = (merged._deletedRowIds && typeof merged._deletedRowIds === 'object') ? Object.assign({}, merged._deletedRowIds) : {};
       for (var si = 0; si < snapRows.length; si++) {
         var sr = snapRows[si];
         if (!sr) continue;
-        var lrMatch = sr.id ? liveById[sr.id] : null;
+        var srIdStr = sr.id ? String(sr.id) : '';
+        var lrMatch = srIdStr ? liveById[srIdStr] : null;
         if (!lrMatch) {
+          if (onlyRowIdMap && (!srIdStr || !onlyRowIdMap[srIdStr])) {
+            continue;
+          }
+          if (!srIdStr) {
+            var srSig = liveCols.map(function (c) { return String(sr[c.id] === undefined || sr[c.id] === null ? '' : sr[c.id]).trim(); }).join('\x1f');
+            if (legacyRowSigs[srSig]) continue;
+          }
           var copyR = fastCloneRowObj(sr);
+          if (!copyR.id) copyR.id = 'row_' + Date.now() + '_' + si + '_' + Math.random().toString(36).slice(2, 6);
+          if (!copyR._createdAt) copyR._createdAt = sr._createdAt || snapCopy.updatedAt || nowIso;
           copyR._updatedAt = nowIso;
           copyR._restoredFromAt = opts.snapTimestamp || snapCopy.updatedAt || nowIso;
+          copyR._actor = getCurrentActor();
+          if (typeof stampCellEditTimestamp === 'function') {
+            liveCols.forEach(function (c) {
+              if (c && c.id && copyR[c.id] !== undefined && copyR[c.id] !== null && String(copyR[c.id]) !== '') {
+                stampCellEditTimestamp(copyR, c.id, nowIso);
+              }
+            });
+          }
           if (copyR.id && tombMap[copyR.id]) delete tombMap[copyR.id];
-          var insertAt = Math.min(liveRows.length, si);
+          var insertAt = computeInsertIndexForRow(si);
           liveRows.splice(insertAt, 0, copyR);
-          if (copyR.id) liveById[copyR.id] = copyR;
+          liveById[copyR.id] = copyR;
+          restoredRowIds.push(copyR.id);
           restoredMissingCount++;
         } else {
+          if (onlyRowIdMap && (!onlyClearedCells || !onlyClearedCells[srIdStr])) {
+            continue;
+          }
+          var allowedCellMap = (onlyClearedCells && srIdStr) ? onlyClearedCells[srIdStr] : null;
           var rowLiveUpMs = Date.parse(lrMatch._updatedAt || lrMatch._createdAt || '') || 0;
           var rowIsNewer = snapTsMs > 0 && rowLiveUpMs > snapTsMs;
           var cellUpdatedAny = false;
@@ -11818,6 +11891,7 @@
             var c = liveCols[ci];
             if (!c || !c.id) continue;
             var cid = c.id;
+            if (allowedCellMap && !allowedCellMap[cid]) continue;
             var cellLiveMs = (lrMatch._cellTs && lrMatch._cellTs[cid]) ? (Date.parse(lrMatch._cellTs[cid]) || 0) : rowLiveUpMs;
             var cellIsNewer = snapTsMs > 0 && cellLiveMs > snapTsMs;
             var snapVal = sr[cid];
@@ -11835,7 +11909,10 @@
               cellUpdatedAny = true;
             }
           }
-          if (cellUpdatedAny) lrMatch._updatedAt = nowIso;
+          if (cellUpdatedAny) {
+            lrMatch._updatedAt = nowIso;
+            if (lrMatch.id && restoredRowIds.indexOf(lrMatch.id) === -1) restoredRowIds.push(lrMatch.id);
+          }
         }
       }
 
@@ -11843,6 +11920,9 @@
       merged.rows = liveRows;
       if (typeof isLedgerBot === 'function' && isLedgerBot(merged) && typeof recalculateLedgerBotBalances === 'function') {
         recalculateLedgerBotBalances(merged);
+      }
+      if (typeof syncAutoFormulasOnDataEdited === 'function') {
+        syncAutoFormulasOnDataEdited(merged);
       }
       merged._rev = (Number(merged._rev) || 0) + 1;
       merged.updatedAt = nowIso;
@@ -11855,7 +11935,7 @@
         state.customFolders.push(rFolder);
         saveCustomFolders();
       }
-      state.bots[idx] = sanitizeBotForSave(merged);
+      state.bots[idx] = merged._losslessExcel ? merged : sanitizeBotForSave(merged);
       state.deletedVault = state.deletedVault.filter(function (d) { return d.botId !== merged.id; });
       bumpAppPerfRev();
       if (typeof resetBotUndoBase === 'function') resetBotUndoBase(state.bots[idx]);
@@ -11863,18 +11943,22 @@
       var summaryLabel = (modeLabel ? (modeLabel + ' · ') : '') + 'Restored ' + restoredMissingCount + ' deleted row(s), ' + restoredCellsCount + ' cleared cell(s); preserved ' + (liveNewerExtraRows + preservedNewerCount) + ' newer record(s)';
       recordFolderSnapshot(state.bots[idx], 'RESTORED', summaryLabel, true);
       recordAudit('ADD', state.bots[idx], 'Safe restore on "' + state.bots[idx].name + '": ' + summaryLabel, { source: 'Restore Vault' });
-      pushBotToSupabase(state.bots[idx]);
+      if (!opts.deferCloudSync) {
+        pushBotToSupabase(state.bots[idx]);
+      }
       if (typeof scheduleOneDriveSyncForBot === 'function') scheduleOneDriveSyncForBot(state.bots[idx], 'restore');
       state.bots[idx]._restoreStats = {
         restoredMissingCount: restoredMissingCount,
         restoredCellsCount: restoredCellsCount,
-        preservedNewerCount: liveNewerExtraRows + preservedNewerCount
+        preservedNewerCount: liveNewerExtraRows + preservedNewerCount,
+        restoredRowIds: restoredRowIds
       };
       return state.bots[idx];
     }
 
-    function restoreDeletedRowFromSnapshot(botId, rowObj, sourceLabel) {
+    function restoreDeletedRowFromSnapshot(botId, rowObj, sourceLabel, opts) {
       if (!botId || !rowObj) return null;
+      opts = opts || {};
       var liveBot = state.bots.find(function (b) { return b && b.id === botId; });
       if (!liveBot) return null;
       recordFolderSnapshot(liveBot, 'BACKUP', 'Auto-backup before restoring row "' + (rowObj.id || '') + '"', true);
@@ -11888,13 +11972,204 @@
       if (existingIdx >= 0) {
         return null;
       }
+      if (!cloneR._createdAt) cloneR._createdAt = rowObj._createdAt || nowIso;
       cloneR._updatedAt = nowIso;
       cloneR._actor = getCurrentActor();
-      liveBot.rows.push(cloneR);
+      if (typeof stampCellEditTimestamp === 'function' && Array.isArray(liveBot.columns)) {
+        liveBot.columns.forEach(function (c) {
+          if (c && c.id && cloneR[c.id] !== undefined && cloneR[c.id] !== null && String(cloneR[c.id]) !== '') {
+            stampCellEditTimestamp(cloneR, c.id, nowIso);
+          }
+        });
+      }
+      var origIdx = typeof opts.origIdx === 'number' ? opts.origIdx : -1;
+      if (origIdx >= 0 && origIdx <= liveBot.rows.length) {
+        liveBot.rows.splice(origIdx, 0, cloneR);
+      } else {
+        liveBot.rows.push(cloneR);
+      }
       if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(liveBot);
       liveBot.updatedAt = nowIso;
-      updateBot(liveBot, 'ADD', sourceLabel || ('Restored deleted row "' + cloneR.id + '" from history'), { editedRow: cloneR, permission: 'editRow' });
+      liveBot._rev = (Number(liveBot._rev) || 0) + 1;
+      liveBot.lastEditedBy = getCurrentActor();
+      state.bots = state.bots.map(function (b) { return b && b.id === liveBot.id ? liveBot : b; });
+      bumpAppPerfRev();
+      saveBotsLocal();
+      var rowTitle = (typeof getRowTitle === 'function') ? getRowTitle(cloneR, liveBot.columns || [], liveBot) : cloneR.id;
+      var histMsg = sourceLabel || ('Restored deleted row #' + (origIdx >= 0 ? (origIdx + 1) : liveBot.rows.length) + ' ("' + rowTitle + '") from history');
+      recordFolderSnapshot(liveBot, 'RESTORED', histMsg, true);
+      recordAudit('ADD', liveBot, histMsg, { source: 'History Row Restore', editedRow: cloneR });
+      if (typeof resetBotUndoBase === 'function') resetBotUndoBase(liveBot);
+      if (!opts.deferCloudSync) {
+        pushBotToSupabase(liveBot);
+      }
+      if (typeof scheduleOneDriveSyncForBot === 'function') scheduleOneDriveSyncForBot(liveBot, 'restore_row');
       return cloneR;
+    }
+
+    async function resolvePreDeletionSnapshotForHistoryEntry(botId, selectedSnap, allVersionsForBot) {
+      if (!selectedSnap) return null;
+      var list = Array.isArray(allVersionsForBot)
+        ? allVersionsForBot
+        : (state.folderHistory || []).filter(function (h) { return h && h.botId === botId; });
+      var sIdx = list.findIndex(function (h) { return h && h.id === selectedSnap.id; });
+      var curBot = getHistorySnapshotObj(selectedSnap) || await ensureHistorySnapshotLoaded(selectedSnap);
+      var recordedDelRowIds = {};
+      if (selectedSnap.diffDetails && Array.isArray(selectedSnap.diffDetails.items)) {
+        selectedSnap.diffDetails.items.forEach(function (it) {
+          if (it && it.rowId && (it.kind === 'DELETED' || it.kind === 'MISSING')) {
+            recordedDelRowIds[String(it.rowId)] = true;
+          }
+        });
+      }
+      var recordedDelKeys = Object.keys(recordedDelRowIds);
+      var maxProbe = sIdx >= 0 ? list.length : 0;
+      var firstLoadedPrev = null;
+      for (var vi = sIdx + 1; vi < maxProbe; vi++) {
+        var cand = list[vi];
+        if (!cand || !hasHistorySnapshotAvailable(cand)) continue;
+        var candBot = getHistorySnapshotObj(cand) || await ensureHistorySnapshotLoaded(cand);
+        if (!candBot || !Array.isArray(candBot.rows)) continue;
+        if (!firstLoadedPrev) firstLoadedPrev = { snap: cand, bot: candBot };
+        if (recordedDelKeys.length > 0) {
+          var hasAnyRecorded = candBot.rows.some(function (r) { return r && r.id && recordedDelRowIds[String(r.id)]; });
+          if (hasAnyRecorded) return { snap: cand, bot: candBot };
+        }
+        if (curBot && typeof computeSnapshotPairDiff === 'function') {
+          var d = computeSnapshotPairDiff(candBot, curBot);
+          if ((d.deletedRows && d.deletedRows.length > 0) || (d.editedCells && d.editedCells.some(function (ec) { return ec.isMissing; }))) {
+            return { snap: cand, bot: candBot };
+          }
+        }
+      }
+      return firstLoadedPrev;
+    }
+
+    async function persistAndVerifyBotSave(botId, expectedRowIds) {
+      var targetIds = Array.isArray(expectedRowIds) ? expectedRowIds.filter(Boolean).map(String) : [];
+      var liveBot = (state.bots || []).find(function (b) { return b && b.id === botId; });
+      if (!liveBot) {
+        return { ok: false, error: 'Table record not found in memory after restore.' };
+      }
+      var missingInMem = targetIds.filter(function (rid) {
+        return !(liveBot.rows || []).some(function (r) { return r && String(r.id) === rid; });
+      });
+      if (missingInMem.length > 0) {
+        return { ok: false, error: 'Restored row(s) missing from active main table (' + missingInMem.join(', ') + ').' };
+      }
+
+      // Cancel any stale pending debounced persists/timers for this bot so older data never overwrites restored rows
+      try {
+        if (typeof _pendingPersistQueue !== 'undefined' && Array.isArray(_pendingPersistQueue)) {
+          _pendingPersistQueue = _pendingPersistQueue.filter(function (it) { return !it || !it.bot || it.bot.id !== botId; });
+        }
+        if (typeof _sbPushTimers !== 'undefined' && _sbPushTimers && _sbPushTimers[botId]) {
+          clearTimeout(_sbPushTimers[botId]);
+          delete _sbPushTimers[botId];
+        }
+      } catch (eQ) {}
+
+      // 1. Synchronous LocalStorage write + IndexedDB write + readback verification
+      var lsSavedOk = false;
+      try {
+        localStorage.setItem(STORAGE_BOTS, JSON.stringify(state.bots));
+        try { localStorage.removeItem(STORAGE_BOTS_OVERFLOW); } catch (eRmOv) {}
+        var lsRawBack = localStorage.getItem(STORAGE_BOTS);
+        if (lsRawBack) {
+          var lsParsed = JSON.parse(lsRawBack);
+          var lsBot = Array.isArray(lsParsed) ? lsParsed.find(function (b) { return b && b.id === botId; }) : null;
+          if (lsBot && Array.isArray(lsBot.rows)) {
+            lsSavedOk = targetIds.every(function (rid) {
+              return lsBot.rows.some(function (r) { return r && String(r.id) === rid; });
+            });
+          }
+        }
+      } catch (eLs) {
+        try { localStorage.setItem(STORAGE_BOTS_OVERFLOW, String(Date.now())); } catch (eOv) {}
+      }
+
+      var idbSavedOk = false;
+      try {
+        if (typeof idbPutKv === 'function' && typeof idbGetKv === 'function') {
+          var putOk = await idbPutKv(STORAGE_BOTS, state.bots);
+          if (putOk) {
+            var idbBack = await idbGetKv(STORAGE_BOTS);
+            var idbBot = Array.isArray(idbBack) ? idbBack.find(function (b) { return b && b.id === botId; }) : null;
+            if (idbBot && Array.isArray(idbBot.rows)) {
+              idbSavedOk = targetIds.every(function (rid) {
+                return idbBot.rows.some(function (r) { return r && String(r.id) === rid; });
+              });
+            }
+          }
+        }
+      } catch (eIdb) {}
+
+      // Persist History & Audit logs right away
+      try { flushVaultStateNow(); } catch (eV) {}
+      try { flushAdminStateNow(); } catch (eA) {}
+      try { if (typeof flushServerFileHistoryQueue === 'function') flushServerFileHistoryQueue(); } catch (eFh) {}
+
+      if (!lsSavedOk && !idbSavedOk) {
+        return { ok: false, error: 'Failed to verify restored row in LocalStorage and IndexedDB.' };
+      }
+
+      // 2. Supabase cloud save + readback verification if connected
+      var cloudStatus = 'local_only';
+      if (state.supabaseConfig && state.supabaseConfig.isConnected) {
+        if (typeof isAppOnline === 'function' && !isAppOnline()) {
+          if (typeof enqueueSyncItem === 'function') {
+            enqueueSyncItem({ id: 'sb_bot_' + liveBot.id, kind: 'supabase_bot_upsert', botId: liveBot.id, bot: liveBot });
+          }
+          cloudStatus = 'queued_offline';
+        } else {
+          var pushed = await pushBotToSupabase(liveBot, { verify: true });
+          if (!pushed) {
+            return {
+              ok: false,
+              localVerified: true,
+              error: 'Saved locally, but Supabase save failed: ' + (state.lastSupabaseError || 'Database rejected or could not reach Supabase.')
+            };
+          }
+          try {
+            var client = getSbClient();
+            if (client) {
+              var vr = await client.from('user_bots').select('id, bot_data, updated_at').eq('id', liveBot.id).single();
+              if (vr && vr.error) {
+                return { ok: false, localVerified: true, error: 'Supabase verification read failed: ' + (vr.error.message || 'Unknown error') };
+              }
+              var vrBotData = (vr && vr.data) ? vr.data.bot_data : null;
+              if (typeof vrBotData === 'string') {
+                try { vrBotData = JSON.parse(vrBotData); } catch (eVp) { vrBotData = null; }
+              }
+              var dbRows = (vrBotData && Array.isArray(vrBotData.rows)) ? vrBotData.rows : null;
+              if (!dbRows) {
+                return { ok: false, localVerified: true, error: 'Supabase readback returned empty rows for restored table.' };
+              }
+              var missingInDb = targetIds.filter(function (rid) {
+                return !dbRows.some(function (r) { return r && String(r.id) === rid; });
+              });
+              if (missingInDb.length > 0) {
+                return { ok: false, localVerified: true, error: 'Restored row(s) missing in Supabase verification readback.' };
+              }
+            }
+            cloudStatus = 'supabase_verified';
+          } catch (eSbVerify) {
+            return {
+              ok: false,
+              localVerified: true,
+              error: 'Supabase verification failed: ' + ((eSbVerify && eSbVerify.message) ? eSbVerify.message : 'Network error')
+            };
+          }
+        }
+      }
+
+      return {
+        ok: true,
+        lsSavedOk: lsSavedOk,
+        idbSavedOk: idbSavedOk,
+        cloudStatus: cloudStatus,
+        rowCount: (liveBot.rows || []).length
+      };
     }
 
     function restoreBotFromSnapshot(snapData, targetFolder, modeLabel, opts) {
@@ -15689,7 +15964,8 @@
     }
 
     async function pushBotToSupabase(bot, opts) {
-      if (!bot) return false;
+      if (!bot) { state.lastSupabaseError = 'No table payload provided'; return false; }
+      state.lastSupabaseError = null;
       if (!bot._sanitizedRev || bot._sanitizedRev !== bot._rev) {
         sanitizeBotForSave(bot);
         bot._sanitizedRev = bot._rev || 0;
@@ -15699,12 +15975,13 @@
       if (!isAppOnline()) {
         if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: bot });
         state.syncStatus = 'offline';
+        state.lastSupabaseError = 'Device is offline';
         renderHeaderSyncOnly();
         return false;
       }
       await ensureSupabaseSdkLoaded();
       var client = getSbClient();
-      if (!client) return false;
+      if (!client) { state.lastSupabaseError = 'Supabase client unavailable'; return false; }
       state.syncStatus = 'syncing';
       renderHeaderSyncOnly();
       try {
@@ -15713,9 +15990,11 @@
           state.authSession = null;
           if (_sbLastSessionStatus === 'network') {
             state.syncStatus = isAppOnline() ? 'syncing' : 'offline';
+            state.lastSupabaseError = 'Network error checking Supabase session';
             if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: bot });
           } else {
             state.syncStatus = hasBackendApiServer() ? 'local' : 'auth_required';
+            state.lastSupabaseError = 'Supabase login session expired or not signed in';
           }
           renderHeaderSyncOnly();
           return false;
@@ -15735,10 +16014,12 @@
         if (res.error) {
           if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: payloadBot });
           state.syncStatus = isAppOnline() ? 'error' : 'offline';
+          state.lastSupabaseError = res.error.message || 'Supabase upsert error';
           renderHeaderSyncOnly();
           return false;
         }
         removeSyncItemById('sb_bot_' + bot.id);
+        state.lastSupabaseError = null;
         state.syncStatus = 'synced';
         state.lastSyncAt = new Date().toISOString();
         renderHeaderSyncOnly();
@@ -15746,6 +16027,7 @@
       } catch (e) {
         if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: bot });
         state.syncStatus = isAppOnline() ? 'error' : 'offline';
+        state.lastSupabaseError = (e && e.message) ? e.message : 'Supabase sync exception';
         renderHeaderSyncOnly();
         return false;
       }
@@ -39031,19 +39313,89 @@
           b.onclick = function () { openModal('file_history', { botId: b.getAttribute('data-bid'), selectedSnapId: b.getAttribute('data-snap') }); };
         });
         document.querySelectorAll('.fh-restore-btn').forEach(function (b) {
-          b.onclick = function () {
+          b.onclick = async function () {
             var sid = b.getAttribute('data-snap');
             var snap = state.folderHistory.find(function (h) { return h.id === sid; });
             if (!snap) return;
-            var doHistRest = function (sb) {
-              if (!sb) return;
-              restoreBotFromSnapshot(sb, snap.folder || 'General', 'Restored version from ' + formatHistoryAge(snap.timestamp));
-              m.statusType = 'success'; m.statusMsg = 'Restored "' + snap.botName + '" (' + formatHistoryAge(snap.timestamp) + ') into folder "' + (snap.folder || 'General') + '".';
+            if (!guardWriteAction('Restore Version', 'editRow', snap.botId || snap.folder || 'General')) return;
+            b.disabled = true;
+            try {
+              var sbNow = getHistorySnapshotObj(snap) || await ensureHistorySnapshotLoaded(snap);
+              if (!sbNow) {
+                m.statusType = 'error'; m.statusMsg = 'Snapshot data could not be loaded for "' + snap.botName + '".';
+                renderBackupModal(m);
+                return;
+              }
+              var restoreSrc = sbNow;
+              var restoreOpts = { snapTimestamp: snap.timestamp, deferCloudSync: true };
+              var isDelEvent = snap.changeType === 'DELETED_DATA' || snap.changeType === 'MISSING_DATA' || snap.changeType === 'DELETED' || snap.changeType === 'FOLDER_DELETED';
+              var liveMatch = state.bots.find(function (x) { return x && x.id === snap.botId; });
+              if (isDelEvent && liveMatch) {
+                var allForBot = state.folderHistory.filter(function (h) { return h && h.botId === snap.botId; });
+                var prevPre = await resolvePreDeletionSnapshotForHistoryEntry(snap.botId, snap, allForBot);
+                if (prevPre && prevPre.bot) {
+                  var dPair = computeSnapshotPairDiff(prevPre.bot, sbNow);
+                  var liveIdMap = {};
+                  (liveMatch.rows || []).forEach(function (lr) { if (lr && lr.id) liveIdMap[lr.id] = true; });
+                  var delIdsToFix = (dPair.deletedRows || []).filter(function (dr) { return dr && dr.rowId && !liveIdMap[dr.rowId]; }).map(function (dr) { return dr.rowId; });
+                  var missCellMap = {};
+                  (dPair.editedCells || []).forEach(function (ec) {
+                    if (ec && ec.isMissing && ec.rowId && ec.colId) {
+                      if (!missCellMap[ec.rowId]) missCellMap[ec.rowId] = {};
+                      missCellMap[ec.rowId][ec.colId] = true;
+                    }
+                  });
+                  if (delIdsToFix.length > 0 || Object.keys(missCellMap).length > 0) {
+                    restoreSrc = prevPre.bot;
+                    if (delIdsToFix.length > 0) restoreOpts.onlyRowIds = delIdsToFix;
+                    if (Object.keys(missCellMap).length > 0) restoreOpts.onlyClearedCells = missCellMap;
+                    restoreOpts.snapTimestamp = (prevPre.snap && prevPre.snap.timestamp) || snap.timestamp;
+                  } else {
+                    m.statusType = 'error';
+                    m.statusMsg = 'No missing deleted rows or cleared cells found to restore: all rows from this version are already present in "' + liveMatch.name + '".';
+                    renderBackupModal(m);
+                    return;
+                  }
+                } else {
+                  m.statusType = 'error';
+                  m.statusMsg = 'Could not locate pre-deletion snapshot data for "' + snap.botName + '". Open History Details to restore individual rows.';
+                  renderBackupModal(m);
+                  return;
+                }
+              }
+              var resBot = restoreBotFromSnapshot(restoreSrc, snap.folder || 'General', 'Restored version from ' + formatHistoryAge(snap.timestamp), restoreOpts);
+              var stats = resBot && resBot._restoreStats;
+              if (!resBot) {
+                m.statusType = 'error'; m.statusMsg = 'Restore failed: target table "' + snap.botName + '" could not be created or updated.';
+                renderBackupModal(m);
+                return;
+              }
+              if (liveMatch && stats && stats.restoredMissingCount === 0 && stats.restoredCellsCount === 0) {
+                m.statusType = 'error';
+                m.statusMsg = 'Restore skipped: 0 deleted rows and 0 cleared cells were missing in "' + resBot.name + '".';
+                renderApp(); renderBackupModal(m);
+                return;
+              }
+              var vRes = await persistAndVerifyBotSave(resBot.id, (stats && stats.restoredRowIds) || []);
+              if (!vRes.ok) {
+                m.statusType = 'error'; m.statusMsg = vRes.error || 'Database verification failed after restore.';
+                renderApp(); renderBackupModal(m);
+                return;
+              }
+              state.activeBotId = resBot.id;
+              if (stats && stats.restoredMissingCount > 0 && stats.restoredRowIds && stats.restoredRowIds.length > 0) {
+                state._pendingScrollToRowId = stats.restoredRowIds[0];
+              }
+              m.statusType = 'success';
+              m.statusMsg = stats
+                ? ('Verified restore on "' + resBot.name + '": restored ' + stats.restoredMissingCount + ' deleted row(s) & ' + stats.restoredCellsCount + ' cell(s). Total rows: ' + (resBot.rows || []).length + '.')
+                : ('Verified restore of "' + snap.botName + '" (' + formatHistoryAge(snap.timestamp) + ') into folder "' + (snap.folder || 'General') + '".');
               renderApp(); renderBackupModal(m);
-            };
-            var sbNow = getHistorySnapshotObj(snap);
-            if (sbNow) doHistRest(sbNow);
-            else ensureHistorySnapshotLoaded(snap).then(doHistRest);
+            } catch (eRestBk) {
+              m.statusType = 'error';
+              m.statusMsg = 'Restore failed: ' + ((eRestBk && eRestBk.message) ? eRestBk.message : 'Unexpected error');
+              renderBackupModal(m);
+            }
           };
         });
       } else {
@@ -39415,15 +39767,37 @@
           }
         }
       } else if (isLiveSelected && allVersionsForFile.length > 0) {
-        prevOlderBot = getHistorySnapshotObj(allVersionsForFile[0]);
+        var latestHistSnap = allVersionsForFile[0];
+        prevOlderBot = getHistorySnapshotObj(latestHistSnap);
+        if (!prevOlderBot && latestHistSnap && hasHistorySnapshotAvailable(latestHistSnap)) {
+          ensureHistorySnapshotLoaded(latestHistSnap).then(function (loadedLatest) {
+            if (loadedLatest && state.modal && state.modal.type === 'file_history' && state.modal.selectedSnapId === '__LIVE__') {
+              renderFileHistoryModal(state.modal);
+            }
+          });
+        }
       } else if (selectedIdxInAll >= 0 && selectedIdxInAll + 1 < allVersionsForFile.length) {
-        prevOlderBot = getHistorySnapshotObj(allVersionsForFile[selectedIdxInAll + 1]);
+        var prevHistorySnap = allVersionsForFile[selectedIdxInAll + 1];
+        prevOlderBot = getHistorySnapshotObj(prevHistorySnap);
+        if (!prevOlderBot && prevHistorySnap && hasHistorySnapshotAvailable(prevHistorySnap)) {
+          ensureHistorySnapshotLoaded(prevHistorySnap).then(function (loadedPrev) {
+            if (loadedPrev && state.modal && state.modal.type === 'file_history' && state.modal.selectedSnapId === selectedSnap.id) {
+              renderFileHistoryModal(state.modal);
+            }
+          });
+        }
       }
 
       var pairDiff = (inspectorBot && prevOlderBot) ? computeSnapshotPairDiff(prevOlderBot, inspectorBot) : null;
       var deletedRowLookup = {};
+      var deletedRowMetaLookup = {};
       if (pairDiff && pairDiff.deletedRows) {
-        pairDiff.deletedRows.forEach(function (dr) { if (dr && dr.rowId && dr.row) deletedRowLookup[dr.rowId] = dr.row; });
+        pairDiff.deletedRows.forEach(function (dr) {
+          if (dr && dr.rowId && dr.row) {
+            deletedRowLookup[dr.rowId] = dr.row;
+            deletedRowMetaLookup[dr.rowId] = { row: dr.row, rowNum: dr.rowNum };
+          }
+        });
       }
       var highlightRowMap = {};
       if (pairDiff) {
@@ -39472,7 +39846,10 @@
       if (m.statusMsg) {
         msgNote = '<div style="padding:9px 12px;border-radius:9px;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;background:' + (m.statusType === 'error' ? '#FEF2F2;color:#991B1B;border:1px solid #FECACA;' : '#ECFDF5;color:#065F46;border:1px solid #A7F3D0;') + '">' +
           '<span>' + esc(m.statusMsg) + '</span>' +
-          (m.createdCopyBotId ? '<button type="button" id="fvh-open-copied-bot" class="btn btn-green" style="padding:4px 10px;font-size:11px;">Open New Table</button>' : '') +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+            (m.createdCopyBotId ? '<button type="button" id="fvh-open-copied-bot" class="btn btn-green" style="padding:4px 10px;font-size:11px;">Open New Table</button>' : '') +
+            (m.restoredLiveBotId ? '<button type="button" id="fvh-open-live-table" class="btn btn-green" style="padding:4px 10px;font-size:11px;">Open Main Table</button>' : '') +
+          '</div>' +
         '</div>';
       }
 
@@ -39717,16 +40094,49 @@
       if (tabDiffBtn) tabDiffBtn.onclick = function () { m.inspectorTab = 'diff'; renderFileHistoryModal(m); };
 
       document.querySelectorAll('.fvh-restore-row-btn').forEach(function (btn) {
-        btn.onclick = function () {
+        btn.onclick = async function () {
           if (!activeLiveBot || !guardWriteAction('Restore Deleted Row', 'editRow', activeLiveBot)) return;
           var rid = btn.getAttribute('data-rid');
-          var rowToRestore = deletedRowLookup[rid];
-          if (!rowToRestore) return;
-          var restoredRow = restoreDeletedRowFromSnapshot(activeLiveBot.id, rowToRestore, 'Restored deleted row from history');
-          if (restoredRow) {
+          var rowMeta = deletedRowMetaLookup[rid];
+          var rowToRestore = (rowMeta && rowMeta.row) || deletedRowLookup[rid];
+          if (!rowToRestore) {
+            m.statusType = 'error';
+            m.statusMsg = 'Could not locate original row data for "' + String(rid || '') + '".';
+            renderFileHistoryModal(m);
+            return;
+          }
+          btn.disabled = true;
+          try {
+            var origIdx = (rowMeta && typeof rowMeta.rowNum === 'number' && rowMeta.rowNum >= 1) ? (rowMeta.rowNum - 1) : -1;
+            var restoredRow = restoreDeletedRowFromSnapshot(
+              activeLiveBot.id,
+              rowToRestore,
+              'Restored deleted row' + (origIdx >= 0 ? (' #' + (origIdx + 1)) : '') + ' from history',
+              { origIdx: origIdx, deferCloudSync: true }
+            );
+            if (!restoredRow) {
+              m.statusType = 'error';
+              m.statusMsg = 'Row already exists in "' + activeLiveBot.name + '" or could not be restored.';
+              renderFileHistoryModal(m);
+              return;
+            }
+            var vResRow = await persistAndVerifyBotSave(activeLiveBot.id, [restoredRow.id]);
+            if (!vResRow.ok) {
+              m.statusType = 'error';
+              m.statusMsg = vResRow.error || 'Failed to verify database save for restored row.';
+              renderApp();
+              renderFileHistoryModal(m);
+              return;
+            }
+            m.restoredLiveBotId = activeLiveBot.id;
             m.statusType = 'success';
-            m.statusMsg = 'Safely restored deleted row into "' + activeLiveBot.name + '" without altering newer rows.';
+            m.statusMsg = 'Verified & safely restored deleted row' + (origIdx >= 0 ? (' #' + (origIdx + 1)) : '') + ' into "' + activeLiveBot.name + '" (' + vResRow.rowCount + ' total rows)' + (vResRow.cloudStatus === 'supabase_verified' ? ' — synced & verified in Supabase & Local DB.' : ' — verified in Local DB.');
+            if (state.activeBotId === activeLiveBot.id) state._pendingScrollToRowId = restoredRow.id;
             renderApp();
+            renderFileHistoryModal(m);
+          } catch (eRowR) {
+            m.statusType = 'error';
+            m.statusMsg = 'Row restore failed: ' + ((eRowR && eRowR.message) ? eRowR.message : 'Unexpected error');
             renderFileHistoryModal(m);
           }
         };
@@ -39756,23 +40166,170 @@
 
       var restSelBtn = document.getElementById('fvh-restore-selected');
       if (restSelBtn && selectedSnap && inspectorBot) {
-        restSelBtn.onclick = function () {
+        restSelBtn.onclick = async function () {
           if (!guardWriteAction('Safe Restore Version', 'editRow', activeLiveBot || meta.folder)) return;
-          var restored = safeMergeRestoreFromSnapshot(
-            inspectorBot,
-            selectedSnap.folder || meta.folder || 'General',
-            'Safe restore from ' + formatExcelDayHeading(selectedSnap.timestamp) + ' ' + formatExcelVersionTime(selectedSnap.timestamp, false),
-            { snapTimestamp: selectedSnap.timestamp }
-          );
-          var stStats = restored && restored._restoreStats;
-          m.statusType = 'success';
-          m.createdCopyBotId = null;
-          m.statusMsg = stStats
-            ? ('Safe restore completed on "' + restored.name + '": restored ' + stStats.restoredMissingCount + ' deleted row(s) & ' + stStats.restoredCellsCount + ' blank cell(s); preserved ' + stStats.preservedNewerCount + ' newer record(s).')
-            : ('Safely restored "' + (restored ? restored.name : meta.name) + '"!');
-          m.selectedSnapId = '__LIVE__';
-          renderApp();
-          renderFileHistoryModal(m);
+          restSelBtn.disabled = true;
+          restSelBtn.textContent = 'Restoring & Verifying...';
+          try {
+            var targetFolder = selectedSnap.folder || meta.folder || 'General';
+            var modeLabel = 'Safe restore from ' + formatExcelDayHeading(selectedSnap.timestamp) + ' ' + formatExcelVersionTime(selectedSnap.timestamp, false);
+            var sourceSnapBot = inspectorBot;
+            var mergeOpts = { snapTimestamp: selectedSnap.timestamp, deferCloudSync: true };
+
+            var isDeletionHistoryEntry = (
+              selectedSnap.changeType === 'DELETED_DATA' ||
+              selectedSnap.changeType === 'MISSING_DATA' ||
+              selectedSnap.changeType === 'DELETED' ||
+              selectedSnap.changeType === 'FOLDER_DELETED'
+            );
+
+            // Check whether inspectorBot itself actually has any rows/cells to restore against activeLiveBot
+            var countDirectRestorable = function (candidateBot, liveRef) {
+              if (!candidateBot || !liveRef) return { rows: 0, cells: 0 };
+              var liveIdSet = {};
+              var liveRowMap = {};
+              (liveRef.rows || []).forEach(function (lr) {
+                if (lr && lr.id) { liveIdSet[lr.id] = true; liveRowMap[lr.id] = lr; }
+              });
+              var missingRows = 0;
+              var missingCells = 0;
+              var colsList = liveRef.columns || [];
+              (candidateBot.rows || []).forEach(function (sr) {
+                if (!sr) return;
+                if (sr.id && !liveIdSet[sr.id]) {
+                  missingRows++;
+                } else if (sr.id && liveRowMap[sr.id]) {
+                  var lr = liveRowMap[sr.id];
+                  colsList.forEach(function (c) {
+                    if (!c || !c.id) return;
+                    var sv = sr[c.id];
+                    var lv = lr[c.id];
+                    var sHas = sv !== undefined && sv !== null && String(sv) !== '';
+                    var lEmpty = lv === undefined || lv === null || String(lv) === '';
+                    if (sHas && lEmpty) missingCells++;
+                  });
+                }
+              });
+              return { rows: missingRows, cells: missingCells };
+            };
+
+            var directStats = activeLiveBot ? countDirectRestorable(inspectorBot, activeLiveBot) : { rows: (inspectorBot.rows || []).length, cells: 0 };
+
+            // When user clicks Safe Restore on a DELETED_DATA/MISSING_DATA event (whose snapshot is POST-deletion and lacks row #157)
+            // OR when the selected snapshot has 0 direct missing rows vs live while comparison/pre-deletion snapshot HAS the deleted rows:
+            if (activeLiveBot && (isDeletionHistoryEntry || (directStats.rows === 0 && directStats.cells === 0))) {
+              var resolvedPrev = prevOlderBot
+                ? { snap: null, bot: prevOlderBot }
+                : await resolvePreDeletionSnapshotForHistoryEntry(activeLiveBot.id, selectedSnap, allVersionsForFile);
+              var preDelBot = resolvedPrev && resolvedPrev.bot ? resolvedPrev.bot : null;
+
+              // If direct prevOlderBot still lacked recorded deleted row IDs, scan earlier snapshots
+              if ((!preDelBot || (computeSnapshotPairDiff(preDelBot, inspectorBot).deletedRows.length === 0 && isDeletionHistoryEntry)) && allVersionsForFile.length > 1) {
+                var deeperPrev = await resolvePreDeletionSnapshotForHistoryEntry(activeLiveBot.id, selectedSnap, allVersionsForFile);
+                if (deeperPrev && deeperPrev.bot) {
+                  resolvedPrev = deeperPrev;
+                  preDelBot = deeperPrev.bot;
+                }
+              }
+
+              if (preDelBot) {
+                var liveIdSetNow = {};
+                (activeLiveBot.rows || []).forEach(function (lr) { if (lr && lr.id) liveIdSetNow[String(lr.id)] = true; });
+                var effectivePair = computeSnapshotPairDiff(preDelBot, inspectorBot);
+                var delRowIdsTarget = (effectivePair.deletedRows || [])
+                  .filter(function (dr) { return dr && dr.rowId && !liveIdSetNow[String(dr.rowId)]; })
+                  .map(function (dr) { return dr.rowId; });
+                var clearedCellsTarget = {};
+                (effectivePair.editedCells || []).forEach(function (ec) {
+                  if (ec && ec.isMissing && ec.rowId && ec.colId) {
+                    if (!clearedCellsTarget[ec.rowId]) clearedCellsTarget[ec.rowId] = {};
+                    clearedCellsTarget[ec.rowId][ec.colId] = true;
+                  }
+                });
+
+                if (delRowIdsTarget.length > 0 || Object.keys(clearedCellsTarget).length > 0) {
+                  sourceSnapBot = preDelBot;
+                  if (delRowIdsTarget.length > 0) mergeOpts.onlyRowIds = delRowIdsTarget;
+                  if (Object.keys(clearedCellsTarget).length > 0) mergeOpts.onlyClearedCells = clearedCellsTarget;
+                  mergeOpts.snapTimestamp = (resolvedPrev && resolvedPrev.snap && resolvedPrev.snap.timestamp) || selectedSnap.timestamp;
+                } else {
+                  // Fallback: check if preDelBot directly has any rows missing from activeLiveBot
+                  var prevDirect = countDirectRestorable(preDelBot, activeLiveBot);
+                  if (prevDirect.rows > 0 || prevDirect.cells > 0) {
+                    sourceSnapBot = preDelBot;
+                    mergeOpts.snapTimestamp = (resolvedPrev && resolvedPrev.snap && resolvedPrev.snap.timestamp) || selectedSnap.timestamp;
+                  }
+                }
+              }
+            }
+
+            // Final check when activeLiveBot already exists: avoid misleading "Restored 0 deleted row(s)" success
+            if (activeLiveBot) {
+              var finalPreviewCounts = countDirectRestorable(sourceSnapBot, activeLiveBot);
+              var willRestoreRows = mergeOpts.onlyRowIds ? mergeOpts.onlyRowIds.length : finalPreviewCounts.rows;
+              var willRestoreCells = mergeOpts.onlyClearedCells ? Object.keys(mergeOpts.onlyClearedCells).length : finalPreviewCounts.cells;
+              if (willRestoreRows === 0 && willRestoreCells === 0) {
+                m.statusType = 'error';
+                m.createdCopyBotId = null;
+                m.restoredLiveBotId = null;
+                m.statusMsg = 'No missing deleted rows or cleared cells found to restore: all rows from this version are already present in "' + activeLiveBot.name + '".';
+                renderFileHistoryModal(m);
+                return;
+              }
+            }
+
+            var restored = safeMergeRestoreFromSnapshot(sourceSnapBot, targetFolder, modeLabel, mergeOpts);
+            if (!restored) {
+              m.statusType = 'error';
+              m.statusMsg = 'Restore failed: snapshot data could not be merged into "' + meta.name + '".';
+              renderFileHistoryModal(m);
+              return;
+            }
+            var stStats = restored._restoreStats || { restoredMissingCount: 0, restoredCellsCount: 0, preservedNewerCount: 0, restoredRowIds: [] };
+            if (activeLiveBot && stStats.restoredMissingCount === 0 && stStats.restoredCellsCount === 0) {
+              m.statusType = 'error';
+              m.statusMsg = 'Restore failed: 0 rows and 0 cells were restored into "' + restored.name + '".';
+              renderApp();
+              renderFileHistoryModal(m);
+              return;
+            }
+
+            var expectedIds = (stStats.restoredRowIds && stStats.restoredRowIds.length > 0)
+              ? stStats.restoredRowIds
+              : ((restored.rows || []).length > 0 && restored.rows[0].id ? [restored.rows[0].id] : []);
+            var verifyRes = await persistAndVerifyBotSave(restored.id, expectedIds);
+            if (!verifyRes.ok) {
+              m.statusType = 'error';
+              m.restoredLiveBotId = restored.id;
+              m.statusMsg = verifyRes.error || 'Database verification failed after restoration.';
+              renderApp();
+              renderFileHistoryModal(m);
+              return;
+            }
+
+            m.createdCopyBotId = null;
+            m.restoredLiveBotId = restored.id;
+            m.statusType = 'success';
+            var dbBadge = verifyRes.cloudStatus === 'supabase_verified'
+              ? ' · Verified saved in Supabase & Local DB.'
+              : (verifyRes.cloudStatus === 'queued_offline'
+                  ? ' · Verified saved locally (queued for Supabase online sync).'
+                  : ' · Verified saved in LocalStorage & IndexedDB.');
+            m.statusMsg = 'Safe restore verified on "' + restored.name + '": restored ' + stStats.restoredMissingCount + ' deleted row(s) & ' + stStats.restoredCellsCount + ' cleared cell(s) (Total: ' + (restored.rows || []).length + ' rows); preserved ' + stStats.preservedNewerCount + ' newer record(s)' + dbBadge;
+
+            // Keep original deletion history AND highlight restored row immediately in live main table
+            state.activeBotId = restored.id;
+            if (stStats.restoredRowIds && stStats.restoredRowIds.length > 0) {
+              state._pendingScrollToRowId = stStats.restoredRowIds[0];
+            }
+            if (typeof resetBotUndoBase === 'function') resetBotUndoBase(restored);
+            renderApp();
+            renderFileHistoryModal(m);
+          } catch (eRestSel) {
+            m.statusType = 'error';
+            m.statusMsg = 'Safe restore failed: ' + ((eRestSel && eRestSel.message) ? eRestSel.message : 'Unexpected error');
+            renderFileHistoryModal(m);
+          }
         };
       }
 
@@ -39825,6 +40382,18 @@
           state.selectedRowIds = {};
           state.editingCell = null;
           state._resetTableScroll = true;
+          renderApp();
+        };
+      }
+      var openLiveBtn = document.getElementById('fvh-open-live-table');
+      if (openLiveBtn && m.restoredLiveBotId) {
+        openLiveBtn.onclick = function () {
+          var openLiveId = m.restoredLiveBotId;
+          closeModal();
+          state.activeBotId = openLiveId;
+          state.selectedRowIds = {};
+          state.editingCell = null;
+          if (!state._pendingScrollToRowId) state._resetTableScroll = true;
           renderApp();
         };
       }
