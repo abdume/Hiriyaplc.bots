@@ -6204,6 +6204,9 @@
       // Table view UI
       tableSearchOpen: false,
       tableSearchQuery: '',
+      tableFiltersByBot: {},
+      tableSortByBot: {},
+      saveVerification: { status: 'ok', lastVerifiedAt: null, idbOk: true, lsOk: true },
       selectedRowIds: {},
       editingCell: null,
       cellMenu: null,
@@ -8788,13 +8791,18 @@
     }
 
     function idbPutKv(key, value) {
-      openOfflineIdb().then(function (db) {
-        if (!db) return;
-        try {
-          var tx = db.transaction('kv_cache', 'readwrite');
-          tx.objectStore('kv_cache').put({ key: String(key), value: value, updatedAt: Date.now() });
-        } catch (e) {}
-      });
+      return openOfflineIdb().then(function (db) {
+        if (!db) return false;
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction('kv_cache', 'readwrite');
+            tx.oncomplete = function () { resolve(true); };
+            tx.onerror = function () { resolve(false); };
+            tx.onabort = function () { resolve(false); };
+            tx.objectStore('kv_cache').put({ key: String(key), value: value, updatedAt: Date.now() });
+          } catch (e) { resolve(false); }
+        });
+      }).catch(function () { return false; });
     }
 
     function idbGetKv(key) {
@@ -9114,15 +9122,33 @@
         await listOfflineSyncItems();
         var hasOverflowFlag = false;
         try { hasOverflowFlag = Boolean(localStorage.getItem(STORAGE_BOTS_OVERFLOW)); } catch (eOv) {}
-        var shouldPreferIdbBots = hasOverflowFlag || !state.bots || state.bots.length === 0;
-        var cachedBots = shouldPreferIdbBots ? await idbGetKv(STORAGE_BOTS) : null;
-        if (shouldPreferIdbBots && Array.isArray(cachedBots) && cachedBots.length > 0) {
-          var tombIdb = (typeof loadDeletedTombstonesRaw === 'function') ? loadDeletedTombstonesRaw() : null;
-          state.bots = cachedBots
+        var cachedBots = await idbGetKv(STORAGE_BOTS);
+        var tombIdb = (typeof loadDeletedTombstonesRaw === 'function') ? loadDeletedTombstonesRaw() : null;
+        if (Array.isArray(cachedBots) && cachedBots.length > 0) {
+          var cleanIdbBots = cachedBots
             .filter(function (b) {
               return b && b.id !== SECURITY_BOT_ID && b.id !== NOTIFICATION_BOT_ID && b.id !== ACTIVITY_BOT_ID && (!tombIdb || !isBotTombstonedWith(b, tombIdb));
             })
             .map(sanitizeBotForSave);
+          if (hasOverflowFlag || !state.bots || state.bots.length === 0) {
+            state.bots = cleanIdbBots;
+          } else if (typeof mergeBotRecordsSafely === 'function') {
+            var lsMap = {};
+            (state.bots || []).forEach(function (lb) { if (lb && lb.id) lsMap[lb.id] = lb; });
+            var idbMap = {};
+            cleanIdbBots.forEach(function (ib) { if (ib && ib.id) idbMap[ib.id] = ib; });
+            var hydratedMerged = [];
+            var seenHydId = {};
+            (state.bots || []).forEach(function (lb) {
+              if (!lb || !lb.id) return;
+              seenHydId[lb.id] = true;
+              hydratedMerged.push(idbMap[lb.id] ? mergeBotRecordsSafely(lb, idbMap[lb.id]) : lb);
+            });
+            cleanIdbBots.forEach(function (ib) {
+              if (ib && ib.id && !seenHydId[ib.id]) hydratedMerged.push(ib);
+            });
+            state.bots = hydratedMerged.map(sanitizeBotForSave);
+          }
           saveBotsLocal({ defer: true });
           purgeTombstonedDataFromState();
           renderApp(true);
@@ -9140,16 +9166,31 @@
         if (Array.isArray(cachedDeleted) && cachedDeleted.length > 0) {
           var seenDel = {};
           var mergedDel = [];
+          var cutoffVaultMs = Date.now() - (typeof MAX_HISTORY_MS === 'number' ? MAX_HISTORY_MS : (300 * 86400000));
           (state.deletedVault || []).concat(cachedDeleted).forEach(function (d) {
-            if (d && d.id && !seenDel[d.id]) { seenDel[d.id] = true; mergedDel.push(d); }
+            if (!d || !d.id || seenDel[d.id]) return;
+            var dTs = Date.parse(d.deletedAt || '') || 0;
+            if (dTs > 0 && dTs < cutoffVaultMs) return;
+            seenDel[d.id] = true;
+            mergedDel.push(d);
           });
           mergedDel.sort(function (a, b) { return (Date.parse(b.deletedAt || '') || 0) - (Date.parse(a.deletedAt || '') || 0); });
-          state.deletedVault = mergedDel.slice(0, 200);
+          state.deletedVault = mergedDel.slice(0, 500);
+        }
+        var cachedAudit = await idbGetKv(STORAGE_AUDIT_LOGS);
+        if (Array.isArray(cachedAudit) && cachedAudit.length > 0) {
+          var auditById = {};
+          (state.auditLogs || []).concat(cachedAudit).forEach(function (al) {
+            if (al && al.id && !auditById[al.id]) auditById[al.id] = al;
+          });
+          var mergedAudit = Object.keys(auditById).map(function (k) { return auditById[k]; });
+          state.auditLogs = (typeof pruneAuditLogs300Days === 'function') ? pruneAuditLogs300Days(mergedAudit) : mergedAudit;
         }
         var cachedHist = await idbGetKv(STORAGE_FOLDER_HISTORY);
         if (Array.isArray(cachedHist) && cachedHist.length > 0 && typeof mergeExternalHistoryRecords === 'function') {
           mergeExternalHistoryRecords(cachedHist, { skipServerSync: true });
         }
+        if (typeof ensureInitialFolderManifest === 'function') ensureInitialFolderManifest();
         if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
         if (!_tbIdbMirrorScheduled) {
           _tbIdbMirrorScheduled = true;
@@ -9159,6 +9200,7 @@
               idbPutKv(STORAGE_CUSTOM_FOLDERS, state.customFolders || []);
               idbPutKv(STORAGE_ADMIN_CFG, state.adminConfig || {});
               idbPutKv(STORAGE_NOTIFICATIONS, (state.notifications || []).slice(0, 200));
+              idbPutKv(STORAGE_AUDIT_LOGS, (typeof pruneAuditLogs300Days === 'function') ? pruneAuditLogs300Days(state.auditLogs) : (state.auditLogs || []));
               if (typeof seedInitialSnapshotCacheFromMemory === 'function') seedInitialSnapshotCacheFromMemory();
             } catch (eMir) {}
           }, 1800);
@@ -9208,13 +9250,27 @@
         else clearTimeout(_saveBotsTimer);
         _saveBotsTimer = null;
       }
+      var lsOk = false;
       try {
         localStorage.setItem(STORAGE_BOTS, JSON.stringify(state.bots));
         try { localStorage.removeItem(STORAGE_BOTS_OVERFLOW); } catch (eRm) {}
+        lsOk = true;
       } catch (e) {
         try { localStorage.setItem(STORAGE_BOTS_OVERFLOW, String(Date.now())); } catch (eOvSet) {}
       }
-      idbPutKv(STORAGE_BOTS, state.bots);
+      if (!state.saveVerification) state.saveVerification = { status: 'ok', lastVerifiedAt: null, idbOk: true, lsOk: lsOk };
+      state.saveVerification.lsOk = lsOk;
+      var botsPayload = state.bots;
+      idbPutKv(STORAGE_BOTS, botsPayload).then(function (idbOk) {
+        state.saveVerification.idbOk = Boolean(idbOk);
+        state.saveVerification.lastVerifiedAt = new Date().toISOString();
+        if (lsOk || idbOk) {
+          state.saveVerification.status = 'ok';
+        } else {
+          state.saveVerification.status = 'error';
+          if (typeof showToast === 'function') showToast('Warning: Local storage save could not be verified — check available space.');
+        }
+      });
     }
     function saveBotsLocal(opts) {
       if (opts && opts.defer) {
@@ -9234,15 +9290,21 @@
         clearTimeout(_saveAdminTimer);
         _saveAdminTimer = null;
       }
+      if (typeof pruneAuditLogs300Days === 'function') {
+        state.auditLogs = pruneAuditLogs300Days(state.auditLogs);
+      }
+      var allLogs = Array.isArray(state.auditLogs) ? state.auditLogs : [];
       try {
-        localStorage.setItem(STORAGE_AUDIT_LOGS, JSON.stringify(state.auditLogs.slice(0, 250)));
+        localStorage.setItem(STORAGE_AUDIT_LOGS, JSON.stringify(allLogs.slice(0, 350)));
         localStorage.setItem(STORAGE_USERS, JSON.stringify(state.workspaceUsers));
         localStorage.setItem(STORAGE_ADMIN_CFG, JSON.stringify(state.adminConfig));
         localStorage.setItem(STORAGE_TG_OFFSET, JSON.stringify(state.tgOffsets));
-      } catch (e) {}
+      } catch (e) {
+        try { localStorage.setItem(STORAGE_AUDIT_LOGS, JSON.stringify(allLogs.slice(0, 120))); } catch (e2) {}
+      }
       idbPutKv(STORAGE_ADMIN_CFG, state.adminConfig);
       idbPutKv(STORAGE_USERS, state.workspaceUsers);
-      idbPutKv(STORAGE_AUDIT_LOGS, state.auditLogs.slice(0, 250));
+      idbPutKv(STORAGE_AUDIT_LOGS, allLogs);
     }
     function saveAdminState(opts) {
       if (opts && opts.defer) {
@@ -10551,6 +10613,207 @@
       }
     }
 
+    function pruneAuditLogs300Days(logs) {
+      var list = Array.isArray(logs) ? logs : [];
+      var maxMs = (typeof MAX_HISTORY_MS === 'number' && MAX_HISTORY_MS > 0) ? MAX_HISTORY_MS : (300 * 86400000);
+      var cutoffMs = Date.now() - maxMs;
+      var filtered = [];
+      for (var i = 0; i < list.length; i++) {
+        var it = list[i];
+        if (!it) continue;
+        var ts = Date.parse(it.timestamp || '');
+        if (!isNaN(ts) && ts > 0 && ts < cutoffMs) continue;
+        filtered.push(it);
+      }
+      filtered.sort(function (a, b) {
+        return (Date.parse((b && b.timestamp) || '') || 0) - (Date.parse((a && a.timestamp) || '') || 0);
+      });
+      return filtered.slice(0, 8000);
+    }
+
+    function stampCellEditTimestamp(row, colId, tsIso) {
+      if (!row || typeof row !== 'object' || !colId) return;
+      var stamp = tsIso || new Date().toISOString();
+      if (!row._cellTs || typeof row._cellTs !== 'object') row._cellTs = {};
+      row._cellTs[colId] = stamp;
+      row._updatedAt = stamp;
+    }
+
+    function markRowDeletedTombstone(bot, rowOrId, tsIso) {
+      if (!bot || typeof bot !== 'object') return;
+      var rid = (rowOrId && typeof rowOrId === 'object') ? rowOrId.id : rowOrId;
+      if (!rid) return;
+      if (!bot._deletedRowIds || typeof bot._deletedRowIds !== 'object') bot._deletedRowIds = {};
+      bot._deletedRowIds[String(rid)] = tsIso || new Date().toISOString();
+      var keys = Object.keys(bot._deletedRowIds);
+      if (keys.length > 5000) {
+        keys.sort(function (a, b) {
+          return (Date.parse(bot._deletedRowIds[a] || '') || 0) - (Date.parse(bot._deletedRowIds[b] || '') || 0);
+        });
+        for (var i = 0; i < keys.length - 5000; i++) {
+          delete bot._deletedRowIds[keys[i]];
+        }
+      }
+    }
+
+    function mergeBotRecordsSafely(localBot, remoteBot) {
+      if (!localBot && !remoteBot) return null;
+      if (!localBot) return sanitizeBotForSave(fastCloneBotObj(remoteBot));
+      if (!remoteBot) return sanitizeBotForSave(fastCloneBotObj(localBot));
+      var lt = Date.parse(localBot.updatedAt || '') || 0;
+      var rt = Date.parse(remoteBot.updatedAt || '') || 0;
+      var primary = lt >= rt ? localBot : remoteBot;
+      var secondary = lt >= rt ? remoteBot : localBot;
+      var merged = fastCloneBotObj(primary);
+      merged._losslessExcel = Boolean(localBot._losslessExcel || remoteBot._losslessExcel);
+      merged.isLedgerTable = (primary.isLedgerTable !== undefined) ? primary.isLedgerTable : secondary.isLedgerTable;
+
+      // Union columns without losing columns created on either side
+      var pCols = Array.isArray(primary.columns) ? primary.columns : [];
+      var sCols = Array.isArray(secondary.columns) ? secondary.columns : [];
+      var mergedCols = fastCloneCols(pCols);
+      var seenColId = {};
+      for (var pci = 0; pci < mergedCols.length; pci++) {
+        if (mergedCols[pci] && mergedCols[pci].id) seenColId[mergedCols[pci].id] = true;
+      }
+      for (var sci = 0; sci < sCols.length; sci++) {
+        var sc = sCols[sci];
+        if (sc && sc.id && !seenColId[sc.id]) {
+          seenColId[sc.id] = true;
+          mergedCols.push(fastCloneCols([sc])[0]);
+        }
+      }
+      merged.columns = mergedCols;
+
+      // Merge deleted-row tombstones
+      var tombMap = {};
+      var lTomb = (localBot._deletedRowIds && typeof localBot._deletedRowIds === 'object') ? localBot._deletedRowIds : {};
+      var rTomb = (remoteBot._deletedRowIds && typeof remoteBot._deletedRowIds === 'object') ? remoteBot._deletedRowIds : {};
+      [lTomb, rTomb].forEach(function (srcT) {
+        Object.keys(srcT).forEach(function (rid) {
+          var tMs = Date.parse(srcT[rid] || '') || 0;
+          var prevMs = Date.parse(tombMap[rid] || '') || 0;
+          if (!tombMap[rid] || tMs >= prevMs) {
+            tombMap[rid] = srcT[rid] || new Date().toISOString();
+          }
+        });
+      });
+
+      var pRows = Array.isArray(primary.rows) ? primary.rows : [];
+      var sRows = Array.isArray(secondary.rows) ? secondary.rows : [];
+      var pById = {};
+      var sById = {};
+      for (var pri = 0; pri < pRows.length; pri++) {
+        var pr = pRows[pri];
+        if (pr && pr.id) pById[pr.id] = pr;
+      }
+      for (var sri = 0; sri < sRows.length; sri++) {
+        var sr = sRows[sri];
+        if (sr && sr.id) sById[sr.id] = sr;
+      }
+
+      var mergedRows = [];
+      var seenRowId = {};
+      var mergeRowPair = function (rA, rB) {
+        if (!rB) return fastCloneRowObj(rA);
+        var tA = Date.parse(rA._updatedAt || rA._createdAt || '') || lt;
+        var tB = Date.parse(rB._updatedAt || rB._createdAt || '') || rt;
+        var winRow = tA >= tB ? rA : rB;
+        var loseRow = tA >= tB ? rB : rA;
+        var outRow = fastCloneRowObj(winRow);
+        var cellTsOut = Object.assign({}, (loseRow._cellTs || {}), (winRow._cellTs || {}));
+        for (var ci = 0; ci < mergedCols.length; ci++) {
+          var colObj = mergedCols[ci];
+          if (!colObj || !colObj.id) continue;
+          var cid = colObj.id;
+          var cTsA = (rA._cellTs && rA._cellTs[cid]) ? (Date.parse(rA._cellTs[cid]) || 0) : tA;
+          var cTsB = (rB._cellTs && rB._cellTs[cid]) ? (Date.parse(rB._cellTs[cid]) || 0) : tB;
+          if (cTsA > cTsB) {
+            if (rA[cid] !== undefined) outRow[cid] = rA[cid];
+            if (rA._cellTs && rA._cellTs[cid]) cellTsOut[cid] = rA._cellTs[cid];
+          } else if (cTsB > cTsA) {
+            if (rB[cid] !== undefined) outRow[cid] = rB[cid];
+            if (rB._cellTs && rB._cellTs[cid]) cellTsOut[cid] = rB._cellTs[cid];
+          } else if ((outRow[cid] === undefined || outRow[cid] === null || outRow[cid] === '') && loseRow[cid] !== undefined && loseRow[cid] !== '') {
+            outRow[cid] = loseRow[cid];
+          }
+        }
+        if (Object.keys(cellTsOut).length > 0) outRow._cellTs = cellTsOut;
+        if (rA._comments || rB._comments) {
+          var cMap = {};
+          [loseRow._comments || {}, winRow._comments || {}].forEach(function (cm) {
+            Object.keys(cm).forEach(function (ck) {
+              var curC = cm[ck];
+              if (!curC) return;
+              if (!cMap[ck] || (Date.parse(curC.updatedAt || '') || 0) >= (Date.parse(cMap[ck].updatedAt || '') || 0)) {
+                cMap[ck] = typeof curC === 'object' ? Object.assign({}, curC) : curC;
+              }
+            });
+          });
+          if (Object.keys(cMap).length > 0) outRow._comments = cMap;
+        }
+        if (Array.isArray(rA._paymentHistory) || Array.isArray(rB._paymentHistory)) {
+          var phMap = {};
+          var phList = [];
+          (Array.isArray(loseRow._paymentHistory) ? loseRow._paymentHistory : []).concat(Array.isArray(winRow._paymentHistory) ? winRow._paymentHistory : []).forEach(function (ph) {
+            if (!ph) return;
+            var pk = ph.id || (String(ph.amount || '') + '::' + String(ph.date || '') + '::' + String(ph.createdAt || ''));
+            if (!phMap[pk]) { phMap[pk] = true; phList.push(Object.assign({}, ph)); }
+          });
+          if (phList.length > 0) outRow._paymentHistory = phList;
+        }
+        if (rA._createdAt || rB._createdAt) {
+          var caA = Date.parse(rA._createdAt || '') || Infinity;
+          var caB = Date.parse(rB._createdAt || '') || Infinity;
+          var minCa = Math.min(caA, caB);
+          if (isFinite(minCa)) outRow._createdAt = new Date(minCa).toISOString();
+        }
+        var maxUpMs = Math.max(tA, tB);
+        if (maxUpMs > 0) outRow._updatedAt = new Date(maxUpMs).toISOString();
+        return outRow;
+      };
+
+      var shouldDropDeleted = function (rowObj, onlyOnOneSide) {
+        if (!rowObj || !rowObj.id) return false;
+        var delIso = tombMap[rowObj.id];
+        if (!delIso) return false;
+        var delMs = Date.parse(delIso) || 0;
+        var rowUpMs = Date.parse(rowObj._updatedAt || rowObj._createdAt || '') || 0;
+        if (onlyOnOneSide) return delMs >= rowUpMs;
+        return delMs > rowUpMs;
+      };
+
+      for (var i = 0; i < pRows.length; i++) {
+        var rP = pRows[i];
+        if (!rP) continue;
+        if (!rP.id) { mergedRows.push(fastCloneRowObj(rP)); continue; }
+        seenRowId[rP.id] = true;
+        var rS = sById[rP.id];
+        if (!rS) {
+          if (!shouldDropDeleted(rP, true)) mergedRows.push(fastCloneRowObj(rP));
+        } else {
+          if (!shouldDropDeleted(rP, false) || (Date.parse(rS._updatedAt || '') || 0) > (Date.parse(tombMap[rP.id] || '') || 0)) {
+            mergedRows.push(mergeRowPair(rP, rS));
+          }
+        }
+      }
+      for (var j = 0; j < sRows.length; j++) {
+        var rSOnly = sRows[j];
+        if (!rSOnly || (rSOnly.id && seenRowId[rSOnly.id])) continue;
+        if (rSOnly.id) seenRowId[rSOnly.id] = true;
+        if (!shouldDropDeleted(rSOnly, true)) mergedRows.push(fastCloneRowObj(rSOnly));
+      }
+      merged.rows = mergedRows;
+      if (Object.keys(tombMap).length > 0) merged._deletedRowIds = tombMap;
+      merged.updatedAt = new Date(Math.max(lt, rt, Date.now() ? 0 : 0)).toISOString();
+      if (lt > 0 || rt > 0) merged.updatedAt = new Date(Math.max(lt, rt)).toISOString();
+      merged._rev = Math.max(Number(localBot._rev) || 0, Number(remoteBot._rev) || 0) + (mergedRows.length !== pRows.length ? 1 : 0);
+      if (typeof isLedgerBot === 'function' && isLedgerBot(merged) && typeof recalculateLedgerBotBalances === 'function') {
+        recalculateLedgerBotBalances(merged);
+      }
+      return sanitizeBotForSave(merged);
+    }
+
     function recordAudit(action, bot, summary, extra) {
       extra = extra || {};
       var idInfo = getClientIdentityDetails();
@@ -10587,7 +10850,7 @@
         changeReport: cr
       };
       state.auditLogs.unshift(entry);
-      if (state.auditLogs.length > 250) state.auditLogs = state.auditLogs.slice(0, 250);
+      state.auditLogs = pruneAuditLogs300Days(state.auditLogs);
       touchWorkspaceUser(actor, action, source, bName, entry);
       saveAdminState({ defer: true });
       pushAuditLogToSupabase(entry);
@@ -10892,7 +11155,7 @@
           if (!d) return false;
           var dTs = Date.parse(d.deletedAt || '') || 0;
           return dTs <= 0 || dTs >= cutoffMs;
-        }).slice(0, 300);
+        }).slice(0, 500);
       }
     }
 
@@ -11108,7 +11371,7 @@
     function extractHistoryDiffDetails(changeReport, bot, prevManifest, fallbackSummary) {
       var details = { addedCount: 0, deletedCount: 0, missingCount: 0, editedCount: 0, items: [] };
       if (changeReport && Array.isArray(changeReport.items) && changeReport.items.length > 0) {
-        for (var i = 0; i < changeReport.items.length && details.items.length < 50; i++) {
+        for (var i = 0; i < changeReport.items.length && details.items.length < 250; i++) {
           var it = changeReport.items[i];
           if (!it) continue;
           var ct = String(it.changeType || 'EDITED').toUpperCase();
@@ -11128,6 +11391,9 @@
           }
           details.items.push({
             kind: ct,
+            rowId: it.rowId ? String(it.rowId) : undefined,
+            colId: it.colId ? String(it.colId) : undefined,
+            timestamp: it.timestamp || undefined,
             rowLabel: String(it.rowLabel || ''),
             field: String(it.field || ''),
             before: beforeStr,
@@ -11189,6 +11455,7 @@
               editedCells.push({
                 rowNum: ni + 1,
                 rowId: nr.id,
+                colId: c.id,
                 rowLabel: labelNew,
                 colName: c.name || c.id,
                 isMissing: becameMissing,
@@ -11451,37 +11718,187 @@
       };
     }
 
-    function restoreBotFromSnapshot(snapData, targetFolder, modeLabel) {
+    function safeMergeRestoreFromSnapshot(snapData, targetFolder, modeLabel, opts) {
       if (!snapData || !snapData.id) return null;
-      var restored = JSON.parse(JSON.stringify(snapData));
-      delete restored.isSampleSeed;
-      if (targetFolder) restored.folder = targetFolder;
-      if (typeof isLedgerBot === 'function' && isLedgerBot(restored) && typeof recalculateLedgerBotBalances === 'function') {
-        recalculateLedgerBotBalances(restored);
+      opts = opts || {};
+      var nowIso = new Date().toISOString();
+      var snapCopy = JSON.parse(JSON.stringify(snapData));
+      delete snapCopy.isSampleSeed;
+      var idx = state.bots.findIndex(function (b) { return b && b.id === snapCopy.id; });
+      if (idx < 0 || opts.replaceExact) {
+        if (idx >= 0 && !opts.skipBackup) {
+          recordFolderSnapshot(state.bots[idx], 'BACKUP', 'Auto-backup before restore (' + (state.bots[idx].rows || []).length + ' rows)', true);
+        }
+        if (targetFolder) snapCopy.folder = targetFolder;
+        if (typeof isLedgerBot === 'function' && isLedgerBot(snapCopy) && typeof recalculateLedgerBotBalances === 'function') {
+          recalculateLedgerBotBalances(snapCopy);
+        }
+        snapCopy._rev = (Number(snapCopy._rev) || 0) + 1;
+        snapCopy.updatedAt = nowIso;
+        snapCopy.lastEditedBy = getCurrentActor();
+        var rFolder0 = snapCopy.folder || 'General';
+        if (clearFolderTombstone(rFolder0, snapCopy.id)) {
+          pushSharedSecurityState('restore_bot');
+        }
+        if ((state.customFolders || []).indexOf(rFolder0) === -1) {
+          state.customFolders.push(rFolder0);
+          saveCustomFolders();
+        }
+        if (idx >= 0) state.bots[idx] = snapCopy;
+        else state.bots.unshift(snapCopy);
+        state.deletedVault = state.deletedVault.filter(function (d) { return d.botId !== snapCopy.id; });
+        bumpAppPerfRev();
+        if (typeof resetBotUndoBase === 'function') resetBotUndoBase(snapCopy);
+        saveBotsLocal();
+        recordFolderSnapshot(snapCopy, 'RESTORED', modeLabel || ('Restored "' + snapCopy.name + '" into folder "' + rFolder0 + '"'), true);
+        recordAudit('ADD', snapCopy, 'Restored "' + snapCopy.name + '" (' + (snapCopy.rows || []).length + ' rows) to folder "' + rFolder0 + '"', { source: 'Restore Vault' });
+        pushBotToSupabase(snapCopy);
+        if (typeof scheduleOneDriveSyncForBot === 'function') scheduleOneDriveSyncForBot(snapCopy, 'restore');
+        return snapCopy;
       }
-      restored._rev = (Number(restored._rev) || 0) + 1;
-      restored.updatedAt = new Date().toISOString();
-      restored.lastEditedBy = getCurrentActor();
-      var rFolder = restored.folder || 'General';
-      if (clearFolderTombstone(rFolder, restored.id)) {
+
+      // Live table exists: safe merge restore that NEVER overwrites newer records or discards newer rows
+      var liveBot = state.bots[idx];
+      if (!opts.skipBackup) {
+        recordFolderSnapshot(liveBot, 'BACKUP', 'Auto-backup before safe restore (' + (liveBot.rows || []).length + ' live rows)', true);
+      }
+      var merged = fastCloneBotObj(liveBot);
+      if (targetFolder) merged.folder = targetFolder;
+      var snapTsMs = Date.parse(opts.snapTimestamp || snapCopy.updatedAt || '') || 0;
+
+      // Union any columns present in snapshot that were later deleted
+      var liveCols = Array.isArray(merged.columns) ? merged.columns : [];
+      var snapCols = Array.isArray(snapCopy.columns) ? snapCopy.columns : [];
+      var liveColMap = {};
+      liveCols.forEach(function (c) { if (c && c.id) liveColMap[c.id] = true; });
+      snapCols.forEach(function (sc) {
+        if (sc && sc.id && !liveColMap[sc.id]) {
+          liveColMap[sc.id] = true;
+          liveCols.push(fastCloneCols([sc])[0]);
+        }
+      });
+      merged.columns = liveCols;
+
+      var liveRows = Array.isArray(merged.rows) ? merged.rows : [];
+      var snapRows = Array.isArray(snapCopy.rows) ? snapCopy.rows : [];
+      var liveById = {};
+      liveRows.forEach(function (r) { if (r && r.id) liveById[r.id] = r; });
+
+      var restoredMissingCount = 0;
+      var restoredCellsCount = 0;
+      var preservedNewerCount = 0;
+      var liveNewerExtraRows = 0;
+
+      // Count live rows not present in snapshot (added after snapshot) - always keep them!
+      var snapById = {};
+      snapRows.forEach(function (sr) { if (sr && sr.id) snapById[sr.id] = sr; });
+      liveRows.forEach(function (lr) {
+        if (lr && lr.id && !snapById[lr.id]) liveNewerExtraRows++;
+      });
+
+      var tombMap = (merged._deletedRowIds && typeof merged._deletedRowIds === 'object') ? Object.assign({}, merged._deletedRowIds) : {};
+      for (var si = 0; si < snapRows.length; si++) {
+        var sr = snapRows[si];
+        if (!sr) continue;
+        var lrMatch = sr.id ? liveById[sr.id] : null;
+        if (!lrMatch) {
+          var copyR = fastCloneRowObj(sr);
+          copyR._updatedAt = nowIso;
+          copyR._restoredFromAt = opts.snapTimestamp || snapCopy.updatedAt || nowIso;
+          if (copyR.id && tombMap[copyR.id]) delete tombMap[copyR.id];
+          var insertAt = Math.min(liveRows.length, si);
+          liveRows.splice(insertAt, 0, copyR);
+          if (copyR.id) liveById[copyR.id] = copyR;
+          restoredMissingCount++;
+        } else {
+          var rowLiveUpMs = Date.parse(lrMatch._updatedAt || lrMatch._createdAt || '') || 0;
+          var rowIsNewer = snapTsMs > 0 && rowLiveUpMs > snapTsMs;
+          var cellUpdatedAny = false;
+          for (var ci = 0; ci < liveCols.length; ci++) {
+            var c = liveCols[ci];
+            if (!c || !c.id) continue;
+            var cid = c.id;
+            var cellLiveMs = (lrMatch._cellTs && lrMatch._cellTs[cid]) ? (Date.parse(lrMatch._cellTs[cid]) || 0) : rowLiveUpMs;
+            var cellIsNewer = snapTsMs > 0 && cellLiveMs > snapTsMs;
+            var snapVal = sr[cid];
+            var liveVal = lrMatch[cid];
+            var snapEmpty = snapVal === undefined || snapVal === null || String(snapVal) === '';
+            var liveEmpty = liveVal === undefined || liveVal === null || String(liveVal) === '';
+            if (cellIsNewer || (rowIsNewer && !(lrMatch._cellTs && lrMatch._cellTs[cid]))) {
+              if (String(liveVal || '') !== String(snapVal || '')) preservedNewerCount++;
+              continue;
+            }
+            if (liveEmpty && !snapEmpty) {
+              lrMatch[cid] = snapVal;
+              if (typeof stampCellEditTimestamp === 'function') stampCellEditTimestamp(lrMatch, cid, nowIso);
+              restoredCellsCount++;
+              cellUpdatedAny = true;
+            }
+          }
+          if (cellUpdatedAny) lrMatch._updatedAt = nowIso;
+        }
+      }
+
+      if (Object.keys(tombMap).length > 0) merged._deletedRowIds = tombMap; else delete merged._deletedRowIds;
+      merged.rows = liveRows;
+      if (typeof isLedgerBot === 'function' && isLedgerBot(merged) && typeof recalculateLedgerBotBalances === 'function') {
+        recalculateLedgerBotBalances(merged);
+      }
+      merged._rev = (Number(merged._rev) || 0) + 1;
+      merged.updatedAt = nowIso;
+      merged.lastEditedBy = getCurrentActor();
+      var rFolder = merged.folder || 'General';
+      if (clearFolderTombstone(rFolder, merged.id)) {
         pushSharedSecurityState('restore_bot');
       }
       if ((state.customFolders || []).indexOf(rFolder) === -1) {
         state.customFolders.push(rFolder);
         saveCustomFolders();
       }
-      var idx = state.bots.findIndex(function (b) { return b.id === restored.id; });
-      if (idx >= 0) state.bots[idx] = restored;
-      else state.bots.unshift(restored);
-      state.deletedVault = state.deletedVault.filter(function (d) { return d.botId !== restored.id; });
+      state.bots[idx] = sanitizeBotForSave(merged);
+      state.deletedVault = state.deletedVault.filter(function (d) { return d.botId !== merged.id; });
       bumpAppPerfRev();
-      if (typeof resetBotUndoBase === 'function') resetBotUndoBase(restored);
+      if (typeof resetBotUndoBase === 'function') resetBotUndoBase(state.bots[idx]);
       saveBotsLocal();
-      recordFolderSnapshot(restored, 'RESTORED', modeLabel || ('Restored "' + restored.name + '" into folder "' + rFolder + '"'), true);
-      recordAudit('ADD', restored, 'Restored "' + restored.name + '" (' + (restored.rows || []).length + ' rows) to folder "' + rFolder + '"', { source: 'Restore Vault' });
-      pushBotToSupabase(restored);
-      if (typeof scheduleOneDriveSyncForBot === 'function') scheduleOneDriveSyncForBot(restored, 'restore');
-      return restored;
+      var summaryLabel = (modeLabel ? (modeLabel + ' · ') : '') + 'Restored ' + restoredMissingCount + ' deleted row(s), ' + restoredCellsCount + ' cleared cell(s); preserved ' + (liveNewerExtraRows + preservedNewerCount) + ' newer record(s)';
+      recordFolderSnapshot(state.bots[idx], 'RESTORED', summaryLabel, true);
+      recordAudit('ADD', state.bots[idx], 'Safe restore on "' + state.bots[idx].name + '": ' + summaryLabel, { source: 'Restore Vault' });
+      pushBotToSupabase(state.bots[idx]);
+      if (typeof scheduleOneDriveSyncForBot === 'function') scheduleOneDriveSyncForBot(state.bots[idx], 'restore');
+      state.bots[idx]._restoreStats = {
+        restoredMissingCount: restoredMissingCount,
+        restoredCellsCount: restoredCellsCount,
+        preservedNewerCount: liveNewerExtraRows + preservedNewerCount
+      };
+      return state.bots[idx];
+    }
+
+    function restoreDeletedRowFromSnapshot(botId, rowObj, sourceLabel) {
+      if (!botId || !rowObj) return null;
+      var liveBot = state.bots.find(function (b) { return b && b.id === botId; });
+      if (!liveBot) return null;
+      recordFolderSnapshot(liveBot, 'BACKUP', 'Auto-backup before restoring row "' + (rowObj.id || '') + '"', true);
+      var nowIso = new Date().toISOString();
+      var cloneR = fastCloneRowObj(rowObj);
+      if (!cloneR.id) cloneR.id = 'row_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+      if (liveBot._deletedRowIds && liveBot._deletedRowIds[cloneR.id]) {
+        delete liveBot._deletedRowIds[cloneR.id];
+      }
+      var existingIdx = (liveBot.rows || []).findIndex(function (r) { return r && r.id === cloneR.id; });
+      if (existingIdx >= 0) {
+        return null;
+      }
+      cloneR._updatedAt = nowIso;
+      cloneR._actor = getCurrentActor();
+      liveBot.rows.push(cloneR);
+      if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(liveBot);
+      liveBot.updatedAt = nowIso;
+      updateBot(liveBot, 'ADD', sourceLabel || ('Restored deleted row "' + cloneR.id + '" from history'), { editedRow: cloneR, permission: 'editRow' });
+      return cloneR;
+    }
+
+    function restoreBotFromSnapshot(snapData, targetFolder, modeLabel, opts) {
+      return safeMergeRestoreFromSnapshot(snapData, targetFolder, modeLabel, opts);
     }
 
     function createCopyTableFromSnapshot(snapData, customName, targetFolder, sourceLabel) {
@@ -15081,9 +15498,12 @@
         }
       });
       if (added) {
-        state.auditLogs = Object.keys(byId).map(function (k) { return byId[k]; }).sort(function (a, b) {
-          return (Date.parse(b.timestamp || 0) || 0) - (Date.parse(a.timestamp || 0) || 0);
-        }).slice(0, 250);
+        var combinedAudit = Object.keys(byId).map(function (k) { return byId[k]; });
+        state.auditLogs = (typeof pruneAuditLogs300Days === 'function')
+          ? pruneAuditLogs300Days(combinedAudit)
+          : combinedAudit.sort(function (a, b) {
+              return (Date.parse(b.timestamp || 0) || 0) - (Date.parse(a.timestamp || 0) || 0);
+            });
       }
       return added;
     }
@@ -15136,7 +15556,7 @@
           ? state.adminConfig.userHomepageReceipts
           : {},
         workspaceUsers: (state.workspaceUsers || []).slice(0, 120),
-        logs: (state.auditLogs || []).slice(0, 150),
+        logs: (state.auditLogs || []).slice(0, 500),
         updatedAt: new Date().toISOString()
       };
     }
@@ -15426,13 +15846,16 @@
             merged.push(lb);
             toPush.push(lb);
           } else {
+            var mergedBot = (typeof mergeBotRecordsSafely === 'function') ? mergeBotRecordsSafely(lb, rb) : ((new Date(lb.updatedAt || 0).getTime() > new Date(rb.updatedAt || 0).getTime()) ? lb : rb);
+            merged.push(mergedBot);
+            var rbRowCount = Array.isArray(rb.rows) ? rb.rows.length : 0;
+            var lbRowCount = Array.isArray(lb.rows) ? lb.rows.length : 0;
+            var mRowCount = Array.isArray(mergedBot.rows) ? mergedBot.rows.length : 0;
             var lt = new Date(lb.updatedAt || 0).getTime();
             var rt = new Date(rb.updatedAt || 0).getTime();
-            if (lt > rt) {
-              merged.push(lb);
-              toPush.push(lb);
-            } else {
-              merged.push(rb);
+            var hasPendingLocalForBot = Boolean(_sbPushTimers[lb.id] || (_pendingPersistQueue || []).some(function (q) { return q && q.bot && q.bot.id === lb.id; }));
+            if (hasPendingLocalForBot || lt > rt || mRowCount !== rbRowCount || (mRowCount === lbRowCount && JSON.stringify(mergedBot.rows || []) !== JSON.stringify(rb.rows || []))) {
+              toPush.push(mergedBot);
             }
           }
         });
@@ -15463,7 +15886,6 @@
         purgeTombstonedDataFromState();
         if (botsActuallyChanged) {
           bumpAppPerfRev();
-          var prevById = {};
           (state.bots || []).forEach(function (nb) {
             if (nb && nb.id && (!botUndoBaseMap[nb.id] || botUndoBaseMap[nb.id].rev !== Number(nb._rev || 0))) {
               botUndoBaseMap[nb.id] = cloneBotSnap(nb);
@@ -15488,21 +15910,33 @@
           try { await client.from('user_bots').delete().eq('id', toDeleteRemoteIds[di]); } catch (eDel) {}
         }
 
+        var hadPushError = false;
         for (var i = 0; i < toPush.length; i++) {
-          await client.from('user_bots').upsert({
-            id: toPush[i].id,
-            user_id: user.id,
-            bot_data: toPush[i],
-            updated_at: toPush[i].updatedAt || new Date().toISOString()
-          });
+          try {
+            var upRes = await client.from('user_bots').upsert({
+              id: toPush[i].id,
+              user_id: user.id,
+              bot_data: toPush[i],
+              updated_at: toPush[i].updatedAt || new Date().toISOString()
+            });
+            if (upRes && upRes.error) {
+              hadPushError = true;
+              enqueueSyncItem({ id: 'sb_bot_' + toPush[i].id, kind: 'supabase_bot_upsert', botId: toPush[i].id, bot: toPush[i] });
+            } else {
+              removeSyncItemById('sb_bot_' + toPush[i].id);
+            }
+          } catch (ePushRow) {
+            hadPushError = true;
+            enqueueSyncItem({ id: 'sb_bot_' + toPush[i].id, kind: 'supabase_bot_upsert', botId: toPush[i].id, bot: toPush[i] });
+          }
         }
 
         // Pull optional remote audit logs if table exists
         try {
-          var logRes = await client.from('bot_audit_logs').select('*').order('created_at', { ascending: false }).limit(80);
+          var logRes = await client.from('bot_audit_logs').select('*').order('created_at', { ascending: false }).limit(300);
           if (!logRes.error && Array.isArray(logRes.data) && logRes.data.length) {
             var existingIds = {};
-            state.auditLogs.forEach(function (l) { existingIds[l.id] = true; });
+            state.auditLogs.forEach(function (l) { if (l && l.id) existingIds[l.id] = true; });
             var addedLog = false;
             logRes.data.forEach(function (rl) {
               if (!existingIds[rl.id]) {
@@ -15514,14 +15948,15 @@
               }
             });
             if (addedLog) {
-              state.auditLogs.sort(function (a, b) { return new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(); });
-              if (state.auditLogs.length > 250) state.auditLogs = state.auditLogs.slice(0, 250);
+              state.auditLogs = (typeof pruneAuditLogs300Days === 'function')
+                ? pruneAuditLogs300Days(state.auditLogs)
+                : state.auditLogs.sort(function (a, b) { return new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(); });
               saveAdminState({ defer: true });
             }
           }
         } catch (e2) {}
 
-        state.syncStatus = 'synced';
+        state.syncStatus = hadPushError ? 'error' : 'synced';
         state.lastSyncAt = new Date().toISOString();
 
         if (!state.sbUnsub) {
@@ -15544,16 +15979,40 @@
                   return;
                 }
                 if (isBotTombstoned(up)) return;
-                var idx = state.bots.findIndex(function (b) { return b.id === up.id; });
-                if (idx >= 0) state.bots[idx] = up; else state.bots.unshift(up);
+                var idx = state.bots.findIndex(function (b) { return b && b.id === up.id; });
+                var mergedRt = (idx >= 0 && typeof mergeBotRecordsSafely === 'function')
+                  ? mergeBotRecordsSafely(state.bots[idx], up)
+                  : sanitizeBotForSave(up);
+                if (idx >= 0) state.bots[idx] = mergedRt; else state.bots.unshift(mergedRt);
                 bumpAppPerfRev();
-                resetBotUndoBase(up);
+                resetBotUndoBase(mergedRt);
                 saveBotsLocal();
                 state.lastSyncAt = new Date().toISOString();
-                showToast('Live Supabase sync: ' + up.name);
+                showToast('Live Supabase sync: ' + mergedRt.name);
                 renderApp();
               } else if (payload.eventType === 'DELETE' && payload.old && payload.old.id) {
                 if (payload.old.id === SECURITY_BOT_ID || payload.old.id === NOTIFICATION_BOT_ID || payload.old.id === ACTIVITY_BOT_ID) return;
+                var existingDelBot = state.bots.find(function (b) { return b && b.id === payload.old.id; });
+                if (existingDelBot) {
+                  if (!Array.isArray(state.deletedVault)) state.deletedVault = [];
+                  state.deletedVault.unshift({
+                    id: 'del_rt_' + Date.now(),
+                    folder: existingDelBot.folder || 'General',
+                    botId: existingDelBot.id,
+                    botName: existingDelBot.name,
+                    deletedAt: new Date().toISOString(),
+                    deletedBy: 'Remote Sync',
+                    rowCount: (existingDelBot.rows || []).length,
+                    colCount: (existingDelBot.columns || []).length,
+                    reason: 'Archived prior to remote Realtime delete',
+                    botSnapshot: fastCloneBotObj(existingDelBot)
+                  });
+                  if (state.deletedVault.length > 500) state.deletedVault = state.deletedVault.slice(0, 500);
+                  if (typeof recordFolderSnapshot === 'function') {
+                    recordFolderSnapshot(existingDelBot, 'DELETED', 'Remote delete backup ("' + existingDelBot.name + '", ' + (existingDelBot.rows || []).length + ' rows)', true);
+                  }
+                  if (typeof saveVaultState === 'function') saveVaultState({ defer: true });
+                }
                 state.bots = state.bots.filter(function (b) { return b.id !== payload.old.id; });
                 bumpAppPerfRev();
                 saveBotsLocal();
@@ -15898,6 +16357,7 @@
             if (delIdx === -1 && bot.rows.length > 0) delIdx = 0;
             if (delIdx !== -1) {
               var removedRow = bot.rows.splice(delIdx, 1)[0];
+              if (removedRow) markRowDeletedTombstone(bot, removedRow);
               deletedCount++;
               recordAudit('DELETE', bot, 'Telegram user deleted row ' + (removedRow ? removedRow.id : '') + ' via "' + txt.slice(0, 40) + '"', tgMeta);
             } else {
@@ -15913,14 +16373,15 @@
               return (msgObj.message_id && r._msgId === msgObj.message_id) || matchesActorIdentity(r._actor, tgActor) || matchesActorIdentity(r._actor, tgHandle);
             });
             if (targetRow) {
+              var tgEditIso = new Date().toISOString();
               bot.columns.forEach(function (c) {
                 var cname = c.name.toLowerCase();
-                if ((c.type === 'amount' || c.type === 'number') && editAmtM) targetRow[c.id] = parseFloat(editAmtM[1]);
-                else if (c.type === 'date') targetRow[c.id] = formatAutoDateStr(c, msgTimeMs);
-                else if (cname.indexOf('user') === -1 && cname.indexOf('customer') === -1 && cname.indexOf('buyer') === -1 && !isFormulaCol(c) && c.type !== 'checkbox') targetRow[c.id] = editTxt;
+                if ((c.type === 'amount' || c.type === 'number') && editAmtM) { targetRow[c.id] = parseFloat(editAmtM[1]); stampCellEditTimestamp(targetRow, c.id, tgEditIso); }
+                else if (c.type === 'date') { targetRow[c.id] = formatAutoDateStr(c, msgTimeMs); stampCellEditTimestamp(targetRow, c.id, tgEditIso); }
+                else if (cname.indexOf('user') === -1 && cname.indexOf('customer') === -1 && cname.indexOf('buyer') === -1 && !isFormulaCol(c) && c.type !== 'checkbox') { targetRow[c.id] = editTxt; stampCellEditTimestamp(targetRow, c.id, tgEditIso); }
               });
               targetRow._actor = tgActor;
-              targetRow._updatedAt = new Date().toISOString();
+              targetRow._updatedAt = tgEditIso;
             }
             editedCount++;
             recordAudit('EDIT', bot, 'Telegram user edited row: "' + editTxt.slice(0, 50) + '"', tgMeta);
@@ -16214,18 +16675,21 @@
       if (!raw || typeof raw !== 'object') return undefined;
       var itemsRaw = Array.isArray(raw.items) ? raw.items : [];
       var items = [];
-      for (var i = 0; i < itemsRaw.length && items.length < 25; i++) {
+      for (var i = 0; i < itemsRaw.length && items.length < 150; i++) {
         var it = itemsRaw[i];
         if (!it || typeof it !== 'object') continue;
         var ct = String(it.changeType || 'EDITED').toUpperCase();
         var normCt = (ct === 'ADDED' || ct === 'ADD') ? 'ADDED' : ((ct === 'DELETED' || ct === 'DELETE') ? 'DELETED' : 'EDITED');
         items.push({
           changeType: normCt,
-          rowLabel: it.rowLabel ? String(it.rowLabel).slice(0, 100) : undefined,
-          field: String(it.field || 'Data').slice(0, 80),
-          before: it.before !== undefined ? String(it.before).slice(0, 140) : undefined,
-          after: it.after !== undefined ? String(it.after).slice(0, 140) : undefined,
-          customer: it.customer ? String(it.customer).slice(0, 100) : undefined,
+          rowId: it.rowId ? String(it.rowId).slice(0, 120) : undefined,
+          colId: it.colId ? String(it.colId).slice(0, 120) : undefined,
+          timestamp: it.timestamp ? String(it.timestamp).slice(0, 60) : undefined,
+          rowLabel: it.rowLabel ? String(it.rowLabel).slice(0, 120) : undefined,
+          field: String(it.field || 'Data').slice(0, 100),
+          before: it.before !== undefined ? String(it.before).slice(0, 240) : undefined,
+          after: it.after !== undefined ? String(it.after).slice(0, 240) : undefined,
+          customer: it.customer ? String(it.customer).slice(0, 120) : undefined,
           paid: it.paid !== undefined && it.paid !== '' ? String(it.paid).slice(0, 60) : undefined,
           credit: it.credit !== undefined && it.credit !== '' ? String(it.credit).slice(0, 60) : undefined,
           total: it.total !== undefined && it.total !== '' ? String(it.total).slice(0, 60) : undefined,
@@ -16236,12 +16700,12 @@
         action: String(raw.action || '').slice(0, 24),
         botName: raw.botName ? String(raw.botName).slice(0, 120) : undefined,
         folder: raw.folder ? String(raw.folder).slice(0, 80) : undefined,
-        customer: raw.customer ? String(raw.customer).slice(0, 100) : undefined,
+        customer: raw.customer ? String(raw.customer).slice(0, 120) : undefined,
         paid: raw.paid !== undefined && raw.paid !== '' ? String(raw.paid).slice(0, 80) : undefined,
         credit: raw.credit !== undefined && raw.credit !== '' ? String(raw.credit).slice(0, 80) : undefined,
         total: raw.total !== undefined && raw.total !== '' ? String(raw.total).slice(0, 80) : undefined,
         date: raw.date ? String(raw.date).slice(0, 80) : undefined,
-        summaryText: raw.summaryText ? String(raw.summaryText).slice(0, 300) : undefined,
+        summaryText: raw.summaryText ? String(raw.summaryText).slice(0, 600) : undefined,
         items: items
       };
     }
@@ -16341,37 +16805,39 @@
         return r.id || 'Row';
       };
 
+      var diffTs = new Date().toISOString();
       var diffRowPair = function (pr, nr, changeTypeOverride) {
         var rLbl = getRowTitle(nr || pr, cols, updated);
+        var rIdVal = (nr && nr.id) || (pr && pr.id) || undefined;
         if (!pr && nr) {
           focusNextRow = focusNextRow || nr;
           var hasCol = false;
-          for (var ci = 0; ci < cols.length && items.length < 22; ci++) {
+          for (var ci = 0; ci < cols.length && items.length < 150; ci++) {
             var valA = resolveReportCellDisplayValue(nr, cols[ci], updated);
             if (valA !== '') {
               hasCol = true;
-              items.push({ changeType: 'ADDED', rowLabel: rLbl, field: cols[ci].name || cols[ci].id, before: '-', after: valA });
+              items.push({ changeType: 'ADDED', rowId: rIdVal, colId: cols[ci].id, timestamp: diffTs, rowLabel: rLbl, field: cols[ci].name || cols[ci].id, before: '-', after: valA });
             }
           }
-          if (!hasCol) items.push({ changeType: 'ADDED', rowLabel: rLbl, field: 'New Row', before: '-', after: 'Added row' });
+          if (!hasCol) items.push({ changeType: 'ADDED', rowId: rIdVal, timestamp: diffTs, rowLabel: rLbl, field: 'New Row', before: '-', after: 'Added row' });
           return;
         }
         if (pr && !nr) {
           focusPrevRow = focusPrevRow || pr;
           var hasDel = false;
-          for (var di = 0; di < prevCols.length && items.length < 22; di++) {
+          for (var di = 0; di < prevCols.length && items.length < 150; di++) {
             var valD = resolveReportCellDisplayValue(pr, prevCols[di], prevBotPseudo);
             if (valD !== '') {
               hasDel = true;
-              items.push({ changeType: 'DELETED', rowLabel: rLbl, field: prevCols[di].name || prevCols[di].id, before: valD, after: '(Deleted)' });
+              items.push({ changeType: 'DELETED', rowId: rIdVal, colId: prevCols[di].id, timestamp: diffTs, rowLabel: rLbl, field: prevCols[di].name || prevCols[di].id, before: valD, after: '(Deleted)' });
             }
           }
-          if (!hasDel) items.push({ changeType: 'DELETED', rowLabel: rLbl, field: 'Row Deleted', before: rLbl, after: '(Deleted)' });
+          if (!hasDel) items.push({ changeType: 'DELETED', rowId: rIdVal, timestamp: diffTs, rowLabel: rLbl, field: 'Row Deleted', before: rLbl, after: '(Deleted)' });
           return;
         }
         if (pr && nr) {
           var rowChanged = false;
-          for (var ei = 0; ei < cols.length && items.length < 22; ei++) {
+          for (var ei = 0; ei < cols.length && items.length < 150; ei++) {
             var c = cols[ei];
             var vOld = resolveReportCellDisplayValue(pr, c, prevBotPseudo);
             var vNew = resolveReportCellDisplayValue(nr, c, updated);
@@ -16380,6 +16846,9 @@
               var isMissingCell = (vOld !== '' && vNew === '');
               items.push({
                 changeType: changeTypeOverride || (isMissingCell ? 'MISSING' : 'EDITED'),
+                rowId: rIdVal,
+                colId: c.id,
+                timestamp: diffTs,
                 rowLabel: rLbl,
                 field: c.name || c.id,
                 before: vOld === '' ? '-' : vOld,
@@ -16389,11 +16858,13 @@
           }
           var oldHistLen = Array.isArray(pr._paymentHistory) ? pr._paymentHistory.length : 0;
           var newHistLen = Array.isArray(nr._paymentHistory) ? nr._paymentHistory.length : 0;
-          if (newHistLen !== oldHistLen && items.length < 22) {
+          if (newHistLen !== oldHistLen && items.length < 150) {
             rowChanged = true;
             var latestPay = newHistLen > 0 ? nr._paymentHistory[newHistLen - 1] : null;
             items.push({
               changeType: newHistLen > oldHistLen ? 'ADDED' : 'EDITED',
+              rowId: rIdVal,
+              timestamp: diffTs,
               rowLabel: rLbl,
               field: 'Payment History',
               before: oldHistLen + ' payment(s)',
@@ -16413,41 +16884,25 @@
       } else if (opts && opts.editedRow && act === 'ADD' && nextRows.length === prevRows.length + 1) {
         diffRowPair(null, opts.editedRow, 'ADDED');
       } else if (prevSnap) {
-        if (Math.abs(nextRows.length - prevRows.length) > 120 && nextRows.length > 500) {
-          var prevQuickMap = {};
-          var sampleStart = Math.max(0, nextRows.length - 60);
-          for (var pqi = 0; pqi < prevRows.length; pqi++) {
-            if (prevRows[pqi] && prevRows[pqi].id) prevQuickMap[prevRows[pqi].id] = prevRows[pqi];
-          }
-          for (var nqi = sampleStart; nqi < nextRows.length && items.length < 22; nqi++) {
-            var nqObj = nextRows[nqi];
-            if (nqObj && nqObj.id && !prevQuickMap[nqObj.id]) diffRowPair(null, nqObj, 'ADDED');
-          }
-          for (var nqi2 = 0; nqi2 < nextRows.length && items.length < 22; nqi2++) {
-            var nqObj2 = nextRows[nqi2];
-            if (nqObj2 && nqObj2.id && !prevQuickMap[nqObj2.id]) diffRowPair(null, nqObj2, 'ADDED');
-          }
-        } else {
-          var prevById = {};
-          for (var pi = 0; pi < prevRows.length; pi++) {
-            if (prevRows[pi] && prevRows[pi].id) prevById[prevRows[pi].id] = prevRows[pi];
-          }
-          var nextById = {};
-          for (var ni = 0; ni < nextRows.length; ni++) {
-            if (nextRows[ni] && nextRows[ni].id) nextById[nextRows[ni].id] = nextRows[ni];
-          }
-          for (var ai = 0; ai < nextRows.length && items.length < 22; ai++) {
-            var nrObj = nextRows[ai];
-            if (!nrObj || !nrObj.id) continue;
-            var prObj = prevById[nrObj.id];
-            if (!prObj) diffRowPair(null, nrObj, 'ADDED');
-            else diffRowPair(prObj, nrObj, 'EDITED');
-          }
-          for (var ri = 0; ri < prevRows.length && items.length < 22; ri++) {
-            var oldObj = prevRows[ri];
-            if (oldObj && oldObj.id && !nextById[oldObj.id]) {
-              diffRowPair(oldObj, null, 'DELETED');
-            }
+        var prevById = {};
+        for (var pi = 0; pi < prevRows.length; pi++) {
+          if (prevRows[pi] && prevRows[pi].id) prevById[prevRows[pi].id] = prevRows[pi];
+        }
+        var nextById = {};
+        for (var ni = 0; ni < nextRows.length; ni++) {
+          if (nextRows[ni] && nextRows[ni].id) nextById[nextRows[ni].id] = nextRows[ni];
+        }
+        for (var ai = 0; ai < nextRows.length && items.length < 150; ai++) {
+          var nrObj = nextRows[ai];
+          if (!nrObj || !nrObj.id) continue;
+          var prObj = prevById[nrObj.id];
+          if (!prObj) diffRowPair(null, nrObj, 'ADDED');
+          else diffRowPair(prObj, nrObj, 'EDITED');
+        }
+        for (var ri = 0; ri < prevRows.length && items.length < 150; ri++) {
+          var oldObj = prevRows[ri];
+          if (oldObj && oldObj.id && !nextById[oldObj.id]) {
+            diffRowPair(oldObj, null, 'DELETED');
           }
         }
         if (items.length === 0 && prevSnap.name !== String((updated && updated.name) || '')) {
@@ -16811,7 +17266,8 @@
           reason: 'Bot table deleted',
           botSnapshot: JSON.parse(JSON.stringify(target))
         });
-        if (state.deletedVault.length > 120) state.deletedVault = state.deletedVault.slice(0, 120);
+        if (state.deletedVault.length > 500) state.deletedVault = state.deletedVault.slice(0, 500);
+        if (typeof enforceMultiDayHistoryRetention === 'function') enforceMultiDayHistoryRetention();
         recordFolderSnapshot(target, 'DELETED', 'Deleted "' + target.name + '" (' + (target.rows || []).length + ' rows backed up to Restore Vault)', true);
 
         if (!state.deletedTombstones || typeof state.deletedTombstones !== 'object') {
@@ -19342,7 +19798,7 @@
           var parsedV = parseCellValueForCol(rawV, targetCol);
           rowObj[targetCol.id] = parsedV;
           rowObj._actor = actor;
-          rowObj._updatedAt = nowIso;
+          stampCellEditTimestamp(rowObj, targetCol.id, nowIso);
           if (targetCol.type === 'date' && String(parsedV).trim() !== '') rowObj._dateEdited = true;
           if (targetCol.type !== 'date' && String(parsedV).trim() !== '' && String(parsedV) !== '0') {
             autoFillRowDates(bot, rowObj, nowIso, targetCol.id);
@@ -19428,7 +19884,7 @@
           var parsedVal = parseCellValueForCol(effectiveSingle, m.col);
           m.row[m.col.id] = parsedVal;
           m.row._actor = actor;
-          m.row._updatedAt = nowIso;
+          stampCellEditTimestamp(m.row, m.col.id, nowIso);
           if (m.col.type === 'date' && String(parsedVal).trim() !== '') m.row._dateEdited = true;
           if (m.col.type !== 'date' && String(parsedVal).trim() !== '' && String(parsedVal) !== '0') {
             autoFillRowDates(bot, m.row, nowIso, m.col.id);
@@ -19499,7 +19955,7 @@
           var parsed = parseCellValueForCol(rawPasteCell, tc);
           tr[tc.id] = parsed;
           tr._actor = actor;
-          tr._updatedAt = nowIso;
+          stampCellEditTimestamp(tr, tc.id, nowIso);
           if (tc.type === 'date' && String(parsed).trim() !== '') tr._dateEdited = true;
           if (tc.type !== 'date' && String(parsed).trim() !== '' && String(parsed) !== '0') {
             autoFillRowDates(bot, tr, nowIso, tc.id);
@@ -19865,13 +20321,137 @@
       return true;
     }
 
+    function hasActiveTableViewFilterOrSort(bot) {
+      if (!bot || !bot.id) return false;
+      var hasF = Boolean(state.tableFiltersByBot && state.tableFiltersByBot[bot.id] && state.tableFiltersByBot[bot.id].colId);
+      var hasS = Boolean(state.tableSortByBot && state.tableSortByBot[bot.id] && state.tableSortByBot[bot.id].colId);
+      return hasF || hasS;
+    }
+
+    function getTableRowCellFilterValue(bot, row, col) {
+      if (!row || !col) return '';
+      var raw = row[col.id];
+      if (isCellFormulaValue(raw) || isFormulaCol(col)) {
+        var ev = evalFormulaCell(row, col, bot, 0);
+        if (ev !== undefined && ev !== null && String(ev) !== '') return ev;
+      }
+      return raw === undefined || raw === null ? '' : raw;
+    }
+
+    function applyNonDestructiveFilterAndSort(bot, rowsList) {
+      var list = Array.isArray(rowsList) ? rowsList.slice() : [];
+      if (!bot || !bot.id) return list;
+      var cols = Array.isArray(bot.columns) ? bot.columns : [];
+      var flt = state.tableFiltersByBot && state.tableFiltersByBot[bot.id];
+      if (flt && flt.colId) {
+        var fCol = cols.find(function (c) { return c && c.id === flt.colId; });
+        if (fCol) {
+          var cond = String(flt.cond || 'contains');
+          var valRaw = String(flt.val === undefined || flt.val === null ? '' : flt.val).trim();
+          var valLow = valRaw.toLowerCase();
+          var useEcF = typeof isEthiopianCol === 'function' ? isEthiopianCol(fCol) : false;
+          var targetNum = (typeof parseNumSafe === 'function') ? parseNumSafe(valRaw) : parseFloat(valRaw.replace(/[^0-9.-]/g, ''));
+          var targetDateMeta = (valRaw && (cond === 'date_before' || cond === 'date_after' || cond === 'greater' || cond === 'less' || cond === 'equals') && (isEffectiveDateCol(fCol) || hasExplicitDatePattern(valRaw)))
+            ? parseFlexibleDateMeta(valRaw, undefined, fCol, useEcF)
+            : null;
+          if (cond === 'empty' || cond === 'not_empty' || valRaw !== '') {
+            list = list.filter(function (r) {
+              var cellVal = getTableRowCellFilterValue(bot, r, fCol);
+              var cellStr = cellVal === undefined || cellVal === null ? '' : String(cellVal).trim();
+              if (cond === 'empty') return cellStr === '';
+              if (cond === 'not_empty') return cellStr !== '';
+              var cellLow = cellStr.toLowerCase();
+              if (cond === 'contains') return cellLow.indexOf(valLow) !== -1;
+              if (cond === 'starts_with') return cellLow.indexOf(valLow) === 0;
+              if (cond === 'equals') {
+                if (cellLow === valLow) return true;
+                if (targetDateMeta && targetDateMeta.parsedFromString && hasExplicitDatePattern(cellStr)) {
+                  var eqD = parseFlexibleDateMeta(cellStr, undefined, fCol, useEcF);
+                  if (eqD && eqD.parsedFromString && eqD.ymd === targetDateMeta.ymd) return true;
+                }
+                if ((fCol.type === 'amount' || fCol.type === 'number' || isFormulaCol(fCol)) && !isNaN(targetNum)) {
+                  var cellEqNum = (typeof parseNumSafe === 'function') ? parseNumSafe(cellStr) : parseFloat(cellStr.replace(/[^0-9.-]/g, ''));
+                  if (!isNaN(cellEqNum) && cellEqNum === targetNum) return true;
+                }
+                return false;
+              }
+              if (cond === 'date_before' || cond === 'date_after') {
+                if (!cellStr || !targetDateMeta || !targetDateMeta.parsedFromString) return false;
+                var cellDM = parseFlexibleDateMeta(cellStr, undefined, fCol, useEcF);
+                if (!cellDM || !cellDM.parsedFromString) return false;
+                return cond === 'date_before' ? (cellDM.ymd < targetDateMeta.ymd) : (cellDM.ymd > targetDateMeta.ymd);
+              }
+              if (cond === 'greater' || cond === 'less') {
+                if ((isEffectiveDateCol(fCol) || (hasExplicitDatePattern(cellStr) && hasExplicitDatePattern(valRaw))) && targetDateMeta && targetDateMeta.parsedFromString) {
+                  var cDateMeta = parseFlexibleDateMeta(cellStr, undefined, fCol, useEcF);
+                  if (cDateMeta && cDateMeta.parsedFromString) {
+                    return cond === 'greater' ? (cDateMeta.ymd > targetDateMeta.ymd) : (cDateMeta.ymd < targetDateMeta.ymd);
+                  }
+                  return false;
+                }
+                var n1 = (typeof parseNumSafe === 'function') ? parseNumSafe(cellStr) : parseFloat(cellStr.replace(/[^0-9.-]/g, ''));
+                if (isNaN(n1) || isNaN(targetNum)) return false;
+                return cond === 'greater' ? (n1 > targetNum) : (n1 < targetNum);
+              }
+              return true;
+            });
+          }
+        }
+      }
+      var srt = state.tableSortByBot && state.tableSortByBot[bot.id];
+      if (srt && srt.colId && (srt.dir === 'asc' || srt.dir === 'desc')) {
+        var sCol = cols.find(function (c) { return c && c.id === srt.colId; });
+        if (sCol) {
+          var dirMul = srt.dir === 'desc' ? -1 : 1;
+          var isDateSort = isEffectiveDateCol(sCol);
+          var isNumSort = !isDateSort && (sCol.type === 'amount' || sCol.type === 'number' || isFormulaCol(sCol));
+          var useEcS = typeof isEthiopianCol === 'function' ? isEthiopianCol(sCol) : false;
+          var decorated = list.map(function (r, idx) {
+            var v = getTableRowCellFilterValue(bot, r, sCol);
+            var s = v === undefined || v === null ? '' : String(v).trim();
+            var empty = s === '';
+            var sortKey = s.toLowerCase();
+            var keyKind = 2; // 0 = num, 1 = date ymd, 2 = string
+            if (!empty) {
+              if (isDateSort || hasExplicitDatePattern(s)) {
+                var dm = parseFlexibleDateMeta(s, undefined, sCol, useEcS);
+                if (dm && dm.parsedFromString) { sortKey = dm.ymd; keyKind = 1; }
+              } else if (isNumSort || /^-?[\d,]+(?:\.\d+)?$/.test(s)) {
+                var sn = (typeof parseNumSafe === 'function') ? parseNumSafe(s) : parseFloat(s.replace(/[^0-9.-]/g, ''));
+                if (!isNaN(sn) && isFinite(sn)) { sortKey = sn; keyKind = 0; }
+              }
+            }
+            return { r: r, idx: idx, empty: empty, keyKind: keyKind, sortKey: sortKey };
+          });
+          decorated.sort(function (a, b) {
+            if (a.empty && b.empty) return a.idx - b.idx;
+            if (a.empty) return 1;
+            if (b.empty) return -1;
+            if (a.keyKind === 0 && b.keyKind === 0) {
+              if (a.sortKey !== b.sortKey) return (a.sortKey - b.sortKey) * dirMul;
+              return a.idx - b.idx;
+            }
+            if (a.keyKind === 1 && b.keyKind === 1) {
+              if (a.sortKey !== b.sortKey) return (a.sortKey < b.sortKey ? -1 : 1) * dirMul;
+              return a.idx - b.idx;
+            }
+            var cmpS = String(a.sortKey).localeCompare(String(b.sortKey));
+            return cmpS !== 0 ? cmpS * dirMul : (a.idx - b.idx);
+          });
+          list = decorated.map(function (d) { return d.r; });
+        }
+      }
+      return list;
+    }
+
     function filterTableRowsByQuery(bot, rawQuery) {
       if (!bot || !Array.isArray(bot.rows)) return [];
+      var baseRows = applyNonDestructiveFilterAndSort(bot, bot.rows);
       var qClean = String(rawQuery || '').trim();
-      if (!qClean) return bot.rows.slice();
+      if (!qClean) return baseRows;
       var out = [];
-      for (var ri = 0; ri < bot.rows.length; ri++) {
-        var r = bot.rows[ri];
+      for (var ri = 0; ri < baseRows.length; ri++) {
+        var r = baseRows[ri];
         if (rowMatchesTableSearchQuery(bot, r, ri, qClean)) out.push(r);
       }
       return out;
@@ -19956,12 +20536,13 @@
       var undoCount = getUndoCount(bot.id);
       var redoCount = getRedoCount(bot.id);
       var q = String(state.tableSearchQuery || '').trim();
+      var hasFltOrSort = hasActiveTableViewFilterOrSort(bot);
       var prevFormulaCache = _activeFormulaEvalCache;
       _activeFormulaEvalCache = {};
       try {
       var visibleRows = filterTableRowsByQuery(bot, q);
       var colSums = (typeof computeTableFooterColumnSums === 'function')
-        ? computeTableFooterColumnSums(bot, visibleRows, Boolean(q), false)
+        ? computeTableFooterColumnSums(bot, visibleRows, Boolean(q || hasFltOrSort), false)
         : {};
       if (typeof computeTableFooterColumnSums !== 'function') {
         bot.columns.forEach(function (c) {
@@ -20010,7 +20591,7 @@
                 (bot.isUpdatedExcel ? '<span class="pill-badge" style="background:#ECFDF5;color:#047857;font-size:9.5px;flex-shrink:0;" title="' + esc(bot.excelUpdateNote || ('Updated from Excel' + (bot.excelSourceFileName ? ': ' + bot.excelSourceFileName : ''))) + '">UPDATED EXCEL</span>' : '') +
                 (bot.webhookActive ? '<span class="pill-badge" style="background:#ECFDF5;color:#047857;font-size:9.5px;flex-shrink:0;" title="' + esc(bot.webhookUrl || '') + '">WEBHOOK</span>' : '') +
               '</div>' +
-              '<div id="tbl-hdr-sub" class="truncate" style="font-size:11px;color:#BFDBFE;">' + esc(botFolder) + ' &middot; ' + bot.rows.length + ' rows &middot; ' + esc(formatFolderOpenTimestamp(bot.updatedAt)) + '</div>' +
+              '<div id="tbl-hdr-sub" class="truncate" style="font-size:11px;color:#BFDBFE;">' + esc(botFolder) + ' &middot; ' + ((q || hasFltOrSort) ? (visibleRows.length + ' / ' + bot.rows.length + ' rows') : (bot.rows.length + ' rows')) + ' &middot; ' + esc(formatFolderOpenTimestamp(bot.updatedAt)) + '</div>' +
             '</div>' +
           '</div>' +
           '<div class="header-right">' +
@@ -20062,6 +20643,26 @@
       }
       html += '</header>';
       html += '<div id="offline-status-banner-slot">' + buildOfflineStatusBannerHtml() + '</div>';
+      if (hasFltOrSort) {
+        var actFltObj = state.tableFiltersByBot && state.tableFiltersByBot[bot.id];
+        var actSrtObj = state.tableSortByBot && state.tableSortByBot[bot.id];
+        var fltParts = [];
+        if (actFltObj && actFltObj.colId) {
+          var fcObj = (bot.columns || []).find(function (c) { return c.id === actFltObj.colId; });
+          fltParts.push('Filter: ' + (fcObj ? fcObj.name : actFltObj.colId) + ' ' + (actFltObj.cond || '') + (actFltObj.val ? (' "' + actFltObj.val + '"') : ''));
+        }
+        if (actSrtObj && actSrtObj.colId) {
+          var scObj = (bot.columns || []).find(function (c) { return c.id === actSrtObj.colId; });
+          fltParts.push('Sort: ' + (scObj ? scObj.name : actSrtObj.colId) + ' (' + (actSrtObj.dir === 'desc' ? 'Desc' : 'Asc') + ')');
+        }
+        html += '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 14px;background:#EFF6FF;border-bottom:1px solid #BFDBFE;font-size:11.5px;color:#1E3A8A;">' +
+          '<span style="font-weight:700;">' + esc(fltParts.join(' · ')) + ' &mdash; Showing ' + visibleRows.length + ' of ' + bot.rows.length + ' saved rows (non-destructive view)</span>' +
+          '<div style="display:flex;align-items:center;gap:6px;">' +
+            '<button type="button" id="btn-edit-active-filter" class="btn btn-outline" style="padding:3px 9px;font-size:11px;background:#fff;">Edit Filter</button>' +
+            '<button type="button" id="btn-clear-active-filter" class="btn btn-primary" style="padding:3px 9px;font-size:11px;">Show All ' + bot.rows.length + ' Rows</button>' +
+          '</div>' +
+        '</div>';
+      }
 
       var isDesktopVp = typeof window !== 'undefined' ? ((window.innerWidth || 1024) >= 900) : true;
       var isFitDesktop = Boolean(isDesktopVp && state.tableDesktopFit !== false);
@@ -20249,7 +20850,7 @@
           '</td>';
         } else if (!labelPlaced) {
           labelPlaced = true;
-          html += '<td id="tbl-foot-sum-lbl"' + footFrozenCls + ' style="color:#1E3A8A;font-size:13.5px;font-weight:900;">Σ Last Row Sum (' + visibleRows.length + ' rows)</td>';
+          html += '<td id="tbl-foot-sum-lbl"' + footFrozenCls + ' style="color:#1E3A8A;font-size:13.5px;font-weight:900;">Σ Last Row Sum (' + ((q || hasFltOrSort) ? (visibleRows.length + ' / ' + bot.rows.length) : visibleRows.length) + ' rows)</td>';
         } else {
           html += '<td' + footFrozenCls + '></td>';
         }
@@ -20287,7 +20888,7 @@
           (state.rowClipboard && canAddRowsTbl && canInsertTbl ? '<button type="button" class="btn btn-outline" id="btn-bar-paste-row" style="padding:7px 12px;font-size:12px;border-color:#86EFAC;color:#047857;background:#ECFDF5;">' + icon('copy', 13) + '<span>Paste Copied Row</span></button>' : '') +
           (state.sigmaFooterHidden && !isWritingCell ? '<button type="button" id="btn-show-sigma" class="sigma-show-chip" title="Show fixed Live Totals bar at bottom">' + icon('chart', 12) + '<span>Σ Show Live Totals</span></button>' : '') +
         '</div>' +
-        '<span id="tbl-bar-stats" style="font-size:12px;color:#64748B;font-weight:500;">' + visibleRows.length + ' rows &middot; ' + bot.columns.length + ' columns &middot; Tap cell to write &middot; Long-press &amp; drag down/across for Copy/Cut/Paste toolbar</span>' +
+        '<span id="tbl-bar-stats" style="font-size:12px;color:#64748B;font-weight:500;">' + ((q || hasFltOrSort) ? (visibleRows.length + ' / ' + bot.rows.length) : visibleRows.length) + ' rows &middot; ' + bot.columns.length + ' columns &middot; Tap cell to write &middot; Long-press &amp; drag down/across for Copy/Cut/Paste toolbar</span>' +
       '</div>';
 
       var deferredTableReportJob = null;
@@ -20403,7 +21004,7 @@
       if (!isWritingCell) {
         html += '<div class="bottom-toolbar">' +
           (canAddColsTbl ? '<button class="toolbar-btn" id="tb-cols">' + icon('sliders', 19) + '<span>Columns</span></button>' : '') +
-          '<button class="toolbar-btn" id="tb-filter">' + icon('filter', 19) + '<span>Filter</span></button>' +
+          '<button class="toolbar-btn" id="tb-filter" style="' + (hasFltOrSort ? 'color:#1D4ED8;font-weight:800;background:#EFF6FF;border-radius:8px;' : '') + '">' + icon('filter', 19) + '<span>' + (hasFltOrSort ? 'Filtered' : 'Filter') + '</span></button>' +
           (isAdmTbl ? '<button class="toolbar-btn" id="tb-tester" style="color:#1976D2;font-weight:700;"><div class="toolbar-tester-circle">' + icon('send', 15) + '</div><span>Tester</span></button>' : '') +
           '<div style="position:relative;"><button class="toolbar-btn" id="tb-export">' + icon('share', 19) + '<span>Export</span></button>' +
           (state.showExportMenu ? '<div class="dropdown-menu" style="bottom:56px;top:auto;right:0;width:215px;">' +
@@ -21169,8 +21770,9 @@
           var wrapS = document.querySelector('.table-wrap');
           if (wrapS) wrapS.scrollTop = 0;
 
+          var hasFltInPlace = hasActiveTableViewFilterOrSort(bot);
           var sCntEl = document.getElementById('tbl-search-count');
-          if (sCntEl) sCntEl.textContent = trimQ ? (visibleRows.length + ' / ' + bot.rows.length + ' matches') : (bot.rows.length + ' rows');
+          if (sCntEl) sCntEl.textContent = (trimQ || hasFltInPlace) ? (visibleRows.length + ' / ' + bot.rows.length + ' matches') : (bot.rows.length + ' rows');
           var sClrBtn = document.getElementById('btn-clear-table-search');
           if (sClrBtn) sClrBtn.style.display = nextQ ? 'inline-flex' : 'none';
           var hdrSearchBtn = document.getElementById('btn-table-search');
@@ -21180,7 +21782,7 @@
           }
 
           var liveSumsS = (typeof computeTableFooterColumnSums === 'function')
-            ? computeTableFooterColumnSums(bot, visibleRows, Boolean(trimQ), false)
+            ? computeTableFooterColumnSums(bot, visibleRows, Boolean(trimQ || hasFltInPlace), false)
             : null;
           bot.columns.forEach(function (sumCol) {
             if (sumCol.type !== 'amount' && sumCol.type !== 'number' && !isFormulaCol(sumCol)) return;
@@ -21200,9 +21802,9 @@
             if (sBadge) sBadge.textContent = fmtTot;
           });
           var footLblS = document.getElementById('tbl-foot-sum-lbl');
-          if (footLblS) footLblS.textContent = 'Σ Last Row Sum (' + visibleRows.length + ' rows)';
+          if (footLblS) footLblS.textContent = 'Σ Last Row Sum (' + ((trimQ || hasFltInPlace) ? (visibleRows.length + ' / ' + bot.rows.length) : visibleRows.length) + ' rows)';
           var barStatsS = document.getElementById('tbl-bar-stats');
-          if (barStatsS) barStatsS.innerHTML = visibleRows.length + ' rows &middot; ' + bot.columns.length + ' columns &middot; Tap cell to write &middot; Long-press &amp; drag down/across for Copy/Cut/Paste toolbar';
+          if (barStatsS) barStatsS.innerHTML = ((trimQ || hasFltInPlace) ? (visibleRows.length + ' / ' + bot.rows.length) : visibleRows.length) + ' rows &middot; ' + bot.columns.length + ' columns &middot; Tap cell to write &middot; Long-press &amp; drag down/across for Copy/Cut/Paste toolbar';
           var selAllS = document.getElementById('chk-select-all');
           if (selAllS) {
             var sCntNow = Object.keys(state.selectedRowIds || {}).filter(function (k) { return state.selectedRowIds[k]; }).length;
@@ -21365,7 +21967,7 @@
         var tableElNow = document.querySelector('.sheet-table');
         var tbodyElNow = tableElNow && tableElNow.tBodies && tableElNow.tBodies[0] ? tableElNow.tBodies[0] : null;
         var wrapElNow = document.querySelector('.table-wrap');
-        if (!mustFullRefresh && !String(state.tableSearchQuery || '').trim() && tbodyElNow && wrapElNow && !(hasPresetValues && typeof isLedgerBot === 'function' && isLedgerBot(bot))) {
+        if (!mustFullRefresh && !String(state.tableSearchQuery || '').trim() && !hasActiveTableViewFilterOrSort(bot) && tbodyElNow && wrapElNow && !(hasPresetValues && typeof isLedgerBot === 'function' && isLedgerBot(bot))) {
           var emptyPh = tbodyElNow.querySelector('.tbl-empty-search-row');
           if (emptyPh && emptyPh.parentNode) emptyPh.parentNode.removeChild(emptyPh);
           visibleRows.push(nr);
@@ -21383,7 +21985,7 @@
             refreshTableHeaderStats(visibleRows);
             if (hasPresetValues) {
               var fastColSums = (typeof computeTableFooterColumnSums === 'function')
-                ? computeTableFooterColumnSums(bot, visibleRows, Boolean(state.tableSearchQuery), false)
+                ? computeTableFooterColumnSums(bot, visibleRows, Boolean(state.tableSearchQuery || hasActiveTableViewFilterOrSort(bot)), false)
                 : null;
               bot.columns.forEach(function (sumCol) {
                 if (sumCol.type !== 'amount' && sumCol.type !== 'number' && !isFormulaCol(sumCol)) return;
@@ -21442,9 +22044,11 @@
         if (!guardWriteAction('Delete Selected Rows', 'deleteRow', bot)) return;
         var delIds = Object.keys(state.selectedRowIds).filter(function (k) { return state.selectedRowIds[k]; });
         requireCyberAuth('Delete ' + delIds.length + ' Row(s) from "' + bot.name + '"', function () {
+          var delTsIso = new Date().toISOString();
+          delIds.forEach(function (rid) { markRowDeletedTombstone(bot, rid, delTsIso); });
           bot.rows = bot.rows.filter(function (r) { return !state.selectedRowIds[r.id]; });
           state.selectedRowIds = {};
-          bot.updatedAt = new Date().toISOString();
+          bot.updatedAt = delTsIso;
           updateBot(bot, 'DELETE', 'Deleted ' + delIds.length + ' selected row(s)', { permission: 'deleteRow' });
           renderTableView(bot);
         });
@@ -21477,7 +22081,7 @@
             if (targetChkRow) {
               targetChkRow[cid] = t.checked;
               targetChkRow._actor = getCurrentActor();
-              targetChkRow._updatedAt = nowIso;
+              stampCellEditTimestamp(targetChkRow, cid, nowIso);
               autoFillRowDates(bot, targetChkRow, nowIso, cid);
             }
             if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
@@ -21636,7 +22240,7 @@
             oldVal = editedRowObj[ed.colId];
             editedRowObj[ed.colId] = parsed;
             editedRowObj._actor = getCurrentActor();
-            editedRowObj._updatedAt = nowIso;
+            stampCellEditTimestamp(editedRowObj, ed.colId, nowIso);
             if (col && detBalCheck) {
               if (detBalCheck.typeCol && detBalCheck.typeCol.id === col.id && String(parsed).trim() !== '') {
                 editedRowObj._typeManual = true;
@@ -22095,7 +22699,7 @@
           var nextClr = m.col.type === 'checkbox' ? false : '';
           m.row[m.col.id] = nextClr;
           m.row._actor = getCurrentActor();
-          m.row._updatedAt = nowIso;
+          stampCellEditTimestamp(m.row, m.col.id, nowIso);
           if (typeof syncRowPaymentHistoryOnEdit === 'function') {
             syncRowPaymentHistoryOnEdit(bot, m.row, m.col, prevClr, nextClr, nowIso);
           }
@@ -22118,7 +22722,7 @@
           var nextCut = m.col.type === 'checkbox' ? false : '';
           m.row[m.col.id] = nextCut;
           m.row._actor = getCurrentActor();
-          m.row._updatedAt = nowIso;
+          stampCellEditTimestamp(m.row, m.col.id, nowIso);
           if (typeof syncRowPaymentHistoryOnEdit === 'function') {
             syncRowPaymentHistoryOnEdit(bot, m.row, m.col, prevCut, nextCut, nowIso);
           }
@@ -22266,7 +22870,7 @@
               var nowIsoCb = new Date().toISOString();
               focusMeta.row[focusMeta.col.id] = !focusMeta.row[focusMeta.col.id];
               focusMeta.row._actor = getCurrentActor();
-              focusMeta.row._updatedAt = nowIsoCb;
+              stampCellEditTimestamp(focusMeta.row, focusMeta.col.id, nowIsoCb);
               bot.updatedAt = nowIsoCb;
               updateBot(bot, 'EDIT', 'Toggled "' + focusMeta.col.name + '"', { permission: 'editRow' });
               renderTableView(bot);
@@ -22556,10 +23160,12 @@
             } else if (act === 'delete_row') {
               if (!guardWriteAction('Delete Row', 'deleteRow', bot)) return;
               requireCyberAuth('Delete Row #' + (rIdx + 1) + ' from "' + bot.name + '"', function () {
+                var delRowTs = new Date().toISOString();
+                markRowDeletedTombstone(bot, targetRow, delRowTs);
                 bot.rows = bot.rows.filter(function (r) { return r.id !== targetRow.id; });
                 delete state.selectedRowIds[targetRow.id];
                 if (state.editingCell && state.editingCell.rowId === targetRow.id) state.editingCell = null;
-                bot.updatedAt = new Date().toISOString();
+                bot.updatedAt = delRowTs;
                 updateBot(bot, 'DELETE', 'Deleted row #' + (rIdx + 1), { permission: 'deleteRow' });
                 renderTableView(bot);
                 showToast('Deleted Row #' + (rIdx + 1));
@@ -22785,7 +23391,7 @@
             var parsed = parseCellValueForCol(rawFillVal, m.col);
             m.row[m.col.id] = parsed;
             m.row._actor = getCurrentActor();
-            m.row._updatedAt = nowIso;
+            stampCellEditTimestamp(m.row, m.col.id, nowIso);
             if (m.col.type === 'date' && String(parsed).trim() !== '') m.row._dateEdited = true;
             if (m.col.type !== 'date' && String(parsed).trim() !== '' && String(parsed) !== '0') {
               autoFillRowDates(bot, m.row, nowIso, m.col.id);
@@ -22816,7 +23422,7 @@
           if (srcR < 0 || !visibleRows[srcR]) { showToast('Select multiple rows or a row below existing data'); return; }
           var nowIso = new Date().toISOString();
           var srcRow = visibleRows[srcR];
-          var isUnfiltered = visibleRows === bot.rows;
+          var isUnfiltered = !String(state.tableSearchQuery || '').trim() && !hasActiveTableViewFilterOrSort(bot);
           var srcBotIdx = isUnfiltered ? srcR : bot.rows.indexOf(srcRow);
           var cnt = 0;
           for (var rr = selBounds.minR; rr <= selBounds.maxR; rr++) {
@@ -22834,7 +23440,7 @@
                 : rawSrcFd;
               destRow[colObj.id] = nextFd;
               destRow._actor = getCurrentActor();
-              destRow._updatedAt = nowIso;
+              stampCellEditTimestamp(destRow, colObj.id, nowIso);
               if (colObj.type === 'date' && String(nextFd || '').trim() !== '') destRow._dateEdited = true;
               if (typeof syncRowPaymentHistoryOnEdit === 'function') {
                 syncRowPaymentHistoryOnEdit(bot, destRow, colObj, prevFd, nextFd, nowIso);
@@ -22872,7 +23478,7 @@
               var nextFr = (typeof shiftedFr === 'string' && shiftedFr.trim().charAt(0) === '=') ? shiftedFr.trim() : parseCellValueForCol(shiftedFr, targetC);
               rObj[targetC.id] = nextFr;
               rObj._actor = getCurrentActor();
-              rObj._updatedAt = nowIso;
+              stampCellEditTimestamp(rObj, targetC.id, nowIso);
               if (targetC.type === 'date' && String(nextFr || '').trim() !== '') rObj._dateEdited = true;
               if (typeof syncRowPaymentHistoryOnEdit === 'function') {
                 syncRowPaymentHistoryOnEdit(bot, rObj, targetC, prevFr, nextFr, nowIso);
@@ -22920,7 +23526,7 @@
                   rowS[targetColH.id] = targetColH.type === 'text' ? String(nextH) : parseCellValueForCol(nextH, targetColH);
                 }
                 rowS._actor = actorS;
-                rowS._updatedAt = nowIso;
+                stampCellEditTimestamp(rowS, targetColH.id, nowIso);
                 if (targetColH.type === 'date' && String(rowS[targetColH.id] || '').trim() !== '') rowS._dateEdited = true;
                 updatedCntS++;
               }
@@ -22942,7 +23548,7 @@
               if (seedValsV.length === 1 && visibleRows[selBounds.minR] && String(visibleRows[selBounds.minR][colObjS.id] || '').trim() === '') {
                 visibleRows[selBounds.minR][colObjS.id] = colObjS.type === 'text' ? '1' : 1;
                 visibleRows[selBounds.minR]._actor = actorS;
-                visibleRows[selBounds.minR]._updatedAt = nowIso;
+                stampCellEditTimestamp(visibleRows[selBounds.minR], colObjS.id, nowIso);
                 updatedCntS++;
               }
               var planV = computeSmartSeriesPlan(seedValsV, 'down');
@@ -22958,7 +23564,7 @@
                   destRS[colObjS.id] = colObjS.type === 'text' ? String(nextV) : parseCellValueForCol(nextV, colObjS);
                 }
                 destRS._actor = actorS;
-                destRS._updatedAt = nowIso;
+                stampCellEditTimestamp(destRS, colObjS.id, nowIso);
                 if (colObjS.type === 'date' && String(destRS[colObjS.id] || '').trim() !== '') destRS._dateEdited = true;
                 updatedCntS++;
               }
@@ -23000,12 +23606,14 @@
           selectedCellsMeta.forEach(function (m) { rIdSet[m.row.id] = true; });
           var delCount = Object.keys(rIdSet).length;
           requireCyberAuth('Delete ' + delCount + ' Row(s) from "' + bot.name + '"', function () {
+            var delIsoSel = new Date().toISOString();
+            Object.keys(rIdSet).forEach(function (rid) { markRowDeletedTombstone(bot, rid, delIsoSel); });
             bot.rows = bot.rows.filter(function (r) { return !rIdSet[r.id]; });
             Object.keys(rIdSet).forEach(function (id) { delete state.selectedRowIds[id]; });
             state.selectedRange = null;
             state.extraCells = {};
             state.toolbarSubMode = null;
-            bot.updatedAt = new Date().toISOString();
+            bot.updatedAt = delIsoSel;
             updateBot(bot, 'DELETE', 'Deleted ' + delCount + ' row(s) from selection', { permission: 'deleteRow' });
             renderTableView(bot);
             showToast('Deleted ' + delCount + ' row(s)');
@@ -23033,7 +23641,7 @@
             for (var rr2 = 0; rr2 < visibleRows.length; rr2++) {
               visibleRows[rr2][colObj.id] = rr2 < keptValues.length ? keptValues[rr2] : (colObj.type === 'checkbox' ? false : '');
               visibleRows[rr2]._actor = getCurrentActor();
-              visibleRows[rr2]._updatedAt = nowIso;
+              stampCellEditTimestamp(visibleRows[rr2], colObj.id, nowIso);
             }
           });
           bot.updatedAt = nowIso;
@@ -23063,7 +23671,7 @@
         if (!hasDown && !hasRight) return 0;
         var nowIso = new Date().toISOString();
         var actorF = getCurrentActor();
-        var isUnfiltered = visibleRows === bot.rows;
+        var isUnfiltered = !String(state.tableSearchQuery || '').trim() && !hasActiveTableViewFilterOrSort(bot);
         var filledCnt = 0;
 
         var assignFilledCell = function (rowObj, colObj, val) {
@@ -23084,7 +23692,7 @@
           }
           rowObj[colObj.id] = nextV;
           rowObj._actor = actorF;
-          rowObj._updatedAt = nowIso;
+          stampCellEditTimestamp(rowObj, colObj.id, nowIso);
           if (colObj.type === 'date' && String(nextV || '').trim() !== '') rowObj._dateEdited = true;
           if (typeof syncRowPaymentHistoryOnEdit === 'function') {
             syncRowPaymentHistoryOnEdit(bot, rowObj, colObj, prevV, nextV, nowIso);
@@ -24376,7 +24984,7 @@
               _liveEditTargetRow[editColNorm.id] = draftParsed;
               try {
                 liveColSums = (typeof computeTableFooterColumnSums === 'function')
-                  ? computeTableFooterColumnSums(bot, visibleRows, Boolean(state.tableSearchQuery), true)
+                  ? computeTableFooterColumnSums(bot, visibleRows, Boolean(state.tableSearchQuery || hasActiveTableViewFilterOrSort(bot)), true)
                   : null;
               } finally {
                 _liveEditTargetRow[editColNorm.id] = prevCellTmp;
@@ -24787,6 +25395,16 @@
 
       var tbFilterBtn = document.getElementById('tb-filter');
       if (tbFilterBtn) tbFilterBtn.onclick = function () { openModal('filter', { bot: bot }); };
+      var editActFltBtn = document.getElementById('btn-edit-active-filter');
+      if (editActFltBtn) editActFltBtn.onclick = function () { openModal('filter', { bot: bot }); };
+      var clrActFltBtn = document.getElementById('btn-clear-active-filter');
+      if (clrActFltBtn) clrActFltBtn.onclick = function () {
+        if (state.tableFiltersByBot) delete state.tableFiltersByBot[bot.id];
+        if (state.tableSortByBot) delete state.tableSortByBot[bot.id];
+        state.tableSearchQuery = '';
+        renderTableView(bot);
+        showToast('Showing all ' + bot.rows.length + ' rows');
+      };
       var tbTesterBtn = document.getElementById('tb-tester');
       if (tbTesterBtn) tbTesterBtn.onclick = function () { openModal('telegram', { bot: bot, tab: 'simulator' }); };
       var tbExportBtn = document.getElementById('tb-export');
@@ -24854,7 +25472,9 @@
           requireCyberAuth('Clear All Rows from "' + bot.name + '"', function () {
             recordFolderSnapshot(bot, 'BACKUP', 'Pre-clear snapshot (' + bot.rows.length + ' rows)', true);
             var prevCnt = bot.rows.length;
-            bot.rows = []; bot.updatedAt = new Date().toISOString();
+            var clrIso = new Date().toISOString();
+            bot.rows.forEach(function (r) { if (r && r.id) markRowDeletedTombstone(bot, r.id, clrIso); });
+            bot.rows = []; bot.updatedAt = clrIso;
             updateBot(bot, 'DELETE', 'Cleared all ' + prevCnt + ' rows', { permission: 'deleteRow' });
             renderTableView(bot);
           });
@@ -30129,47 +30749,80 @@
     function renderFilterModal(m) {
       var bot = m.bot;
       if (!bot || !canUserAccessBot(bot)) { closeModal(); return; }
-      var canApplyDestructiveFilter = hasUserPermission('deleteRow', bot);
+      if (!state.tableFiltersByBot) state.tableFiltersByBot = {};
+      if (!state.tableSortByBot) state.tableSortByBot = {};
+      var curFlt = state.tableFiltersByBot[bot.id] || {};
+      var curSrt = state.tableSortByBot[bot.id] || {};
+      var defColId = curFlt.colId || ((bot.columns[0] && bot.columns[0].id) || '');
+      var defCond = curFlt.cond || 'contains';
+      var defVal = curFlt.val || '';
+      var defSortCol = curSrt.colId || '';
+      var defSortDir = curSrt.dir || 'asc';
       var html = '<div class="modal-backdrop" id="m-bg"><div class="modal-card narrow" id="m-card">' +
-        '<header class="modal-header"><div style="display:flex;align-items:center;gap:8px;">' + icon('filter', 18) + '<h2 style="font-size:15px;font-weight:700;">Filter Spreadsheet Rows</h2></div>' +
+        '<header class="modal-header"><div style="display:flex;align-items:center;gap:8px;">' + icon('filter', 18) + '<h2 style="font-size:15px;font-weight:700;">Filter &amp; Sort Spreadsheet Rows</h2></div>' +
           '<button class="icon-btn" id="flt-close">' + icon('close', 18) + '</button></header>' +
-        '<div class="modal-body" style="display:flex;flex-direction:column;gap:14px;">' +
-          '<div><label class="field-label">Select Column</label><select id="flt-col" class="form-select">' +
-            bot.columns.map(function (c) { return '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>'; }).join('') + '</select></div>' +
+        '<div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">' +
+          '<div style="padding:8px 10px;border-radius:8px;background:#ECFDF5;border:1px solid #A7F3D0;font-size:11.5px;color:#065F46;">View-only filter &amp; sort: hides non-matching rows in your display without deleting or modifying any saved data (' + (bot.rows ? bot.rows.length : 0) + ' total rows).</div>' +
+          '<div><label class="field-label">Filter Column</label><select id="flt-col" class="form-select">' +
+            bot.columns.map(function (c) { return '<option value="' + esc(c.id) + '"' + (c.id === defColId ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') + '</select></div>' +
           '<div><label class="field-label">Condition</label><select id="flt-cond" class="form-select">' +
-            '<option value="contains">Contains text</option><option value="equals">Exact match</option><option value="greater">Greater than (&gt;)</option><option value="less">Less than (&lt;)</option></select></div>' +
-          '<div><label class="field-label">Filter Value</label><input id="flt-val" class="form-input" placeholder="e.g. BTC, Paid, 100" /></div>' +
+            '<option value="contains"' + (defCond === 'contains' ? ' selected' : '') + '>Contains text</option>' +
+            '<option value="equals"' + (defCond === 'equals' ? ' selected' : '') + '>Exact match</option>' +
+            '<option value="starts_with"' + (defCond === 'starts_with' ? ' selected' : '') + '>Starts with</option>' +
+            '<option value="greater"' + (defCond === 'greater' ? ' selected' : '') + '>Greater than (&gt;)</option>' +
+            '<option value="less"' + (defCond === 'less' ? ' selected' : '') + '>Less than (&lt;)</option>' +
+            '<option value="date_before"' + (defCond === 'date_before' ? ' selected' : '') + '>Date before (&lt;)</option>' +
+            '<option value="date_after"' + (defCond === 'date_after' ? ' selected' : '') + '>Date after (&gt;)</option>' +
+            '<option value="empty"' + (defCond === 'empty' ? ' selected' : '') + '>Is blank / empty</option>' +
+            '<option value="not_empty"' + (defCond === 'not_empty' ? ' selected' : '') + '>Is not empty</option>' +
+          '</select></div>' +
+          '<div><label class="field-label">Filter Value</label><input id="flt-val" class="form-input" value="' + esc(defVal) + '" placeholder="e.g. BTC, Paid, 100, 07/04/2019" /></div>' +
+          '<div style="border-top:1px solid #E2E8F0;padding-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px;">' +
+            '<div><label class="field-label">Sort Column</label><select id="flt-sort-col" class="form-select">' +
+              '<option value="">Original Order</option>' +
+              bot.columns.map(function (c) { return '<option value="' + esc(c.id) + '"' + (c.id === defSortCol ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') +
+            '</select></div>' +
+            '<div><label class="field-label">Direction</label><select id="flt-sort-dir" class="form-select">' +
+              '<option value="asc"' + (defSortDir === 'asc' ? ' selected' : '') + '>Ascending (A–Z / Old–New)</option>' +
+              '<option value="desc"' + (defSortDir === 'desc' ? ' selected' : '') + '>Descending (Z–A / New–Old)</option>' +
+            '</select></div>' +
+          '</div>' +
           '<div style="display:flex;gap:8px;">' +
             '<button type="button" id="flt-reset" class="btn btn-outline" style="flex:1;">Reset All</button>' +
-            '<button type="button" id="flt-apply" class="btn btn-dark-blue" style="flex:1;">Apply Filter</button>' +
+            '<button type="button" id="flt-apply" class="btn btn-dark-blue" style="flex:1;">Apply Filter &amp; Sort</button>' +
           '</div></div></div></div>';
       document.getElementById('modal-root').innerHTML = html;
       document.getElementById('m-bg').onclick = closeModal;
       document.getElementById('m-card').onclick = function (e) { e.stopPropagation(); };
       document.getElementById('flt-close').onclick = closeModal;
-      document.getElementById('flt-reset').onclick = function () { state.tableSearchQuery = ''; closeModal(); renderApp(); showToast('Filter reset to all rows'); };
+      document.getElementById('flt-reset').onclick = function () {
+        state.tableSearchQuery = '';
+        if (state.tableFiltersByBot) delete state.tableFiltersByBot[bot.id];
+        if (state.tableSortByBot) delete state.tableSortByBot[bot.id];
+        closeModal(); renderApp(); showToast('Filter reset — showing all ' + bot.rows.length + ' rows');
+      };
       document.getElementById('flt-apply').onclick = function () {
-        if (!guardWriteAction('Filter Rows', 'deleteRow', bot)) return;
-        if (!canApplyDestructiveFilter) return;
         var cid = document.getElementById('flt-col').value;
         var cond = document.getElementById('flt-cond').value;
         var val = document.getElementById('flt-val').value.trim();
-        if (!val) { closeModal(); return; }
-        var q = val.toLowerCase();
-        var beforeCnt = bot.rows.length;
-        bot.rows = bot.rows.filter(function (r) {
-          var cell = r[cid]; if (cell === undefined || cell === null) return false;
-          var s = String(cell).toLowerCase();
-          if (cond === 'contains') return s.indexOf(q) !== -1;
-          if (cond === 'equals') return s === q;
-          var n1 = parseFloat(s.replace(/[^0-9.-]/g, '')), n2 = parseFloat(q);
-          if (cond === 'greater') return !isNaN(n1) && !isNaN(n2) && n1 > n2;
-          if (cond === 'less') return !isNaN(n1) && !isNaN(n2) && n1 < n2;
-          return true;
-        });
-        bot.updatedAt = new Date().toISOString();
-        updateBot(bot, 'DELETE', 'Filtered rows (' + beforeCnt + ' -> ' + bot.rows.length + ')', { permission: 'deleteRow' });
+        var sortColId = document.getElementById('flt-sort-col').value;
+        var sortDir = document.getElementById('flt-sort-dir').value === 'desc' ? 'desc' : 'asc';
+        if (cond === 'empty' || cond === 'not_empty' || val !== '') {
+          state.tableFiltersByBot[bot.id] = { colId: cid, cond: cond, val: val };
+        } else {
+          delete state.tableFiltersByBot[bot.id];
+        }
+        if (sortColId) {
+          state.tableSortByBot[bot.id] = { colId: sortColId, dir: sortDir };
+        } else {
+          delete state.tableSortByBot[bot.id];
+        }
+        if (state.tableWindowByBot && state.tableWindowByBot[bot.id]) {
+          state.tableWindowByBot[bot.id].start = 0;
+        }
         closeModal(); renderApp();
+        var visibleNow = filterTableRowsByQuery(bot, state.tableSearchQuery || '');
+        showToast('Showing ' + visibleNow.length + ' of ' + bot.rows.length + ' rows (all rows preserved)');
       };
     }
 
@@ -32626,6 +33279,7 @@
             if (delIdx === -1 && bot.rows.length > 0) delIdx = 0;
             if (delIdx !== -1) {
               var rem = bot.rows.splice(delIdx, 1)[0];
+              if (rem) markRowDeletedTombstone(bot, rem);
               bot.updatedAt = new Date().toISOString();
               bot.lastEditedBy = uid;
               saveBotsLocal();
@@ -32641,15 +33295,16 @@
             var eAmtM = editBody.match(/([0-9]+(?:\.[0-9]{1,2})?)/);
             var targetRow = bot.rows.find(function (r) { return matchesActorIdentity(r._actor, uid); }) || bot.rows[0];
             if (targetRow) {
+              var tgSimIso = new Date().toISOString();
               bot.columns.forEach(function (c) {
                 var cn = c.name.toLowerCase();
-                if ((c.type === 'amount' || c.type === 'number') && eAmtM) targetRow[c.id] = parseFloat(eAmtM[1]);
-                else if (c.type === 'date') targetRow[c.id] = formatAutoDateStr(c, new Date());
-                else if (cn.indexOf('user') === -1 && cn.indexOf('customer') === -1 && !isFormulaCol(c) && c.type !== 'checkbox') targetRow[c.id] = editBody;
+                if ((c.type === 'amount' || c.type === 'number') && eAmtM) { targetRow[c.id] = parseFloat(eAmtM[1]); stampCellEditTimestamp(targetRow, c.id, tgSimIso); }
+                else if (c.type === 'date') { targetRow[c.id] = formatAutoDateStr(c, new Date()); stampCellEditTimestamp(targetRow, c.id, tgSimIso); }
+                else if (cn.indexOf('user') === -1 && cn.indexOf('customer') === -1 && !isFormulaCol(c) && c.type !== 'checkbox') { targetRow[c.id] = editBody; stampCellEditTimestamp(targetRow, c.id, tgSimIso); }
               });
               targetRow._actor = uid;
-              targetRow._updatedAt = new Date().toISOString();
-              bot.updatedAt = new Date().toISOString();
+              targetRow._updatedAt = tgSimIso;
+              bot.updatedAt = tgSimIso;
               bot.lastEditedBy = uid;
               saveBotsLocal();
               pushBotToSupabase(bot);
@@ -34923,6 +35578,7 @@
       if (!m.sourceFilter) m.sourceFilter = 'ALL';
       if (!m.userFilter) m.userFilter = 'ALL';
       if (m.search === undefined) m.search = '';
+      if (!m.logLimit) m.logLimit = 150;
 
       var userList = state.workspaceUsers.slice().sort(function (a, b) {
         var onA = isUserOnlineNow(a.lastSeen) && !a.blocked ? 1 : 0;
@@ -34947,14 +35603,19 @@
         if (m.userFilter !== 'ALL' && lg.actor !== m.userFilter) return false;
         if (m.search.trim()) {
           var q = m.search.toLowerCase();
+          var crItemsTxt = (lg.changeReport && Array.isArray(lg.changeReport.items))
+            ? lg.changeReport.items.map(function (it) { return [it.rowId, it.rowLabel, it.field, it.before, it.after].join(' '); }).join(' ').toLowerCase()
+            : '';
           if ((lg.actor || '').toLowerCase().indexOf(q) === -1 &&
               (lg.botName || '').toLowerCase().indexOf(q) === -1 &&
               (lg.summary || '').toLowerCase().indexOf(q) === -1 &&
               (lg.telegramId || '').toLowerCase().indexOf(q) === -1 &&
-              (lg.deviceLabel || '').toLowerCase().indexOf(q) === -1) return false;
+              (lg.deviceLabel || '').toLowerCase().indexOf(q) === -1 &&
+              crItemsTxt.indexOf(q) === -1) return false;
         }
         return true;
       });
+      var shownLogs = filteredLogs.slice(0, m.logLimit);
 
       var tabContent = '';
       if (m.tab === 'logs') {
@@ -34994,20 +35655,30 @@
             '<option value="ALL">All Users (' + userList.length + ')</option>' +
             userList.map(function (u) { return '<option value="' + esc(u.id) + '"' + (m.userFilter === u.id ? ' selected' : '') + '>' + esc(u.label) + '</option>'; }).join('') +
           '</select>' +
-          '<input id="adm-search" class="form-input" style="flex:1;min-width:150px;padding:6px 10px;font-size:12px;" placeholder="Search user, phone, Telegram ID, change..." value="' + esc(m.search) + '" />' +
+          '<input id="adm-search" class="form-input" style="flex:1;min-width:150px;padding:6px 10px;font-size:12px;" placeholder="Search user, row ID, value change, Telegram ID..." value="' + esc(m.search) + '" />' +
           '<button id="adm-clear-logs" class="btn btn-outline" style="padding:6px 10px;font-size:11px;color:#DC2626;">Clear Logs</button>' +
         '</div>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#475569;padding:0 2px;">' +
+          '<span>300-Day Audit History: showing <strong>' + shownLogs.length + '</strong> of <strong>' + filteredLogs.length + '</strong> matching record(s) (' + state.auditLogs.length + ' total stored)</span>' +
+          (filteredLogs.length > shownLogs.length ? '<button type="button" id="adm-logs-more" class="btn btn-outline" style="padding:3px 9px;font-size:11px;">Load +250 More</button>' : '') +
+        '</div>' +
         '<div style="border:1px solid #E2E8F0;border-radius:12px;overflow:hidden;max-height:360px;overflow-y:auto;">' +
-          '<table class="report-table"><thead><tr><th>Action</th><th>User / Telegram ID</th><th>Phone / Source</th><th>Bot / Table</th><th>Details</th><th>Real Date &amp; Time</th></tr></thead><tbody>' +
-          (filteredLogs.length === 0
+          '<table class="report-table"><thead><tr><th>Action</th><th>User / Telegram ID</th><th>Phone / Source</th><th>Bot / Table</th><th>Details &amp; Before &rarr; After</th><th>Real Date &amp; Time</th></tr></thead><tbody>' +
+          (shownLogs.length === 0
             ? '<tr><td colspan="6" style="text-align:center;padding:24px;color:#94A3B8;">No matching open/add/edit/delete records yet.</td></tr>'
-            : filteredLogs.slice(0, 120).map(function (lg) {
+            : shownLogs.map(function (lg) {
                 var acCls = lg.action === 'ADD' ? 'act-add' : lg.action === 'EDIT' ? 'act-edit' : lg.action === 'DELETE' ? 'act-delete' : lg.action === 'OPEN' ? 'act-open' : lg.action === 'BLOCK' ? 'act-block' : lg.action === 'TRANSMIT' ? 'act-transmit' : 'act-auth';
+                var crItems = (lg.changeReport && Array.isArray(lg.changeReport.items)) ? lg.changeReport.items.slice(0, 3) : [];
+                var crHtml = crItems.length > 0
+                  ? '<div style="margin-top:3px;font-size:10px;color:#475569;">' + crItems.map(function (ci) {
+                      return '<div>' + (ci.rowId ? '<span class="mono" style="color:#64748B;">[' + esc(ci.rowId.slice(-6)) + ']</span> ' : '') + '<strong>' + esc(ci.field || '') + ':</strong> ' + esc(ci.before !== undefined ? ci.before : '') + ' &rarr; <strong style="color:#0D47A1;">' + esc(ci.after !== undefined ? ci.after : '') + '</strong></div>';
+                    }).join('') + (lg.changeReport.items.length > 3 ? ('<div style="color:#64748B;">+' + (lg.changeReport.items.length - 3) + ' more change(s)</div>') : '') + '</div>'
+                  : '';
                 return '<tr><td><span class="act-badge ' + acCls + '">' + esc(lg.action) + '</span></td>' +
                   '<td style="font-weight:700;"><div>' + esc(lg.actor) + '</div>' + (lg.telegramId ? '<div class="mono" style="font-size:10px;color:#0369A1;">TG ID: ' + esc(lg.telegramId) + '</div>' : '') + '</td>' +
                   '<td><span style="font-size:11px;background:#EFF6FF;color:#1565C0;padding:2px 6px;border-radius:4px;font-weight:600;white-space:nowrap;">' + esc(lg.deviceLabel || lg.source || 'Browser') + '</span></td>' +
                   '<td style="font-weight:600;color:#0D47A1;">' + esc(lg.botName || 'Workspace') + '</td>' +
-                  '<td style="max-width:250px;">' + esc(lg.summary) + '</td>' +
+                  '<td style="max-width:270px;"><div>' + esc(lg.summary) + '</div>' + crHtml + '</td>' +
                   '<td class="mono" style="font-size:10.5px;color:#334155;white-space:nowrap;" title="' + esc(formatRealDateTime(lg.timestamp)) + '"><div>' + formatDateAndMinutes(lg.timestamp) + '</div><div style="font-size:9.5px;color:#64748B;">' + timeAgo(lg.timestamp) + '</div></td></tr>';
               }).join('')) +
           '</tbody></table></div>';
@@ -35254,6 +35925,8 @@
             renderAdminModal(m);
           };
         });
+        var logsMoreBtn = document.getElementById('adm-logs-more');
+        if (logsMoreBtn) logsMoreBtn.onclick = function () { m.logLimit = (m.logLimit || 150) + 250; renderAdminModal(m); };
         var srch = document.getElementById('adm-search');
         srch.oninput = function (e) {
           var p = e.target.selectionStart; m.search = e.target.value; renderAdminModal(m);
@@ -37179,67 +37852,136 @@
 
       var previewHtml = '';
       if (m.sheets.length > 0) {
-        var firstSh = chosenPreviewSheets[0] || m.sheets[0];
+        if (typeof m.previewSheetIdx !== 'number' || m.previewSheetIdx < 0 || m.previewSheetIdx >= m.sheets.length) m.previewSheetIdx = 0;
+        if (typeof m.previewPage !== 'number' || m.previewPage < 0) m.previewPage = 0;
+        if (!m.previewDiffFilter) m.previewDiffFilter = 'all';
+        if (m.previewSearch === undefined) m.previewSearch = '';
+
+        var firstSh = m.sheets[m.previewSheetIdx] || chosenPreviewSheets[0] || m.sheets[0];
         var showDiffRows = Boolean(diffPlan && (m.mode === 'new_only' || m.mode === 'update_smart'));
-        var diffPreviewItems = showDiffRows
-          ? diffPlan.items.filter(function (it) { return it.action === 'add' || (m.mode === 'update_smart' && it.action === 'update'); })
-          : [];
+        var pSearchLow = String(m.previewSearch || '').trim().toLowerCase();
+
+        var computeFilteredPreviewList = function () {
+          if (showDiffRows) {
+            return (diffPlan.items || []).filter(function (it) {
+              if (m.previewDiffFilter === 'add' && it.action !== 'add') return false;
+              if (m.previewDiffFilter === 'update' && it.action !== 'update') return false;
+              if (m.previewDiffFilter === 'unchanged' && it.action !== 'unchanged') return false;
+              if (m.previewDiffFilter === 'all' && m.mode === 'new_only' && it.action === 'unchanged') return true;
+              if (pSearchLow) {
+                var arrS = it.rawRow || [];
+                return arrS.some(function (c) { return String(c === undefined || c === null ? '' : c).toLowerCase().indexOf(pSearchLow) !== -1; });
+              }
+              return true;
+            });
+          }
+          var rowsAll = Array.isArray(firstSh.rows) ? firstSh.rows : [];
+          var mapped = [];
+          for (var ri = 0; ri < rowsAll.length; ri++) {
+            var rArr = rowsAll[ri];
+            if (pSearchLow) {
+              var hit = rArr.some(function (c) { return String(c === undefined || c === null ? '' : c).toLowerCase().indexOf(pSearchLow) !== -1; });
+              if (!hit) continue;
+            }
+            mapped.push({ origRowNum: ri + 1, row: rArr });
+          }
+          return mapped;
+        };
+
+        var allFilteredPrev = computeFilteredPreviewList();
+        var prevTotal = allFilteredPrev.length;
+        var prevPageSize = 100;
+        var prevMaxPage = Math.max(0, Math.ceil(prevTotal / prevPageSize) - 1);
+        if (m.previewPage > prevMaxPage) m.previewPage = prevMaxPage;
+        var pStart = m.previewShowAll ? 0 : (m.previewPage * prevPageSize);
+        var pEnd = m.previewShowAll ? prevTotal : Math.min(prevTotal, pStart + prevPageSize);
+        var prevSlice = allFilteredPrev.slice(pStart, pEnd);
+
         var previewHeaderTitle = showDiffRows
-          ? (diffPreviewItems.length > 0
-              ? ('Real Insert Preview: ' + Math.min(8, diffPreviewItems.length) + ' of ' + diffPreviewItems.length + ' row(s) to ' + (m.mode === 'new_only' ? 'insert' : 'insert/update') + ' (' + esc(m.fileName || '') + ')')
-              : ('0 New Rows to Insert — all ' + diffPlan.unchangedCount + ' row(s) in "' + esc(m.fileName || '') + '" already match'))
-          : ('Parsed File: <span style="color:#0D47A1;">' + esc(m.fileName || '') + '</span> (' + m.sheets.length + ' sheet' + (m.sheets.length > 1 ? 's' : '') + ')');
+          ? ('Complete Diff Preview: ' + prevTotal + ' row(s) · ' + firstSh.headers.length + ' col(s) (' + esc(m.fileName || '') + ')')
+          : ('Complete Data Preview: ' + (firstSh.rows ? firstSh.rows.length : 0) + ' row(s) · ' + firstSh.headers.length + ' col(s) (<span style="color:#0D47A1;">' + esc(firstSh.name) + '</span>)');
 
-        var previewTheadHtml = showDiffRows
-          ? ('<th style="padding:7px 10px;text-align:left;border-bottom:1px solid #BFDBFE;white-space:nowrap;">Action</th>' +
-             firstSh.headers.map(function (h, hi) {
-               return '<th style="padding:7px 10px;text-align:left;border-bottom:1px solid #BFDBFE;white-space:nowrap;">' + (h !== '' ? esc(h) : '<em>(blank header)</em>') + ' <span style="font-size:9.5px;color:#1565C0;font-weight:600;">(' + esc(firstSh.colTypes[hi]) + ')</span></th>';
-             }).join(''))
-          : firstSh.headers.map(function (h, hi) {
-              return '<th style="padding:7px 10px;text-align:left;border-bottom:1px solid #BFDBFE;white-space:nowrap;">' + (h !== '' ? esc(h) : '<em>(blank header)</em>') + ' <span style="font-size:9.5px;color:#1565C0;font-weight:600;">(' + esc(firstSh.colTypes[hi]) + ')</span></th>';
-            }).join('');
+        var previewTheadHtml = '<th style="padding:7px 8px;text-align:center;border-bottom:1px solid #BFDBFE;white-space:nowrap;position:sticky;top:0;background:#EFF6FF;z-index:2;">#</th>' +
+          (showDiffRows ? '<th style="padding:7px 8px;text-align:left;border-bottom:1px solid #BFDBFE;white-space:nowrap;position:sticky;top:0;background:#EFF6FF;z-index:2;">Action</th>' : '') +
+          firstSh.headers.map(function (h, hi) {
+            return '<th style="padding:7px 10px;text-align:left;border-bottom:1px solid #BFDBFE;white-space:nowrap;position:sticky;top:0;background:#EFF6FF;z-index:2;">' + (h !== '' ? esc(h) : '<em>(blank header)</em>') + ' <span style="font-size:9.5px;color:#1565C0;font-weight:600;">(' + esc(firstSh.colTypes[hi]) + ')</span></th>';
+          }).join('');
 
-        var previewTbodyHtml = '';
-        if (showDiffRows) {
-          if (diffPreviewItems.length > 0) {
-            previewTbodyHtml = diffPreviewItems.slice(0, 8).map(function (it) {
+        var buildPreviewTbodyHtml = function (sliceItems, startOffset) {
+          var baseOff = typeof startOffset === 'number' ? startOffset : pStart;
+          if (showDiffRows) {
+            if (!sliceItems.length) {
+              return '<tr><td colspan="' + Math.max(2, firstSh.headers.length + 2) + '" style="padding:12px;text-align:center;color:#065F46;background:#ECFDF5;font-weight:700;">No rows match the selected diff filter / search.</td></tr>';
+            }
+            return sliceItems.map(function (it, idx) {
               var badge = it.action === 'add'
                 ? '<span style="background:#DCFCE7;color:#166534;border:1px solid #86EFAC;padding:2px 6px;border-radius:999px;font-size:10px;font-weight:800;">NEW</span>'
-                : '<span style="background:#FEF3C7;color:#92400E;border:1px solid #FDE68A;padding:2px 6px;border-radius:999px;font-size:10px;font-weight:800;" title="' + esc((it.changedCols || []).join(', ')) + '">UPDATE</span>';
+                : it.action === 'update'
+                  ? '<span style="background:#FEF3C7;color:#92400E;border:1px solid #FDE68A;padding:2px 6px;border-radius:999px;font-size:10px;font-weight:800;" title="' + esc((it.changedCols || []).join(', ')) + '">UPDATE</span>'
+                  : '<span style="background:#F1F5F9;color:#475569;border:1px solid #CBD5E1;padding:2px 6px;border-radius:999px;font-size:10px;font-weight:700;">SKIP</span>';
               var rowArr = it.rawRow || [];
-              return '<tr style="border-bottom:1px solid #F1F5F9;background:' + (it.action === 'add' ? '#F0FDF4' : '#FFFBEB') + ';">' +
-                '<td style="padding:6px 10px;white-space:nowrap;">' + badge + '</td>' +
+              var bgR = it.action === 'add' ? '#F0FDF4' : (it.action === 'update' ? '#FFFBEB' : '#FFFFFF');
+              return '<tr style="border-bottom:1px solid #F1F5F9;background:' + bgR + ';">' +
+                '<td class="mono" style="padding:5px 8px;text-align:center;color:#64748B;">' + (baseOff + idx + 1) + '</td>' +
+                '<td style="padding:5px 8px;white-space:nowrap;">' + badge + '</td>' +
                 firstSh.headers.map(function (_, ci) {
-                  return '<td style="padding:6px 10px;white-space:nowrap;max-width:180px;overflow:hidden;text-overflow:ellipsis;">' + esc(rowArr[ci] !== undefined ? rowArr[ci] : '') + '</td>';
+                  return '<td style="padding:5px 10px;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis;" title="' + esc(rowArr[ci] !== undefined ? rowArr[ci] : '') + '">' + esc(rowArr[ci] !== undefined ? rowArr[ci] : '') + '</td>';
                 }).join('') + '</tr>';
             }).join('');
-          } else {
-            previewTbodyHtml = '<tr><td colspan="' + Math.max(2, firstSh.headers.length + 1) + '" style="padding:12px;text-align:center;color:#065F46;background:#ECFDF5;font-weight:700;">All rows in this Excel file already match existing rows — no duplicate rows will be added.</td></tr>';
           }
-        } else {
-          previewTbodyHtml = firstSh.rows.slice(0, 5).map(function (r) {
+          if (!sliceItems.length) {
+            return '<tr><td colspan="' + Math.max(2, firstSh.headers.length + 1) + '" style="padding:12px;text-align:center;color:#94A3B8;">' + (pSearchLow ? 'No rows matching preview search' : 'Header-only worksheet (0 data rows)') + '</td></tr>';
+          }
+          return sliceItems.map(function (entry) {
+            var r = entry.row;
             return '<tr style="border-bottom:1px solid #F1F5F9;">' +
+              '<td class="mono" style="padding:5px 8px;text-align:center;color:#64748B;">' + entry.origRowNum + '</td>' +
               firstSh.headers.map(function (_, ci) {
-                return '<td style="padding:6px 10px;white-space:nowrap;max-width:180px;overflow:hidden;text-overflow:ellipsis;">' + esc(r[ci]) + '</td>';
+                return '<td style="padding:5px 10px;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis;" title="' + esc(r[ci]) + '">' + esc(r[ci]) + '</td>';
               }).join('') + '</tr>';
-          }).join('') || '<tr><td colspan="' + Math.max(1, firstSh.headers.length) + '" style="padding:12px;text-align:center;color:#94A3B8;">Header-only worksheet (0 data rows)</td></tr>';
-        }
+          }).join('');
+        };
 
-        previewHtml = '<div style="border:1px solid #E2E8F0;border-radius:12px;overflow:hidden;">' +
+        var XL_PREV_INIT_CAP = 500;
+        var initialSlice = prevSlice.length > XL_PREV_INIT_CAP ? prevSlice.slice(0, XL_PREV_INIT_CAP) : prevSlice;
+        var previewTbodyHtml = buildPreviewTbodyHtml(initialSlice, pStart);
+
+        previewHtml = '<div style="border:1px solid #CBD5E1;border-radius:12px;overflow:hidden;">' +
           '<div style="background:#F8FAFC;padding:10px 12px;border-bottom:1px solid #E2E8F0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">' +
             '<div style="font-size:12px;font-weight:700;color:#0F172A;">' + previewHeaderTitle + '</div>' +
-            '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
               m.sheets.map(function (sh, si) {
-                return '<label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:600;background:#fff;padding:4px 8px;border:1px solid #CBD5E1;border-radius:6px;cursor:pointer;">' +
-                  '<input type="checkbox" class="xl-sh-chk" data-si="' + si + '" ' + (sh.selected ? 'checked' : '') + ' />' +
-                  '<span>' + esc(sh.name) + ' (' + sh.rows.length + ' rows)</span></label>';
+                var isPrevActive = si === m.previewSheetIdx;
+                return '<div style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;background:' + (isPrevActive ? '#EFF6FF' : '#fff') + ';padding:4px 8px;border:1px solid ' + (isPrevActive ? '#3B82F6' : '#CBD5E1') + ';border-radius:6px;">' +
+                  '<input type="checkbox" class="xl-sh-chk" data-si="' + si + '" ' + (sh.selected ? 'checked' : '') + ' title="Include sheet in import" />' +
+                  '<button type="button" class="xl-prev-sheet-btn" data-psi="' + si + '" style="background:none;border:none;padding:0;cursor:pointer;font:inherit;color:' + (isPrevActive ? '#1D4ED8' : '#0F172A') + ';font-weight:700;" title="Click to preview this worksheet">' + esc(sh.name) + ' (' + sh.rows.length + 'r &times; ' + sh.headers.length + 'c)</button></div>';
               }).join('') +
             '</div>' +
           '</div>' +
-          '<div style="overflow-x:auto;max-height:220px;">' +
+          '<div style="background:#fff;padding:8px 12px;border-bottom:1px solid #E2E8F0;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<div style="display:flex;align-items:center;gap:6px;flex:1;min-width:190px;flex-wrap:wrap;">' +
+              '<input id="xl-prev-search" class="form-input" style="padding:5px 9px;font-size:11.5px;max-width:220px;" value="' + esc(m.previewSearch || '') + '" placeholder="Search all preview rows..." />' +
+              (showDiffRows ? (
+                '<div style="display:flex;gap:4px;flex-wrap:wrap;">' +
+                  ['all', 'add', 'update', 'unchanged'].map(function (df) {
+                    var dfLbl = df === 'all' ? 'All' : df === 'add' ? 'New' : df === 'update' ? 'Updated' : 'Skipped';
+                    var dfAct = m.previewDiffFilter === df;
+                    return '<button type="button" class="btn ' + (dfAct ? 'btn-primary' : 'btn-outline') + ' xl-prev-diff-btn" data-df="' + df + '" style="padding:3px 8px;font-size:10.5px;">' + dfLbl + '</button>';
+                  }).join('') +
+                '</div>'
+              ) : '') +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;">' +
+              '<span id="xl-prev-range-lbl" class="num-tab" style="font-weight:700;color:#1E3A8A;">' + (prevTotal > 0 ? ('Showing ' + (pStart + 1) + '–' + pEnd + ' of ' + prevTotal) : '0 rows') + '</span>' +
+              (!m.previewShowAll && prevTotal > prevPageSize ? '<button type="button" id="xl-prev-prev" class="btn btn-outline" style="padding:3px 8px;font-size:11px;"' + (m.previewPage <= 0 ? ' disabled' : '') + '>Prev</button>' : '') +
+              (!m.previewShowAll && prevTotal > prevPageSize ? '<button type="button" id="xl-prev-next" class="btn btn-outline" style="padding:3px 8px;font-size:11px;"' + (pEnd >= prevTotal ? ' disabled' : '') + '>Next</button>' : '') +
+              (prevTotal > prevPageSize ? '<button type="button" id="xl-prev-all" class="btn ' + (m.previewShowAll ? 'btn-primary' : 'btn-outline') + '" style="padding:3px 8px;font-size:11px;">' + (m.previewShowAll ? 'Page (100)' : ('Show All (' + prevTotal + ')')) + '</button>' : '') +
+            '</div>' +
+          '</div>' +
+          '<div style="overflow:auto;max-height:310px;">' +
             '<table style="width:100%;border-collapse:collapse;font-size:11.5px;">' +
               '<thead><tr style="background:#EFF6FF;">' + previewTheadHtml + '</tr></thead>' +
-              '<tbody>' + previewTbodyHtml + '</tbody>' +
+              '<tbody id="xl-prev-tbody">' + previewTbodyHtml + '</tbody>' +
             '</table>' +
           '</div>' +
         '</div>';
@@ -37252,7 +37994,7 @@
           : m.mode === 'replace_last'
             ? 'Remove Current & Insert New File Only'
             : m.mode === 'merge'
-              ? 'Append All Rows Now'
+              ? 'Append Rows Safely'
               : 'Import Excel Data Now';
 
       var html = '<div class="modal-backdrop" id="m-bg"><div class="modal-card wide" id="m-card">' +
@@ -37279,7 +38021,7 @@
                 (allowedModesXl.indexOf('update_smart') !== -1 ? '<option value="update_smart"' + (m.mode === 'update_smart' ? ' selected' : '') + '>Update Existing: Add New &amp; Updated Data Only</option>' : '') +
                 (allowedModesXl.indexOf('new_only') !== -1 ? '<option value="new_only"' + (m.mode === 'new_only' ? ' selected' : '') + '>Update Existing: Import New Rows Only</option>' : '') +
                 (allowedModesXl.indexOf('replace_last') !== -1 ? '<option value="replace_last"' + (m.mode === 'replace_last' ? ' selected' : '') + '>Remove Last Excel &amp; Replace (Updated Excel)</option>' : '') +
-                (allowedModesXl.indexOf('merge') !== -1 ? '<option value="merge"' + (m.mode === 'merge' ? ' selected' : '') + '>Append All Rows into Existing Table</option>' : '') +
+                (allowedModesXl.indexOf('merge') !== -1 ? '<option value="merge"' + (m.mode === 'merge' ? ' selected' : '') + '>Append Rows into Existing Table</option>' : '') +
               '</select>' +
             '</div>' +
           '</div>' +
@@ -37288,6 +38030,12 @@
             '<div><div style="font-weight:700;color:#0F172A;">Preserve Exact Columns, Rows, Text &amp; Formulas (Lossless Large Import)</div>' +
             '<div style="font-size:10.5px;color:#64748B;">Keeps every column &amp; row in exact order, leading zeros, Amharic text, dates, spacing &amp; live <code>=</code> formulas</div></div>' +
           '</label>' +
+          (m.mode === 'merge' ? (
+            '<label style="display:flex;align-items:center;gap:8px;padding:7px 11px;border:1px solid #A7F3D0;border-radius:10px;background:#ECFDF5;cursor:pointer;font-size:12px;">' +
+              '<input type="checkbox" id="xl-prevent-dups-chk" ' + (m.preventDuplicates !== false ? 'checked' : '') + ' style="flex-shrink:0;" />' +
+              '<span style="font-weight:700;color:#065F46;">Prevent duplicate rows automatically when appending (Recommended)</span>' +
+            '</label>'
+          ) : '') +
           (isTargetMode
             ? '<div><label class="field-label">' + (m.mode === 'replace_last' ? 'Last Excel Table to Remove &amp; Replace' : 'Target Existing Table') + '</label><select id="xl-target-bot" class="form-select">' +
                 (sortedBotsForPicker.length
@@ -37407,8 +38155,79 @@
 
       document.getElementById('xl-mode').onchange = function (e) {
         m.mode = e.target.value;
+        m.previewPage = 0;
+        m._dupTableConfirmed = false;
         renderImportExcelModal(m);
       };
+      var prevDupChk = document.getElementById('xl-prevent-dups-chk');
+      if (prevDupChk) prevDupChk.onchange = function (e) { m.preventDuplicates = Boolean(e.target.checked); };
+      if (m.sheets.length > 0 && typeof prevSlice !== 'undefined' && prevSlice.length > 500) {
+        (function streamRemainingPreviewRows(startIdx) {
+          var tbNow = document.getElementById('xl-prev-tbody');
+          if (!tbNow || !state.modal || state.modal.type !== 'import_excel') return;
+          if (startIdx >= prevSlice.length) return;
+          var endIdx = Math.min(prevSlice.length, startIdx + 500);
+          tbNow.insertAdjacentHTML('beforeend', buildPreviewTbodyHtml(prevSlice.slice(startIdx, endIdx), pStart + startIdx));
+          if (endIdx < prevSlice.length) {
+            setTimeout(function () { streamRemainingPreviewRows(endIdx); }, 16);
+          }
+        })(500);
+      }
+      var xlPrevSearchInp = document.getElementById('xl-prev-search');
+      if (xlPrevSearchInp) {
+        xlPrevSearchInp.oninput = function (e) {
+          m.previewSearch = e.target.value;
+          m.previewPage = 0;
+          if (m.sheets.length > 0 && typeof buildPreviewTbodyHtml === 'function') {
+            var pLowNow = String(m.previewSearch || '').trim().toLowerCase();
+            var filteredNow = [];
+            if (showDiffRows) {
+              filteredNow = (diffPlan.items || []).filter(function (it) {
+                if (m.previewDiffFilter === 'add' && it.action !== 'add') return false;
+                if (m.previewDiffFilter === 'update' && it.action !== 'update') return false;
+                if (m.previewDiffFilter === 'unchanged' && it.action !== 'unchanged') return false;
+                if (pLowNow) {
+                  var arrS = it.rawRow || [];
+                  return arrS.some(function (c) { return String(c === undefined || c === null ? '' : c).toLowerCase().indexOf(pLowNow) !== -1; });
+                }
+                return true;
+              });
+            } else {
+              var shN = m.sheets[m.previewSheetIdx] || chosenPreviewSheets[0] || m.sheets[0];
+              var rAllN = (shN && shN.rows) || [];
+              for (var rni = 0; rni < rAllN.length; rni++) {
+                if (pLowNow && !rAllN[rni].some(function (c) { return String(c === undefined || c === null ? '' : c).toLowerCase().indexOf(pLowNow) !== -1; })) continue;
+                filteredNow.push({ origRowNum: rni + 1, row: rAllN[rni] });
+              }
+            }
+            var limN = m.previewShowAll ? Math.min(filteredNow.length, 2000) : Math.min(filteredNow.length, 100);
+            var tbPrev = document.getElementById('xl-prev-tbody');
+            if (tbPrev) tbPrev.innerHTML = buildPreviewTbodyHtml(filteredNow.slice(0, limN), 0);
+            var rngLbl = document.getElementById('xl-prev-range-lbl');
+            if (rngLbl) rngLbl.textContent = filteredNow.length > 0 ? ('Showing 1–' + Math.min(filteredNow.length, m.previewShowAll ? filteredNow.length : 100) + ' of ' + filteredNow.length) : '0 rows';
+          }
+        };
+      }
+      var xlPrevPrevBtn = document.getElementById('xl-prev-prev');
+      if (xlPrevPrevBtn) xlPrevPrevBtn.onclick = function () { m.previewPage = Math.max(0, (m.previewPage || 0) - 1); renderImportExcelModal(m); };
+      var xlPrevNextBtn = document.getElementById('xl-prev-next');
+      if (xlPrevNextBtn) xlPrevNextBtn.onclick = function () { m.previewPage = (m.previewPage || 0) + 1; renderImportExcelModal(m); };
+      var xlPrevAllBtn = document.getElementById('xl-prev-all');
+      if (xlPrevAllBtn) xlPrevAllBtn.onclick = function () { m.previewShowAll = !m.previewShowAll; m.previewPage = 0; renderImportExcelModal(m); };
+      document.querySelectorAll('.xl-prev-sheet-btn').forEach(function (btn) {
+        btn.onclick = function () {
+          m.previewSheetIdx = parseInt(btn.getAttribute('data-psi'), 10) || 0;
+          m.previewPage = 0;
+          renderImportExcelModal(m);
+        };
+      });
+      document.querySelectorAll('.xl-prev-diff-btn').forEach(function (btn) {
+        btn.onclick = function () {
+          m.previewDiffFilter = btn.getAttribute('data-df') || 'all';
+          m.previewPage = 0;
+          renderImportExcelModal(m);
+        };
+      });
       var losslessChk = document.getElementById('xl-lossless-chk');
       if (losslessChk) {
         losslessChk.onchange = function (e) {
@@ -37422,9 +38241,10 @@
       }
       var fInp = document.getElementById('xl-folder');
       if (fInp) {
-        fInp.oninput = function (e) { m.targetFolder = e.target.value; };
+        fInp.oninput = function (e) { m.targetFolder = e.target.value; m._dupTableConfirmed = false; };
         fInp.onchange = function (e) {
           m.targetFolder = (e.target.value || '').trim() || 'Imported Excel';
+          m._dupTableConfirmed = false;
           if (m.sheets.length > 0) applyMatchDetectionForLoadedFile(true);
           renderImportExcelModal(m);
         };
@@ -37432,6 +38252,7 @@
       var tbSel = document.getElementById('xl-target-bot');
       if (tbSel) tbSel.onchange = function (e) {
         m.targetBotId = e.target.value;
+        m.previewPage = 0;
         renderImportExcelModal(m);
       };
       document.querySelectorAll('.xl-choice-card').forEach(function (btn) {
@@ -37439,6 +38260,8 @@
           var chMode = btn.getAttribute('data-xl-choice');
           if (chMode) {
             m.mode = chMode;
+            m.previewPage = 0;
+            m._dupTableConfirmed = false;
             if (chMode !== 'new') {
               if (m.fromTableHeader && m.lockedTargetBotId) m.targetBotId = m.lockedTargetBotId;
               else if (m.detectedMatchId) m.targetBotId = m.detectedMatchId;
@@ -37451,6 +38274,8 @@
         chk.onchange = function () {
           var idx = parseInt(chk.getAttribute('data-si'), 10);
           if (m.sheets[idx]) m.sheets[idx].selected = chk.checked;
+          m._diffCache = null;
+          m.previewPage = 0;
           renderImportExcelModal(m);
         };
       });
@@ -37500,7 +38325,7 @@
               var rEnd = Math.min(totalShRows, rStart + CHUNK_ROWS);
               for (var rIdx = rStart; rIdx < rEnd; rIdx++) {
                 var arr = sh.rows[rIdx];
-                var obj = { id: 'xlr_' + baseTs + '_' + rIdx, _actor: getCurrentActor() };
+                var obj = { id: 'xlr_' + baseTs + '_' + rIdx, _actor: getCurrentActor(), _createdAt: nowIso, _updatedAt: nowIso };
                 for (var cIdx = 0; cIdx < cols.length; cIdx++) {
                   var col = cols[cIdx];
                   obj[col.id] = convertExcelRawToColValue(arr[cIdx], col.type, isLosslessSh);
@@ -37545,9 +38370,7 @@
             state.bots.unshift(nb);
             createdNames.push(nb.name);
             if (clearFolderTombstone(folderName, nb.id)) pushSharedSecurityState('excel_import_restore');
-            if (rowsOut.length <= 2500) {
-              recordFolderSnapshot(nb, 'IMPORT_EXCEL', (isReplacement ? 'Updated Excel (replaced "' + replacedOldBotName + '") "' : 'Imported Excel sheet "') + sh.name + '" (' + rowsOut.length + ' rows)', true);
-            }
+            recordFolderSnapshot(nb, 'IMPORT_EXCEL', (isReplacement ? 'Updated Excel (replaced "' + replacedOldBotName + '") "' : 'Imported Excel sheet "') + sh.name + '" (' + rowsOut.length + ' rows)', true);
             recordAudit('ADD', nb, (isReplacement ? 'Updated Excel (removed "' + replacedOldBotName + '"): "' : 'Imported Excel "') + m.fileName + '" -> ' + rowsOut.length + ' row(s)', { source: 'Excel Import' });
             pushBotToSupabase(nb);
             if (typeof scheduleOneDriveSyncForBot === 'function') scheduleOneDriveSyncForBot(nb, 'import_excel');
@@ -37558,6 +38381,32 @@
 
         if (m.mode === 'new') {
           if (!guardWriteAction('Import New Excel Table', 'addFile', folderName)) { if (goBtnEl) goBtnEl.disabled = false; return; }
+          if (!m._dupTableConfirmed) {
+            var targetFldLow = normalizeFolderName(folderName).toLowerCase();
+            var dupHitBot = null;
+            for (var dsi = 0; dsi < chosen.length && !dupHitBot; dsi++) {
+              var shD = chosen[dsi];
+              var candName = (chosen.length === 1 && /^sheet\s*1?$/i.test(String(shD.name || '').trim())
+                ? m.fileName.replace(/\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i, '')
+                : shD.name) || 'Excel Import';
+              var candLow = candName.trim().toLowerCase();
+              dupHitBot = (state.bots || []).find(function (b) {
+                return b && !isBotTombstoned(b) &&
+                  normalizeFolderName(b.folder).toLowerCase() === targetFldLow &&
+                  String(b.name || '').trim().toLowerCase() === candLow &&
+                  (b.rows ? b.rows.length : 0) === (shD.rows ? shD.rows.length : 0) &&
+                  (b.columns ? b.columns.length : 0) === (shD.headers ? shD.headers.length : 0);
+              });
+            }
+            if (dupHitBot) {
+              m._dupTableConfirmed = true;
+              m.statusType = 'info';
+              m.statusMsg = 'Duplicate protection: "' + dupHitBot.name + '" (' + (dupHitBot.rows ? dupHitBot.rows.length : 0) + ' rows) already exists in "' + folderName + '". Choose Update Existing above, or click Import again to create a separate copy.';
+              if (goBtnEl) goBtnEl.disabled = false;
+              renderImportExcelModal(m);
+              return;
+            }
+          }
           var createdNames = await createTablesFromChosenSheets('');
           bumpAppPerfRev();
           saveBotsLocal();
@@ -37603,9 +38452,7 @@
             return;
           }
 
-          if (targetBot.rows.length <= 2500) {
-            recordFolderSnapshot(targetBot, 'BACKUP', 'Pre-Excel-Update backup (' + targetBot.rows.length + ' rows)', true);
-          }
+          recordFolderSnapshot(targetBot, 'BACKUP', 'Pre-Excel-Update backup (' + targetBot.rows.length + ' rows)', true);
           if (hasUserPermission('addColumns', targetBot)) {
             plan.newColsToAdd.forEach(function (nc) {
               var cleanCol = Object.assign({}, nc);
@@ -37659,7 +38506,7 @@
           var summaryTxt = (allowUpdates ? 'Smart Excel update' : 'New-data-only Excel import') +
             ' from "' + m.fileName + '": +' + addedCnt + ' new, ' + updatedCnt + ' updated, ' + plan.unchangedCount + ' unchanged skipped';
           updateBot(targetBot, 'ADD', summaryTxt, { permission: 'insertData', skipSnapshot: true });
-          if (targetBot.rows.length <= 2500) recordFolderSnapshot(targetBot, 'IMPORT_EXCEL', summaryTxt, true);
+          recordFolderSnapshot(targetBot, 'IMPORT_EXCEL', summaryTxt, true);
           state.activeBotId = targetBot.id;
           if (firstAffectedRowId) state._pendingScrollToRowId = firstAffectedRowId;
           closeModal();
@@ -37668,11 +38515,22 @@
           return;
         }
 
-        // Legacy full append mode ('merge')
+        // Append mode ('merge') with optional exact-duplicate prevention
         if (!guardWriteAction('Merge Excel Rows', 'insertData', targetBot) || !guardWriteAction('Add Excel Rows', 'addRows', targetBot)) { if (goBtnEl) goBtnEl.disabled = false; return; }
         var canAddColsMerge = hasUserPermission('addColumns', targetBot);
-        if (targetBot.rows.length <= 2500) recordFolderSnapshot(targetBot, 'BACKUP', 'Pre-Excel-Import backup (' + targetBot.rows.length + ' rows)', true);
+        recordFolderSnapshot(targetBot, 'BACKUP', 'Pre-Excel-Import backup (' + targetBot.rows.length + ' rows)', true);
         var addedRowsTotal = 0;
+        var skippedDupMerge = 0;
+        var preventDupsMerge = m.preventDuplicates !== false;
+        var existingRowSigs = {};
+        if (preventDupsMerge) {
+          (targetBot.rows || []).forEach(function (er) {
+            var sigParts = (targetBot.columns || []).map(function (c) {
+              return normExcelCompareVal(er ? er[c.id] : '', c.type);
+            });
+            existingRowSigs[sigParts.join('\x1f')] = true;
+          });
+        }
         var CHUNK_MERGE = 450;
         for (var sIdxM = 0; sIdxM < chosen.length; sIdxM++) {
           var shM = chosen[sIdxM];
@@ -37711,6 +38569,16 @@
               var c = colMap[hIdx];
               if (c) nrM[c.id] = convertExcelRawToColValue(arrM[hIdx], c.type, isLosslessM);
             });
+            if (preventDupsMerge) {
+              var candSig = (targetBot.columns || []).map(function (c) {
+                return normExcelCompareVal(nrM[c.id], c.type);
+              }).join('\x1f');
+              if (existingRowSigs[candSig]) {
+                skippedDupMerge++;
+                continue;
+              }
+              existingRowSigs[candSig] = true;
+            }
             targetBot.rows.push(nrM);
             addedRowsTotal++;
             if ((rIdxM + 1) % CHUNK_MERGE === 0 && rIdxM + 1 < shM.rows.length) {
@@ -37723,12 +38591,13 @@
         targetBot.excelUpdatedAt = nowIso;
         targetBot.excelSourceFileName = m.fileName;
         targetBot.updatedAt = nowIso;
-        updateBot(targetBot, 'ADD', 'Imported +' + addedRowsTotal + ' Excel rows from "' + m.fileName + '"', { permission: 'insertData', skipSnapshot: true });
-        if (targetBot.rows.length <= 2500) recordFolderSnapshot(targetBot, 'IMPORT_EXCEL', 'Appended +' + addedRowsTotal + ' rows from "' + m.fileName + '"', true);
+        var mergeSummaryTxt = 'Imported +' + addedRowsTotal + ' Excel rows from "' + m.fileName + '"' + (skippedDupMerge > 0 ? (' (' + skippedDupMerge + ' duplicate rows skipped)') : '');
+        updateBot(targetBot, 'ADD', mergeSummaryTxt, { permission: 'insertData', skipSnapshot: true });
+        recordFolderSnapshot(targetBot, 'IMPORT_EXCEL', mergeSummaryTxt, true);
         state.activeBotId = targetBot.id;
         closeModal();
         renderApp();
-        showToast('Merged +' + addedRowsTotal + ' Excel rows into "' + targetBot.name + '"');
+        showToast('Merged +' + addedRowsTotal + ' Excel rows into "' + targetBot.name + '"' + (skippedDupMerge > 0 ? (' (' + skippedDupMerge + ' duplicates skipped)') : ''));
       };
     }
 
@@ -38526,16 +39395,36 @@
         });
       }
 
-      // Find previous version to selectedSnap for comparison
+      // Resolve baseline version for comparison (Previous, Current Live, or any selected version)
       var prevOlderBot = null;
+      var compareSnapObj = null;
       var selectedIdxInAll = selectedSnap ? allVersionsForFile.findIndex(function (x) { return x.id === selectedSnap.id; }) : -1;
-      if (isLiveSelected && allVersionsForFile.length > 0) {
+      if (!m.compareSnapId) m.compareSnapId = '__PREV__';
+      if (m.compareSnapId === '__LIVE__' && activeLiveBot && !isLiveSelected) {
+        prevOlderBot = activeLiveBot;
+      } else if (m.compareSnapId && m.compareSnapId !== '__PREV__' && m.compareSnapId !== '__LIVE__') {
+        compareSnapObj = allVersionsForFile.find(function (x) { return x.id === m.compareSnapId; }) || null;
+        if (compareSnapObj) {
+          prevOlderBot = getHistorySnapshotObj(compareSnapObj);
+          if (!prevOlderBot && hasHistorySnapshotAvailable(compareSnapObj)) {
+            ensureHistorySnapshotLoaded(compareSnapObj).then(function (loadedCmp) {
+              if (loadedCmp && state.modal && state.modal.type === 'file_history' && state.modal.compareSnapId === compareSnapObj.id) {
+                renderFileHistoryModal(state.modal);
+              }
+            });
+          }
+        }
+      } else if (isLiveSelected && allVersionsForFile.length > 0) {
         prevOlderBot = getHistorySnapshotObj(allVersionsForFile[0]);
       } else if (selectedIdxInAll >= 0 && selectedIdxInAll + 1 < allVersionsForFile.length) {
         prevOlderBot = getHistorySnapshotObj(allVersionsForFile[selectedIdxInAll + 1]);
       }
 
       var pairDiff = (inspectorBot && prevOlderBot) ? computeSnapshotPairDiff(prevOlderBot, inspectorBot) : null;
+      var deletedRowLookup = {};
+      if (pairDiff && pairDiff.deletedRows) {
+        pairDiff.deletedRows.forEach(function (dr) { if (dr && dr.rowId && dr.row) deletedRowLookup[dr.rowId] = dr.row; });
+      }
       var highlightRowMap = {};
       if (pairDiff) {
         pairDiff.addedRows.forEach(function (ar) { if (ar.rowId) highlightRowMap[ar.rowId] = 'added'; });
@@ -38601,18 +39490,31 @@
         var diffRowsHtml = '';
         if (pairDiff && (pairDiff.deletedRows.length > 0 || pairDiff.addedRows.length > 0 || pairDiff.editedCells.length > 0)) {
           var dCols = pairDiff.cols || inspectorBot.columns || [];
+          var liveRowIdSetDiff = {};
+          if (activeLiveBot && Array.isArray(activeLiveBot.rows)) {
+            activeLiveBot.rows.forEach(function (lr) { if (lr && lr.id) liveRowIdSetDiff[lr.id] = true; });
+          }
           if (pairDiff.deletedRows.length > 0) {
             diffRowsHtml += '<div style="background:#FEF2F2;border:1px solid #FECACA;border-radius:10px;padding:10px 12px;">' +
-              '<div style="font-size:12px;font-weight:800;color:#991B1B;margin-bottom:6px;">Deleted / Removed Rows (' + pairDiff.deletedRows.length + ')</div>' +
+              '<div style="font-size:12px;font-weight:800;color:#991B1B;margin-bottom:6px;">Deleted / Missing Rows in Selected vs Compare (' + pairDiff.deletedRows.length + ')</div>' +
               '<div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:11.5px;">' +
                 '<thead><tr style="background:#FEE2E2;"><th style="padding:5px 7px;text-align:left;">Old Row #</th>' +
                   dCols.slice(0, 8).map(function (c) { return '<th style="padding:5px 7px;text-align:left;white-space:nowrap;">' + esc(c.name) + '</th>'; }).join('') +
+                  (activeLiveBot && canRestorePerm ? '<th style="padding:5px 7px;text-align:right;">Action</th>' : '') +
                 '</tr></thead><tbody>' +
                 pairDiff.deletedRows.map(function (dr) {
+                  var alreadyInLive = Boolean(dr.rowId && liveRowIdSetDiff[dr.rowId]);
                   return '<tr style="border-top:1px solid #FECACA;background:#fff;"><td class="mono" style="padding:5px 7px;font-weight:700;color:#B91C1C;">#' + dr.rowNum + '</td>' +
                     dCols.slice(0, 8).map(function (c) {
                       return '<td style="padding:5px 7px;white-space:nowrap;">' + esc(formatCell(dr.row[c.id], c, dr.row, prevOlderBot || inspectorBot)) + '</td>';
                     }).join('') +
+                    (activeLiveBot && canRestorePerm
+                      ? '<td style="padding:5px 7px;text-align:right;white-space:nowrap;">' +
+                          (alreadyInLive
+                            ? '<span style="font-size:10.5px;color:#059669;font-weight:700;">In Live</span>'
+                            : '<button type="button" class="btn btn-green fvh-restore-row-btn" data-rid="' + esc(dr.rowId) + '" style="padding:3px 8px;font-size:10.5px;">Restore Row</button>') +
+                        '</td>'
+                      : '') +
                   '</tr>';
                 }).join('') +
               '</tbody></table></div></div>';
@@ -38727,16 +39629,23 @@
                 '</div>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
                   '<button type="button" id="fvh-toggle-timeline" class="btn btn-outline" style="padding:6px 10px;font-size:11px;">' + (m.timelineCollapsed ? 'Show Timeline' : 'Hide Timeline') + '</button>' +
-                  ((!isLiveSelected && selectedSnap && inspectorBot && canRestorePerm) ? '<button type="button" id="fvh-restore-selected" class="btn btn-green" style="padding:6px 12px;font-size:11.5px;">' + icon('restore', 14) + '<span>Restore This Version</span></button>' : '') +
+                  ((!isLiveSelected && selectedSnap && inspectorBot && canRestorePerm) ? '<button type="button" id="fvh-restore-selected" class="btn btn-green" style="padding:6px 12px;font-size:11.5px;" title="Safely restores deleted rows and older empty cells while keeping newer records intact">' + icon('restore', 14) + '<span>Safe Restore</span></button>' : '') +
                   ((!isLiveSelected && selectedSnap && inspectorBot && canAddFilePerm) ? '<button type="button" id="fvh-copy-selected" class="btn btn-primary" style="padding:6px 12px;font-size:11.5px;">' + icon('copy', 14) + '<span>Copy to New Table</span></button>' : '') +
                   ((inspectorBot && typeof exportBotExcel === 'function') ? '<button type="button" id="fvh-export-excel" class="btn btn-outline" style="padding:6px 10px;font-size:11.5px;">' + icon('excel', 13) + '<span>Excel</span></button>' : '') +
                 '</div>' +
               '</div>' +
               copyFormHtml +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
-                '<div style="display:flex;gap:4px;flex-wrap:wrap;">' +
+                '<div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">' +
                   '<button type="button" class="btn ' + (m.inspectorTab === 'table' ? 'btn-dark-blue' : 'btn-outline') + '" id="fvh-tab-table" style="padding:5px 10px;font-size:11px;">Full Table Data (' + (inspectorBot ? (inspectorBot.rows || []).length : 0) + ')</button>' +
                   '<button type="button" class="btn ' + (m.inspectorTab === 'diff' ? 'btn-dark-blue' : 'btn-outline') + '" id="fvh-tab-diff" style="padding:5px 10px;font-size:11px;">Changes &amp; Deleted Data' + (totalDiffBadgeCount > 0 ? (' (' + totalDiffBadgeCount + ')') : '') + '</button>' +
+                  '<select id="fvh-compare-sel" class="form-select" style="width:auto;max-width:230px;padding:4px 8px;font-size:11px;">' +
+                    '<option value="__PREV__"' + (m.compareSnapId === '__PREV__' ? ' selected' : '') + '>Compare: Previous Version</option>' +
+                    ((!isLiveSelected && activeLiveBot) ? '<option value="__LIVE__"' + (m.compareSnapId === '__LIVE__' ? ' selected' : '') + '>Compare: Current Live Table</option>' : '') +
+                    allVersionsForFile.filter(function (v) { return !selectedSnap || v.id !== selectedSnap.id; }).slice(0, 60).map(function (v) {
+                      return '<option value="' + esc(v.id) + '"' + (m.compareSnapId === v.id ? ' selected' : '') + '>Compare: ' + esc(getLocalCalendarYmd(v.timestamp) + ' ' + formatExcelVersionTime(v.timestamp, true) + ' (' + (Number(v.rowCount) || 0) + 'r)') + '</option>';
+                    }).join('') +
+                  '</select>' +
                   (m.inspectorTab === 'table' && inspectorBot ? '<button type="button" id="fvh-toggle-wrap" class="btn ' + (m.previewWrapText ? 'btn-dark-blue' : 'btn-outline') + '" style="padding:5px 10px;font-size:11px;">Wrap Cells</button>' : '') +
                 '</div>' +
                 (m.inspectorTab === 'table' && inspectorBot
@@ -38799,10 +39708,29 @@
         };
       });
 
+      var cmpSel = document.getElementById('fvh-compare-sel');
+      if (cmpSel) cmpSel.onchange = function (e) { m.compareSnapId = e.target.value; m.inspectorTab = 'diff'; renderFileHistoryModal(m); };
+
       var tabTableBtn = document.getElementById('fvh-tab-table');
       if (tabTableBtn) tabTableBtn.onclick = function () { m.inspectorTab = 'table'; renderFileHistoryModal(m); };
       var tabDiffBtn = document.getElementById('fvh-tab-diff');
       if (tabDiffBtn) tabDiffBtn.onclick = function () { m.inspectorTab = 'diff'; renderFileHistoryModal(m); };
+
+      document.querySelectorAll('.fvh-restore-row-btn').forEach(function (btn) {
+        btn.onclick = function () {
+          if (!activeLiveBot || !guardWriteAction('Restore Deleted Row', 'editRow', activeLiveBot)) return;
+          var rid = btn.getAttribute('data-rid');
+          var rowToRestore = deletedRowLookup[rid];
+          if (!rowToRestore) return;
+          var restoredRow = restoreDeletedRowFromSnapshot(activeLiveBot.id, rowToRestore, 'Restored deleted row from history');
+          if (restoredRow) {
+            m.statusType = 'success';
+            m.statusMsg = 'Safely restored deleted row into "' + activeLiveBot.name + '" without altering newer rows.';
+            renderApp();
+            renderFileHistoryModal(m);
+          }
+        };
+      });
 
       var searchInp = document.getElementById('fvh-snap-search');
       if (searchInp) {
@@ -38829,14 +39757,19 @@
       var restSelBtn = document.getElementById('fvh-restore-selected');
       if (restSelBtn && selectedSnap && inspectorBot) {
         restSelBtn.onclick = function () {
-          if (!guardWriteAction('Restore Version', 'editRow', activeLiveBot || meta.folder)) return;
-          if (activeLiveBot) {
-            recordFolderSnapshot(activeLiveBot, 'BACKUP', 'Auto-saved before restoring ' + formatExcelVersionTime(selectedSnap.timestamp, false), true);
-          }
-          var restored = restoreBotFromSnapshot(inspectorBot, selectedSnap.folder || meta.folder || 'General', 'Restored version from ' + formatExcelDayHeading(selectedSnap.timestamp) + ' ' + formatExcelVersionTime(selectedSnap.timestamp, false));
+          if (!guardWriteAction('Safe Restore Version', 'editRow', activeLiveBot || meta.folder)) return;
+          var restored = safeMergeRestoreFromSnapshot(
+            inspectorBot,
+            selectedSnap.folder || meta.folder || 'General',
+            'Safe restore from ' + formatExcelDayHeading(selectedSnap.timestamp) + ' ' + formatExcelVersionTime(selectedSnap.timestamp, false),
+            { snapTimestamp: selectedSnap.timestamp }
+          );
+          var stStats = restored && restored._restoreStats;
           m.statusType = 'success';
           m.createdCopyBotId = null;
-          m.statusMsg = 'Restored "' + (restored ? restored.name : meta.name) + '" cleanly to ' + formatExcelDayHeading(selectedSnap.timestamp) + ' (' + formatExcelVersionTime(selectedSnap.timestamp, false) + ')!';
+          m.statusMsg = stStats
+            ? ('Safe restore completed on "' + restored.name + '": restored ' + stStats.restoredMissingCount + ' deleted row(s) & ' + stStats.restoredCellsCount + ' blank cell(s); preserved ' + stStats.preservedNewerCount + ' newer record(s).')
+            : ('Safely restored "' + (restored ? restored.name : meta.name) + '"!');
           m.selectedSnapId = '__LIVE__';
           renderApp();
           renderFileHistoryModal(m);

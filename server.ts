@@ -170,6 +170,9 @@ interface NotifyConfig {
 
 interface NotificationChangeItem {
   changeType: 'ADDED' | 'EDITED' | 'DELETED';
+  rowId?: string;
+  colId?: string;
+  timestamp?: string;
   rowLabel?: string;
   field: string;
   before?: string;
@@ -1061,6 +1064,26 @@ function pruneFileHistoryMetaAndDisk(): void {
 
 pruneFileHistoryMetaAndDisk();
 
+function pruneActivityLogs300Days(): void {
+  if (!Array.isArray(activityStore.logs)) {
+    activityStore.logs = [];
+    return;
+  }
+  const cutoffMs = Date.now() - MAX_HISTORY_AGE_MS;
+  const maxLogs = 8000;
+  const kept: ActivityLogRecord[] = [];
+  for (const entry of activityStore.logs) {
+    if (!entry) continue;
+    const tsMs = entry.timestamp ? Date.parse(entry.timestamp) || 0 : 0;
+    if (tsMs > 0 && tsMs < cutoffMs) continue;
+    kept.push(entry);
+    if (kept.length >= maxLogs) break;
+  }
+  activityStore.logs = kept;
+}
+
+pruneActivityLogs300Days();
+
 function broadcastSecurityUpdate(payload: SharedSecurityState): void {
   const safePayload = sanitizeSecurityStateForClient(payload);
   const data = `event: security_update\ndata: ${JSON.stringify(safePayload)}\n\n`;
@@ -1077,8 +1100,8 @@ function broadcastActivityUpdate(store: ActivityStore): void {
   const unreadCount = (store.notifications || []).filter((n) => !n.read).length;
   const data = `event: activity_update\ndata: ${JSON.stringify({
     users: store.users,
-    logs: store.logs.slice(0, 250),
-    notifications: (store.notifications || []).slice(0, 120),
+    logs: store.logs.slice(0, 1000),
+    notifications: (store.notifications || []).slice(0, 200),
     homepageReceipts: store.homepageReceipts || {},
     unreadCount,
     updatedAt: store.updatedAt,
@@ -1248,7 +1271,7 @@ function sanitizeChangeReport(raw: unknown): NotificationChangeReport | undefine
   const r = raw as Record<string, unknown>;
   const rawItems = Array.isArray(r.items) ? r.items : [];
   const items: NotificationChangeItem[] = [];
-  for (const it of rawItems.slice(0, 25)) {
+  for (const it of rawItems.slice(0, 150)) {
     if (!it || typeof it !== 'object') continue;
     const obj = it as Record<string, unknown>;
     const cType = String(obj.changeType || 'EDITED').toUpperCase();
@@ -1256,11 +1279,14 @@ function sanitizeChangeReport(raw: unknown): NotificationChangeReport | undefine
       cType === 'ADDED' || cType === 'ADD' ? 'ADDED' : cType === 'DELETED' || cType === 'DELETE' ? 'DELETED' : 'EDITED';
     items.push({
       changeType: normType,
-      rowLabel: obj.rowLabel ? String(obj.rowLabel).slice(0, 100) : undefined,
-      field: String(obj.field || 'Data').slice(0, 80),
-      before: obj.before !== undefined ? String(obj.before).slice(0, 140) : undefined,
-      after: obj.after !== undefined ? String(obj.after).slice(0, 140) : undefined,
-      customer: obj.customer ? String(obj.customer).slice(0, 100) : undefined,
+      rowId: obj.rowId ? String(obj.rowId).slice(0, 120) : undefined,
+      colId: obj.colId ? String(obj.colId).slice(0, 120) : undefined,
+      timestamp: obj.timestamp ? String(obj.timestamp).slice(0, 64) : undefined,
+      rowLabel: obj.rowLabel ? String(obj.rowLabel).slice(0, 120) : undefined,
+      field: String(obj.field || 'Data').slice(0, 100),
+      before: obj.before !== undefined ? String(obj.before).slice(0, 240) : undefined,
+      after: obj.after !== undefined ? String(obj.after).slice(0, 240) : undefined,
+      customer: obj.customer ? String(obj.customer).slice(0, 120) : undefined,
       paid: obj.paid !== undefined && obj.paid !== '' ? String(obj.paid).slice(0, 60) : undefined,
       credit: obj.credit !== undefined && obj.credit !== '' ? String(obj.credit).slice(0, 60) : undefined,
       total: obj.total !== undefined && obj.total !== '' ? String(obj.total).slice(0, 60) : undefined,
@@ -1269,14 +1295,14 @@ function sanitizeChangeReport(raw: unknown): NotificationChangeReport | undefine
   }
   return {
     action: String(r.action || '').slice(0, 24),
-    botName: r.botName ? String(r.botName).slice(0, 120) : undefined,
-    folder: r.folder ? String(r.folder).slice(0, 80) : undefined,
-    customer: r.customer ? String(r.customer).slice(0, 100) : undefined,
+    botName: r.botName ? String(r.botName).slice(0, 140) : undefined,
+    folder: r.folder ? String(r.folder).slice(0, 100) : undefined,
+    customer: r.customer ? String(r.customer).slice(0, 120) : undefined,
     paid: r.paid !== undefined && r.paid !== '' ? String(r.paid).slice(0, 80) : undefined,
     credit: r.credit !== undefined && r.credit !== '' ? String(r.credit).slice(0, 80) : undefined,
     total: r.total !== undefined && r.total !== '' ? String(r.total).slice(0, 80) : undefined,
     date: r.date ? String(r.date).slice(0, 80) : undefined,
-    summaryText: r.summaryText ? String(r.summaryText).slice(0, 300) : undefined,
+    summaryText: r.summaryText ? String(r.summaryText).slice(0, 600) : undefined,
     items,
   };
 }
@@ -1753,7 +1779,7 @@ function cleanupExpiredServerBlocks(): boolean {
         botName: 'Workspace',
         summary: `Timed block expired — auto-unblocked: ${expiredKeys.join(', ')}`,
       });
-      if (activityStore.logs.length > 400) activityStore.logs = activityStore.logs.slice(0, 400);
+      pruneActivityLogs300Days();
     }
     saveSecurityStateToDisk(currentSecurityState);
     saveActivityStoreToDisk(activityStore);
@@ -2119,7 +2145,7 @@ function upsertServerHomepageReceipt(receipt: UserHomepageReceipt, trackedUser?:
 async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '50mb' }));
   app.use(cookieParser());
 
   app.get('/api/security-state', (_req: Request, res: Response) => {
@@ -2279,8 +2305,8 @@ async function startServer(): Promise<void> {
     res.write(
       `event: activity_update\ndata: ${JSON.stringify({
         users: activityStore.users,
-        logs: activityStore.logs.slice(0, 250),
-        notifications: (activityStore.notifications || []).slice(0, 120),
+        logs: activityStore.logs.slice(0, 1000),
+        notifications: (activityStore.notifications || []).slice(0, 200),
         homepageReceipts: activityStore.homepageReceipts || {},
         unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
         updatedAt: activityStore.updatedAt,
@@ -2305,6 +2331,9 @@ async function startServer(): Promise<void> {
   app.get('/api/activity-state', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     cleanupExpiredServerBlocks();
+    pruneActivityLogs300Days();
+    const logLimitRaw = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : 2000;
+    const logLimit = Number.isFinite(logLimitRaw) && logLimitRaw > 0 ? Math.min(logLimitRaw, 8000) : 2000;
     const blockStatus = getBlockStatusForIdentity({
       actor: req.query.actor,
       deviceId: req.query.deviceId,
@@ -2314,8 +2343,9 @@ async function startServer(): Promise<void> {
     res.json({
       ok: true,
       users: activityStore.users,
-      logs: activityStore.logs.slice(0, 250),
-      notifications: (activityStore.notifications || []).slice(0, 120),
+      logs: activityStore.logs.slice(0, logLimit),
+      totalLogsCount: activityStore.logs.length,
+      notifications: (activityStore.notifications || []).slice(0, 200),
       homepageReceipts: activityStore.homepageReceipts || {},
       unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
       notifyConfig: sanitizeNotifyConfigForClient(currentSecurityState.notifyConfig),
@@ -2414,7 +2444,7 @@ async function startServer(): Promise<void> {
             botName: 'Workspace',
             summary: createdNotif.summary,
           });
-          if (activityStore.logs.length > 400) activityStore.logs = activityStore.logs.slice(0, 400);
+          pruneActivityLogs300Days();
         }
       }
       activityStore.updatedAt = new Date().toISOString();
@@ -2437,8 +2467,8 @@ async function startServer(): Promise<void> {
       ok: true,
       blockStatus,
       users: activityStore.users,
-      logs: activityStore.logs.slice(0, 250),
-      notifications: (activityStore.notifications || []).slice(0, 120),
+      logs: activityStore.logs.slice(0, 1000),
+      notifications: (activityStore.notifications || []).slice(0, 200),
       homepageReceipts: activityStore.homepageReceipts || {},
       unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
       securityState: sanitizeSecurityStateForClient(currentSecurityState),
@@ -2553,7 +2583,7 @@ async function startServer(): Promise<void> {
     }
 
     if (changed) {
-      if (activityStore.logs.length > 400) activityStore.logs = activityStore.logs.slice(0, 400);
+      pruneActivityLogs300Days();
       activityStore.updatedAt = new Date().toISOString();
       saveActivityStoreToDisk(activityStore);
       broadcastActivityUpdate(activityStore);
@@ -2562,8 +2592,8 @@ async function startServer(): Promise<void> {
     res.json({
       ok: true,
       users: activityStore.users,
-      logs: activityStore.logs.slice(0, 250),
-      notifications: (activityStore.notifications || []).slice(0, 120),
+      logs: activityStore.logs.slice(0, 1000),
+      notifications: (activityStore.notifications || []).slice(0, 200),
       unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
       homepageReceipts: activityStore.homepageReceipts || {},
       updatedAt: activityStore.updatedAt,
@@ -2725,7 +2755,7 @@ async function startServer(): Promise<void> {
       });
     }
 
-    if (activityStore.logs.length > 400) activityStore.logs = activityStore.logs.slice(0, 400);
+    pruneActivityLogs300Days();
     currentSecurityState.updatedAt = nowIso;
     currentSecurityState.updatedBy = byActor;
     currentSecurityState.source = `server_${mode}`;
@@ -2740,7 +2770,7 @@ async function startServer(): Promise<void> {
       ok: true,
       state: sanitizeSecurityStateForClient(currentSecurityState),
       users: activityStore.users,
-      logs: activityStore.logs.slice(0, 250),
+      logs: activityStore.logs.slice(0, 1000),
     });
   });
 
@@ -3204,7 +3234,7 @@ async function startServer(): Promise<void> {
         botName: folderName,
         summary: `Sent >${body.minDays || 10}d overdue table (${folderName}) to ${sentCount} Telegram user(s): ${results.filter((r) => r.ok).map((r) => r.target || r.name).join(', ')}`,
       });
-      if (activityStore.logs.length > 500) activityStore.logs = activityStore.logs.slice(0, 500);
+      pruneActivityLogs300Days();
       activityStore.updatedAt = nowIso;
       saveActivityStoreToDisk(activityStore);
       broadcastActivityUpdate(activityStore);
