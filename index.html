@@ -11838,41 +11838,200 @@
       return out;
     }
 
-    function shiftFormulaReferences(formula, rowDelta, colDelta) {
+    function splitQuotedFilterDateLiteral(innerText) {
+      var s = String(innerText === undefined || innerText === null ? '' : innerText);
+      var mOp = s.match(/^(\s*(?:>=|<=|<>|!=|>|<|=)?\s*)(.+?)(\s*)$/);
+      if (!mOp) return null;
+      var parsedDt = parseSeriesDate(mOp[2]);
+      if (!parsedDt) return null;
+      return { prefix: mOp[1], date: parsedDt, suffix: mOp[3] };
+    }
+
+    function walkFilterFormulaArgs(formula, onQuotedLit, onUnquotedSeg) {
+      var s = String(formula === undefined || formula === null ? '' : formula);
+      var out = '';
+      var i = 0;
+      var len = s.length;
+      var parenStack = []; // each entry: { isFilterFn: boolean }
+      var isInFilterFn = function () {
+        for (var k = 0; k < parenStack.length; k++) {
+          if (parenStack[k].isFilterFn) return true;
+        }
+        return false;
+      };
+      var quote = '';
+      var inBrace = false;
+      var buf = '';
+      var flushBuf = function () {
+        if (!buf) return;
+        out += (isInFilterFn() && typeof onUnquotedSeg === 'function') ? onUnquotedSeg(buf) : buf;
+        buf = '';
+      };
+
+      while (i < len) {
+        var ch = s.charAt(i);
+        if (quote) {
+          var qStart = i - 1;
+          while (i < len) {
+            var qCh = s.charAt(i);
+            if (qCh === '\\' && i + 1 < len) {
+              i += 2;
+              continue;
+            }
+            if (qCh === quote) {
+              i++;
+              break;
+            }
+            i++;
+          }
+          var fullLit = s.slice(qStart, i);
+          if (isInFilterFn() && typeof onQuotedLit === 'function') {
+            out += onQuotedLit(fullLit, quote);
+          } else {
+            out += fullLit;
+          }
+          quote = '';
+          continue;
+        }
+        if (inBrace) {
+          out += ch;
+          if (ch === '}') inBrace = false;
+          i++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          flushBuf();
+          quote = ch;
+          i++;
+          continue;
+        }
+        if (ch === '{') {
+          flushBuf();
+          inBrace = true;
+          out += ch;
+          i++;
+          continue;
+        }
+        if (ch === '(') {
+          var mFnName = buf.match(/([A-Za-z_][A-Za-z0-9_]*)\s*$/);
+          var fnUpper = mFnName ? mFnName[1].toUpperCase() : '';
+          var isFilt = (fnUpper === 'SUMIF' || fnUpper === 'SUMIFS' || fnUpper === 'COUNTIF' || fnUpper === 'COUNTIFS' || fnUpper === 'FILTER');
+          flushBuf();
+          parenStack.push({ isFilterFn: isFilt });
+          out += ch;
+          i++;
+          continue;
+        }
+        if (ch === ')') {
+          flushBuf();
+          if (parenStack.length > 0) parenStack.pop();
+          out += ch;
+          i++;
+          continue;
+        }
+        buf += ch;
+        i++;
+      }
+      flushBuf();
+      return out;
+    }
+
+    function extractFilterFormulaDates(formula) {
+      var dates = [];
       var raw = String(formula === undefined || formula === null ? '' : formula);
-      if (!raw || raw.trim().charAt(0) !== '=' || (!rowDelta && !colDelta)) return raw;
+      if (!raw || raw.trim().charAt(0) !== '=') return dates;
+      if (!/\b(?:SUMIF|SUMIFS|COUNTIF|COUNTIFS|FILTER)\s*\(/i.test(raw)) return dates;
+      walkFilterFormulaArgs(
+        raw,
+        function (lit, q) {
+          if (lit.length >= 2 && lit.charAt(lit.length - 1) === q) {
+            var inner = lit.slice(1, -1);
+            var sp = splitQuotedFilterDateLiteral(inner);
+            if (sp && sp.date) dates.push(sp.date);
+          }
+          return lit;
+        },
+        function (seg) {
+          seg.replace(/(^|[^0-9])(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}|\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2})(?![0-9])/g, function (_m, _pre, tok) {
+            var d = parseSeriesDate(tok);
+            if (d) dates.push(d);
+            return _m;
+          });
+          return seg;
+        }
+      );
+      return dates;
+    }
+
+    function shiftFilterFormulaDates(formula, dayOffset) {
+      var raw = String(formula === undefined || formula === null ? '' : formula);
+      var off = Math.round(Number(dayOffset) || 0);
+      if (!raw || !off || raw.trim().charAt(0) !== '=') return raw;
+      if (!/\b(?:SUMIF|SUMIFS|COUNTIF|COUNTIFS|FILTER)\s*\(/i.test(raw)) return raw;
+      return walkFilterFormulaArgs(
+        raw,
+        function (lit, q) {
+          if (lit.length < 2 || lit.charAt(lit.length - 1) !== q) return lit;
+          var inner = lit.slice(1, -1);
+          var sp = splitQuotedFilterDateLiteral(inner);
+          if (!sp || !sp.date) return lit;
+          return q + sp.prefix + formatSeriesDate(sp.date, off) + sp.suffix + q;
+        },
+        function (seg) {
+          return seg.replace(/(^|[^0-9])(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}|\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2})(?![0-9])/g, function (_m, pre, tok) {
+            var d = parseSeriesDate(tok);
+            if (!d) return _m;
+            return pre + formatSeriesDate(d, off);
+          });
+        }
+      );
+    }
+
+    function shiftFormulaReferences(formula, rowDelta, colDelta, opts) {
+      var raw = String(formula === undefined || formula === null ? '' : formula);
+      if (!raw || raw.trim().charAt(0) !== '=' || (!rowDelta && !colDelta && !(opts && opts.filterDayOffset))) return raw;
       var rD = Number(rowDelta) || 0;
       var cD = Number(colDelta) || 0;
-      var segments = raw.match(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\{[^}]+\}|[^"'{]+/g) || [raw];
-      return segments.map(function (seg) {
-        if (!seg || seg.charAt(0) === '"' || seg.charAt(0) === "'" || seg.charAt(0) === '{') return seg;
-        var next = seg.replace(
-          /(^|[^A-Za-z0-9_$])(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(])/g,
-          function (_m, prefix, colLock, letters, rowLock, rowStr) {
-            var upperL = String(letters || '').toUpperCase();
-            var zeroC = colLettersToZeroIndex(upperL);
-            if (zeroC < 0) return _m;
-            var nextZeroC = colLock ? zeroC : Math.max(0, zeroC + cD);
-            var rowNum = parseInt(rowStr, 10);
-            var nextRowNum = rowLock ? rowNum : Math.max(1, rowNum + rD);
-            return prefix + colLock + colZeroIndexToLetters(nextZeroC) + rowLock + nextRowNum;
-          }
-        );
-        if (cD !== 0) {
-          next = next.replace(
-            /(^|[^A-Za-z0-9_$])(\$?)([A-Za-z]{1,3})\s*:\s*(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_(\d])/g,
-            function (_m2, prefix2, l1, c1, l2, c2) {
-              var z1 = colLettersToZeroIndex(c1);
-              var z2 = colLettersToZeroIndex(c2);
-              if (z1 < 0 || z2 < 0) return _m2;
-              var nz1 = l1 ? z1 : Math.max(0, z1 + cD);
-              var nz2 = l2 ? z2 : Math.max(0, z2 + cD);
-              return prefix2 + l1 + colZeroIndexToLetters(nz1) + ':' + l2 + colZeroIndexToLetters(nz2);
+      var shifted = raw;
+      if (rD !== 0 || cD !== 0) {
+        var segments = raw.match(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\{[^}]+\}|[^"'{]+/g) || [raw];
+        shifted = segments.map(function (seg) {
+          if (!seg || seg.charAt(0) === '"' || seg.charAt(0) === "'" || seg.charAt(0) === '{') return seg;
+          var next = seg.replace(
+            /(^|[^A-Za-z0-9_$])(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(])/g,
+            function (_m, prefix, colLock, letters, rowLock, rowStr) {
+              var upperL = String(letters || '').toUpperCase();
+              var zeroC = colLettersToZeroIndex(upperL);
+              if (zeroC < 0) return _m;
+              var nextZeroC = colLock ? zeroC : Math.max(0, zeroC + cD);
+              var rowNum = parseInt(rowStr, 10);
+              var nextRowNum = rowLock ? rowNum : Math.max(1, rowNum + rD);
+              return prefix + colLock + colZeroIndexToLetters(nextZeroC) + rowLock + nextRowNum;
             }
           );
-        }
-        return next;
-      }).join('');
+          if (cD !== 0) {
+            next = next.replace(
+              /(^|[^A-Za-z0-9_$])(\$?)([A-Za-z]{1,3})\s*:\s*(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_(\d])/g,
+              function (_m2, prefix2, l1, c1, l2, c2) {
+                var z1 = colLettersToZeroIndex(c1);
+                var z2 = colLettersToZeroIndex(c2);
+                if (z1 < 0 || z2 < 0) return _m2;
+                var nz1 = l1 ? z1 : Math.max(0, z1 + cD);
+                var nz2 = l2 ? z2 : Math.max(0, z2 + cD);
+                return prefix2 + l1 + colZeroIndexToLetters(nz1) + ':' + l2 + colZeroIndexToLetters(nz2);
+              }
+            );
+          }
+          return next;
+        }).join('');
+      }
+      if (opts && opts.advanceFilterDates) {
+        var dayOff = (opts.filterDayOffset !== undefined && opts.filterDayOffset !== null)
+          ? Number(opts.filterDayOffset)
+          : (rD !== 0 ? rD : cD);
+        if (dayOff) shifted = shiftFilterFormulaDates(shifted, dayOff);
+      }
+      return shifted;
     }
 
     // Smart Series Auto-Fill Helpers (Number + DD/MM/YYYY + ISO Date Series)
@@ -12049,6 +12208,23 @@
         };
       }
 
+      // Check multi-cell filter-date formula series (e.g. =SUMIF({Date}, "20/01/2019", {Qty}), =SUMIF({Date}, "21/01/2019", {Qty}))
+      if (vals.every(function (v) { return typeof v === 'string' && v.trim().charAt(0) === '='; })) {
+        var fPrev = String(vals[n - 2]).trim();
+        var fLast = String(vals[n - 1]).trim();
+        var datesPrev = extractFilterFormulaDates(fPrev);
+        var datesLast = extractFilterFormulaDates(fLast);
+        if (datesPrev.length > 0 && datesPrev.length === datesLast.length) {
+          var stepF = Math.round((datesLast[0].utcMs - datesPrev[0].utcMs) / 86400000);
+          var allMatchStep = stepF !== 0 && datesPrev.every(function (dp, idx) {
+            return Math.round((datesLast[idx].utcMs - dp.utcMs) / 86400000) === stepF;
+          });
+          if (allMatchStep) {
+            return { kind: 'filter_date_formula', lastFormula: fLast, stepDays: stepF, values: vals };
+          }
+        }
+      }
+
       // Cycle through source formulas/literals with index mod N
       return { kind: 'cycle', values: vals };
     }
@@ -12077,9 +12253,22 @@
         while (dStr.length < plan.padLen) dStr = '0' + dStr;
         return plan.prefix + dStr;
       }
+      if (plan.kind === 'filter_date_formula') {
+        return shiftFormulaReferences(
+          plan.lastFormula,
+          axis === 'down' ? stepAfterLast : 0,
+          axis === 'right' ? stepAfterLast : 0,
+          { advanceFilterDates: true, filterDayOffset: plan.stepDays * stepAfterLast }
+        );
+      }
       if (plan.kind === 'formula') {
         var rawF = plan.values[0];
-        return shiftFormulaReferences(rawF, axis === 'down' ? totalDeltaR : 0, axis === 'right' ? totalDeltaC : 0);
+        return shiftFormulaReferences(
+          rawF,
+          axis === 'down' ? totalDeltaR : 0,
+          axis === 'right' ? totalDeltaC : 0,
+          { advanceFilterDates: true, filterDayOffset: stepAfterLast }
+        );
       }
       var list = plan.values || [''];
       var len = Math.max(1, list.length);
@@ -12338,6 +12527,65 @@
       return false;
     }
 
+    function parseComparableFormulaDate(rawVal) {
+      if (rawVal === undefined || rawVal === null) return null;
+      var s = String(rawVal).trim();
+      if (!s || s.charAt(0) === '=') return null;
+      var calTag = '';
+      if (/\b(?:EC|E\.C\.)\b/i.test(s) || /ዓ\.?ም|ዓ\/ም/.test(s)) calTag = 'ec';
+      else if (/\b(?:GC|G\.C\.)\b/i.test(s)) calTag = 'gc';
+      var dt = parseSeriesDate(s);
+      if (dt) {
+        return {
+          sortKey: (dt.year * 10000) + (dt.month * 100) + dt.day,
+          calTag: calTag,
+          isIsoTimestamp: /^\d{4}-\d{2}-\d{2}T/.test(s)
+        };
+      }
+      var clean = s.replace(/\b(?:EC|E\.C\.|GC|G\.C\.)\b/ig, '').replace(/ዓ\.?ም|ዓ\/ም/g, '').trim();
+      var mDmyEc = clean.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?)?$/i);
+      if (mDmyEc) {
+        var ed = parseInt(mDmyEc[1], 10);
+        var emo = parseInt(mDmyEc[2], 10);
+        var eyr = parseInt(mDmyEc[3], 10);
+        if (eyr >= 1900 && eyr <= 2999 && ((emo >= 1 && emo <= 12 && ed >= 1 && ed <= 30) || (emo === 13 && ed >= 1 && ed <= 6))) {
+          return {
+            sortKey: (eyr * 10000) + (emo * 100) + ed,
+            calTag: calTag || 'ec',
+            isIsoTimestamp: false
+          };
+        }
+      }
+      var mYmdEc = clean.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?)?$/i);
+      if (mYmdEc) {
+        var eyr2 = parseInt(mYmdEc[1], 10);
+        var emo2 = parseInt(mYmdEc[2], 10);
+        var ed2 = parseInt(mYmdEc[3], 10);
+        if (eyr2 >= 1900 && eyr2 <= 2999 && ((emo2 >= 1 && emo2 <= 12 && ed2 >= 1 && ed2 <= 30) || (emo2 === 13 && ed2 >= 1 && ed2 <= 6))) {
+          return {
+            sortKey: (eyr2 * 10000) + (emo2 * 100) + ed2,
+            calTag: calTag || 'ec',
+            isIsoTimestamp: false
+          };
+        }
+      }
+      return null;
+    }
+
+    function compareParsedFormulaDates(dLeft, dRight, op) {
+      if (!dLeft || !dRight) return null;
+      if (dLeft.calTag && dRight.calTag && dLeft.calTag !== dRight.calTag) {
+        if (op === '<>' || op === '!=') return true;
+        if (op === '=' || op === '') return false;
+      }
+      if (op === '>') return dLeft.sortKey > dRight.sortKey;
+      if (op === '>=') return dLeft.sortKey >= dRight.sortKey;
+      if (op === '<') return dLeft.sortKey < dRight.sortKey;
+      if (op === '<=') return dLeft.sortKey <= dRight.sortKey;
+      if (op === '<>' || op === '!=') return dLeft.sortKey !== dRight.sortKey;
+      return dLeft.sortKey === dRight.sortKey;
+    }
+
     function getFormulaRowColValue(r, oc, bot, depth) {
       if (!r || !oc) return { raw: '', str: '', num: NaN, isBlank: true };
       var raw = r[oc.id];
@@ -12379,7 +12627,7 @@
             if (!isNaN(valObj.num) && (ref.cols[0].type === 'amount' || ref.cols[0].type === 'number' || isFormulaCol(ref.cols[0]))) {
               return String(valObj.num);
             }
-            return valObj.str;
+            return valObj.str || (valObj.raw !== undefined && valObj.raw !== null ? String(valObj.raw).trim() : '');
           }
           return '';
         }
@@ -12387,6 +12635,18 @@
           var partsAmp = critTrim.split('&');
           if (partsAmp.length === 2 && isQuotedFormulaLiteral(partsAmp[0])) {
             var opPart = unwrapFormulaOuterQuotes(partsAmp[0]);
+            var rhsRef = resolveFormulaRangeOrCol(partsAmp[1].trim(), ctx.bot, null);
+            if (rhsRef.valid && rhsRef.cols.length > 0) {
+              var rhsTargetR = ctx.row;
+              if (rhsRef.isSingleCell && Array.isArray(ctx.bot.rows) && rhsRef.startRowIdx !== null) {
+                rhsTargetR = ctx.bot.rows[rhsRef.startRowIdx] || null;
+              }
+              if (rhsTargetR) {
+                var rhsValObj = getFormulaRowColValue(rhsTargetR, rhsRef.cols[0], ctx.bot, (ctx.depth || 0) + 1);
+                var rhsTxt = rhsValObj.str || (rhsValObj.raw !== undefined && rhsValObj.raw !== null ? String(rhsValObj.raw).trim() : '');
+                if (rhsTxt !== '') return opPart + rhsTxt;
+              }
+            }
             var rhsScalar = evalFormulaScalar(partsAmp[1], ctx);
             if (!isNaN(rhsScalar)) return opPart + String(rhsScalar);
           }
@@ -12408,7 +12668,30 @@
       var candStr = String(candObj.str || '').trim();
       var candRawStr = (candObj.raw !== undefined && candObj.raw !== null) ? String(candObj.raw).trim() : '';
       var candNum = candObj.num;
-      var rhsNum = (rhs === '') ? NaN : parseNumSafe(rhs);
+      var rhsDate = parseComparableFormulaDate(rhs);
+      var rhsNum = (rhs === '' || rhsDate) ? NaN : parseNumSafe(rhs);
+
+      if (rhsDate && !candObj.isBlank) {
+        var candDateRaw = parseComparableFormulaDate(candRawStr);
+        var candDateStr = parseComparableFormulaDate(candStr);
+        if (candDateRaw || candDateStr) {
+          if (op === '' || op === '=') {
+            if ((candDateStr && compareParsedFormulaDates(candDateStr, rhsDate, '=')) ||
+                (candDateRaw && compareParsedFormulaDates(candDateRaw, rhsDate, '='))) {
+              return true;
+            }
+            return false;
+          }
+          if (op === '<>' || op === '!=') {
+            var eqStr = candDateStr && compareParsedFormulaDates(candDateStr, rhsDate, '=');
+            var eqRaw = candDateRaw && compareParsedFormulaDates(candDateRaw, rhsDate, '=');
+            return !(eqStr || eqRaw);
+          }
+          var cmpCand = (candDateRaw && !candDateRaw.isIsoTimestamp) ? candDateRaw : (candDateStr || candDateRaw);
+          var dtCmp = compareParsedFormulaDates(cmpCand, rhsDate, op);
+          if (dtCmp !== null) return dtCmp;
+        }
+      }
 
       if (op === '>' || op === '>=' || op === '<' || op === '<=') {
         if (isNaN(candNum) || isNaN(rhsNum)) return false;
@@ -12469,8 +12752,9 @@
       var s = String(sideExpr === undefined || sideExpr === null ? '' : sideExpr).trim();
       if (isQuotedFormulaLiteral(s)) {
         var u = unwrapFormulaOuterQuotes(s);
-        var un = (u === '') ? NaN : parseNumSafe(u);
-        return { str: u, num: un, isStringLiteral: true, isBlank: (u === '') };
+        var uDt = parseComparableFormulaDate(u);
+        var un = (u === '' || uDt) ? NaN : parseNumSafe(u);
+        return { str: u, rawStr: u, num: un, parsedDate: uDt, isStringLiteral: true, isBlank: (u === '') };
       }
       if (ctx && ctx.bot) {
         var ref = resolveFormulaRangeOrCol(s, ctx.bot, null);
@@ -12479,17 +12763,32 @@
           if (ref.isSingleCell && Array.isArray(ctx.bot.rows) && ref.startRowIdx !== null) {
             targetR = ctx.bot.rows[ref.startRowIdx] || null;
           }
-          if (!targetR) return { str: '', num: NaN, isStringLiteral: false, isBlank: true };
+          if (!targetR) return { str: '', rawStr: '', num: NaN, parsedDate: null, isStringLiteral: false, isBlank: true };
           var vObj = getFormulaRowColValue(targetR, ref.cols[0], ctx.bot, (ctx.depth || 0) + 1);
-          return { str: vObj.str, num: vObj.num, isStringLiteral: false, isBlank: vObj.isBlank };
+          var rawS = (vObj.raw !== undefined && vObj.raw !== null) ? String(vObj.raw).trim() : '';
+          var pStr = parseComparableFormulaDate(vObj.str);
+          var pRaw = parseComparableFormulaDate(rawS);
+          return {
+            str: vObj.str,
+            rawStr: rawS,
+            num: pStr || pRaw ? NaN : vObj.num,
+            parsedDate: (pRaw && !pRaw.isIsoTimestamp) ? pRaw : (pStr || pRaw),
+            parsedDateAlt: pStr || pRaw,
+            isStringLiteral: false,
+            isBlank: vObj.isBlank
+          };
         }
+      }
+      var unquotedDate = parseComparableFormulaDate(s);
+      if (unquotedDate) {
+        return { str: s, rawStr: s, num: NaN, parsedDate: unquotedDate, isStringLiteral: false, isBlank: false };
       }
       var rowCtx = { bot: ctx.bot, row: r, rowIdx: rIdx, col: ctx.col, depth: (ctx.depth || 0) + 1 };
       var scalarN = evalFormulaScalar(s, rowCtx);
       if (!isNaN(scalarN)) {
-        return { str: String(scalarN), num: scalarN, isStringLiteral: false, isBlank: false };
+        return { str: String(scalarN), rawStr: String(scalarN), num: scalarN, parsedDate: null, isStringLiteral: false, isBlank: false };
       }
-      return { str: s, num: parseNumSafe(s), isStringLiteral: false, isBlank: (s === '') };
+      return { str: s, rawStr: s, num: parseNumSafe(s), parsedDate: null, isStringLiteral: false, isBlank: (s === '') };
     }
 
     function evalFilterConditionOnRow(condExpr, r, rIdx, ctx) {
@@ -12512,6 +12811,16 @@
         var lhs = evalFilterOperandForRow(cmp.left, r, rIdx, ctx);
         var rhs = evalFilterOperandForRow(cmp.right, r, rIdx, ctx);
         var op = cmp.op === '==' ? '=' : cmp.op;
+        if (lhs.parsedDate && rhs.parsedDate) {
+          if (op === '=' || op === '<>' || op === '!=') {
+            var eqMain = compareParsedFormulaDates(lhs.parsedDate, rhs.parsedDate, '=');
+            var eqAlt = lhs.parsedDateAlt ? compareParsedFormulaDates(lhs.parsedDateAlt, rhs.parsedDate, '=') : false;
+            var anyEq = Boolean(eqMain || eqAlt);
+            return op === '=' ? anyEq : !anyEq;
+          }
+          var dtCmp = compareParsedFormulaDates(lhs.parsedDate, rhs.parsedDate, op);
+          if (dtCmp !== null) return dtCmp;
+        }
         if (op === '>' || op === '>=' || op === '<' || op === '<=') {
           if (isNaN(lhs.num) || isNaN(rhs.num)) return false;
           if (op === '>') return lhs.num > rhs.num;
@@ -12524,17 +12833,22 @@
           if (!lhs.isStringLiteral && !rhs.isStringLiteral && !isNaN(lhs.num) && !isNaN(rhs.num)) {
             return Math.abs(lhs.num - rhs.num) > 1e-9;
           }
-          return String(lhs.str || '').trim().toLowerCase() !== String(rhs.str || '').trim().toLowerCase();
+          var lTrim = String(lhs.str || '').trim().toLowerCase();
+          var lRawTrim = String(lhs.rawStr || '').trim().toLowerCase();
+          var rTrim = String(rhs.str || '').trim().toLowerCase();
+          return lTrim !== rTrim && lRawTrim !== rTrim;
         }
         if (rhs.isBlank) return lhs.isBlank;
         if (String(rhs.str || '').indexOf('*') !== -1 || String(rhs.str || '').indexOf('?') !== -1) {
           var patF = '^' + String(rhs.str || '').replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[\\s\\S]*').replace(/\?/g, '.') + '$';
-          return new RegExp(patF, 'i').test(String(lhs.str || '').trim());
+          var reF = new RegExp(patF, 'i');
+          return reF.test(String(lhs.str || '').trim()) || reF.test(String(lhs.rawStr || '').trim());
         }
         if (!isNaN(lhs.num) && !isNaN(rhs.num) && (!rhs.isStringLiteral || /^-?\s*[0-9,]+(?:\.[0-9]+)?\s*$/.test(rhs.str))) {
           return Math.abs(lhs.num - rhs.num) < 1e-9;
         }
-        return String(lhs.str || '').trim().toLowerCase() === String(rhs.str || '').trim().toLowerCase();
+        var rLowF = String(rhs.str || '').trim().toLowerCase();
+        return String(lhs.str || '').trim().toLowerCase() === rLowF || String(lhs.rawStr || '').trim().toLowerCase() === rLowF;
       }
       var bare = evalFilterOperandForRow(s, r, rIdx, ctx);
       if (!isNaN(bare.num)) return bare.num !== 0;
@@ -22516,7 +22830,7 @@
               var prevFd = destRow[colObj.id];
               var rawSrcFd = srcRow[colObj.id];
               var nextFd = (typeof rawSrcFd === 'string' && rawSrcFd.trim().charAt(0) === '=' && typeof shiftFormulaReferences === 'function')
-                ? shiftFormulaReferences(rawSrcFd, rowDelta, 0)
+                ? shiftFormulaReferences(rawSrcFd, rowDelta, 0, { advanceFilterDates: true, filterDayOffset: rr - srcR })
                 : rawSrcFd;
               destRow[colObj.id] = nextFd;
               destRow._actor = getCurrentActor();
@@ -22553,7 +22867,7 @@
               var targetC = bot.columns[cc];
               var prevFr = rObj[targetC.id];
               var shiftedFr = (typeof rawSrc === 'string' && rawSrc.trim().charAt(0) === '=' && typeof shiftFormulaReferences === 'function')
-                ? shiftFormulaReferences(rawSrc, 0, cc - srcC)
+                ? shiftFormulaReferences(rawSrc, 0, cc - srcC, { advanceFilterDates: true, filterDayOffset: cc - srcC })
                 : rawSrc;
               var nextFr = (typeof shiftedFr === 'string' && shiftedFr.trim().charAt(0) === '=') ? shiftedFr.trim() : parseCellValueForCol(shiftedFr, targetC);
               rObj[targetC.id] = nextFr;
@@ -22801,16 +23115,26 @@
               var destBotIdx = isUnfiltered ? tr : bot.rows.indexOf(destRow);
               var rDeltaFormula = (pickedSrcBotIdx >= 0 && destBotIdx >= 0) ? (destBotIdx - pickedSrcBotIdx) : (tr - pickedSrcRowIdx);
               var nextValD;
-              if (planDown.kind === 'formula') {
-                nextValD = shiftFormulaReferences(planDown.values[0], tr - srcMinR, 0);
-                if (lastSrcBotIdx >= 0 && destBotIdx >= 0 && (tr - srcMinR) !== (destBotIdx - (isUnfiltered ? srcMinR : bot.rows.indexOf(visibleRows[srcMinR])))) {
+              if (planDown.kind === 'filter_date_formula') {
+                var fRowDeltaD = (lastSrcBotIdx >= 0 && destBotIdx >= 0) ? (destBotIdx - lastSrcBotIdx) : stepDown;
+                nextValD = shiftFormulaReferences(planDown.lastFormula, fRowDeltaD, 0, {
+                  advanceFilterDates: true,
+                  filterDayOffset: stepDown * planDown.stepDays
+                });
+              } else if (planDown.kind === 'formula') {
+                var baseRowDeltaD = tr - srcMinR;
+                if (lastSrcBotIdx >= 0 && destBotIdx >= 0 && baseRowDeltaD !== (destBotIdx - (isUnfiltered ? srcMinR : bot.rows.indexOf(visibleRows[srcMinR])))) {
                   var baseBotIdx0 = bot.rows.indexOf(visibleRows[srcMinR]);
-                  if (baseBotIdx0 >= 0) nextValD = shiftFormulaReferences(planDown.values[0], destBotIdx - baseBotIdx0, 0);
+                  if (baseBotIdx0 >= 0) baseRowDeltaD = destBotIdx - baseBotIdx0;
                 }
+                nextValD = shiftFormulaReferences(planDown.values[0], baseRowDeltaD, 0, {
+                  advanceFilterDates: true,
+                  filterDayOffset: stepDown
+                });
               } else if (planDown.kind === 'cycle') {
                 var rawCyc = planDown.values[srcPickOffset];
                 nextValD = (typeof rawCyc === 'string' && rawCyc.trim().charAt(0) === '=')
-                  ? shiftFormulaReferences(rawCyc, rDeltaFormula, 0)
+                  ? shiftFormulaReferences(rawCyc, rDeltaFormula, 0, { advanceFilterDates: true, filterDayOffset: rDeltaFormula })
                   : rawCyc;
               } else {
                 nextValD = generateSmartSeriesCell(planDown, stepDown, rDeltaFormula, 0, 'down', colD, srcH);
@@ -22840,12 +23164,20 @@
               var pickedSrcC = srcMinC + srcColOffset;
               var cDeltaFormula = tc - pickedSrcC;
               var nextValR;
-              if (planRight.kind === 'formula') {
-                nextValR = shiftFormulaReferences(planRight.values[0], 0, tc - srcMinC);
+              if (planRight.kind === 'filter_date_formula') {
+                nextValR = shiftFormulaReferences(planRight.lastFormula, 0, stepRight, {
+                  advanceFilterDates: true,
+                  filterDayOffset: stepRight * planRight.stepDays
+                });
+              } else if (planRight.kind === 'formula') {
+                nextValR = shiftFormulaReferences(planRight.values[0], 0, tc - srcMinC, {
+                  advanceFilterDates: true,
+                  filterDayOffset: stepRight
+                });
               } else if (planRight.kind === 'cycle') {
                 var rawCycR = planRight.values[srcColOffset];
                 nextValR = (typeof rawCycR === 'string' && rawCycR.trim().charAt(0) === '=')
-                  ? shiftFormulaReferences(rawCycR, 0, cDeltaFormula)
+                  ? shiftFormulaReferences(rawCycR, 0, cDeltaFormula, { advanceFilterDates: true, filterDayOffset: cDeltaFormula })
                   : rawCycR;
               } else {
                 nextValR = generateSmartSeriesCell(planRight, stepRight, 0, cDeltaFormula, 'right', targetColR, srcW);

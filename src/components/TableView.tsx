@@ -270,7 +270,7 @@ function evaluateSimpleFormula(
       return vBlank;
     }
     const cStr = String(c);
-    const m = cStr.match(/^(>=|<=|<>|>|<|=)(.*)$/);
+    const m = cStr.match(/^(>=|<=|<>|!=|>|<|=)(.*)$/);
     if (!m) {
       if (cStr.includes('*') || cStr.includes('?')) {
         const escaped = cStr
@@ -280,6 +280,11 @@ function evaluateSimpleFormula(
         return new RegExp(`^${escaped}$`, 'i').test(String(v ?? '').trim());
       }
       if (vBlank) return false;
+      const vDate = parseComparableFormulaDate(v);
+      const cDate = parseComparableFormulaDate(cStr);
+      if (vDate && cDate) {
+        return compareComparableDates(vDate, cDate, '=') === true;
+      }
       const vStr = String(v).trim().toLowerCase();
       const rhsLower = cStr.trim().toLowerCase();
       if (vStr === rhsLower) return true;
@@ -290,7 +295,14 @@ function evaluateSimpleFormula(
     const op = m[1];
     const rhs = m[2].replace(/^"|"$/g, '').trim();
     if (op === '=' && rhs === '') return vBlank;
-    if (op === '<>' && rhs === '') return !vBlank;
+    if ((op === '<>' || op === '!=') && rhs === '') return !vBlank;
+
+    const vDateOp = !vBlank ? parseComparableFormulaDate(v) : null;
+    const rhsDateOp = parseComparableFormulaDate(rhs);
+    if (vDateOp && rhsDateOp) {
+      const dtMatch = compareComparableDates(vDateOp, rhsDateOp, op);
+      if (dtMatch !== null) return dtMatch;
+    }
 
     const aNum = parseStrictNumeric(v);
     const bNum = parseStrictNumeric(rhs);
@@ -344,7 +356,7 @@ function evaluateSimpleFormula(
 
   const tokens =
     normalizedBody.match(
-      /\s*(\$?[A-Z]+\$?\d+|\{[^}]+\}|(?:\d+(?:\.\d+)?|\.\d+)|"(?:[^"]|"")*"|<=|>=|<>|\$?[A-Za-z_][A-Za-z0-9_.]*|[()+\-*/^%,:<>=])\s*/gi,
+      /\s*(\$?[A-Z]+\$?\d+|\{[^}]+\}|(?:\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{1,2}-\d{1,2})|(?:\d+(?:\.\d+)?|\.\d+)|"(?:[^"]|"")*"|<=|>=|<>|\$?[A-Za-z_][A-Za-z0-9_.]*|[()+\-*/^%,:<>=])\s*/gi,
     ) || [];
   let pos = 0;
   const peek = () => tokens[pos]?.trim() || '';
@@ -359,6 +371,9 @@ function evaluateSimpleFormula(
       return v;
     }
     if (t.startsWith('"')) return t.slice(1, -1).replace(/""/g, '"');
+    if (/^(?:\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{1,2}-\d{1,2})$/.test(t) && parseComparableFormulaDate(t)) {
+      return t;
+    }
     if (/^(?:\d|\.\d)/.test(t)) return Number(t);
     if (t.startsWith('{')) {
       const targetName = t.slice(1, -1).trim().toLowerCase();
@@ -642,6 +657,14 @@ function evaluateSimpleFormula(
       const test = (left: unknown, right: unknown): boolean => {
         const lBlank = left === '' || left === null || left === undefined;
         const rBlank = right === '' || right === null || right === undefined;
+        if (!lBlank && !rBlank) {
+          const lDate = parseComparableFormulaDate(left);
+          const rDate = parseComparableFormulaDate(right);
+          if (lDate && rDate) {
+            const cmpDate = compareComparableDates(lDate, rDate, op);
+            if (cmpDate !== null) return cmpDate;
+          }
+        }
         if (op === '=') {
           if (lBlank && rBlank) return true;
           if (lBlank || rBlank) return false;
@@ -686,35 +709,208 @@ function evaluateSimpleFormula(
   }
 }
 
-function shiftFormulaReferences(formula: string, rowDelta: number, colDelta: number): string {
-  // Split out string literals "..." and {Column Name} tokens so text inside quotes/braces never shifts.
-  const segments = formula.match(/"(?:[^"]|"")*"|\{[^}]+\}|[^"{]+/g) || [formula];
-  return segments
-    .map((seg) => {
-      if (seg.startsWith('"') || seg.startsWith('{')) return seg;
-      let next = seg.replace(
-        /(^|[^A-Za-z0-9_$])(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(])/gi,
-        (_m, prefix: string, colLock: string, letters: string, rowLock: string, rowStr: string) => {
-          const colNum = lettersToColIndex(letters);
-          const nextColNum = colLock ? colNum : Math.max(1, colNum + colDelta);
-          const nextRowNum = rowLock ? Number(rowStr) : Math.max(1, Number(rowStr) + rowDelta);
-          const nextLetters = colIndexToLetters(nextColNum);
-          return `${prefix}${colLock}${nextLetters}${rowLock}${nextRowNum}`;
+interface ShiftFormulaOptions {
+  advanceFilterDates?: boolean;
+  filterDayOffset?: number;
+}
+
+function splitQuotedFilterDateLiteral(innerText: string): { prefix: string; date: ParsedSeriesDate; suffix: string } | null {
+  const mOp = innerText.match(/^(\s*(?:>=|<=|<>|!=|>|<|=)?\s*)(.+?)(\s*)$/);
+  if (!mOp) return null;
+  const parsed = parseSeriesDate(mOp[2]);
+  if (!parsed) return null;
+  return { prefix: mOp[1], date: parsed, suffix: mOp[3] };
+}
+
+function walkFilterFormulaArgs(
+  formula: string,
+  onQuotedLit: ((lit: string, quote: string) => string) | null,
+  onUnquotedSeg: ((seg: string) => string) | null,
+): string {
+  let out = '';
+  let i = 0;
+  const len = formula.length;
+  const parenStack: boolean[] = [];
+  const isInFilterFn = () => parenStack.some(Boolean);
+  let quote = '';
+  let inBrace = false;
+  let buf = '';
+  const flushBuf = () => {
+    if (!buf) return;
+    out += isInFilterFn() && onUnquotedSeg ? onUnquotedSeg(buf) : buf;
+    buf = '';
+  };
+
+  while (i < len) {
+    const ch = formula.charAt(i);
+    if (quote) {
+      const qStart = i - 1;
+      while (i < len) {
+        const qCh = formula.charAt(i);
+        if (qCh === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (qCh === quote) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      const fullLit = formula.slice(qStart, i);
+      out += isInFilterFn() && onQuotedLit ? onQuotedLit(fullLit, quote) : fullLit;
+      quote = '';
+      continue;
+    }
+    if (inBrace) {
+      out += ch;
+      if (ch === '}') inBrace = false;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      flushBuf();
+      quote = ch;
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      flushBuf();
+      inBrace = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      const mFn = buf.match(/([A-Za-z_][A-Za-z0-9_]*)\s*$/);
+      const fnUp = mFn ? mFn[1].toUpperCase() : '';
+      const isFilt =
+        fnUp === 'SUMIF' ||
+        fnUp === 'SUMIFS' ||
+        fnUp === 'COUNTIF' ||
+        fnUp === 'COUNTIFS' ||
+        fnUp === 'FILTER';
+      flushBuf();
+      parenStack.push(isFilt);
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      flushBuf();
+      if (parenStack.length > 0) parenStack.pop();
+      out += ch;
+      i++;
+      continue;
+    }
+    buf += ch;
+    i++;
+  }
+  flushBuf();
+  return out;
+}
+
+function extractFilterFormulaDates(formula: string): ParsedSeriesDate[] {
+  const dates: ParsedSeriesDate[] = [];
+  if (!formula || !formula.trim().startsWith('=')) return dates;
+  if (!/\b(?:SUMIF|SUMIFS|COUNTIF|COUNTIFS|FILTER)\s*\(/i.test(formula)) return dates;
+  walkFilterFormulaArgs(
+    formula,
+    (lit, q) => {
+      if (lit.length >= 2 && lit.endsWith(q)) {
+        const sp = splitQuotedFilterDateLiteral(lit.slice(1, -1));
+        if (sp) dates.push(sp.date);
+      }
+      return lit;
+    },
+    (seg) => {
+      seg.replace(
+        /(^|[^0-9])(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}|\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2})(?![0-9])/g,
+        (_m, _pre: string, tok: string) => {
+          const d = parseSeriesDate(tok);
+          if (d) dates.push(d);
+          return _m;
         },
       );
-      if (colDelta !== 0) {
-        next = next.replace(
-          /(^|[^A-Za-z0-9_$])(\$?)([A-Z]{1,3}):(\$?)([A-Z]{1,3})(?![A-Za-z0-9_(\d])/gi,
-          (_m, prefix: string, l1: string, c1: string, l2: string, c2: string) => {
-            const nc1 = l1 ? lettersToColIndex(c1) : Math.max(1, lettersToColIndex(c1) + colDelta);
-            const nc2 = l2 ? lettersToColIndex(c2) : Math.max(1, lettersToColIndex(c2) + colDelta);
-            return `${prefix}${l1}${colIndexToLetters(nc1)}:${l2}${colIndexToLetters(nc2)}`;
+      return seg;
+    },
+  );
+  return dates;
+}
+
+function shiftFilterFormulaDates(formula: string, dayOffset: number): string {
+  const off = Math.round(dayOffset);
+  if (!formula || !off || !formula.trim().startsWith('=')) return formula;
+  if (!/\b(?:SUMIF|SUMIFS|COUNTIF|COUNTIFS|FILTER)\s*\(/i.test(formula)) return formula;
+  return walkFilterFormulaArgs(
+    formula,
+    (lit, q) => {
+      if (lit.length < 2 || !lit.endsWith(q)) return lit;
+      const sp = splitQuotedFilterDateLiteral(lit.slice(1, -1));
+      if (!sp) return lit;
+      return `${q}${sp.prefix}${formatSeriesDate(sp.date, off)}${sp.suffix}${q}`;
+    },
+    (seg) =>
+      seg.replace(
+        /(^|[^0-9])(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}|\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2})(?![0-9])/g,
+        (_m, pre: string, tok: string) => {
+          const d = parseSeriesDate(tok);
+          if (!d) return _m;
+          return `${pre}${formatSeriesDate(d, off)}`;
+        },
+      ),
+  );
+}
+
+function shiftFormulaReferences(
+  formula: string,
+  rowDelta: number,
+  colDelta: number,
+  options?: ShiftFormulaOptions,
+): string {
+  // Split out string literals "..." and {Column Name} tokens so text inside quotes/braces never shifts.
+  let nextFormula = formula;
+  if (rowDelta !== 0 || colDelta !== 0) {
+    const segments = formula.match(/"(?:[^"]|"")*"|'(?:[^'\\]|\\.)*'|\{[^}]+\}|[^"'{]+/g) || [formula];
+    nextFormula = segments
+      .map((seg) => {
+        if (seg.startsWith('"') || seg.startsWith("'") || seg.startsWith('{')) return seg;
+        let next = seg.replace(
+          /(^|[^A-Za-z0-9_$])(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(])/gi,
+          (_m, prefix: string, colLock: string, letters: string, rowLock: string, rowStr: string) => {
+            const colNum = lettersToColIndex(letters);
+            const nextColNum = colLock ? colNum : Math.max(1, colNum + colDelta);
+            const nextRowNum = rowLock ? Number(rowStr) : Math.max(1, Number(rowStr) + rowDelta);
+            const nextLetters = colIndexToLetters(nextColNum);
+            return `${prefix}${colLock}${nextLetters}${rowLock}${nextRowNum}`;
           },
         );
-      }
-      return next;
-    })
-    .join('');
+        if (colDelta !== 0) {
+          next = next.replace(
+            /(^|[^A-Za-z0-9_$])(\$?)([A-Z]{1,3}):(\$?)([A-Z]{1,3})(?![A-Za-z0-9_(\d])/gi,
+            (_m, prefix: string, l1: string, c1: string, l2: string, c2: string) => {
+              const nc1 = l1 ? lettersToColIndex(c1) : Math.max(1, lettersToColIndex(c1) + colDelta);
+              const nc2 = l2 ? lettersToColIndex(c2) : Math.max(1, lettersToColIndex(c2) + colDelta);
+              return `${prefix}${l1}${colIndexToLetters(nc1)}:${l2}${colIndexToLetters(nc2)}`;
+            },
+          );
+        }
+        return next;
+      })
+      .join('');
+  }
+  if (options?.advanceFilterDates) {
+    const dayOffset =
+      options.filterDayOffset !== undefined
+        ? options.filterDayOffset
+        : rowDelta !== 0
+          ? rowDelta
+          : colDelta;
+    if (dayOffset) {
+      nextFormula = shiftFilterFormulaDates(nextFormula, dayOffset);
+    }
+  }
+  return nextFormula;
 }
 
 interface ParsedSeriesNumber {
@@ -858,6 +1054,65 @@ function formatSeriesDate(template: ParsedSeriesDate, dayOffset: number): string
       ? `${d}${template.sep}${m}${template.sep}${y}`
       : `${y}${template.sep}${m}${template.sep}${d}`;
   return template.timeSuffix ? `${datePart}${template.timeSuffix}` : datePart;
+}
+
+interface ComparableFormulaDate {
+  sortKey: number;
+  calTag: string;
+}
+
+function parseComparableFormulaDate(raw: unknown): ComparableFormulaDate | null {
+  if (raw === undefined || raw === null) return null;
+  const s = String(raw).trim();
+  if (!s || s.startsWith('=')) return null;
+  let calTag = '';
+  if (/\b(?:EC|E\.C\.)\b/i.test(s) || /ዓ\.?ም|ዓ\/ም/.test(s)) calTag = 'ec';
+  else if (/\b(?:GC|G\.C\.)\b/i.test(s)) calTag = 'gc';
+  const cleaned = s.replace(/\b(?:EC|E\.C\.|GC|G\.C\.)\b/ig, '').replace(/ዓ\.?ም|ዓ\/ም/g, '').trim();
+  const parsed = parseSeriesDate(cleaned);
+  if (parsed) {
+    const dt = new Date(parsed.utcMs);
+    return {
+      sortKey: dt.getUTCFullYear() * 10000 + (dt.getUTCMonth() + 1) * 100 + dt.getUTCDate(),
+      calTag,
+    };
+  }
+  const mDmyEc = cleaned.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?)?$/i);
+  if (mDmyEc) {
+    const ed = Number(mDmyEc[1]);
+    const emo = Number(mDmyEc[2]);
+    const eyr = Number(mDmyEc[3]);
+    if (eyr >= 1900 && eyr <= 2999 && ((emo >= 1 && emo <= 12 && ed >= 1 && ed <= 30) || (emo === 13 && ed >= 1 && ed <= 6))) {
+      return { sortKey: eyr * 10000 + emo * 100 + ed, calTag: calTag || 'ec' };
+    }
+  }
+  const mYmdEc = cleaned.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?)?$/i);
+  if (mYmdEc) {
+    const eyr2 = Number(mYmdEc[1]);
+    const emo2 = Number(mYmdEc[2]);
+    const ed2 = Number(mYmdEc[3]);
+    if (eyr2 >= 1900 && eyr2 <= 2999 && ((emo2 >= 1 && emo2 <= 12 && ed2 >= 1 && ed2 <= 30) || (emo2 === 13 && ed2 >= 1 && ed2 <= 6))) {
+      return { sortKey: eyr2 * 10000 + emo2 * 100 + ed2, calTag: calTag || 'ec' };
+    }
+  }
+  return null;
+}
+
+function compareComparableDates(
+  a: ComparableFormulaDate,
+  b: ComparableFormulaDate,
+  op: string,
+): boolean | null {
+  if (a.calTag && b.calTag && a.calTag !== b.calTag) {
+    if (op === '<>' || op === '!=') return true;
+    if (op === '=' || op === '') return false;
+  }
+  if (op === '>') return a.sortKey > b.sortKey;
+  if (op === '>=') return a.sortKey >= b.sortKey;
+  if (op === '<') return a.sortKey < b.sortKey;
+  if (op === '<=') return a.sortKey <= b.sortKey;
+  if (op === '<>' || op === '!=') return a.sortKey !== b.sortKey;
+  return a.sortKey === b.sortKey;
 }
 
 function countDecimalPlaces(n: number): number {
@@ -3873,6 +4128,64 @@ export const TableView: React.FC<TableViewProps> = React.memo(
           }
         }
 
+        let formulaRowDayStep = 1;
+        let formulaColDayStep = 1;
+        if (isFormula && typeof sourceVal === 'string') {
+          const srcFilterDates = extractFilterFormulaDates(sourceVal);
+          if (srcFilterDates.length > 0) {
+            const adjRowIdx = dragDown ? sourceRowIndex - 1 : sourceRowIndex + 1;
+            const adjRowVal =
+              adjRowIdx >= 0 && adjRowIdx < current.rows.length
+                ? current.rows[adjRowIdx]?.[sourceColId]
+                : undefined;
+            if (typeof adjRowVal === 'string' && adjRowVal.trim().startsWith('=')) {
+              const adjRowDates = extractFilterFormulaDates(adjRowVal);
+              if (adjRowDates.length === srcFilterDates.length) {
+                const diff = dragDown
+                  ? Math.round((srcFilterDates[0].utcMs - adjRowDates[0].utcMs) / 86400000)
+                  : Math.round((adjRowDates[0].utcMs - srcFilterDates[0].utcMs) / 86400000);
+                if (
+                  diff !== 0 &&
+                  srcFilterDates.every(
+                    (sd, idx) =>
+                      (dragDown
+                        ? Math.round((sd.utcMs - adjRowDates[idx].utcMs) / 86400000)
+                        : Math.round((adjRowDates[idx].utcMs - sd.utcMs) / 86400000)) === diff,
+                  )
+                ) {
+                  formulaRowDayStep = diff;
+                }
+              }
+            }
+
+            const adjColIdx = dragRight ? sourceColIndex - 1 : sourceColIndex + 1;
+            const adjCol =
+              adjColIdx >= 0 && adjColIdx < current.columns.length
+                ? current.columns[adjColIdx]
+                : undefined;
+            const adjColVal = adjCol ? current.rows[sourceRowIndex]?.[adjCol.id] : undefined;
+            if (typeof adjColVal === 'string' && adjColVal.trim().startsWith('=')) {
+              const adjColDates = extractFilterFormulaDates(adjColVal);
+              if (adjColDates.length === srcFilterDates.length) {
+                const diff = dragRight
+                  ? Math.round((srcFilterDates[0].utcMs - adjColDates[0].utcMs) / 86400000)
+                  : Math.round((adjColDates[0].utcMs - srcFilterDates[0].utcMs) / 86400000);
+                if (
+                  diff !== 0 &&
+                  srcFilterDates.every(
+                    (sd, idx) =>
+                      (dragRight
+                        ? Math.round((sd.utcMs - adjColDates[idx].utcMs) / 86400000)
+                        : Math.round((adjColDates[idx].utcMs - sd.utcMs) / 86400000)) === diff,
+                  )
+                ) {
+                  formulaColDayStep = diff;
+                }
+              }
+            }
+          }
+        }
+
         const nextRows = current.rows.slice();
         for (let r = minR; r <= maxR; r++) {
           const baseRow = nextRows[r];
@@ -3887,7 +4200,11 @@ export const TableView: React.FC<TableViewProps> = React.memo(
 
             let nextCellVal: unknown;
             if (isFormula) {
-              nextCellVal = shiftFormulaReferences(sourceVal, dr, dc);
+              const filterDayOffset = dr * formulaRowDayStep + dc * formulaColDayStep;
+              nextCellVal = shiftFormulaReferences(sourceVal, dr, dc, {
+                advanceFilterDates: true,
+                filterDayOffset,
+              });
             } else if (parsedDate) {
               const dayOffset = dr * dateRowDayStep + dc * dateColDayStep;
               nextCellVal = formatSeriesDate(parsedDate, dayOffset);
