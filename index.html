@@ -736,8 +736,32 @@
     .sheet-table tr:nth-child(even) td:not(.frozen-col) { background: #FAFBFC; }
     .sheet-table tr:hover td:not(.frozen-col) { background: #EFF6FF; }
     .sheet-table tr.selected td:not(.frozen-col) { background: #DBEAFE; }
+    .sheet-table tr.selected td.frozen-col { background: #DBEAFE !important; }
     .sheet-table tr.row-just-added td:not(.frozen-col) { background: #DCFCE7 !important; transition: background 1.2s ease; }
     .sheet-table tr.row-just-added td.frozen-col { background: #BBF7D0 !important; transition: background 1.2s ease; }
+    .sheet-table td.frozen-col { user-select: none; -webkit-user-select: none; }
+    .sheet-table td.frozen-col .row-num-lbl { cursor: grab; padding: 2px 3px; border-radius: 4px; }
+    .sheet-table td.frozen-col .row-num-lbl:hover { background: #E2E8F0; color: #0F172A; }
+    .row-select-fill-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      padding: 7px 14px; background: #EFF6FF; border-bottom: 1px solid #93C5FD;
+      font-size: 12px; color: #1E3A8A;
+    }
+    .row-select-fill-bar.is-drag-pending { background: #EEF2FF; border-bottom-color: #818CF8; color: #312E81; }
+    .rsb-swatches { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .rsb-swatch {
+      width: 22px; height: 22px; border-radius: 5px; border: 1px solid #94A3B8;
+      cursor: pointer; padding: 0; transition: transform 0.1s;
+    }
+    .rsb-swatch:hover { transform: scale(1.08); border-color: #0D47A1; }
+    .rsb-picker-lbl {
+      display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px;
+      border-radius: 6px; background: #fff; border: 1px solid #CBD5E1;
+      font-size: 11px; font-weight: 700; color: #334155; cursor: pointer;
+    }
+    .rsb-picker-lbl input[type="color"] {
+      width: 16px; height: 16px; border: none; background: transparent; padding: 0; cursor: pointer;
+    }
     .row-act-btn {
       width: 20px; height: 20px; border-radius: 5px; border: 1px solid #CBD5E1;
       background: #fff; color: #334155; font-size: 11px; font-weight: 800;
@@ -768,6 +792,20 @@
     .cm-row-fill-head {
       display: flex; align-items: center; justify-content: space-between; gap: 6px;
       font-size: 10.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.03em; color: #475569;
+    }
+    .cm-row-fill-scope-row {
+      display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+    }
+    .cm-row-fill-scope-btn {
+      flex: 1; min-width: 0; padding: 4px 6px; border-radius: 6px;
+      border: 1px solid #CBD5E1; background: #FFFFFF; color: #334155;
+      font-size: 10.5px; font-weight: 700; cursor: pointer; text-align: center; white-space: nowrap;
+    }
+    .cm-row-fill-scope-btn.is-active {
+      background: #EFF6FF; border-color: #2563EB; color: #0D47A1; box-shadow: inset 0 0 0 1px rgba(37,99,235,0.25);
+    }
+    .cm-row-fill-scope-btn.is-drag-btn {
+      background: #EEF2FF; border-color: #818CF8; color: #3730A3;
     }
     .cm-row-fill-swatches {
       display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px;
@@ -6208,6 +6246,10 @@
       tableSortByBot: {},
       saveVerification: { status: 'ok', lastVerifiedAt: null, idbOk: true, lsOk: true },
       selectedRowIds: {},
+      lastSelectedRowAnchorId: null,
+      cmRowFillScope: 'auto', // 'auto' | 'single' | 'selected'
+      toolbarRowColorScope: 'auto', // 'auto' | 'single' | 'selected'
+      rowDragSelectPending: null, // { botId, anchorRowId, anchorIdx, presetColor }
       editingCell: null,
       cellMenu: null,
       cellClipboard: null,
@@ -6215,7 +6257,7 @@
       selectedRange: null, // { botId, anchorR, anchorC, focusR, focusC }
       extraCells: {}, // { 'rowId::colId': true }
       rangeClipboard: null, // { matrix, rowCount, colCount, tsv }
-      toolbarSubMode: null, // null | 'comment' | 'fill' | 'bulk_edit' | 'delete'
+      toolbarSubMode: null, // null | 'comment' | 'fill' | 'row_color' | 'bulk_edit' | 'delete'
       toolbarCommentDraft: '',
       toolbarFillDraft: '',
       toolbarEditDraft: '',
@@ -10739,6 +10781,14 @@
           }
         }
         if (Object.keys(cellTsOut).length > 0) outRow._cellTs = cellTsOut;
+        if (rA._fillColorTs || rB._fillColorTs) {
+          var fTsA = Date.parse(rA._fillColorTs || '') || tA;
+          var fTsB = Date.parse(rB._fillColorTs || '') || tB;
+          var fillWinRow = fTsA >= fTsB ? rA : rB;
+          if (fillWinRow._fillColor) outRow._fillColor = fillWinRow._fillColor;
+          else delete outRow._fillColor;
+          if (fillWinRow._fillColorTs) outRow._fillColorTs = fillWinRow._fillColorTs;
+        }
         if (rA._comments || rB._comments) {
           var cMap = {};
           [loseRow._comments || {}, winRow._comments || {}].forEach(function (cm) {
@@ -17261,6 +17311,10 @@
       state._scrollAnchorRowId = null;
       state._pendingScrollToRowId = null;
       state.selectedRowIds = {};
+      state.lastSelectedRowAnchorId = null;
+      state.rowDragSelectPending = null;
+      state.cmRowFillScope = 'auto';
+      state.toolbarRowColorScope = 'auto';
       state.editingCell = null;
       state.tableSearchOpen = false;
       state.tableSearchQuery = '';
@@ -20946,6 +21000,51 @@
         '</div>';
       }
 
+      var isWritingCell = Boolean(state.editingCell);
+      var isRowDragPendingHere = Boolean(state.rowDragSelectPending && state.rowDragSelectPending.botId === bot.id);
+      if ((selCount > 0 || isRowDragPendingHere) && !isWritingCell) {
+        var rsbSwatches = ['#FFF9C4', '#DCEDC8', '#BBDEFB', '#FFCDD2', '#F3E5F5', '#F5F5F5'];
+        var rsbIndices = [];
+        var firstSelRowColor = '';
+        for (var rbi = 0; rbi < visibleRows.length; rbi++) {
+          var rbRow = visibleRows[rbi];
+          if (rbRow && state.selectedRowIds[rbRow.id]) {
+            rsbIndices.push(rbi + 1);
+            if (!firstSelRowColor && rbRow._fillColor && /^#[0-9A-Fa-f]{6}$/.test(String(rbRow._fillColor).trim())) {
+              firstSelRowColor = String(rbRow._fillColor).trim().toUpperCase();
+            }
+          }
+        }
+        var rsbRangeTxt = rsbIndices.length === 1
+          ? ('Row #' + rsbIndices[0])
+          : (rsbIndices.length > 1
+              ? (rsbIndices.length + ' rows (#' + rsbIndices[0] + (rsbIndices[rsbIndices.length - 1] - rsbIndices[0] + 1 === rsbIndices.length ? ('–#' + rsbIndices[rsbIndices.length - 1]) : (', ... #' + rsbIndices[rsbIndices.length - 1])) + ')')
+              : (selCount + ' row(s)'));
+        var rsbPickerDef = firstSelRowColor || '#FFF9C4';
+        html += '<div id="tbl-row-select-bar" class="row-select-fill-bar' + (isRowDragPendingHere ? ' is-drag-pending' : '') + '">' +
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<span style="font-weight:800;">' + esc(rsbRangeTxt) + ' selected</span>' +
+            (isRowDragPendingHere
+              ? '<span style="font-size:11px;font-weight:600;color:#4338CA;">Drag down/up across row numbers (or tap another row) &amp; click a Row Color:</span>'
+              : '<span style="font-size:11px;color:#475569;">Drag row # to select range</span>') +
+          '</div>' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+            (canEditTbl ? (
+              '<div class="rsb-swatches">' +
+                rsbSwatches.map(function (hex) {
+                  return '<button type="button" class="rsb-swatch" data-rsb-fill="' + hex + '" style="background:' + hex + ';" title="Fill selected rows with ' + hex + '" aria-label="Fill selected rows ' + hex + '"></button>';
+                }).join('') +
+              '</div>' +
+              '<label class="rsb-picker-lbl" title="Custom Row Fill Color"><input type="color" id="rsb-fill-picker" value="' + esc(rsbPickerDef) + '" /><span>Custom</span></label>' +
+              '<button type="button" class="btn btn-outline" id="rsb-fill-clear" style="padding:3px 8px;font-size:11px;background:#fff;">Clear Color</button>' +
+              (selCount > 1 ? '<button type="button" class="btn btn-outline" id="rsb-single-only" style="padding:3px 8px;font-size:11px;background:#fff;border-color:#93C5FD;color:#0D47A1;" title="Keep only the anchor/first row selected">Single Row Only</button>' : '') +
+              (!isRowDragPendingHere && selCount === 1 ? '<button type="button" class="btn btn-outline" id="rsb-start-drag" style="padding:3px 8px;font-size:11px;background:#EEF2FF;border-color:#818CF8;color:#3730A3;">Drag Select Rows</button>' : '')
+            ) : '') +
+            '<button type="button" class="btn btn-outline" id="rsb-clear-sel" style="padding:3px 8px;font-size:11px;background:#fff;">Clear Sel</button>' +
+          '</div>' +
+        '</div>';
+      }
+
       var isDesktopVp = typeof window !== 'undefined' ? ((window.innerWidth || 1024) >= 900) : true;
       var isFitDesktop = Boolean(isDesktopVp && state.tableDesktopFit !== false);
       html += '<div id="tbl-hscroll-bar" class="table-hscroll-bar is-hidden">' +
@@ -20955,7 +21054,6 @@
         '<button type="button" id="tbl-hscroll-right" class="tbl-hscroll-btn" title="Scroll Columns Right (or Shift + Mouse Wheel)">' + icon('chevronRight', 14) + '</button>' +
       '</div>';
 
-      var isWritingCell = Boolean(state.editingCell);
       var tblWrapCls = 'table-wrap' + (isWritingCell ? ' is-writing' : (state.sigmaFooterHidden ? ' sigma-hidden' : ''));
       var activeTblZoom = (typeof state.tableZoom === 'number' && !isNaN(state.tableZoom)) ? Math.max(0.6, Math.min(1.6, Math.round(state.tableZoom * 10) / 10)) : 1;
       html += '<div class="' + tblWrapCls + '"><table class="sheet-table' + (isFitDesktop ? ' is-fit-desktop' : '') + '"' + (activeTblZoom !== 1 ? (' style="zoom:' + activeTblZoom + ';"') : '') + '><thead><tr>' +
@@ -21344,6 +21442,7 @@
             (canEditTbl ? '<button type="button" class="ftb-btn' + (state.toolbarSubMode === 'comment' ? ' active' : '') + '" data-ftb="comment" title="Add or view comment">Comment</button>' : '') +
             (canEditTbl ? '<button type="button" class="ftb-btn" data-ftb="clear" title="Clear contents (Del)">Clear</button>' : '') +
             (canEditTbl ? '<button type="button" class="ftb-btn' + (state.toolbarSubMode === 'fill' ? ' active' : '') + '" data-ftb="fill" title="Fill down, right, series, or value">Fill</button>' : '') +
+            (canEditTbl ? '<button type="button" class="ftb-btn' + (state.toolbarSubMode === 'row_color' ? ' active' : '') + '" data-ftb="row_color" title="Row Fill Color (Single Row or Drag-Selected Rows)">Row Color</button>' : '') +
             (canEditTbl ? '<button type="button" class="ftb-btn' + (state.toolbarSubMode === 'bulk_edit' ? ' active' : '') + '" data-ftb="edit" title="Edit cell(s)">Edit</button>' : '') +
             (canDelTbl ? '<button type="button" class="ftb-btn danger' + (state.toolbarSubMode === 'delete' ? ' active' : '') + '" data-ftb="delete" title="Delete row or shift cells">Delete</button>' : '') +
             '<button type="button" class="ftb-close-btn" id="ftb-close" title="Close (Esc)">✕</button>' +
@@ -21398,6 +21497,35 @@
               '<button type="button" class="ftb-sub-btn" id="ftb-cancel-sub">Close</button>' +
             '</div>' +
           '</div>';
+        } else if (state.toolbarSubMode === 'row_color' && canEditTbl) {
+          var ftbRcSwatches = ['#FFF9C4', '#DCEDC8', '#BBDEFB', '#FFCDD2', '#F3E5F5', '#F5F5F5'];
+          var ftbFocusRow = focusMeta ? focusMeta.row : null;
+          var ftbFocusRIdx = focusMeta ? focusMeta.rIdx : 0;
+          var ftbCurFill = ftbFocusRow && ftbFocusRow._fillColor ? String(ftbFocusRow._fillColor).trim().toUpperCase() : '';
+          var ftbPickerDef = /^#[0-9A-F]{6}$/.test(ftbCurFill) ? ftbCurFill : '#FFF9C4';
+          var effFtbRcScope = selUniqueRowsCount > 1
+            ? (state.toolbarRowColorScope === 'single' ? 'single' : 'selected')
+            : 'single';
+          html += '<div class="ftb-subpanel">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">' +
+              '<span style="font-size:11px;font-weight:700;color:#475569;">Row Fill Color (' + (effFtbRcScope === 'single' ? ('Row #' + (ftbFocusRIdx + 1) + ' Only') : (selUniqueRowsCount + ' Drag-Selected Rows')) + '):</span>' +
+              '<div class="cm-row-fill-scope-row" style="min-width:150px;">' +
+                '<button type="button" class="cm-row-fill-scope-btn' + (effFtbRcScope === 'single' ? ' is-active' : '') + '" data-ftb-rc-scope="single">Single Row (#' + (ftbFocusRIdx + 1) + ')</button>' +
+                (selUniqueRowsCount > 1 ? '<button type="button" class="cm-row-fill-scope-btn' + (effFtbRcScope === 'selected' ? ' is-active' : '') + '" data-ftb-rc-scope="selected">Selected (' + selUniqueRowsCount + ')</button>' : '') +
+              '</div>' +
+            '</div>' +
+            '<div class="cm-row-fill-swatches">' +
+              ftbRcSwatches.map(function (hex) {
+                return '<button type="button" class="cm-row-fill-swatch' + (ftbCurFill === hex ? ' is-active' : '') + '" data-ftb-rc-fill="' + hex + '" style="background:' + hex + ';" title="Set Row Fill ' + hex + '"></button>';
+              }).join('') +
+            '</div>' +
+            '<div class="ftb-sub-actions">' +
+              '<label class="cm-row-fill-picker-lbl" style="flex:0 0 auto;" title="Custom Row Fill Color"><input type="color" id="ftb-rc-picker" value="' + esc(ftbPickerDef) + '" /><span>Custom</span></label>' +
+              '<button type="button" class="ftb-sub-btn" id="ftb-rc-clear">Clear Color</button>' +
+              '<button type="button" class="ftb-sub-btn" id="ftb-rc-drag-rows" style="background:#EEF2FF;border-color:#818CF8;color:#3730A3;">Drag Select Rows</button>' +
+              '<button type="button" class="ftb-sub-btn" id="ftb-cancel-sub">Close</button>' +
+            '</div>' +
+          '</div>';
         } else if (state.toolbarSubMode === 'bulk_edit') {
           html += '<div class="ftb-subpanel">' +
             '<div style="font-size:11px;font-weight:700;color:#475569;">Edit ' + selCountCells + ' selected cells at once:</div>' +
@@ -21442,13 +21570,27 @@
           var cmTargetRow = bot.rows[cmRowIdx];
           var cmRowFill = cmTargetRow && cmTargetRow._fillColor ? String(cmTargetRow._fillColor).trim().toUpperCase() : '';
           var cmRowFillSwatches = ['#FFF9C4', '#DCEDC8', '#BBDEFB', '#FFCDD2', '#F3E5F5', '#F5F5F5'];
-          var cmSelRowCount = state.selectedRowIds
-            ? Object.keys(state.selectedRowIds).filter(function (rid) { return !!state.selectedRowIds[rid]; }).length
-            : 0;
-          var cmFillTargetsMulti = Boolean(cmTargetRow && state.selectedRowIds && state.selectedRowIds[cmTargetRow.id] && cmSelRowCount > 1);
+          var cmCheckedRows = (cmTargetRow && state.selectedRowIds && state.selectedRowIds[cmTargetRow.id])
+            ? bot.rows.filter(function (r) { return !!state.selectedRowIds[r.id]; })
+            : [];
+          var cmCellUniqueRowsMap = {};
+          var cmCellIncludesAnchor = false;
+          (selectedCellsMeta || []).forEach(function (m) {
+            if (!m || !m.row) return;
+            cmCellUniqueRowsMap[m.row.id] = true;
+            if (cmTargetRow && m.row.id === cmTargetRow.id) cmCellIncludesAnchor = true;
+          });
+          var cmCellUniqueCount = cmCellIncludesAnchor ? Object.keys(cmCellUniqueRowsMap).length : 0;
+          var cmAvailableMultiCount = cmCheckedRows.length > 1
+            ? cmCheckedRows.length
+            : (cmCellUniqueCount > 1 ? cmCellUniqueCount : 0);
+          var cmEffScope = cmAvailableMultiCount > 1
+            ? (state.cmRowFillScope === 'single' ? 'single' : 'selected')
+            : 'single';
+          var cmFillTargetsMulti = cmEffScope === 'selected' && cmAvailableMultiCount > 1;
           var cmPickerDefault = /^#[0-9A-F]{6}$/.test(cmRowFill) ? cmRowFill : '#FFF9C4';
           var leftPx = Math.max(8, Math.min((window.innerWidth || 800) - 256, Number(state.cellMenu.x) || 24));
-          var topPx = Math.max(8, Math.min((window.innerHeight || 600) - 460, Number(state.cellMenu.y) || 80));
+          var topPx = Math.max(8, Math.min((window.innerHeight || 600) - 480, Number(state.cellMenu.y) || 80));
           html += '<div id="cell-context-menu" class="cell-dropdown-menu" style="left:' + leftPx + 'px;top:' + topPx + 'px;">' +
             '<div class="cell-dropdown-head">' +
               '<span class="truncate">' + cmHeadTitle + '</span>' +
@@ -21458,8 +21600,15 @@
             (canEditTbl ? (
               '<div class="cm-row-fill-box">' +
                 '<div class="cm-row-fill-head">' +
-                  '<span>Row Fill Color' + (cmFillTargetsMulti ? ' (' + cmSelRowCount + ' rows)' : '') + '</span>' +
+                  '<span>Row Fill Color' + (cmFillTargetsMulti ? ' (' + cmAvailableMultiCount + ' rows)' : (' · Row #' + (cmRowIdx + 1))) + '</span>' +
                   (cmRowFill ? ('<span class="mono" style="font-size:10px;color:#0D47A1;">' + esc(cmRowFill) + '</span>') : '') +
+                '</div>' +
+                '<div class="cm-row-fill-scope-row">' +
+                  '<button type="button" class="cm-row-fill-scope-btn' + (cmEffScope === 'single' ? ' is-active' : '') + '" data-cm-fill-scope="single" title="Fill only Row #' + (cmRowIdx + 1) + '">Single Row (#' + (cmRowIdx + 1) + ')</button>' +
+                  (cmAvailableMultiCount > 1
+                    ? ('<button type="button" class="cm-row-fill-scope-btn' + (cmEffScope === 'selected' ? ' is-active' : '') + '" data-cm-fill-scope="selected" title="Fill all ' + cmAvailableMultiCount + ' selected rows">Selected (' + cmAvailableMultiCount + ')</button>')
+                    : '') +
+                  '<button type="button" class="cm-row-fill-scope-btn is-drag-btn" id="cm-row-fill-drag-btn" title="Start from Row #' + (cmRowIdx + 1) + ' and drag-select multiple rows to fill">Drag Select</button>' +
                 '</div>' +
                 '<div class="cm-row-fill-swatches">' +
                   cmRowFillSwatches.map(function (hex) {
@@ -21557,6 +21706,30 @@
       if (window._tbDragScrollTimer) {
         clearInterval(window._tbDragScrollTimer);
         window._tbDragScrollTimer = null;
+      }
+      if (window._tbRowDragMouseMove) {
+        window.removeEventListener('mousemove', window._tbRowDragMouseMove);
+        window._tbRowDragMouseMove = null;
+      }
+      if (window._tbRowDragMouseUp) {
+        window.removeEventListener('mouseup', window._tbRowDragMouseUp);
+        window._tbRowDragMouseUp = null;
+      }
+      if (window._tbRowDragTouchMove) {
+        window.removeEventListener('touchmove', window._tbRowDragTouchMove);
+        window._tbRowDragTouchMove = null;
+      }
+      if (window._tbRowDragTouchEnd) {
+        window.removeEventListener('touchend', window._tbRowDragTouchEnd);
+        window._tbRowDragTouchEnd = null;
+      }
+      if (window._tbRowDragTouchCancel) {
+        window.removeEventListener('touchcancel', window._tbRowDragTouchCancel);
+        window._tbRowDragTouchCancel = null;
+      }
+      if (window._tbRowDragScrollTimer) {
+        clearInterval(window._tbRowDragScrollTimer);
+        window._tbRowDragScrollTimer = null;
       }
       var dragHintEl = document.getElementById('tb-drag-hint');
       if (dragHintEl) dragHintEl.remove();
@@ -22336,22 +22509,152 @@
         });
       };
 
+      var applyRowFillColorTargets = function (targetRows, hexColor, anchorRowId, opts) {
+        opts = opts || {};
+        if (!guardWriteAction('Row Fill Color', 'editRow', bot)) return;
+        if (!Array.isArray(targetRows) || targetRows.length === 0) return;
+        var cleanHex = hexColor ? String(hexColor).trim() : '';
+        if (opts.previewOnly) {
+          targetRows.forEach(function (r) {
+            var trEl = document.querySelector('tbody tr[data-row-id="' + r.id + '"]');
+            if (!trEl) return;
+            trEl.querySelectorAll('td:not(.frozen-col)').forEach(function (td) {
+              td.style.background = cleanHex || '';
+            });
+          });
+          return;
+        }
+        var nowIso = new Date().toISOString();
+        targetRows.forEach(function (r) {
+          if (cleanHex) r._fillColor = cleanHex;
+          else delete r._fillColor;
+          r._fillColorTs = nowIso;
+          r._updatedAt = nowIso;
+        });
+        bot.updatedAt = nowIso;
+        if (opts.closeMenu) state.cellMenu = null;
+        if (opts.clearToolbarSub) state.toolbarSubMode = null;
+        if (opts.clearDragPending) state.rowDragSelectPending = null;
+        state._scrollAnchorRowId = anchorRowId || (targetRows[0] && targetRows[0].id) || null;
+        updateBot(bot, 'EDIT', (cleanHex ? ('Set row fill color ' + cleanHex) : 'Cleared row fill color') + ' on ' + targetRows.length + ' row(s)', {
+          deferPersist: true,
+          editedRow: targetRows[0],
+          permission: 'editRow'
+        });
+        renderTableView(bot);
+        showToast(cleanHex ? ('Applied row color to ' + targetRows.length + ' row' + (targetRows.length === 1 ? '' : 's')) : ('Cleared color on ' + targetRows.length + ' row' + (targetRows.length === 1 ? '' : 's')));
+      };
+
+      var getSelectedRowObjects = function () {
+        return bot.rows.filter(function (r) { return Boolean(r && state.selectedRowIds && state.selectedRowIds[r.id]); });
+      };
+
+      var rsbBarEl = document.getElementById('tbl-row-select-bar');
+      if (rsbBarEl) {
+        rsbBarEl.querySelectorAll('[data-rsb-fill]').forEach(function (btn) {
+          btn.onclick = function () {
+            var targets = getSelectedRowObjects();
+            if (targets.length === 0) { showToast('Select or drag rows first'); return; }
+            applyRowFillColorTargets(targets, btn.getAttribute('data-rsb-fill') || '', targets[0].id, { clearDragPending: true });
+          };
+        });
+        var rsbPicker = document.getElementById('rsb-fill-picker');
+        if (rsbPicker) {
+          rsbPicker.oninput = function () {
+            var targets = getSelectedRowObjects();
+            if (targets.length > 0) applyRowFillColorTargets(targets, rsbPicker.value, targets[0].id, { previewOnly: true });
+          };
+          rsbPicker.onchange = function () {
+            var targets = getSelectedRowObjects();
+            if (targets.length > 0) applyRowFillColorTargets(targets, rsbPicker.value, targets[0].id, { clearDragPending: true });
+          };
+        }
+        var rsbClearColorBtn = document.getElementById('rsb-fill-clear');
+        if (rsbClearColorBtn) {
+          rsbClearColorBtn.onclick = function () {
+            var targets = getSelectedRowObjects();
+            if (targets.length > 0) applyRowFillColorTargets(targets, '', targets[0].id, { clearDragPending: true });
+          };
+        }
+        var rsbSingleBtn = document.getElementById('rsb-single-only');
+        if (rsbSingleBtn) {
+          rsbSingleBtn.onclick = function () {
+            var targets = getSelectedRowObjects();
+            var keepRow = (state.lastSelectedRowAnchorId && targets.find(function (r) { return r.id === state.lastSelectedRowAnchorId; })) || targets[0];
+            if (keepRow) {
+              state.selectedRowIds = {};
+              state.selectedRowIds[keepRow.id] = true;
+              state.lastSelectedRowAnchorId = keepRow.id;
+              state.rowDragSelectPending = null;
+              state._scrollAnchorRowId = keepRow.id;
+              renderTableView(bot);
+            }
+          };
+        }
+        var rsbStartDragBtn = document.getElementById('rsb-start-drag');
+        if (rsbStartDragBtn) {
+          rsbStartDragBtn.onclick = function () {
+            var targets = getSelectedRowObjects();
+            var ancRow = targets[0];
+            if (!ancRow) return;
+            var ancIdx = visibleRows.findIndex(function (r) { return r.id === ancRow.id; });
+            state.lastSelectedRowAnchorId = ancRow.id;
+            state.rowDragSelectPending = { botId: bot.id, anchorRowId: ancRow.id, anchorIdx: ancIdx >= 0 ? ancIdx : 0, presetColor: ancRow._fillColor || '' };
+            renderTableView(bot);
+          };
+        }
+        var rsbClearSelBtn = document.getElementById('rsb-clear-sel');
+        if (rsbClearSelBtn) {
+          rsbClearSelBtn.onclick = function () {
+            state.selectedRowIds = {};
+            state.lastSelectedRowAnchorId = null;
+            state.rowDragSelectPending = null;
+            renderTableView(bot);
+          };
+        }
+      }
+
       var selAllChk = document.getElementById('chk-select-all');
       if (selAllChk) selAllChk.onchange = function (e) {
         if (typeof window._tbFlushAllTableRows === 'function') window._tbFlushAllTableRows();
         state.selectedRowIds = {};
+        state.rowDragSelectPending = null;
         if (e.target.checked) visibleRows.forEach(function (r) { state.selectedRowIds[r.id] = true; });
         renderTableView(bot);
       };
 
       var sheetTableElForDel = document.querySelector('.sheet-table');
       if (sheetTableElForDel) {
+        window._tbChkShiftHeld = false;
+        sheetTableElForDel.addEventListener('click', function (e) {
+          if (e.target && e.target.classList && e.target.classList.contains('chk-row')) {
+            window._tbChkShiftHeld = Boolean(e.shiftKey);
+          }
+        }, true);
         sheetTableElForDel.onchange = function (e) {
           var t = e.target;
           if (!t || !t.classList) return;
           if (t.classList.contains('chk-row')) {
             var rIdChk = t.getAttribute('data-row-id');
-            state.selectedRowIds[rIdChk] = t.checked;
+            var useShift = Boolean(window._tbChkShiftHeld);
+            window._tbChkShiftHeld = false;
+            var curIdx = visibleRows.findIndex(function (r) { return r && r.id === rIdChk; });
+            var ancIdx = state.lastSelectedRowAnchorId
+              ? visibleRows.findIndex(function (r) { return r && r.id === state.lastSelectedRowAnchorId; })
+              : -1;
+            if (useShift && curIdx >= 0 && ancIdx >= 0) {
+              var sMin = Math.min(curIdx, ancIdx), sMax = Math.max(curIdx, ancIdx);
+              for (var sri = sMin; sri <= sMax; sri++) {
+                if (visibleRows[sri] && visibleRows[sri].id) state.selectedRowIds[visibleRows[sri].id] = true;
+              }
+            } else {
+              if (t.checked) state.selectedRowIds[rIdChk] = true;
+              else delete state.selectedRowIds[rIdChk];
+              state.lastSelectedRowAnchorId = rIdChk;
+            }
+            if (Object.keys(state.selectedRowIds).filter(function (k) { return !!state.selectedRowIds[k]; }).length === 0) {
+              state.rowDragSelectPending = null;
+            }
             state._scrollAnchorRowId = rIdChk;
             renderTableView(bot);
           } else if (t.classList.contains('chk-cell')) {
@@ -23145,6 +23448,10 @@
           renderTableView(bot);
           var fi = document.getElementById('ftb-fill-input');
           if (fi) { fi.focus(); try { fi.select(); } catch (e2) {} }
+        } else if (act === 'row_color') {
+          if (!guardWriteAction('Row Fill Color', 'editRow', bot)) return;
+          state.toolbarSubMode = (state.toolbarSubMode === 'row_color' && !targetsOverride) ? null : 'row_color';
+          renderTableView(bot);
         } else if (act === 'edit') {
           if (!guardWriteAction('Edit Cell', 'editRow', bot)) return;
           if (targets.length === 1 && focusMeta) {
@@ -23251,10 +23558,11 @@
         var resolveCmFillTargetRows = function (anchorRowId) {
           var anchorRow = bot.rows.find(function (r) { return r.id === anchorRowId; });
           if (!anchorRow) return [];
+          if (state.cmRowFillScope === 'single') return [anchorRow];
           var selIds = state.selectedRowIds || {};
           if (selIds[anchorRowId]) {
             var checkedRows = bot.rows.filter(function (r) { return !!selIds[r.id]; });
-            if (checkedRows.length > 0) return checkedRows;
+            if (checkedRows.length > 1) return checkedRows;
           }
           if (selectedCellsMeta && selectedCellsMeta.length > 1) {
             var seenRid = {};
@@ -23274,37 +23582,44 @@
         var applyCmRowFillColor = function (hexColor, commitAndClose) {
           var cmSnap = state.cellMenu;
           if (!cmSnap) return;
-          if (!guardWriteAction('Row Fill Color', 'editRow', bot)) return;
           var targetRows = resolveCmFillTargetRows(cmSnap.rowId);
           if (targetRows.length === 0) return;
-          var cleanHex = hexColor ? String(hexColor).trim() : '';
-          if (!commitAndClose) {
-            targetRows.forEach(function (r) {
-              var trEl = document.querySelector('tbody tr[data-row-id="' + r.id + '"]');
-              if (!trEl) return;
-              trEl.querySelectorAll('td:not(.frozen-col)').forEach(function (td) {
-                td.style.background = cleanHex || '';
-              });
-            });
-            return;
-          }
-          var nowIso = new Date().toISOString();
-          targetRows.forEach(function (r) {
-            if (cleanHex) r._fillColor = cleanHex;
-            else delete r._fillColor;
-            r._updatedAt = nowIso;
+          applyRowFillColorTargets(targetRows, hexColor, cmSnap.rowId, {
+            previewOnly: !commitAndClose,
+            closeMenu: !!commitAndClose
           });
-          bot.updatedAt = nowIso;
-          state.cellMenu = null;
-          state._scrollAnchorRowId = cmSnap.rowId;
-          updateBot(bot, 'EDIT', (cleanHex ? ('Set row fill color ' + cleanHex) : 'Cleared row fill color') + ' on ' + targetRows.length + ' row(s)', {
-            deferPersist: true,
-            editedRow: targetRows[0],
-            permission: 'editRow'
-          });
-          renderTableView(bot);
-          showToast(cleanHex ? ('Applied row color to ' + targetRows.length + ' row' + (targetRows.length === 1 ? '' : 's')) : ('Cleared color on ' + targetRows.length + ' row' + (targetRows.length === 1 ? '' : 's')));
         };
+
+        cmEl.querySelectorAll('[data-cm-fill-scope]').forEach(function (scBtn) {
+          scBtn.onclick = function (e) {
+            e.stopPropagation();
+            var nextSc = scBtn.getAttribute('data-cm-fill-scope') === 'single' ? 'single' : 'selected';
+            state.cmRowFillScope = nextSc;
+            renderTableView(bot);
+          };
+        });
+        var cmDragSelectBtn = document.getElementById('cm-row-fill-drag-btn');
+        if (cmDragSelectBtn && state.cellMenu) {
+          cmDragSelectBtn.onclick = function (e) {
+            e.stopPropagation();
+            var cmRid = state.cellMenu.rowId;
+            var cmRIdx = visibleRows.findIndex(function (r) { return r && r.id === cmRid; });
+            var cmRowObj = bot.rows.find(function (r) { return r && r.id === cmRid; });
+            state.cellMenu = null;
+            state.selectedRowIds = {};
+            if (cmRid) state.selectedRowIds[cmRid] = true;
+            state.lastSelectedRowAnchorId = cmRid;
+            state.rowDragSelectPending = {
+              botId: bot.id,
+              anchorRowId: cmRid,
+              anchorIdx: cmRIdx >= 0 ? cmRIdx : 0,
+              presetColor: (cmRowObj && cmRowObj._fillColor) ? cmRowObj._fillColor : ''
+            };
+            state._scrollAnchorRowId = cmRid;
+            renderTableView(bot);
+            showToast('Drag across rows from Row #' + ((cmRIdx >= 0 ? cmRIdx : 0) + 1) + ', then tap a Row Color');
+          };
+        }
 
         cmEl.querySelectorAll('[data-cm-fill]').forEach(function (swBtn) {
           swBtn.onclick = function (e) {
@@ -23859,6 +24174,83 @@
           renderTableView(bot);
           showToast('Filled smart series (' + Math.max(updatedCntS, selectedCellsMeta.length) + ' cells)');
         };
+
+        // Row Color Sub-Panel Handlers (Single Row vs Drag-Selected Rows)
+        if (state.toolbarSubMode === 'row_color') {
+          var resolveFtbRcTargets = function () {
+            var fmRc = selectedCellsMeta[0];
+            if (selBounds) {
+              var faRc = selectedCellsMeta.find(function (m) { return m.rIdx === selBounds.anchorR && m.cIdx === selBounds.anchorC; });
+              if (faRc) fmRc = faRc;
+            }
+            if (!fmRc || !fmRc.row) return [];
+            var seenRc = {};
+            var allRowsRc = [];
+            selectedCellsMeta.forEach(function (m) {
+              if (m && m.row && !seenRc[m.row.id]) {
+                seenRc[m.row.id] = true;
+                allRowsRc.push(m.row);
+              }
+            });
+            if (allRowsRc.length > 1 && state.toolbarRowColorScope !== 'single') return allRowsRc;
+            return [fmRc.row];
+          };
+          ftbEl.querySelectorAll('[data-ftb-rc-scope]').forEach(function (scBtn) {
+            scBtn.onclick = function () {
+              state.toolbarRowColorScope = scBtn.getAttribute('data-ftb-rc-scope') === 'single' ? 'single' : 'selected';
+              renderTableView(bot);
+            };
+          });
+          ftbEl.querySelectorAll('[data-ftb-rc-fill]').forEach(function (swBtn) {
+            swBtn.onclick = function () {
+              var rcTargets = resolveFtbRcTargets();
+              if (rcTargets.length > 0) {
+                applyRowFillColorTargets(rcTargets, swBtn.getAttribute('data-ftb-rc-fill') || '', rcTargets[0].id, { clearToolbarSub: true });
+              }
+            };
+          });
+          var ftbRcPicker = document.getElementById('ftb-rc-picker');
+          if (ftbRcPicker) {
+            ftbRcPicker.oninput = function () {
+              var rcTargets = resolveFtbRcTargets();
+              if (rcTargets.length > 0) applyRowFillColorTargets(rcTargets, ftbRcPicker.value, rcTargets[0].id, { previewOnly: true });
+            };
+            ftbRcPicker.onchange = function () {
+              var rcTargets = resolveFtbRcTargets();
+              if (rcTargets.length > 0) applyRowFillColorTargets(rcTargets, ftbRcPicker.value, rcTargets[0].id, { clearToolbarSub: true });
+            };
+          }
+          var ftbRcClear = document.getElementById('ftb-rc-clear');
+          if (ftbRcClear) {
+            ftbRcClear.onclick = function () {
+              var rcTargets = resolveFtbRcTargets();
+              if (rcTargets.length > 0) applyRowFillColorTargets(rcTargets, '', rcTargets[0].id, { clearToolbarSub: true });
+            };
+          }
+          var ftbRcDragRows = document.getElementById('ftb-rc-drag-rows');
+          if (ftbRcDragRows) {
+            ftbRcDragRows.onclick = function () {
+              var rcTargets = resolveFtbRcTargets();
+              var ancRc = rcTargets[0];
+              if (!ancRc) return;
+              var ancRcIdx = visibleRows.findIndex(function (r) { return r && r.id === ancRc.id; });
+              state.selectedRange = null;
+              state.extraCells = {};
+              state.toolbarSubMode = null;
+              state.selectedRowIds = {};
+              state.selectedRowIds[ancRc.id] = true;
+              state.lastSelectedRowAnchorId = ancRc.id;
+              state.rowDragSelectPending = {
+                botId: bot.id,
+                anchorRowId: ancRc.id,
+                anchorIdx: ancRcIdx >= 0 ? ancRcIdx : 0,
+                presetColor: ancRc._fillColor || ''
+              };
+              renderTableView(bot);
+              showToast('Drag across row numbers from Row #' + ((ancRcIdx >= 0 ? ancRcIdx : 0) + 1) + ', then tap a Row Color');
+            };
+          }
+        }
 
         // Bulk Edit Sub-Panel Handlers
         var bulkEditInp = document.getElementById('ftb-bulk-edit-input');
@@ -24420,8 +24812,189 @@
         };
       }
 
+      var beginRowRangeDrag = function (mode, startRIdx, startX, startY, startImmediate) {
+        if (window._tbRowDragScrollTimer) { clearInterval(window._tbRowDragScrollTimer); window._tbRowDragScrollTimer = null; }
+        if (isNaN(startRIdx) || startRIdx < 0 || startRIdx >= visibleRows.length) return;
+        var rowDragCtx = {
+          mode: mode,
+          startR: startRIdx,
+          focusR: startRIdx,
+          moved: !!startImmediate,
+          startX: startX,
+          startY: startY,
+          lastX: startX,
+          lastY: startY,
+          maxMoveDist: 0
+        };
+        var rowTrEls = null;
+        var paintRowDragPreview = function (minR, maxR) {
+          if (!rowTrEls && sheetTableEl) {
+            rowTrEls = Array.prototype.slice.call(sheetTableEl.querySelectorAll('tbody tr[data-row-id]'));
+          }
+          var arrTr = rowTrEls || [];
+          for (var tri = 0; tri < arrTr.length; tri++) {
+            var trEl = arrTr[tri];
+            var inside = tri >= minR && tri <= maxR;
+            trEl.classList.toggle('selected', inside);
+            var chk = trEl.querySelector('.chk-row');
+            if (chk) chk.checked = inside;
+          }
+          var hEl = document.getElementById('tb-drag-hint');
+          if (hEl) {
+            var cntR = maxR - minR + 1;
+            hEl.textContent = cntR === 1
+              ? ('Row #' + (minR + 1) + ' — drag down/up to select rows for Row Color')
+              : ('Rows #' + (minR + 1) + '–#' + (maxR + 1) + ' (' + cntR + ' rows) — release to pick Row Fill Color');
+          }
+        };
+        var showRowDragChrome = function () {
+          if (sheetTableEl) sheetTableEl.classList.add('is-selecting');
+          if (!document.getElementById('tb-drag-hint') && document.body) {
+            var hp = document.createElement('div');
+            hp.id = 'tb-drag-hint';
+            hp.className = 'tb-drag-hint';
+            hp.textContent = 'Rows #' + (rowDragCtx.startR + 1) + ' — drag down/up to select rows';
+            document.body.appendChild(hp);
+          }
+        };
+        if (startImmediate) {
+          showRowDragChrome();
+          paintRowDragPreview(rowDragCtx.startR, rowDragCtx.startR);
+        }
+        var resolveRowIdxFromPoint = function (cx, cy) {
+          if (typeof document.elementFromPoint === 'function') {
+            var elPt = document.elementFromPoint(cx, cy);
+            var trPt = elPt && elPt.closest ? elPt.closest('.sheet-table tbody tr[data-row-id]') : null;
+            if (trPt) {
+              var ridPt = trPt.getAttribute('data-row-id');
+              var idxPt = visibleRows.findIndex(function (r) { return r && r.id === ridPt; });
+              if (idxPt >= 0) return idxPt;
+            }
+          }
+          var rowsDom = Array.prototype.slice.call(document.querySelectorAll('.sheet-table tbody tr[data-row-id]'));
+          if (!rowsDom || rowsDom.length === 0) return rowDragCtx.focusR;
+          var best = 0;
+          var minDist = Infinity;
+          for (var ri = 0; ri < rowsDom.length; ri++) {
+            var rr = rowsDom[ri].getBoundingClientRect ? rowsDom[ri].getBoundingClientRect() : null;
+            if (!rr) continue;
+            if (cy >= rr.top && cy <= rr.bottom) return ri;
+            var d = cy < rr.top ? (rr.top - cy) : (cy - rr.bottom);
+            if (d < minDist) { minDist = d; best = ri; }
+          }
+          return best;
+        };
+        var applyRowDragPoint = function (cx, cy) {
+          rowDragCtx.lastX = cx;
+          rowDragCtx.lastY = cy;
+          var distPt = Math.hypot(cx - rowDragCtx.startX, cy - rowDragCtx.startY);
+          if (distPt > rowDragCtx.maxMoveDist) rowDragCtx.maxMoveDist = distPt;
+          var hitR = resolveRowIdxFromPoint(cx, cy);
+          if (!rowDragCtx.moved && (hitR !== rowDragCtx.startR || Math.abs(cy - rowDragCtx.startY) >= 5)) {
+            rowDragCtx.moved = true;
+            showRowDragChrome();
+          }
+          if (rowDragCtx.moved && hitR !== rowDragCtx.focusR) {
+            rowDragCtx.focusR = hitR;
+            paintRowDragPreview(Math.min(rowDragCtx.startR, hitR), Math.max(rowDragCtx.startR, hitR));
+          } else if (rowDragCtx.moved) {
+            paintRowDragPreview(Math.min(rowDragCtx.startR, rowDragCtx.focusR), Math.max(rowDragCtx.startR, rowDragCtx.focusR));
+          }
+        };
+        var stepRowAutoScroll = function () {
+          if (!rowDragCtx.moved) return;
+          var cy = rowDragCtx.lastY;
+          var vh = window.innerHeight || 700;
+          var wrapRect = tblWrapElDrag && tblWrapElDrag.getBoundingClientRect ? tblWrapElDrag.getBoundingClientRect() : { top: 56, bottom: vh - 56 };
+          var bottomThresh = Math.min(wrapRect.bottom, vh - 48) - 42;
+          var topThresh = Math.max(wrapRect.top, 52) + 46;
+          var scrolled = false;
+          if (cy > bottomThresh) {
+            if (progCursor < visibleRows.length && typeof window._tbFlushAllTableRows === 'function') {
+              window._tbFlushAllTableRows();
+              rowTrEls = null;
+            }
+            var dyDown = Math.min(28, Math.max(8, Math.round((cy - bottomThresh) * 0.45)));
+            if (tblWrapElDrag && tblWrapElDrag.scrollHeight > tblWrapElDrag.clientHeight + 2 && tblWrapElDrag.scrollTop < tblWrapElDrag.scrollHeight - tblWrapElDrag.clientHeight) {
+              tblWrapElDrag.scrollTop += dyDown;
+              scrolled = true;
+            } else if (typeof window.scrollBy === 'function') {
+              window.scrollBy(0, dyDown);
+              scrolled = true;
+            }
+          } else if (cy < topThresh) {
+            var dyUp = Math.min(28, Math.max(8, Math.round((topThresh - cy) * 0.45)));
+            if (tblWrapElDrag && tblWrapElDrag.scrollTop > 0) {
+              tblWrapElDrag.scrollTop = Math.max(0, tblWrapElDrag.scrollTop - dyUp);
+              scrolled = true;
+            } else if ((window.scrollY || 0) > 0 && typeof window.scrollBy === 'function') {
+              window.scrollBy(0, -dyUp);
+              scrolled = true;
+            }
+          }
+          if (scrolled) applyRowDragPoint(rowDragCtx.lastX, cy);
+        };
+        window._tbRowDragScrollTimer = setInterval(stepRowAutoScroll, 32);
+        var finishRowDrag = function (evUp) {
+          if (window._tbRowDragScrollTimer) { clearInterval(window._tbRowDragScrollTimer); window._tbRowDragScrollTimer = null; }
+          if (sheetTableEl) sheetTableEl.classList.remove('is-selecting');
+          var hEl = document.getElementById('tb-drag-hint');
+          if (hEl) hEl.remove();
+          if (window._tbRowDragMouseMove) { window.removeEventListener('mousemove', window._tbRowDragMouseMove); window._tbRowDragMouseMove = null; }
+          if (window._tbRowDragMouseUp) { window.removeEventListener('mouseup', window._tbRowDragMouseUp); window._tbRowDragMouseUp = null; }
+          if (window._tbRowDragTouchMove) { window.removeEventListener('touchmove', window._tbRowDragTouchMove); window._tbRowDragTouchMove = null; }
+          if (window._tbRowDragTouchEnd) { window.removeEventListener('touchend', window._tbRowDragTouchEnd); window._tbRowDragTouchEnd = null; }
+          if (window._tbRowDragTouchCancel) { window.removeEventListener('touchcancel', window._tbRowDragTouchCancel); window._tbRowDragTouchCancel = null; }
+          if (!rowDragCtx.moved) return;
+          window._tbSuppressCellClickUntil = Date.now() + (rowDragCtx.mode === 'touch' ? 320 : 120);
+          var minR = Math.min(rowDragCtx.startR, rowDragCtx.focusR);
+          var maxR = Math.max(rowDragCtx.startR, rowDragCtx.focusR);
+          var pendingRef = (state.rowDragSelectPending && state.rowDragSelectPending.botId === bot.id) ? state.rowDragSelectPending : null;
+          if (pendingRef && rowDragCtx.focusR === rowDragCtx.startR && rowDragCtx.maxMoveDist < 8) {
+            var pendAncIdx = visibleRows.findIndex(function (r) { return r && r.id === pendingRef.anchorRowId; });
+            var pendBase = pendAncIdx >= 0 ? pendAncIdx : pendingRef.anchorIdx;
+            if (typeof pendBase === 'number' && !isNaN(pendBase) && pendBase >= 0) {
+              minR = Math.min(pendBase, rowDragCtx.startR);
+              maxR = Math.max(pendBase, rowDragCtx.startR);
+            }
+          }
+          if (typeof window._tbFlushAllTableRows === 'function') window._tbFlushAllTableRows();
+          state.selectedRowIds = {};
+          for (var rr = minR; rr <= maxR; rr++) {
+            if (visibleRows[rr] && visibleRows[rr].id) state.selectedRowIds[visibleRows[rr].id] = true;
+          }
+          var anchorR = pendingRef ? (visibleRows.find(function (r) { return r && r.id === pendingRef.anchorRowId; }) || visibleRows[rowDragCtx.startR]) : visibleRows[rowDragCtx.startR];
+          var focusR = visibleRows[rowDragCtx.focusR];
+          if (anchorR) state.lastSelectedRowAnchorId = anchorR.id;
+          state.rowDragSelectPending = null;
+          state._scrollAnchorRowId = focusR ? focusR.id : (anchorR ? anchorR.id : null);
+          renderTableView(bot);
+          showToast('Selected ' + (maxR - minR + 1) + ' row(s) — pick Row Fill Color above');
+        };
+        if (mode === 'touch') {
+          var onRTMove = function (ev) {
+            if (!ev.touches || !ev.touches[0]) return;
+            ev.preventDefault();
+            applyRowDragPoint(ev.touches[0].clientX, ev.touches[0].clientY);
+          };
+          window._tbRowDragTouchMove = onRTMove;
+          window._tbRowDragTouchEnd = finishRowDrag;
+          window._tbRowDragTouchCancel = finishRowDrag;
+          window.addEventListener('touchmove', onRTMove, { passive: false });
+          window.addEventListener('touchend', finishRowDrag);
+          window.addEventListener('touchcancel', finishRowDrag);
+        } else {
+          var onRMMove = function (ev) { applyRowDragPoint(ev.clientX, ev.clientY); };
+          window._tbRowDragMouseMove = onRMMove;
+          window._tbRowDragMouseUp = finishRowDrag;
+          window.addEventListener('mousemove', onRMMove);
+          window.addEventListener('mouseup', finishRowDrag);
+        }
+      };
+
       if (sheetTableEl) {
         var lpState = { timer: null, startX: 0, startY: 0, curX: 0, curY: 0 };
+        var rowLpState = { timer: null, startX: 0, startY: 0, curX: 0, curY: 0 };
         var isInnerControlTarget = function (el) {
           return Boolean(el && el.closest && (el.closest('.chk-cell') || el.closest('.cell-cust-stmt-btn') || el.closest('#cell-sel-handle') || el.closest('#cell-sel-handle-tl') || el.closest('#active-cell-input') || el.closest('#date-picker-pop') || el.closest('#cell-edit-wrap')));
         };
@@ -24429,6 +25002,10 @@
           if (lpState.timer) {
             clearTimeout(lpState.timer);
             lpState.timer = null;
+          }
+          if (rowLpState.timer) {
+            clearTimeout(rowLpState.timer);
+            rowLpState.timer = null;
           }
         };
 
@@ -24442,9 +25019,43 @@
 
         sheetTableEl.ontouchstart = function (e) {
           if (!e.target || !e.target.closest) return;
+          if (!e.touches || e.touches.length !== 1) return;
+          var frozenTd = e.target.closest('td.frozen-col[data-row-id]');
+          var isRowDragActiveNow = Boolean(state.rowDragSelectPending && state.rowDragSelectPending.botId === bot.id);
+          if (frozenTd && !e.target.closest('.row-act-btn') && !e.target.closest('.chk-row')) {
+            var frId = frozenTd.getAttribute('data-row-id');
+            var frIdx = visibleRows.findIndex(function (r) { return r && r.id === frId; });
+            if (frIdx >= 0) {
+              rowLpState.startX = rowLpState.curX = e.touches[0].clientX;
+              rowLpState.startY = rowLpState.curY = e.touches[0].clientY;
+              if (isRowDragActiveNow) {
+                e.preventDefault();
+                beginRowRangeDrag('touch', frIdx, rowLpState.startX, rowLpState.startY, true);
+                return;
+              }
+              clearLpTimer();
+              rowLpState.timer = setTimeout(function () {
+                rowLpState.timer = null;
+                window._tbSuppressCellClickUntil = Date.now() + 700;
+                if (typeof navigator !== 'undefined' && navigator.vibrate) {
+                  try { navigator.vibrate(18); } catch (eV) {}
+                }
+                beginRowRangeDrag('touch', frIdx, rowLpState.curX, rowLpState.curY, true);
+              }, 240);
+            }
+            return;
+          }
+          if (isRowDragActiveNow && e.target.closest('tbody tr[data-row-id]') && !e.target.closest('button') && !e.target.closest('input')) {
+            var trTouchDrag = e.target.closest('tbody tr[data-row-id]');
+            var trTouchIdx = visibleRows.findIndex(function (r) { return r && r.id === trTouchDrag.getAttribute('data-row-id'); });
+            if (trTouchIdx >= 0) {
+              e.preventDefault();
+              beginRowRangeDrag('touch', trTouchIdx, e.touches[0].clientX, e.touches[0].clientY, true);
+              return;
+            }
+          }
           var td = e.target.closest('td.cell-selectable');
           if (!td || isInnerControlTarget(e.target)) return;
-          if (!e.touches || e.touches.length !== 1) return;
           lpState.startX = lpState.curX = e.touches[0].clientX;
           lpState.startY = lpState.curY = e.touches[0].clientY;
           var rIdx = parseInt(td.getAttribute('data-r-idx'), 10);
@@ -24465,12 +25076,18 @@
 
         sheetTableEl.ontouchmove = function (e) {
           if (!e.touches || !e.touches[0]) return;
-          lpState.curX = e.touches[0].clientX;
-          lpState.curY = e.touches[0].clientY;
-          if (!lpState.timer) return;
-          var dx = Math.abs(lpState.curX - lpState.startX);
-          var dy = Math.abs(lpState.curY - lpState.startY);
-          if (dx > 10 || dy > 10) clearLpTimer();
+          lpState.curX = rowLpState.curX = e.touches[0].clientX;
+          lpState.curY = rowLpState.curY = e.touches[0].clientY;
+          if (lpState.timer) {
+            if (Math.abs(lpState.curX - lpState.startX) > 10 || Math.abs(lpState.curY - lpState.startY) > 10) {
+              clearTimeout(lpState.timer); lpState.timer = null;
+            }
+          }
+          if (rowLpState.timer) {
+            if (Math.abs(rowLpState.curX - rowLpState.startX) > 10 || Math.abs(rowLpState.curY - rowLpState.startY) > 10) {
+              clearTimeout(rowLpState.timer); rowLpState.timer = null;
+            }
+          }
         };
 
         sheetTableEl.ontouchend = clearLpTimer;
@@ -24479,6 +25096,41 @@
         sheetTableEl.onmousedown = function (e) {
           if (e.button !== 0 || !e.target || !e.target.closest) return;
           if (e.target.closest('.row-act-btn[data-row-menu]')) return;
+          var frozenTdMd = e.target.closest('td.frozen-col[data-row-id]');
+          if (frozenTdMd && !e.target.closest('.chk-row')) {
+            e.stopPropagation();
+            var fRidMd = frozenTdMd.getAttribute('data-row-id');
+            var fIdxMd = visibleRows.findIndex(function (r) { return r && r.id === fRidMd; });
+            if (fIdxMd >= 0) {
+              if (e.shiftKey && state.lastSelectedRowAnchorId) {
+                e.preventDefault();
+                var ancIdxMd = visibleRows.findIndex(function (r) { return r && r.id === state.lastSelectedRowAnchorId; });
+                if (ancIdxMd >= 0) {
+                  var sMinM = Math.min(fIdxMd, ancIdxMd), sMaxM = Math.max(fIdxMd, ancIdxMd);
+                  for (var srm = sMinM; srm <= sMaxM; srm++) {
+                    if (visibleRows[srm] && visibleRows[srm].id) state.selectedRowIds[visibleRows[srm].id] = true;
+                  }
+                  state.rowDragSelectPending = null;
+                  state._scrollAnchorRowId = fRidMd;
+                  window._tbSuppressCellClickUntil = Date.now() + 260;
+                  renderTableView(bot);
+                  return;
+                }
+              }
+              beginRowRangeDrag('mouse', fIdxMd, e.clientX, e.clientY, false);
+            }
+            return;
+          }
+          if (state.rowDragSelectPending && state.rowDragSelectPending.botId === bot.id && e.target.closest('tbody tr[data-row-id]') && !e.target.closest('button') && !e.target.closest('input')) {
+            var trDragMd = e.target.closest('tbody tr[data-row-id]');
+            var trDragIdx = visibleRows.findIndex(function (r) { return r && r.id === trDragMd.getAttribute('data-row-id'); });
+            if (trDragIdx >= 0) {
+              e.preventDefault();
+              e.stopPropagation();
+              beginRowRangeDrag('mouse', trDragIdx, e.clientX, e.clientY, true);
+              return;
+            }
+          }
           var td = e.target.closest('td.cell-selectable');
           if (!td || isInnerControlTarget(e.target)) return;
           e.stopPropagation();
@@ -24562,6 +25214,31 @@
             openCellContextMenu(rmRid, bot.columns[0] ? bot.columns[0].id : '', rmRect.right + 4, rmRect.bottom + 4);
             return;
           }
+          var frozenTdClk = e.target.closest('td.frozen-col[data-row-id]');
+          if (frozenTdClk && !e.target.closest('.chk-row') && !e.target.closest('.row-act-btn')) {
+            if (window._tbSuppressCellClickUntil && Date.now() < window._tbSuppressCellClickUntil) return;
+            var clkRid = frozenTdClk.getAttribute('data-row-id');
+            var clkIdx = visibleRows.findIndex(function (r) { return r && r.id === clkRid; });
+            if (clkIdx >= 0) {
+              if (state.rowDragSelectPending && state.rowDragSelectPending.botId === bot.id) {
+                var ancPIdx = visibleRows.findIndex(function (r) { return r && r.id === state.rowDragSelectPending.anchorRowId; });
+                var sBase = ancPIdx >= 0 ? ancPIdx : state.rowDragSelectPending.anchorIdx;
+                var pMin = Math.min(sBase, clkIdx), pMax = Math.max(sBase, clkIdx);
+                state.selectedRowIds = {};
+                for (var pri = pMin; pri <= pMax; pri++) {
+                  if (visibleRows[pri] && visibleRows[pri].id) state.selectedRowIds[visibleRows[pri].id] = true;
+                }
+                state.rowDragSelectPending = null;
+              } else {
+                if (state.selectedRowIds[clkRid]) delete state.selectedRowIds[clkRid];
+                else state.selectedRowIds[clkRid] = true;
+                state.lastSelectedRowAnchorId = clkRid;
+              }
+              state._scrollAnchorRowId = clkRid;
+              renderTableView(bot);
+            }
+            return;
+          }
           var custStmtBtn = e.target.closest('.cell-cust-stmt-btn[data-cust-stmt-name]');
           if (custStmtBtn) {
             e.stopPropagation();
@@ -24629,7 +25306,7 @@
       if (selectedCellsMeta.length > 0 && !state.editingCell) {
         var outsideSelHandler = function (e) {
           if (!e.target || !document.body.contains(e.target) || !e.target.closest) return;
-          if (e.target.closest('td.cell-selectable') || e.target.closest('#floating-cell-toolbar') || e.target.closest('#cell-context-menu') || e.target.closest('.modal-backdrop') || e.target.closest('.drawer-backdrop') || e.target.closest('.row-act-btn')) return;
+          if (e.target.closest('td.cell-selectable') || e.target.closest('#floating-cell-toolbar') || e.target.closest('#cell-context-menu') || e.target.closest('#tbl-row-select-bar') || e.target.closest('.modal-backdrop') || e.target.closest('.drawer-backdrop') || e.target.closest('.row-act-btn')) return;
           state.selectedRange = null;
           state.extraCells = {};
           state.toolbarSubMode = null;
