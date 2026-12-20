@@ -113,7 +113,10 @@ function lettersToColIndex(letters: string): number {
 }
 
 function cleanNumericInputString(raw: string): string {
-  let s = raw.replace(/\u00A0/g, ' ').trim();
+  let s = raw
+    .replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ')
+    .replace(/\s*\/[-=]\s*$/, '')
+    .trim();
   if (!s) return '';
   let negative = false;
   if (/^\(.*\)$/.test(s)) {
@@ -195,11 +198,13 @@ function evaluateSimpleFormula(
 
   const cache = getEvalCache(rows, columns);
   const activeVisited = visited || new Set<string>();
+  const normalizeColKey = (rawName: string): string =>
+    rawName.replace(/[\u00A0\u200B-\u200D\uFEFF]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
   const colMap = new Map<string, ColumnDef>();
   const colByLowerName = new Map<string, ColumnDef>();
   for (let i = 0; i < columns.length; i++) {
     colMap.set(colIndexToLetters(i + 1), columns[i]);
-    const lowerName = (columns[i].name || '').trim().toLowerCase();
+    const lowerName = normalizeColKey(columns[i].name || '');
     if (lowerName && !colByLowerName.has(lowerName)) {
       colByLowerName.set(lowerName, columns[i]);
     }
@@ -356,11 +361,29 @@ function evaluateSimpleFormula(
 
   const tokens =
     normalizedBody.match(
-      /\s*(\$?[A-Z]+\$?\d+|\{[^}]+\}\[\s*\d+\s*:\s*\d+\s*\]|\{[^}]+\}|(?:\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{1,2}-\d{1,2})|(?:\d+(?:\.\d+)?|\.\d+)|"(?:[^"]|"")*"|<=|>=|<>|\$?[A-Za-z_][A-Za-z0-9_.]*|[()+\-*/^%,:<>=])\s*/gi,
+      /\s*(\{[^}]+\}\s*\[\s*\$?\d+\s*:\s*\$?\d+\s*\]|\$?[A-Za-z_][A-Za-z0-9_.]*\s*\[\s*\$?\d+\s*:\s*\$?\d+\s*\]|\$?[A-Z]+\$?\d+|\{[^}]+\}|(?:\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{1,2}-\d{1,2})|(?:\d+(?:\.\d+)?|\.\d+)|"(?:[^"]|"")*"|'(?:[^'\\]|\\.)*'|<=|>=|<>|\$?[A-Za-z_][A-Za-z0-9_.]*|[()+\-*/^%,:<>=])\s*/gi,
     ) || [];
   let pos = 0;
   const peek = () => tokens[pos]?.trim() || '';
   const pop = () => tokens[pos++]?.trim() || '';
+
+  const resolveBracketRange = (rawColIdent: string, r1Str: string, r2Str: string): unknown[] => {
+    const targetName = normalizeColKey(rawColIdent);
+    const c = colByLowerName.get(targetName) || colMap.get(targetName.toUpperCase());
+    if (!c) return [];
+    const r1 = Math.min(Number(r1Str), Number(r2Str));
+    const r2 = Math.max(Number(r1Str), Number(r2Str));
+    const rangeKey = `BRACE:${c.id}:${r1}:${r2}`;
+    const cachedRange = cache.ranges.get(rangeKey);
+    if (cachedRange) return cachedRange;
+    const out: unknown[] = [];
+    const clampedR2 = Math.min(rows.length, r2);
+    for (let r = Math.max(1, r1); r <= clampedR2; r++) {
+      out.push(resolveCellAt(r - 1, c));
+    }
+    cache.ranges.set(rangeKey, out);
+    return out;
+  };
 
   const primary = (): unknown => {
     const t = pop();
@@ -371,32 +394,23 @@ function evaluateSimpleFormula(
       return v;
     }
     if (t.startsWith('"')) return t.slice(1, -1).replace(/""/g, '"');
+    if (t.startsWith("'")) return t.slice(1, -1).replace(/\\'/g, "'");
     if (/^(?:\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{1,2}-\d{1,2})$/.test(t) && parseComparableFormulaDate(t)) {
       return t;
     }
     if (/^(?:\d|\.\d)/.test(t)) return Number(t);
     if (t.startsWith('{')) {
-      const mBraceRange = t.match(/^\{([^}]+)\}\[\s*(\d+)\s*:\s*(\d+)\s*\]$/);
+      const mBraceRange = t.match(/^\{([^}]+)\}\s*\[\s*\$?(\d+)\s*:\s*\$?(\d+)\s*\]$/);
       if (mBraceRange) {
-        const targetName = mBraceRange[1].trim().toLowerCase();
-        const c = colByLowerName.get(targetName);
-        if (!c) return [];
-        const r1 = Math.min(Number(mBraceRange[2]), Number(mBraceRange[3]));
-        const r2 = Math.max(Number(mBraceRange[2]), Number(mBraceRange[3]));
-        const rangeKey = `BRACE:${c.id}:${r1}:${r2}`;
-        const cachedRange = cache.ranges.get(rangeKey);
-        if (cachedRange) return cachedRange;
-        const out: unknown[] = [];
-        const clampedR2 = Math.min(rows.length, r2);
-        for (let r = Math.max(1, r1); r <= clampedR2; r++) {
-          out.push(resolveCellAt(r - 1, c));
-        }
-        cache.ranges.set(rangeKey, out);
-        return out;
+        return resolveBracketRange(mBraceRange[1], mBraceRange[2], mBraceRange[3]);
       }
-      const targetName = t.slice(1, -1).trim().toLowerCase();
-      const c = colByLowerName.get(targetName);
+      const targetName = normalizeColKey(t.slice(1, -1));
+      const c = colByLowerName.get(targetName) || colMap.get(targetName.toUpperCase());
       return c ? resolveCellAt(rowIndex, c) : 0;
+    }
+    const mUnbracedRange = t.match(/^\$?([A-Za-z_][A-Za-z0-9_.]*)\s*\[\s*\$?(\d+)\s*:\s*\$?(\d+)\s*\]$/);
+    if (mUnbracedRange) {
+      return resolveBracketRange(mUnbracedRange[1], mUnbracedRange[2], mUnbracedRange[3]);
     }
     if (/^\$?[A-Z]+\$?\d+$/i.test(t)) return cell(t);
     if (/^\$?[A-Za-z_]/.test(t)) {
@@ -405,7 +419,7 @@ function evaluateSimpleFormula(
       if (name === 'TRUE') return true;
       if (name === 'FALSE') return false;
       if (peek() !== '(') {
-        const namedCol = colByLowerName.get(cleanIdent.toLowerCase());
+        const namedCol = colByLowerName.get(normalizeColKey(cleanIdent));
         if (namedCol) return resolveCellAt(rowIndex, namedCol);
         const letterCol = colMap.get(name);
         if (letterCol) return resolveCellAt(rowIndex, letterCol);
@@ -983,8 +997,8 @@ function parseNumericSumifCriteria(rawArg: string): ParsedNumericSumifCriteria |
   }
 
   // Strictly match plain hardcoded numbers only (never cell refs, {Col}, dates, or expressions)
-  if (!/^-?\d+(?:\.\d+)?$/.test(numToken)) return null;
-  const numVal = Number(numToken);
+  if (!/^-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(numToken)) return null;
+  const numVal = Number(numToken.replace(/,/g, ''));
   if (!Number.isFinite(numVal)) return null;
 
   return { leadingWs, trailingWs, quote, opPrefix, numVal };
@@ -1140,38 +1154,25 @@ function findRowPriceMatchColForSumifCriteria(
   critNum: number,
   columns: ColumnDef[],
   rows: BotRow[],
+  targetRowIndices?: number[],
 ): number {
   const sourceRow = rows[sourceRowIdx];
   if (!sourceRow || columns.length < 2) return -1;
 
   const isPriceColName = (name: string | undefined) =>
-    /price|unit\s*price|rate|cost|ዋጋ/i.test(String(name || '').trim());
+    /waga|wagaa|yewaga|ዋጋ|price|unit[_\s-]*price|rate|cost/i.test(String(name || '').trim());
 
-  const candidateIndices: number[] = [];
-  for (let idx = 0; idx < columns.length; idx++) {
-    if (idx !== sourceColIdx) candidateIndices.push(idx);
-  }
+  const matchedCols: Array<{
+    colIdx: number;
+    variesInTargets: boolean;
+    hasNumericInTargets: boolean;
+    isPrice: boolean;
+    isAdjacent: boolean;
+    dist: number;
+  }> = [];
 
-  // Prioritize immediate adjacent columns on the source row (and price-named columns)
-  candidateIndices.sort((a, b) => {
-    const adjA = Math.abs(a - sourceColIdx) === 1 ? 0 : 1;
-    const adjB = Math.abs(b - sourceColIdx) === 1 ? 0 : 1;
-    if (adjA !== adjB) return adjA - adjB;
-
-    const priceA = isPriceColName(columns[a]?.name) ? 0 : 1;
-    const priceB = isPriceColName(columns[b]?.name) ? 0 : 1;
-    if (priceA !== priceB) return priceA - priceB;
-
-    const distA = Math.abs(a - sourceColIdx);
-    const distB = Math.abs(b - sourceColIdx);
-    if (distA !== distB) return distA - distB;
-
-    // Prefer left neighbor before right neighbor when equidistant
-    return a - b;
-  });
-
-  for (let i = 0; i < candidateIndices.length; i++) {
-    const colIdx = candidateIndices[i];
+  for (let colIdx = 0; colIdx < columns.length; colIdx++) {
+    if (colIdx === sourceColIdx) continue;
     const cellNum = resolveCellNumericValueForFill(
       sourceRow,
       columns[colIdx],
@@ -1179,11 +1180,54 @@ function findRowPriceMatchColForSumifCriteria(
       rows,
       sourceRowIdx,
     );
-    if (cellNum !== null && Math.abs(cellNum - critNum) < 1e-9) {
-      return colIdx;
+    if (cellNum === null || Math.abs(cellNum - critNum) >= 1e-9) continue;
+
+    let variesInTargets = false;
+    let hasNumericInTargets = false;
+    if (targetRowIndices && targetRowIndices.length > 0) {
+      for (let t = 0; t < targetRowIndices.length; t++) {
+        const tIdx = targetRowIndices[t];
+        if (tIdx === sourceRowIdx) continue;
+        const tNum = resolveCellNumericValueForFill(
+          rows[tIdx],
+          columns[colIdx],
+          columns,
+          rows,
+          tIdx,
+        );
+        if (tNum !== null) {
+          hasNumericInTargets = true;
+          if (Math.abs(tNum - critNum) >= 1e-9) {
+            variesInTargets = true;
+            break;
+          }
+        }
+      }
     }
+
+    const dist = Math.abs(colIdx - sourceColIdx);
+    matchedCols.push({
+      colIdx,
+      variesInTargets,
+      hasNumericInTargets,
+      isPrice: isPriceColName(columns[colIdx]?.name),
+      isAdjacent: dist === 1,
+      dist,
+    });
   }
-  return -1;
+
+  if (matchedCols.length === 0) return -1;
+
+  matchedCols.sort((a, b) => {
+    if (a.variesInTargets !== b.variesInTargets) return a.variesInTargets ? -1 : 1;
+    if (a.isPrice !== b.isPrice) return a.isPrice ? -1 : 1;
+    if (a.hasNumericInTargets !== b.hasNumericInTargets) return a.hasNumericInTargets ? -1 : 1;
+    if (a.isAdjacent !== b.isAdjacent) return a.isAdjacent ? -1 : 1;
+    if (a.dist !== b.dist) return a.dist - b.dist;
+    return a.colIdx - b.colIdx;
+  });
+
+  return matchedCols[0].colIdx;
 }
 
 function buildAdaptedSumifPlan(
@@ -1192,6 +1236,7 @@ function buildAdaptedSumifPlan(
   sourceColIdx: number,
   columns: ColumnDef[],
   rows: BotRow[],
+  targetRowIndices?: number[],
 ): AdaptedSumifEntry[] {
   if (!sourceVal || !sourceVal.trim().startsWith('=') || !/\bSUMIF\s*\(/i.test(sourceVal)) {
     return [];
@@ -1209,6 +1254,7 @@ function buildAdaptedSumifPlan(
       parsedCrit.numVal,
       columns,
       rows,
+      targetRowIndices,
     );
     if (matchedColIdx >= 0) {
       plan.push({ call, parsedCrit, matchedColIdx });
@@ -3075,6 +3121,10 @@ const MemoTableRow: React.FC<TableRowProps> = React.memo(
                   <button
                     type="button"
                     draggable={false}
+                    onDragStart={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       e.preventDefault();
@@ -4382,6 +4432,8 @@ export const TableView: React.FC<TableViewProps> = React.memo(
           }
         }
 
+        evalCacheByRows.delete(currentBot.rows);
+        evalCacheByRows.delete(nextRows);
         onUpdateBot({
           ...currentBot,
           rows: nextRows,
@@ -4555,6 +4607,11 @@ export const TableView: React.FC<TableViewProps> = React.memo(
           }
         }
 
+        const targetRowIndices: number[] = [];
+        for (let r = minR; r <= maxR; r++) {
+          targetRowIndices.push(r);
+        }
+
         const sumifAdaptPlan =
           isFormula && typeof sourceVal === 'string'
             ? buildAdaptedSumifPlan(
@@ -4563,6 +4620,7 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                 sourceColIndex,
                 current.columns,
                 current.rows,
+                targetRowIndices,
               )
             : [];
 
@@ -4623,6 +4681,9 @@ export const TableView: React.FC<TableViewProps> = React.memo(
             nextRows[r] = updatedRow;
           }
         }
+        pendingSumDeltaRef.current = null;
+        evalCacheByRows.delete(current.rows);
+        evalCacheByRows.delete(nextRows);
         onUpdateBot({
           ...current,
           rows: nextRows,
@@ -4707,12 +4768,34 @@ export const TableView: React.FC<TableViewProps> = React.memo(
         if (e.cancelable) e.preventDefault();
       };
 
-      const onPointerUp = () => {
+      const onPointerUp = (e: PointerEvent) => {
         const finalState = fillDragRef.current;
         setFillDragState(null);
         if (!finalState) return;
-        const targetRow = botRef.current.rows[finalState.targetRowIdx];
-        const targetCol = botRef.current.columns[finalState.targetColIdx];
+        let resolvedRowIdx = finalState.targetRowIdx;
+        let resolvedColIdx = finalState.targetColIdx;
+        if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+          const container = tableScrollContainerRef.current;
+          let sampleX = e.clientX;
+          let sampleY = e.clientY;
+          if (container) {
+            const rect = container.getBoundingClientRect();
+            sampleX = Math.max(rect.left + 52, Math.min(e.clientX, rect.right - 6));
+            sampleY = Math.max(rect.top + 44, Math.min(e.clientY, rect.bottom - 6));
+          }
+          const el = document.elementFromPoint(sampleX, sampleY);
+          const td = el?.closest('td[data-cell-row-idx]') as HTMLElement | null;
+          if (td) {
+            const rIdx = Number(td.getAttribute('data-cell-row-idx'));
+            const cIdx = Number(td.getAttribute('data-cell-col-idx'));
+            if (!Number.isNaN(rIdx) && !Number.isNaN(cIdx)) {
+              resolvedRowIdx = rIdx;
+              resolvedColIdx = cIdx;
+            }
+          }
+        }
+        const targetRow = botRef.current.rows[resolvedRowIdx];
+        const targetCol = botRef.current.columns[resolvedColIdx];
         if (!targetRow || !targetCol) return;
         handleFillFormula(
           finalState.sourceRowId,
