@@ -12782,6 +12782,293 @@
       return shifted;
     }
 
+    // Dynamic SUMIF/SUMIFS/COUNTIF/AVERAGEIF numeric criteria Fill-Down & Drag-Fill adaptation
+    function parseNumericSumifCriteria(rawCrit) {
+      var s = String(rawCrit === undefined || rawCrit === null ? '' : rawCrit).trim();
+      if (!s) return null;
+      var quote = '';
+      var inner = s;
+      if (s.length >= 2 && ((s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') || (s.charAt(0) === "'" && s.charAt(s.length - 1) === "'"))) {
+        quote = s.charAt(0);
+        inner = s.slice(1, -1).trim();
+      }
+      var prefix = '';
+      if (quote && inner.charAt(0) === '=') {
+        prefix = '=';
+        inner = inner.slice(1).trim();
+      }
+      if (!inner || !/^-?\d+(?:\.\d+)?$/.test(inner)) return null;
+      var num = Number(inner);
+      if (!isFinite(num)) return null;
+      var dotIdx = inner.indexOf('.');
+      return {
+        num: num,
+        quote: quote,
+        prefix: prefix,
+        decLen: dotIdx >= 0 ? (inner.length - dotIdx - 1) : 0
+      };
+    }
+
+    function formatAdaptedSumifCriteria(numVal, parsedCrit) {
+      var decLen = parsedCrit && parsedCrit.decLen ? Number(parsedCrit.decLen) : 0;
+      var cleanNum = Math.round(Number(numVal) * 1e6) / 1e6;
+      var body = (decLen > 0 && Number.isFinite(cleanNum))
+        ? ((Math.abs(cleanNum * Math.pow(10, decLen) - Math.round(cleanNum * Math.pow(10, decLen))) < 1e-6)
+            ? cleanNum.toFixed(decLen)
+            : String(cleanNum))
+        : String(cleanNum);
+      var inner = (parsedCrit && parsedCrit.prefix ? parsedCrit.prefix : '') + body;
+      if (parsedCrit && parsedCrit.quote) {
+        return parsedCrit.quote + inner + parsedCrit.quote;
+      }
+      return inner;
+    }
+
+    function findTopLevelSumifCalls(formula) {
+      var calls = [];
+      var s = String(formula === undefined || formula === null ? '' : formula);
+      if (!s || s.trim().charAt(0) !== '=') return calls;
+      var targetFns = {
+        SUMIF: 'single',
+        AVERAGEIF: 'single',
+        COUNTIF: 'single',
+        SUMIFS: 'multi',
+        AVERAGEIFS: 'multi',
+        MINIFS: 'multi',
+        MAXIFS: 'multi'
+      };
+      var i = 0;
+      var len = s.length;
+      var q = '';
+      var inBrace = false;
+      while (i < len) {
+        var ch = s.charAt(i);
+        if (q) {
+          if (ch === '\\' && (i + 1) < len) { i += 2; continue; }
+          if (q === "'" && ch === "'" && s.charAt(i + 1) === "'") { i += 2; continue; }
+          if (ch === q) q = '';
+          i++;
+          continue;
+        }
+        if (inBrace) {
+          if (ch === '}') inBrace = false;
+          i++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") { q = ch; i++; continue; }
+        if (ch === '{') { inBrace = true; i++; continue; }
+        if (/[A-Za-z_]/.test(ch) && (i === 0 || !/[A-Za-z0-9_\u00C0-\uFFFF.]/.test(s.charAt(i - 1)))) {
+          var mFn = s.slice(i).match(/^([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+          if (mFn) {
+            var fnUp = mFn[1].toUpperCase();
+            var mode = targetFns[fnUp];
+            var openIdx = i + mFn[0].length - 1;
+            var closeIdx = (typeof findClosingParen === 'function') ? findClosingParen(s, openIdx) : -1;
+            if (mode && closeIdx > openIdx) {
+              var argSpans = [];
+              var pD = 0, bD = 0, cD = 0;
+              var q2 = '';
+              var argStart = openIdx + 1;
+              for (var k = openIdx + 1; k < closeIdx; k++) {
+                var c2 = s.charAt(k);
+                if (q2) {
+                  if (c2 === '\\' && (k + 1) < closeIdx) { k++; continue; }
+                  if (q2 === "'" && c2 === "'" && s.charAt(k + 1) === "'") { k++; continue; }
+                  if (c2 === q2) q2 = '';
+                  continue;
+                }
+                if (c2 === '"' || c2 === "'") { q2 = c2; continue; }
+                if (c2 === '(') pD++;
+                else if (c2 === ')') pD = Math.max(0, pD - 1);
+                else if (c2 === '[') bD++;
+                else if (c2 === ']') bD = Math.max(0, bD - 1);
+                else if (c2 === '{') cD++;
+                else if (c2 === '}') cD = Math.max(0, cD - 1);
+                else if ((c2 === ',' || c2 === ';') && pD === 0 && bD === 0 && cD === 0) {
+                  argSpans.push({ start: argStart, end: k });
+                  argStart = k + 1;
+                }
+              }
+              argSpans.push({ start: argStart, end: closeIdx });
+              var pushSpanSlot = function (rangeIdx, critIdx) {
+                if (critIdx >= argSpans.length || rangeIdx >= argSpans.length) return;
+                var sp = argSpans[critIdx];
+                var rawSlice = s.slice(sp.start, sp.end);
+                var leadMatch = rawSlice.match(/^\s*/);
+                var trailMatch = rawSlice.match(/\s*$/);
+                var trimStart = sp.start + (leadMatch ? leadMatch[0].length : 0);
+                var trimEnd = sp.end - (trailMatch ? trailMatch[0].length : 0);
+                if (trimEnd <= trimStart) return;
+                var trimmedCrit = s.slice(trimStart, trimEnd);
+                var parsedC = parseNumericSumifCriteria(trimmedCrit);
+                if (!parsedC) return;
+                calls.push({
+                  fnUpper: fnUp,
+                  critRangeArg: s.slice(argSpans[rangeIdx].start, argSpans[rangeIdx].end).trim(),
+                  critStart: trimStart,
+                  critEnd: trimEnd,
+                  rawCrit: trimmedCrit,
+                  critParsed: parsedC
+                });
+              };
+              if (mode === 'single') {
+                pushSpanSlot(0, 1);
+              } else {
+                for (var pi = 1; (pi + 1) < argSpans.length; pi += 2) {
+                  pushSpanSlot(pi, pi + 1);
+                }
+              }
+            }
+            i = openIdx + 1;
+            continue;
+          }
+        }
+        i++;
+      }
+      return calls;
+    }
+
+    function resolveCellNumericValueForFill(row, col, bot) {
+      if (!row || !col) return null;
+      if (col.type === 'date' || col.type === 'checkbox') return null;
+      var raw = row[col.id];
+      if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') return null;
+      if (typeof raw === 'number') return isFinite(raw) ? raw : null;
+      var s = String(raw).trim();
+      if (!s || s.charAt(0) === '=') return null;
+      if (/^\d{1,4}[\/\-]\d{1,2}[\/\-]\d{1,4}(?:[T\s].*)?$/.test(s)) return null;
+      if (typeof parseComparableFormulaDate === 'function' && parseComparableFormulaDate(s)) return null;
+      var mNum = s.match(/^([+-]?)\s*(?:ETB|Birr|Br|\$|€|£)?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:ETB|Birr|Br|\/-|\$|€|£)?\s*$/i);
+      if (!mNum) return null;
+      var n = Number((mNum[1] === '-' ? '-' : '') + mNum[2].replace(/,/g, ''));
+      return isFinite(n) ? n : null;
+    }
+
+    function findRowPriceMatchColForSumifCriteria(critNum, critRangeArg, sourceRow, bot, targetCol, targetRows, neighborRows) {
+      if (!bot || !Array.isArray(bot.columns) || !isFinite(critNum)) return null;
+      var cols = bot.columns;
+      var targetColIdx = targetCol ? cols.indexOf(targetCol) : -1;
+      var rangeColIds = {};
+      if (critRangeArg && typeof resolveFormulaRangeOrCol === 'function') {
+        var rInfo = resolveFormulaRangeOrCol(critRangeArg, bot, null, null);
+        if (rInfo && rInfo.valid && Array.isArray(rInfo.cols) && (!rInfo.targetBot || rInfo.targetBot.id === bot.id)) {
+          for (var rci = 0; rci < rInfo.cols.length; rci++) {
+            if (rInfo.cols[rci] && rInfo.cols[rci].id) rangeColIds[rInfo.cols[rci].id] = true;
+          }
+        }
+      }
+      var priceNameRe = /(?:^|[\s_-])(waga|wagaa|yewaga|ዋጋ|price|unit.?price|rate|cost|tarif|tariff|selling)(?:$|[\s_-])/i;
+      var bestCol = null;
+      var bestScore = -1e9;
+      var tRows = Array.isArray(targetRows) ? targetRows : [];
+      var nRows = Array.isArray(neighborRows) ? neighborRows : [];
+
+      for (var ci = 0; ci < cols.length; ci++) {
+        var c = cols[ci];
+        if (!c || (targetCol && c.id === targetCol.id)) continue;
+        if (c.type === 'date' || c.type === 'checkbox') continue;
+        var directVal = sourceRow ? resolveCellNumericValueForFill(sourceRow, c, bot) : null;
+        var matchedDirect = directVal !== null && Math.abs(directVal - critNum) < 1e-6;
+        var matchedNeighbor = false;
+        if (!matchedDirect && nRows.length > 0) {
+          for (var ni = 0; ni < nRows.length; ni++) {
+            var nv = resolveCellNumericValueForFill(nRows[ni], c, bot);
+            if (nv !== null && Math.abs(nv - critNum) < 1e-6) {
+              matchedNeighbor = true;
+              break;
+            }
+          }
+        }
+        if (!matchedDirect && !matchedNeighbor) continue;
+
+        var validTargetCount = 0;
+        var variesCount = 0;
+        for (var ti = 0; ti < tRows.length; ti++) {
+          var tv = resolveCellNumericValueForFill(tRows[ti], c, bot);
+          if (tv !== null) {
+            validTargetCount++;
+            if (Math.abs(tv - critNum) > 1e-6) variesCount++;
+          }
+        }
+        if (!matchedDirect && variesCount === 0) continue;
+
+        var score = 0;
+        if (matchedDirect) score += 200;
+        else score += 60;
+        if (priceNameRe.test(String(c.name || ''))) score += 110;
+        if (rangeColIds[c.id]) score += 45;
+        if (targetColIdx >= 0) {
+          var dist = Math.abs(ci - targetColIdx);
+          if (dist === 1) score += 35;
+          else if (dist === 2) score += 18;
+        }
+        if (variesCount > 0) score += 40;
+        else if (validTargetCount === 0 && tRows.length > 0) score -= 80;
+        if (c.type === 'amount' || c.type === 'number') score += 15;
+        if (typeof isFormulaCol === 'function' && isFormulaCol(c)) score -= 35;
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestCol = c;
+        }
+      }
+      return bestScore > 0 ? bestCol : null;
+    }
+
+    function buildAdaptedSumifPlan(srcFormula, sourceRow, bot, targetCol, targetRows, neighborRows) {
+      var calls = findTopLevelSumifCalls(srcFormula);
+      if (!calls || calls.length === 0) return null;
+      var items = new Array(calls.length);
+      var anyMatched = false;
+      for (var i = 0; i < calls.length; i++) {
+        var c = calls[i];
+        var matchCol = findRowPriceMatchColForSumifCriteria(
+          c.critParsed.num,
+          c.critRangeArg,
+          sourceRow,
+          bot,
+          targetCol,
+          targetRows,
+          neighborRows
+        );
+        if (matchCol) {
+          items[i] = { matchCol: matchCol, critParsed: c.critParsed };
+          anyMatched = true;
+        } else {
+          items[i] = null;
+        }
+      }
+      return anyMatched ? { hasAdaptations: true, items: items } : null;
+    }
+
+    function applyAdaptedSumifPlan(formulaStr, plan, destRow, bot) {
+      if (!plan || !plan.hasAdaptations || !destRow || typeof formulaStr !== 'string') return formulaStr;
+      var calls = findTopLevelSumifCalls(formulaStr);
+      if (!calls || calls.length === 0) return formulaStr;
+      var replacements = [];
+      var maxLen = Math.min(calls.length, plan.items.length);
+      for (var i = 0; i < maxLen; i++) {
+        var spec = plan.items[i];
+        var call = calls[i];
+        if (!spec || !spec.matchCol || !call) continue;
+        var nextNum = resolveCellNumericValueForFill(destRow, spec.matchCol, bot);
+        if (nextNum === null || !isFinite(nextNum)) continue;
+        var nextCritStr = formatAdaptedSumifCriteria(nextNum, spec.critParsed);
+        if (nextCritStr !== call.rawCrit) {
+          replacements.push({ start: call.critStart, end: call.critEnd, text: nextCritStr });
+        }
+      }
+      if (replacements.length === 0) return formulaStr;
+      replacements.sort(function (a, b) { return b.start - a.start; });
+      var out = formulaStr;
+      for (var ri = 0; ri < replacements.length; ri++) {
+        var rep = replacements[ri];
+        out = out.slice(0, rep.start) + rep.text + out.slice(rep.end);
+      }
+      return out;
+    }
+
+
     // Smart Series Auto-Fill Helpers (Number + DD/MM/YYYY + ISO Date Series)
     function parseSeriesNumber(rawVal) {
       if (rawVal === undefined || rawVal === null || typeof rawVal === 'boolean') return null;
@@ -15582,6 +15869,21 @@
     var _rowIdxLookupWeakMap = (typeof WeakMap === 'function') ? new WeakMap() : null;
     var _formulaEvalStack = {};
     var _formulaCycleHitCount = 0;
+
+    function invalidateFormulaEvalCache(bot) {
+      if (bot && typeof bot === 'object') {
+        bot._rev = (Number(bot._rev) || 0) + 1;
+      }
+      if (_activeFormulaEvalCache && typeof _activeFormulaEvalCache === 'object') {
+        _activeFormulaEvalCache = {};
+      }
+      if (typeof _tableFooterSumCache === 'object' && _tableFooterSumCache) {
+        _tableFooterSumCache = {};
+      }
+      if (typeof bumpAppPerfRev === 'function') {
+        bumpAppPerfRev();
+      }
+    }
 
     function splitTopLevelAmpersand(expr) {
       var s = String(expr || '');
@@ -24363,6 +24665,7 @@
               syncRowPaymentHistoryOnEdit(bot, editedRowObj, col, oldVal, parsed, nowIso);
             }
           }
+          if (typeof invalidateFormulaEvalCache === 'function') invalidateFormulaEvalCache(bot);
           var syncChanged = (typeof syncAutoFormulasOnDataEdited === 'function') ? Boolean(syncAutoFormulasOnDataEdited(bot)) : false;
           bot.updatedAt = nowIso;
           var valueChanged = String(oldVal === undefined || oldVal === null ? '' : oldVal) !== String(parsed);
@@ -25509,9 +25812,48 @@
         var applyFillValFn = function (rawFillVal) {
           if (!guardWriteAction('Fill Cells', 'editRow', bot)) return;
           var nowIso = new Date().toISOString();
+          var rawFillStr = (rawFillVal !== undefined && rawFillVal !== null) ? String(rawFillVal).trim() : '';
+          var isFormulaFill = rawFillStr.charAt(0) === '=';
+          var anchorMetaFill = selectedCellsMeta[0] || null;
+          if (selBounds && selectedCellsMeta.length > 0) {
+            var foundAnchorFill = selectedCellsMeta.find(function (m) { return m.rIdx === selBounds.anchorR && m.cIdx === selBounds.anchorC; });
+            if (foundAnchorFill) anchorMetaFill = foundAnchorFill;
+          }
+          var isUnfilteredFill = !String(state.tableSearchQuery || '').trim() && !hasActiveTableViewFilterOrSort(bot);
+          var anchorBotIdxFill = (anchorMetaFill && anchorMetaFill.row)
+            ? (isUnfilteredFill ? anchorMetaFill.rIdx : bot.rows.indexOf(anchorMetaFill.row))
+            : -1;
+          var sumifPlanByColId = {};
+          if (isFormulaFill && selectedCellsMeta.length > 1 && typeof buildAdaptedSumifPlan === 'function') {
+            var seenColsF = {};
+            var allRIdxs = selectedCellsMeta.map(function (m) { return m.rIdx; });
+            var loNb = Math.max(0, Math.min.apply(null, allRIdxs) - 10);
+            var hiNb = Math.min(visibleRows.length - 1, Math.max.apply(null, allRIdxs) + 10);
+            var neighborRowsFill = visibleRows.slice(loNb, hiNb + 1);
+            selectedCellsMeta.forEach(function (m) {
+              if (!m || !m.col || seenColsF[m.col.id]) return;
+              seenColsF[m.col.id] = true;
+              var colTargetRows = selectedCellsMeta.filter(function (x) { return x && x.col && x.col.id === m.col.id; }).map(function (x) { return x.row; });
+              var colAnchorRow = (anchorMetaFill && anchorMetaFill.row) ? anchorMetaFill.row : m.row;
+              sumifPlanByColId[m.col.id] = buildAdaptedSumifPlan(rawFillStr, colAnchorRow, bot, m.col, colTargetRows, neighborRowsFill);
+            });
+          }
           selectedCellsMeta.forEach(function (m) {
             var prevV = m.row[m.col.id];
-            var parsed = parseCellValueForCol(rawFillVal, m.col);
+            var nextValForCell = rawFillVal;
+            if (isFormulaFill && selectedCellsMeta.length > 1) {
+              var destBotIdxFill = isUnfilteredFill ? m.rIdx : bot.rows.indexOf(m.row);
+              var rowDeltaFill = (anchorBotIdxFill >= 0 && destBotIdxFill >= 0) ? (destBotIdxFill - anchorBotIdxFill) : (anchorMetaFill ? (m.rIdx - anchorMetaFill.rIdx) : 0);
+              var colDeltaFill = anchorMetaFill ? (m.cIdx - anchorMetaFill.cIdx) : 0;
+              var shiftedFill = (typeof shiftFormulaReferences === 'function')
+                ? shiftFormulaReferences(rawFillStr, rowDeltaFill, colDeltaFill, { advanceFilterDates: true, filterDayOffset: anchorMetaFill ? (m.rIdx - anchorMetaFill.rIdx) : 0 })
+                : rawFillStr;
+              var colPlan = sumifPlanByColId[m.col.id];
+              nextValForCell = (colPlan && typeof applyAdaptedSumifPlan === 'function')
+                ? applyAdaptedSumifPlan(shiftedFill, colPlan, m.row, bot)
+                : shiftedFill;
+            }
+            var parsed = parseCellValueForCol(nextValForCell, m.col);
             m.row[m.col.id] = parsed;
             m.row._actor = getCurrentActor();
             stampCellEditTimestamp(m.row, m.col.id, nowIso);
@@ -25523,9 +25865,11 @@
               syncRowPaymentHistoryOnEdit(bot, m.row, m.col, prevV, parsed, nowIso);
             }
           });
+          if (typeof invalidateFormulaEvalCache === 'function') invalidateFormulaEvalCache(bot);
           if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
           bot.updatedAt = nowIso;
           state.toolbarSubMode = null;
+          state.toolbarFillDraft = '';
           updateBot(bot, 'EDIT', 'Filled ' + selectedCellsMeta.length + ' cell(s)', { permission: 'editRow' });
           renderTableView(bot);
           showToast('Filled ' + selectedCellsMeta.length + ' cell(s)');
@@ -25547,6 +25891,22 @@
           var srcRow = visibleRows[srcR];
           var isUnfiltered = !String(state.tableSearchQuery || '').trim() && !hasActiveTableViewFilterOrSort(bot);
           var srcBotIdx = isUnfiltered ? srcR : bot.rows.indexOf(srcRow);
+          var targetRowsFd = [];
+          for (var trPre = selBounds.minR; trPre <= selBounds.maxR; trPre++) {
+            if (trPre !== srcR && visibleRows[trPre]) targetRowsFd.push(visibleRows[trPre]);
+          }
+          var neighborFdRows = visibleRows.slice(Math.max(0, srcR - 10), Math.min(visibleRows.length, selBounds.maxR + 11));
+          var sumifPlanByColFd = {};
+          if (typeof buildAdaptedSumifPlan === 'function') {
+            for (var ccPre = selBounds.minC; ccPre <= selBounds.maxC; ccPre++) {
+              var colPre = bot.columns[ccPre];
+              if (!colPre) continue;
+              var rawPre = srcRow[colPre.id];
+              if (typeof rawPre === 'string' && rawPre.trim().charAt(0) === '=') {
+                sumifPlanByColFd[ccPre] = buildAdaptedSumifPlan(rawPre, srcRow, bot, colPre, targetRowsFd, neighborFdRows);
+              }
+            }
+          }
           var cnt = 0;
           for (var rr = selBounds.minR; rr <= selBounds.maxR; rr++) {
             if (rr === srcR || !visibleRows[rr]) continue;
@@ -25561,6 +25921,10 @@
               var nextFd = (typeof rawSrcFd === 'string' && rawSrcFd.trim().charAt(0) === '=' && typeof shiftFormulaReferences === 'function')
                 ? shiftFormulaReferences(rawSrcFd, rowDelta, 0, { advanceFilterDates: true, filterDayOffset: rr - srcR })
                 : rawSrcFd;
+              var planFd = sumifPlanByColFd[cc];
+              if (planFd && typeof applyAdaptedSumifPlan === 'function') {
+                nextFd = applyAdaptedSumifPlan(nextFd, planFd, destRow, bot);
+              }
               destRow[colObj.id] = nextFd;
               destRow._actor = getCurrentActor();
               stampCellEditTimestamp(destRow, colObj.id, nowIso);
@@ -25571,9 +25935,11 @@
               cnt++;
             }
           }
+          if (typeof invalidateFormulaEvalCache === 'function') invalidateFormulaEvalCache(bot);
           if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
           bot.updatedAt = nowIso;
           state.toolbarSubMode = null;
+          state.toolbarFillDraft = '';
           updateBot(bot, 'EDIT', 'Filled down ' + cnt + ' cell(s)', { permission: 'editRow' });
           renderTableView(bot);
           showToast('Filled down ' + cnt + ' cell(s)');
@@ -25609,9 +25975,11 @@
               cnt++;
             }
           }
+          if (typeof invalidateFormulaEvalCache === 'function') invalidateFormulaEvalCache(bot);
           if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
           bot.updatedAt = nowIso;
           state.toolbarSubMode = null;
+          state.toolbarFillDraft = '';
           updateBot(bot, 'EDIT', 'Filled right ' + cnt + ' cell(s)', { permission: 'editRow' });
           renderTableView(bot);
           showToast('Filled right ' + cnt + ' cell(s)');
@@ -25655,6 +26023,7 @@
               }
             }
           } else if (selBounds) {
+            var neighborSerRows = visibleRows.slice(Math.max(0, selBounds.minR - 10), Math.min(visibleRows.length, selBounds.maxR + 11));
             for (var cS = selBounds.minC; cS <= selBounds.maxC; cS++) {
               var colObjS = bot.columns[cS];
               if (!colObjS) continue;
@@ -25675,10 +26044,29 @@
                 updatedCntS++;
               }
               var planV = computeSmartSeriesPlan(seedValsV, 'down');
+              var targetRowsSer = [];
+              for (var rPreS = selBounds.minR + seedValsV.length; rPreS <= selBounds.maxR; rPreS++) {
+                if (visibleRows[rPreS]) targetRowsSer.push(visibleRows[rPreS]);
+              }
+              var seedSumifPlansS = {};
+              if ((planV.kind === 'formula' || planV.kind === 'cycle' || planV.kind === 'filter_date_formula') && typeof buildAdaptedSumifPlan === 'function') {
+                for (var sIdxV = 0; sIdxV < seedValsV.length; sIdxV++) {
+                  var svStr = seedValsV[sIdxV];
+                  if (typeof svStr === 'string' && svStr.trim().charAt(0) === '=') {
+                    seedSumifPlansS[sIdxV] = buildAdaptedSumifPlan(svStr, visibleRows[selBounds.minR + sIdxV], bot, colObjS, targetRowsSer, neighborSerRows);
+                  }
+                }
+              }
               for (var rS2 = selBounds.minR + seedValsV.length; rS2 <= selBounds.maxR; rS2++) {
                 var destRS = visibleRows[rS2];
                 if (!destRS) continue;
-                var nextV = generateSmartSeriesCell(planV, rS2 - (selBounds.minR + seedValsV.length - 1), rS2 - selBounds.minR, 0, 'down', colObjS, seedValsV.length);
+                var stepAfterLastS = rS2 - (selBounds.minR + seedValsV.length - 1);
+                var nextV = generateSmartSeriesCell(planV, stepAfterLastS, rS2 - selBounds.minR, 0, 'down', colObjS, seedValsV.length);
+                if (typeof nextV === 'string' && nextV.trim().charAt(0) === '=' && typeof applyAdaptedSumifPlan === 'function') {
+                  var seedIdxMatch = planV.kind === 'cycle' ? ((stepAfterLastS - 1) % Math.max(1, seedValsV.length)) : (planV.kind === 'filter_date_formula' ? (seedValsV.length - 1) : 0);
+                  var spPlanS = seedSumifPlansS[seedIdxMatch];
+                  if (spPlanS) nextV = applyAdaptedSumifPlan(nextV, spPlanS, destRS, bot);
+                }
                 if (typeof parseSeriesDate === 'function' && typeof nextV === 'string' && parseSeriesDate(nextV)) {
                   destRS[colObjS.id] = nextV;
                 } else if (typeof nextV === 'string' && nextV.trim().charAt(0) === '=') {
@@ -25693,9 +26081,11 @@
               }
             }
           }
+          if (typeof invalidateFormulaEvalCache === 'function') invalidateFormulaEvalCache(bot);
           if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
           bot.updatedAt = nowIso;
           state.toolbarSubMode = null;
+          state.toolbarFillDraft = '';
           updateBot(bot, 'EDIT', 'Filled smart series across ' + Math.max(updatedCntS, selectedCellsMeta.length) + ' cell(s)', { permission: 'editRow' });
           renderTableView(bot);
           showToast('Filled smart series (' + Math.max(updatedCntS, selectedCellsMeta.length) + ' cells)');
@@ -25908,6 +26298,11 @@
 
         if (hasDown) {
           var srcH = Math.max(1, srcMaxR - srcMinR + 1);
+          var targetRowsDragD = [];
+          for (var trPreD = srcMaxR + 1; trPreD <= targetMaxR; trPreD++) {
+            if (visibleRows[trPreD]) targetRowsDragD.push(visibleRows[trPreD]);
+          }
+          var neighborRowsDragD = visibleRows.slice(Math.max(0, srcMinR - 10), Math.min(visibleRows.length, targetMaxR + 11));
           for (var cc = srcMinC; cc <= srcMaxC; cc++) {
             var colD = bot.columns[cc];
             if (!colD) continue;
@@ -25916,6 +26311,15 @@
               srcValsDown.push(visibleRows[sr] ? visibleRows[sr][colD.id] : '');
             }
             var planDown = computeSmartSeriesPlan(srcValsDown, 'down');
+            var sumifPlanBySrcOffD = {};
+            if (typeof buildAdaptedSumifPlan === 'function') {
+              for (var sOffD = 0; sOffD < srcH; sOffD++) {
+                var rawSrcItemD = srcValsDown[sOffD];
+                if (typeof rawSrcItemD === 'string' && rawSrcItemD.trim().charAt(0) === '=') {
+                  sumifPlanBySrcOffD[sOffD] = buildAdaptedSumifPlan(rawSrcItemD, visibleRows[srcMinR + sOffD], bot, colD, targetRowsDragD, neighborRowsDragD);
+                }
+              }
+            }
             var lastSrcRowObj = visibleRows[srcMaxR];
             var lastSrcBotIdx = isUnfiltered ? srcMaxR : bot.rows.indexOf(lastSrcRowObj);
             for (var tr = srcMaxR + 1; tr <= targetMaxR; tr++) {
@@ -25935,6 +26339,9 @@
                   advanceFilterDates: true,
                   filterDayOffset: stepDown * planDown.stepDays
                 });
+                if (sumifPlanBySrcOffD[srcH - 1] && typeof applyAdaptedSumifPlan === 'function') {
+                  nextValD = applyAdaptedSumifPlan(nextValD, sumifPlanBySrcOffD[srcH - 1], destRow, bot);
+                }
               } else if (planDown.kind === 'formula') {
                 var baseRowDeltaD = tr - srcMinR;
                 if (lastSrcBotIdx >= 0 && destBotIdx >= 0 && baseRowDeltaD !== (destBotIdx - (isUnfiltered ? srcMinR : bot.rows.indexOf(visibleRows[srcMinR])))) {
@@ -25945,11 +26352,17 @@
                   advanceFilterDates: true,
                   filterDayOffset: stepDown
                 });
+                if (sumifPlanBySrcOffD[0] && typeof applyAdaptedSumifPlan === 'function') {
+                  nextValD = applyAdaptedSumifPlan(nextValD, sumifPlanBySrcOffD[0], destRow, bot);
+                }
               } else if (planDown.kind === 'cycle') {
                 var rawCyc = planDown.values[srcPickOffset];
                 nextValD = (typeof rawCyc === 'string' && rawCyc.trim().charAt(0) === '=')
                   ? shiftFormulaReferences(rawCyc, rDeltaFormula, 0, { advanceFilterDates: true, filterDayOffset: rDeltaFormula })
                   : rawCyc;
+                if (sumifPlanBySrcOffD[srcPickOffset] && typeof nextValD === 'string' && nextValD.trim().charAt(0) === '=' && typeof applyAdaptedSumifPlan === 'function') {
+                  nextValD = applyAdaptedSumifPlan(nextValD, sumifPlanBySrcOffD[srcPickOffset], destRow, bot);
+                }
               } else {
                 nextValD = generateSmartSeriesCell(planDown, stepDown, rDeltaFormula, 0, 'down', colD, srcH);
               }
@@ -26002,6 +26415,7 @@
         }
 
         if (filledCnt > 0) {
+          if (typeof invalidateFormulaEvalCache === 'function') invalidateFormulaEvalCache(bot);
           if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
           bot.updatedAt = nowIso;
           updateBot(bot, 'EDIT', 'Drag auto-filled ' + filledCnt + ' cell(s)', { permission: 'editRow' });
