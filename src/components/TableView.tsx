@@ -356,7 +356,7 @@ function evaluateSimpleFormula(
 
   const tokens =
     normalizedBody.match(
-      /\s*(\$?[A-Z]+\$?\d+|\{[^}]+\}|(?:\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{1,2}-\d{1,2})|(?:\d+(?:\.\d+)?|\.\d+)|"(?:[^"]|"")*"|<=|>=|<>|\$?[A-Za-z_][A-Za-z0-9_.]*|[()+\-*/^%,:<>=])\s*/gi,
+      /\s*(\$?[A-Z]+\$?\d+|\{[^}]+\}\[\s*\d+\s*:\s*\d+\s*\]|\{[^}]+\}|(?:\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{1,2}-\d{1,2})|(?:\d+(?:\.\d+)?|\.\d+)|"(?:[^"]|"")*"|<=|>=|<>|\$?[A-Za-z_][A-Za-z0-9_.]*|[()+\-*/^%,:<>=])\s*/gi,
     ) || [];
   let pos = 0;
   const peek = () => tokens[pos]?.trim() || '';
@@ -376,6 +376,24 @@ function evaluateSimpleFormula(
     }
     if (/^(?:\d|\.\d)/.test(t)) return Number(t);
     if (t.startsWith('{')) {
+      const mBraceRange = t.match(/^\{([^}]+)\}\[\s*(\d+)\s*:\s*(\d+)\s*\]$/);
+      if (mBraceRange) {
+        const targetName = mBraceRange[1].trim().toLowerCase();
+        const c = colByLowerName.get(targetName);
+        if (!c) return [];
+        const r1 = Math.min(Number(mBraceRange[2]), Number(mBraceRange[3]));
+        const r2 = Math.max(Number(mBraceRange[2]), Number(mBraceRange[3]));
+        const rangeKey = `BRACE:${c.id}:${r1}:${r2}`;
+        const cachedRange = cache.ranges.get(rangeKey);
+        if (cachedRange) return cachedRange;
+        const out: unknown[] = [];
+        const clampedR2 = Math.min(rows.length, r2);
+        for (let r = Math.max(1, r1); r <= clampedR2; r++) {
+          out.push(resolveCellAt(r - 1, c));
+        }
+        cache.ranges.set(rangeKey, out);
+        return out;
+      }
       const targetName = t.slice(1, -1).trim().toLowerCase();
       const c = colByLowerName.get(targetName);
       return c ? resolveCellAt(rowIndex, c) : 0;
@@ -911,6 +929,357 @@ function shiftFormulaReferences(
     }
   }
   return nextFormula;
+}
+
+interface ParsedNumericSumifCriteria {
+  leadingWs: string;
+  trailingWs: string;
+  quote: '"' | "'" | '';
+  opPrefix: string;
+  numVal: number;
+}
+
+interface SumifArgSpan {
+  start: number;
+  end: number;
+  text: string;
+}
+
+interface TopLevelSumifCall {
+  fnStart: number;
+  closeParen: number;
+  args: SumifArgSpan[];
+}
+
+interface AdaptedSumifEntry {
+  call: TopLevelSumifCall;
+  parsedCrit: ParsedNumericSumifCriteria;
+  matchedColIdx: number;
+}
+
+function parseNumericSumifCriteria(rawArg: string): ParsedNumericSumifCriteria | null {
+  const mWs = rawArg.match(/^(\s*)([\s\S]*?)(\s*)$/);
+  const leadingWs = mWs ? mWs[1] : '';
+  const core = mWs ? mWs[2] : rawArg.trim();
+  const trailingWs = mWs ? mWs[3] : '';
+  if (!core) return null;
+
+  let quote: '"' | "'" | '' = '';
+  let inner = core;
+  if (
+    (core.startsWith('"') && core.endsWith('"') && core.length >= 2) ||
+    (core.startsWith("'") && core.endsWith("'") && core.length >= 2)
+  ) {
+    quote = core.charAt(0) as '"' | "'";
+    inner = core.slice(1, -1).trim();
+  }
+
+  let opPrefix = '';
+  let numToken = inner;
+  const mOp = inner.match(/^(>=|<=|<>|!=|>|<|=)\s*(.+)$/);
+  if (mOp) {
+    opPrefix = mOp[1];
+    numToken = mOp[2].trim();
+  }
+
+  // Strictly match plain hardcoded numbers only (never cell refs, {Col}, dates, or expressions)
+  if (!/^-?\d+(?:\.\d+)?$/.test(numToken)) return null;
+  const numVal = Number(numToken);
+  if (!Number.isFinite(numVal)) return null;
+
+  return { leadingWs, trailingWs, quote, opPrefix, numVal };
+}
+
+function formatAdaptedSumifCriteria(
+  parsed: ParsedNumericSumifCriteria,
+  nextNum: number,
+): string {
+  const clean = Math.round(nextNum * 1e10) / 1e10;
+  const normalized = clean === 0 ? 0 : clean;
+  return `${parsed.leadingWs}${parsed.quote}${parsed.opPrefix}${String(normalized)}${parsed.quote}${parsed.trailingWs}`;
+}
+
+function findTopLevelSumifCalls(formula: string): TopLevelSumifCall[] {
+  const calls: TopLevelSumifCall[] = [];
+  const len = formula.length;
+  let i = 0;
+  let quote = '';
+  let inBrace = false;
+
+  while (i < len) {
+    const ch = formula.charAt(i);
+    if (quote) {
+      if (ch === '\\' && i + 1 < len) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      i++;
+      continue;
+    }
+    if (inBrace) {
+      if (ch === '}') inBrace = false;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      inBrace = true;
+      i++;
+      continue;
+    }
+
+    const prevCh = i > 0 ? formula.charAt(i - 1) : '';
+    if (i === 0 || !/[A-Za-z0-9_$]/.test(prevCh)) {
+      const mSumif = formula.slice(i).match(/^SUMIF\s*\(/i);
+      if (mSumif) {
+        const fnStart = i;
+        const openParen = i + mSumif[0].length - 1;
+        let scan = openParen + 1;
+        let argStart = scan;
+        let pDepth = 1;
+        let bDepth = 0;
+        let innerBrace = false;
+        let innerQuote = '';
+        const args: SumifArgSpan[] = [];
+        let closeParen = -1;
+
+        while (scan < len) {
+          const sc = formula.charAt(scan);
+          if (innerQuote) {
+            if (sc === '\\' && scan + 1 < len) {
+              scan += 2;
+              continue;
+            }
+            if (sc === innerQuote) innerQuote = '';
+            scan++;
+            continue;
+          }
+          if (innerBrace) {
+            if (sc === '}') innerBrace = false;
+            scan++;
+            continue;
+          }
+          if (sc === '"' || sc === "'") {
+            innerQuote = sc;
+            scan++;
+            continue;
+          }
+          if (sc === '{') {
+            innerBrace = true;
+            scan++;
+            continue;
+          }
+          if (sc === '(') pDepth++;
+          else if (sc === ')') {
+            pDepth--;
+            if (pDepth === 0) {
+              args.push({
+                start: argStart,
+                end: scan,
+                text: formula.slice(argStart, scan),
+              });
+              closeParen = scan;
+              break;
+            }
+          } else if (sc === '[') {
+            bDepth++;
+          } else if (sc === ']') {
+            bDepth = Math.max(0, bDepth - 1);
+          } else if (sc === ',' && pDepth === 1 && bDepth === 0) {
+            args.push({
+              start: argStart,
+              end: scan,
+              text: formula.slice(argStart, scan),
+            });
+            argStart = scan + 1;
+          }
+          scan++;
+        }
+
+        if (closeParen > openParen) {
+          calls.push({ fnStart, closeParen, args });
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+
+  return calls;
+}
+
+function resolveCellNumericValueForFill(
+  row: BotRow | undefined,
+  col: ColumnDef | undefined,
+  columns: ColumnDef[],
+  rows: BotRow[],
+  rowIdx: number,
+): number | null {
+  if (!row || !col) return null;
+  const raw = row[col.id];
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'string' && raw.trim().startsWith('=')) {
+    const evalRes = evaluateSimpleFormula(raw, row, columns, rows, rowIdx);
+    if (typeof evalRes === 'number') {
+      return Number.isFinite(evalRes) ? evalRes : null;
+    }
+    return parseStrictNumeric(evalRes);
+  }
+  return parseStrictNumeric(raw);
+}
+
+function findRowPriceMatchColForSumifCriteria(
+  sourceRowIdx: number,
+  sourceColIdx: number,
+  critNum: number,
+  columns: ColumnDef[],
+  rows: BotRow[],
+): number {
+  const sourceRow = rows[sourceRowIdx];
+  if (!sourceRow || columns.length < 2) return -1;
+
+  const isPriceColName = (name: string | undefined) =>
+    /price|unit\s*price|rate|cost|ዋጋ/i.test(String(name || '').trim());
+
+  const candidateIndices: number[] = [];
+  for (let idx = 0; idx < columns.length; idx++) {
+    if (idx !== sourceColIdx) candidateIndices.push(idx);
+  }
+
+  // Prioritize immediate adjacent columns on the source row (and price-named columns)
+  candidateIndices.sort((a, b) => {
+    const adjA = Math.abs(a - sourceColIdx) === 1 ? 0 : 1;
+    const adjB = Math.abs(b - sourceColIdx) === 1 ? 0 : 1;
+    if (adjA !== adjB) return adjA - adjB;
+
+    const priceA = isPriceColName(columns[a]?.name) ? 0 : 1;
+    const priceB = isPriceColName(columns[b]?.name) ? 0 : 1;
+    if (priceA !== priceB) return priceA - priceB;
+
+    const distA = Math.abs(a - sourceColIdx);
+    const distB = Math.abs(b - sourceColIdx);
+    if (distA !== distB) return distA - distB;
+
+    // Prefer left neighbor before right neighbor when equidistant
+    return a - b;
+  });
+
+  for (let i = 0; i < candidateIndices.length; i++) {
+    const colIdx = candidateIndices[i];
+    const cellNum = resolveCellNumericValueForFill(
+      sourceRow,
+      columns[colIdx],
+      columns,
+      rows,
+      sourceRowIdx,
+    );
+    if (cellNum !== null && Math.abs(cellNum - critNum) < 1e-9) {
+      return colIdx;
+    }
+  }
+  return -1;
+}
+
+function buildAdaptedSumifPlan(
+  sourceVal: string,
+  sourceRowIdx: number,
+  sourceColIdx: number,
+  columns: ColumnDef[],
+  rows: BotRow[],
+): AdaptedSumifEntry[] {
+  if (!sourceVal || !sourceVal.trim().startsWith('=') || !/\bSUMIF\s*\(/i.test(sourceVal)) {
+    return [];
+  }
+  const calls = findTopLevelSumifCalls(sourceVal);
+  const plan: AdaptedSumifEntry[] = [];
+  for (let i = 0; i < calls.length; i++) {
+    const call = calls[i];
+    if (call.args.length < 2) continue;
+    const parsedCrit = parseNumericSumifCriteria(call.args[1].text);
+    if (!parsedCrit) continue;
+    const matchedColIdx = findRowPriceMatchColForSumifCriteria(
+      sourceRowIdx,
+      sourceColIdx,
+      parsedCrit.numVal,
+      columns,
+      rows,
+    );
+    if (matchedColIdx >= 0) {
+      plan.push({ call, parsedCrit, matchedColIdx });
+    }
+  }
+  return plan;
+}
+
+function applyAdaptedSumifPlan(
+  sourceVal: string,
+  plan: AdaptedSumifEntry[],
+  targetRowIdx: number,
+  rowDelta: number,
+  colDelta: number,
+  filterDayOffset: number,
+  columns: ColumnDef[],
+  rows: BotRow[],
+): string {
+  const targetRow = rows[targetRowIdx];
+  let out = '';
+  let cursor = 0;
+
+  for (let i = 0; i < plan.length; i++) {
+    const entry = plan[i];
+    const { call, parsedCrit, matchedColIdx } = entry;
+
+    if (call.fnStart > cursor) {
+      out += shiftFormulaReferences(sourceVal.slice(cursor, call.fnStart), rowDelta, colDelta, {
+        advanceFilterDates: true,
+        filterDayOffset,
+      });
+    }
+
+    // Emit "SUMIF(" prefix verbatim
+    out += sourceVal.slice(call.fnStart, call.args[0].start);
+
+    for (let a = 0; a < call.args.length; a++) {
+      if (a > 0) {
+        out += sourceVal.slice(call.args[a - 1].end, call.args[a].start);
+      }
+      const arg = call.args[a];
+      if (a === 1) {
+        const shiftedColIdx = colDelta === 0 ? matchedColIdx : matchedColIdx + colDelta;
+        const useColIdx =
+          shiftedColIdx >= 0 && shiftedColIdx < columns.length ? shiftedColIdx : matchedColIdx;
+        const nextPrice = resolveCellNumericValueForFill(
+          targetRow,
+          columns[useColIdx],
+          columns,
+          rows,
+          targetRowIdx,
+        );
+        out += nextPrice !== null ? formatAdaptedSumifCriteria(parsedCrit, nextPrice) : arg.text;
+      } else {
+        // Preserve range bounds (e.g. [442:523], $A$442:$A$523, A442:A523) on row fill
+        out += colDelta !== 0 ? shiftFormulaReferences(arg.text, 0, colDelta) : arg.text;
+      }
+    }
+
+    out += sourceVal.slice(call.args[call.args.length - 1].end, call.closeParen + 1);
+    cursor = call.closeParen + 1;
+  }
+
+  if (cursor < sourceVal.length) {
+    out += shiftFormulaReferences(sourceVal.slice(cursor), rowDelta, colDelta, {
+      advanceFilterDates: true,
+      filterDayOffset,
+    });
+  }
+
+  return out;
 }
 
 interface ParsedSeriesNumber {
@@ -4186,6 +4555,17 @@ export const TableView: React.FC<TableViewProps> = React.memo(
           }
         }
 
+        const sumifAdaptPlan =
+          isFormula && typeof sourceVal === 'string'
+            ? buildAdaptedSumifPlan(
+                sourceVal,
+                sourceRowIndex,
+                sourceColIndex,
+                current.columns,
+                current.rows,
+              )
+            : [];
+
         const nextRows = current.rows.slice();
         for (let r = minR; r <= maxR; r++) {
           const baseRow = nextRows[r];
@@ -4201,10 +4581,23 @@ export const TableView: React.FC<TableViewProps> = React.memo(
             let nextCellVal: unknown;
             if (isFormula) {
               const filterDayOffset = dr * formulaRowDayStep + dc * formulaColDayStep;
-              nextCellVal = shiftFormulaReferences(sourceVal, dr, dc, {
-                advanceFilterDates: true,
-                filterDayOffset,
-              });
+              if (sumifAdaptPlan.length > 0 && typeof sourceVal === 'string') {
+                nextCellVal = applyAdaptedSumifPlan(
+                  sourceVal,
+                  sumifAdaptPlan,
+                  r,
+                  dr,
+                  dc,
+                  filterDayOffset,
+                  current.columns,
+                  current.rows,
+                );
+              } else {
+                nextCellVal = shiftFormulaReferences(sourceVal, dr, dc, {
+                  advanceFilterDates: true,
+                  filterDayOffset,
+                });
+              }
             } else if (parsedDate) {
               const dayOffset = dr * dateRowDayStep + dc * dateColDayStep;
               nextCellVal = formatSeriesDate(parsedDate, dayOffset);
