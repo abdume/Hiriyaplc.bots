@@ -53,6 +53,7 @@ const globalStore = globalThis as typeof globalThis & {
   __oauthSessions?: Map<string, OAuthSessionEntry>;
   __oauthDeviceCodes?: Map<string, PendingDeviceCode>;
   __oauthSessionsLoaded?: boolean;
+  __oauthPrimarySessionId?: string | null;
   __oauthEncKey?: Buffer;
 };
 
@@ -107,10 +108,21 @@ function loadSessionsFromDiskOnce(): void {
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
     decipher.setAuthTag(tag);
     const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-    const parsed = JSON.parse(plaintext) as Record<string, OAuthSessionEntry>;
+    const parsed = JSON.parse(plaintext) as
+      | Record<string, OAuthSessionEntry>
+      | { version?: number; primarySessionId?: string | null; sessions?: Record<string, OAuthSessionEntry> };
     const now = Date.now();
-    if (parsed && typeof parsed === 'object') {
-      for (const [sid, entry] of Object.entries(parsed)) {
+    const isEnvelope =
+      parsed &&
+      typeof parsed === 'object' &&
+      (parsed as { version?: number }).version === 2 &&
+      (parsed as { sessions?: unknown }).sessions &&
+      typeof (parsed as { sessions?: unknown }).sessions === 'object';
+    const rawMap = isEnvelope
+      ? ((parsed as { sessions: Record<string, OAuthSessionEntry> }).sessions || {})
+      : (parsed as Record<string, OAuthSessionEntry>);
+    if (rawMap && typeof rawMap === 'object') {
+      for (const [sid, entry] of Object.entries(rawMap)) {
         if (
           sid &&
           entry &&
@@ -121,6 +133,30 @@ function loadSessionsFromDiskOnce(): void {
           sessions.set(sid, entry);
         }
       }
+    }
+    const storedPrimary = isEnvelope
+      ? (parsed as { primarySessionId?: string | null }).primarySessionId
+      : null;
+    if (storedPrimary && sessions.has(storedPrimary)) {
+      globalStore.__oauthPrimarySessionId = storedPrimary;
+    } else if (!globalStore.__oauthPrimarySessionId && sessions.size > 0) {
+      let latestSid: string | null = null;
+      let latestExp = -1;
+      for (const [sid, entry] of sessions.entries()) {
+        if (entry.refreshToken && entry.sessionExpiresAt > latestExp) {
+          latestExp = entry.sessionExpiresAt;
+          latestSid = sid;
+        }
+      }
+      if (!latestSid) {
+        for (const [sid, entry] of sessions.entries()) {
+          if (entry.sessionExpiresAt > latestExp) {
+            latestExp = entry.sessionExpiresAt;
+            latestSid = sid;
+          }
+        }
+      }
+      globalStore.__oauthPrimarySessionId = latestSid;
     }
   } catch {
     // Ignore missing/unreadable session store on cold start
@@ -136,10 +172,19 @@ function persistSessionsToDisk(): void {
         obj[sid] = entry;
       }
     }
+    const primarySid =
+      globalStore.__oauthPrimarySessionId && obj[globalStore.__oauthPrimarySessionId]
+        ? globalStore.__oauthPrimarySessionId
+        : null;
+    const envelope = {
+      version: 2,
+      primarySessionId: primarySid,
+      sessions: obj,
+    };
     const key = getSessionEncryptionKey();
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-    const plaintext = Buffer.from(JSON.stringify(obj), 'utf8');
+    const plaintext = Buffer.from(JSON.stringify(envelope), 'utf8');
     const enc = Buffer.concat([cipher.update(plaintext), cipher.final()]);
     const tag = cipher.getAuthTag();
     const payload = `${iv.toString('base64')}.${tag.toString('base64')}.${enc.toString('base64')}`;
@@ -299,22 +344,46 @@ export function consumeOAuthState(
   return entry;
 }
 
-export function saveOAuthSession(sessionId: string, data: Omit<OAuthSessionEntry, 'sessionExpiresAt'>): void {
+export function saveOAuthSession(
+  sessionId: string,
+  data: Omit<OAuthSessionEntry, 'sessionExpiresAt'>,
+  opts?: { markWorkspacePrimary?: boolean },
+): void {
   loadSessionsFromDiskOnce();
   const now = Date.now();
   for (const [key, entry] of sessions.entries()) {
-    if (entry.sessionExpiresAt <= now) sessions.delete(key);
+    if (entry.sessionExpiresAt <= now) {
+      sessions.delete(key);
+      if (globalStore.__oauthPrimarySessionId === key) globalStore.__oauthPrimarySessionId = null;
+    }
   }
   while (sessions.size >= MAX_SESSIONS) {
     const oldestKey = sessions.keys().next().value;
     if (!oldestKey) break;
     sessions.delete(oldestKey);
+    if (globalStore.__oauthPrimarySessionId === oldestKey) globalStore.__oauthPrimarySessionId = null;
   }
   sessions.set(sessionId, {
     ...data,
     sessionExpiresAt: now + SESSION_TTL_MS,
   });
+  if (opts?.markWorkspacePrimary !== false) {
+    globalStore.__oauthPrimarySessionId = sessionId;
+  }
   persistSessionsToDisk();
+}
+
+export function getWorkspacePrimarySessionId(): string | null {
+  loadSessionsFromDiskOnce();
+  const sid = globalStore.__oauthPrimarySessionId;
+  if (!sid) return null;
+  const entry = getOAuthSession(sid);
+  if (!entry) {
+    globalStore.__oauthPrimarySessionId = null;
+    persistSessionsToDisk();
+    return null;
+  }
+  return sid;
 }
 
 export function getOAuthSession(sessionId: string | undefined): OAuthSessionEntry | null {
@@ -324,18 +393,33 @@ export function getOAuthSession(sessionId: string | undefined): OAuthSessionEntr
   if (!entry) return null;
   if (entry.sessionExpiresAt <= Date.now()) {
     sessions.delete(sessionId);
+    if (globalStore.__oauthPrimarySessionId === sessionId) {
+      globalStore.__oauthPrimarySessionId = null;
+    }
     persistSessionsToDisk();
     return null;
   }
   return entry;
 }
 
-export function deleteOAuthSession(sessionId: string | undefined): void {
+export function deleteOAuthSession(sessionId: string | undefined, opts?: { clearPrimary?: boolean }): void {
   if (!sessionId) return;
   loadSessionsFromDiskOnce();
-  if (sessions.delete(sessionId)) {
+  let changed = sessions.delete(sessionId);
+  if (globalStore.__oauthPrimarySessionId === sessionId && opts?.clearPrimary !== false) {
+    globalStore.__oauthPrimarySessionId = null;
+    changed = true;
+  }
+  if (changed) {
     persistSessionsToDisk();
   }
+}
+
+export function clearAllOAuthSessions(): void {
+  loadSessionsFromDiskOnce();
+  sessions.clear();
+  globalStore.__oauthPrimarySessionId = null;
+  persistSessionsToDisk();
 }
 
 export function savePendingDeviceCode(flowId: string, entry: PendingDeviceCode): void {

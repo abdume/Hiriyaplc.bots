@@ -3139,13 +3139,26 @@
         var _odBootErr = _odBootParams.get('error') || '';
         var _odBootErrDesc = _odBootParams.get('error_description') || '';
         if (_odBootState.indexOf('tb_od_') === 0) {
+          var _odBootMsg = _odBootErr
+            ? { type: 'OAUTH_AUTH_ERROR', error: _odBootErrDesc || _odBootErr, ts: Date.now() }
+            : (_odBootCode
+                ? { type: 'OAUTH_PKCE_CODE', code: _odBootCode, state: _odBootState, ts: Date.now() }
+                : { type: 'OAUTH_AUTH_ERROR', error: 'Missing authorization code from Microsoft.', ts: Date.now() });
+          try {
+            if (window.opener && window.opener !== window) {
+              window.opener.postMessage(_odBootMsg, window.location.origin);
+            } else {
+              localStorage.setItem('tablebot_od_auth_handoff_v1', JSON.stringify(_odBootMsg));
+            }
+          } catch (eOdPost) {}
+          try {
+            if (typeof BroadcastChannel === 'function') {
+              var _odBootBc = new BroadcastChannel('tablebot_onedrive_auth');
+              _odBootBc.postMessage(_odBootMsg);
+              setTimeout(function () { try { _odBootBc.close(); } catch (eBcC) {} }, 250);
+            }
+          } catch (eOdBc) {}
           if (window.opener && window.opener !== window) {
-            var _odBootMsg = _odBootErr
-              ? { type: 'OAUTH_AUTH_ERROR', error: _odBootErrDesc || _odBootErr }
-              : (_odBootCode
-                  ? { type: 'OAUTH_PKCE_CODE', code: _odBootCode, state: _odBootState }
-                  : { type: 'OAUTH_AUTH_ERROR', error: 'Missing authorization code from Microsoft.' });
-            try { window.opener.postMessage(_odBootMsg, window.location.origin); } catch (eOdPost) {}
             try { window.close(); } catch (eOdClose) {}
             return;
           }
@@ -19605,7 +19618,7 @@
       });
       aoa.push(footerRow);
 
-      var sheetName = String((bot && bot.name) || 'Sheet1').replace(/[\\\/\?\*\[\]:]/g, '').slice(0, 28) || 'Sheet1';
+      var sheetName = sanitizeExcelSheetName(bot && bot.name, 'Sheet1');
       var merges = colsList.length > 0 ? [{ s: { r: 0, c: 0 }, e: { r: 0, c: colsList.length } }] : [];
       return {
         name: sheetName,
@@ -19714,17 +19727,347 @@
       }
     }
 
+    function sanitizeExcelXmlText(val) {
+      var s = String(val === undefined || val === null ? '' : val);
+      // Strip illegal XML 1.0 control chars and lone UTF-16 surrogates so Excel Online / OneDrive never rejects the file
+      s = s.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\uFFFE\uFFFF]/g, '');
+      var out = '';
+      for (var i = 0; i < s.length; i++) {
+        var code = s.charCodeAt(i);
+        if (code >= 0xD800 && code <= 0xDBFF) {
+          var next = (i + 1 < s.length) ? s.charCodeAt(i + 1) : 0;
+          if (next >= 0xDC00 && next <= 0xDFFF) {
+            out += s.charAt(i) + s.charAt(i + 1);
+            i++;
+          }
+        } else if (code >= 0xDC00 && code <= 0xDFFF) {
+          // skip lone low surrogate
+        } else {
+          out += s.charAt(i);
+        }
+      }
+      return out;
+    }
+
+    function sanitizeExcelSheetName(raw, fallback, usedLowerMap) {
+      var fb = String(fallback || 'Sheet1').trim() || 'Sheet1';
+      var nm = sanitizeExcelXmlText(raw)
+        .replace(/[\\\/\?\*\[\]:]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .replace(/^'+|'+$/g, '')
+        .trim();
+      if (!nm || nm.toLowerCase() === 'history') nm = fb;
+      if (nm.length > 31) nm = nm.slice(0, 31).replace(/[\s']+$/g, '') || fb;
+      if (nm.toLowerCase() === 'history') nm = 'Sheet1';
+      if (usedLowerMap && typeof usedLowerMap === 'object') {
+        var candidate = nm;
+        var suffix = 2;
+        while (usedLowerMap[candidate.toLowerCase()]) {
+          var sufStr = '_' + suffix;
+          candidate = nm.slice(0, 31 - sufStr.length) + sufStr;
+          suffix++;
+        }
+        usedLowerMap[candidate.toLowerCase()] = true;
+        return candidate;
+      }
+      return nm;
+    }
+
+    function isValidXlsxZipBytes(bytes) {
+      return Boolean(
+        bytes &&
+        bytes.length >= 22 &&
+        bytes[0] === 0x50 &&
+        bytes[1] === 0x4B &&
+        bytes[2] === 0x03 &&
+        bytes[3] === 0x04
+      );
+    }
+
     function xmlEscapeExcel(val) {
-      return String(val === undefined || val === null ? '' : val)
+      return sanitizeExcelXmlText(val)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
     }
 
+    function excelColIndexToLetters(idx) {
+      var n = Math.max(0, Number(idx) || 0) + 1;
+      var s = '';
+      while (n > 0) {
+        var rem = (n - 1) % 26;
+        s = String.fromCharCode(65 + rem) + s;
+        n = Math.floor((n - 1) / 26);
+      }
+      return s;
+    }
+
+    var _xlsxCrc32Table = null;
+    function xlsxCrc32(bytes) {
+      if (!_xlsxCrc32Table) {
+        _xlsxCrc32Table = new Uint32Array(256);
+        for (var i = 0; i < 256; i++) {
+          var c = i;
+          for (var j = 0; j < 8; j++) {
+            c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+          }
+          _xlsxCrc32Table[i] = c >>> 0;
+        }
+      }
+      var crc = 0xFFFFFFFF;
+      for (var k = 0; k < bytes.length; k++) {
+        crc = _xlsxCrc32Table[(crc ^ bytes[k]) & 0xFF] ^ (crc >>> 8);
+      }
+      return (crc ^ 0xFFFFFFFF) >>> 0;
+    }
+
+    function buildZipStoreBytes(files) {
+      var enc = new TextEncoder();
+      var localParts = [];
+      var centralParts = [];
+      var offset = 0;
+      var totalLocal = 0;
+      var totalCentral = 0;
+      var now = new Date();
+      var dosTime = (((now.getHours() & 0x1F) << 11) | ((now.getMinutes() & 0x3F) << 5) | ((Math.floor(now.getSeconds() / 2)) & 0x1F)) & 0xFFFF;
+      var dosDate = ((((Math.max(1980, now.getFullYear()) - 1980) & 0x7F) << 9) | (((now.getMonth() + 1) & 0x0F) << 5) | (now.getDate() & 0x1F)) & 0xFFFF;
+
+      for (var i = 0; i < files.length; i++) {
+        var nameBytes = enc.encode(files[i].name);
+        var dataBytes = (files[i].data instanceof Uint8Array) ? files[i].data : enc.encode(String(files[i].data || ''));
+        var crc = xlsxCrc32(dataBytes);
+        var len = dataBytes.length;
+
+        var lfh = new Uint8Array(30 + nameBytes.length);
+        var lv = new DataView(lfh.buffer);
+        lv.setUint32(0, 0x04034b50, true);
+        lv.setUint16(4, 20, true);
+        lv.setUint16(6, 0x0800, true); // UTF-8 flag
+        lv.setUint16(8, 0, true);      // STORE
+        lv.setUint16(10, dosTime, true);
+        lv.setUint16(12, dosDate, true);
+        lv.setUint32(14, crc, true);
+        lv.setUint32(18, len, true);
+        lv.setUint32(22, len, true);
+        lv.setUint16(26, nameBytes.length, true);
+        lv.setUint16(28, 0, true);
+        lfh.set(nameBytes, 30);
+
+        localParts.push(lfh, dataBytes);
+        totalLocal += lfh.length + len;
+
+        var cdh = new Uint8Array(46 + nameBytes.length);
+        var cv = new DataView(cdh.buffer);
+        cv.setUint32(0, 0x02014b50, true);
+        cv.setUint16(4, 20, true);
+        cv.setUint16(6, 20, true);
+        cv.setUint16(8, 0x0800, true); // UTF-8 flag
+        cv.setUint16(10, 0, true);     // STORE
+        cv.setUint16(12, dosTime, true);
+        cv.setUint16(14, dosDate, true);
+        cv.setUint32(16, crc, true);
+        cv.setUint32(20, len, true);
+        cv.setUint32(24, len, true);
+        cv.setUint16(28, nameBytes.length, true);
+        cv.setUint16(30, 0, true);
+        cv.setUint16(32, 0, true);
+        cv.setUint16(34, 0, true);
+        cv.setUint16(36, 0, true);
+        cv.setUint32(38, 0, true);
+        cv.setUint32(42, offset, true);
+        cdh.set(nameBytes, 46);
+
+        centralParts.push(cdh);
+        totalCentral += cdh.length;
+        offset += lfh.length + len;
+      }
+
+      var eocd = new Uint8Array(22);
+      var ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(4, 0, true);
+      ev.setUint16(6, 0, true);
+      ev.setUint16(8, files.length, true);
+      ev.setUint16(10, files.length, true);
+      ev.setUint32(12, totalCentral, true);
+      ev.setUint32(16, offset, true);
+      ev.setUint16(20, 0, true);
+
+      var out = new Uint8Array(totalLocal + totalCentral + eocd.length);
+      var pos = 0;
+      for (var lp = 0; lp < localParts.length; lp++) {
+        out.set(localParts[lp], pos);
+        pos += localParts[lp].length;
+      }
+      for (var cp = 0; cp < centralParts.length; cp++) {
+        out.set(centralParts[cp], pos);
+        pos += centralParts[cp].length;
+      }
+      out.set(eocd, pos);
+      return out;
+    }
+
+    function buildNativeXlsxBytes(sheets) {
+      var list = (Array.isArray(sheets) && sheets.length > 0) ? sheets : [{ name: 'Sheet1', aoa: [[]] }];
+      var usedNames = {};
+      var safeSheets = list.map(function (sh, idx) {
+        return {
+          name: sanitizeExcelSheetName(sh && sh.name, 'Sheet' + (idx + 1), usedNames),
+          aoa: (sh && Array.isArray(sh.aoa)) ? sh.aoa : [],
+          cols: (sh && Array.isArray(sh.cols)) ? sh.cols : [],
+          merges: (sh && Array.isArray(sh.merges)) ? sh.merges : []
+        };
+      });
+
+      var contentTypesOverrides = safeSheets.map(function (_s, i) {
+        return '<Override PartName="/xl/worksheets/sheet' + (i + 1) + '.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>';
+      }).join('');
+      var contentTypesXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+        '<Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+        '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>' +
+        '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>' +
+        contentTypesOverrides +
+        '</Types>';
+
+      var rootRelsXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>' +
+        '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>' +
+        '</Relationships>';
+
+      var nowIso = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+      var coreXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">' +
+        '<dc:creator>TableBot</dc:creator>' +
+        '<dcterms:created xsi:type="dcterms:W3CDTF">' + nowIso + '</dcterms:created>' +
+        '<dcterms:modified xsi:type="dcterms:W3CDTF">' + nowIso + '</dcterms:modified>' +
+        '</cp:coreProperties>';
+
+      var appXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">' +
+        '<Application>TableBot</Application>' +
+        '</Properties>';
+
+      var workbookSheetsXml = safeSheets.map(function (sh, i) {
+        return '<sheet name="' + xmlEscapeExcel(sh.name) + '" sheetId="' + (i + 1) + '" r:id="rId' + (i + 1) + '"/>';
+      }).join('');
+      var workbookXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+        '<sheets>' + workbookSheetsXml + '</sheets>' +
+        '</workbook>';
+
+      var wbRelsXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        safeSheets.map(function (_sh, i) {
+          return '<Relationship Id="rId' + (i + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet' + (i + 1) + '.xml"/>';
+        }).join('') +
+        '<Relationship Id="rId' + (safeSheets.length + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+        '</Relationships>';
+
+      var stylesXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<fonts count="2">' +
+          '<font><sz val="11"/><name val="Calibri"/></font>' +
+          '<font><b/><sz val="11"/><name val="Calibri"/></font>' +
+        '</fonts>' +
+        '<fills count="2">' +
+          '<fill><patternFill patternType="none"/></fill>' +
+          '<fill><patternFill patternType="gray125"/></fill>' +
+        '</fills>' +
+        '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+        '<cellXfs count="2">' +
+          '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+          '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>' +
+        '</cellXfs>' +
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+        '</styleSheet>';
+
+      var zipFiles = [
+        { name: '[Content_Types].xml', data: contentTypesXml },
+        { name: '_rels/.rels', data: rootRelsXml },
+        { name: 'docProps/core.xml', data: coreXml },
+        { name: 'docProps/app.xml', data: appXml },
+        { name: 'xl/workbook.xml', data: workbookXml },
+        { name: 'xl/_rels/workbook.xml.rels', data: wbRelsXml },
+        { name: 'xl/styles.xml', data: stylesXml }
+      ];
+
+      safeSheets.forEach(function (sh, sIdx) {
+        var maxCol = 0;
+        var rowXmlArr = [];
+        for (var r = 0; r < sh.aoa.length; r++) {
+          var row = Array.isArray(sh.aoa[r]) ? sh.aoa[r] : [];
+          if (row.length > maxCol) maxCol = row.length;
+          var cells = [];
+          for (var c = 0; c < row.length; c++) {
+            var val = row[c];
+            if (val === undefined || val === null || val === '') continue;
+            var ref = excelColIndexToLetters(c) + (r + 1);
+            if (typeof val === 'number' && isFinite(val)) {
+              cells.push('<c r="' + ref + '"><v>' + val + '</v></c>');
+            } else if (typeof val === 'boolean') {
+              cells.push('<c r="' + ref + '" t="b"><v>' + (val ? 1 : 0) + '</v></c>');
+            } else {
+              var styleAttr = (r === 0 || r === 3 || r === sh.aoa.length - 1) ? ' s="1"' : '';
+              var escaped = xmlEscapeExcel(val);
+              var preserve = /^\s|\s$|\n|\r|\t/.test(escaped) ? ' xml:space="preserve"' : '';
+              cells.push('<c r="' + ref + '"' + styleAttr + ' t="inlineStr"><is><t' + preserve + '>' + escaped + '</t></is></c>');
+            }
+          }
+          if (cells.length > 0) {
+            rowXmlArr.push('<row r="' + (r + 1) + '">' + cells.join('') + '</row>');
+          }
+        }
+        var colsXml = '';
+        if (sh.cols.length > 0) {
+          var colDefs = sh.cols.map(function (colObj, cIdx) {
+            var w = Math.max(6, Math.min(80, Number(colObj && colObj.wch) || 14));
+            return '<col min="' + (cIdx + 1) + '" max="' + (cIdx + 1) + '" width="' + w + '" customWidth="1"/>';
+          }).join('');
+          colsXml = '<cols>' + colDefs + '</cols>';
+        }
+        var mergesValid = [];
+        for (var mi = 0; mi < sh.merges.length; mi++) {
+          var mg = sh.merges[mi];
+          if (!mg || !mg.s || !mg.e) continue;
+          var r1 = Number(mg.s.r), c1 = Number(mg.s.c), r2 = Number(mg.e.r), c2 = Number(mg.e.c);
+          if (isFinite(r1) && isFinite(c1) && isFinite(r2) && isFinite(c2) && r1 >= 0 && c1 >= 0 && r2 >= r1 && c2 >= c1 && (r2 > r1 || c2 > c1)) {
+            mergesValid.push('<mergeCell ref="' + excelColIndexToLetters(c1) + (r1 + 1) + ':' + excelColIndexToLetters(c2) + (r2 + 1) + '"/>');
+          }
+        }
+        var mergeXml = mergesValid.length > 0 ? ('<mergeCells count="' + mergesValid.length + '">' + mergesValid.join('') + '</mergeCells>') : '';
+        var lastRef = excelColIndexToLetters(Math.max(0, maxCol - 1)) + Math.max(1, sh.aoa.length);
+        var wsXml =
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+          '<dimension ref="A1:' + lastRef + '"/>' +
+          colsXml +
+          '<sheetData>' + rowXmlArr.join('') + '</sheetData>' +
+          mergeXml +
+          '</worksheet>';
+        zipFiles.push({ name: 'xl/worksheets/sheet' + (sIdx + 1) + '.xml', data: wsXml });
+      });
+
+      return buildZipStoreBytes(zipFiles);
+    }
+
     function buildSpreadsheetMlXml(sheets) {
       var wsXml = (sheets || []).map(function (sh, sIdx) {
-        var rawName = String(sh.name || ('Sheet' + (sIdx + 1))).replace(/[\\\/\?\*\[\]:]/g, '').slice(0, 31) || ('Sheet' + (sIdx + 1));
+        var rawName = sanitizeExcelSheetName(sh && sh.name, 'Sheet' + (sIdx + 1));
         var colsXml = Array.isArray(sh.cols) ? sh.cols.map(function (c) {
           var pt = Math.max(48, Math.round((Number(c && c.wch) || 14) * 6.2));
           return '<Column ss:Width="' + pt + '"/>';
@@ -19749,6 +20092,7 @@
 
     function sanitizeExportFilenamePart(raw, fallback) {
       var cleaned = String(raw || '').trim()
+        .replace(/\.(xlsx|xls|xlsm|xlsb|csv)$/i, '')
         .replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_')
         .replace(/\s+/g, '_')
         .replace(/_+/g, '_')
@@ -19756,36 +20100,44 @@
       return cleaned || (fallback || 'TableBot_Export');
     }
 
-    async function downloadWorkbookAsExcel(sheets, baseFilename) {
-      var safeBase = sanitizeExportFilenamePart(baseFilename, 'TableBot_Export');
+    function buildWorkbookXlsxBytesSafe(sheets) {
       var list = Array.isArray(sheets) ? sheets : [];
-      if (!(window.XLSX && window.XLSX.utils) && isAppOnline()) {
-        showToast('Preparing Excel (.xlsx) exporter...');
-        await ensureXlsxSdkLoaded(9000);
-      }
       if (window.XLSX && window.XLSX.utils && typeof window.XLSX.write === 'function') {
         try {
           var wb = window.XLSX.utils.book_new();
           var usedNames = {};
           list.forEach(function (sh, idx) {
-            var nm = String(sh.name || ('Sheet' + (idx + 1))).replace(/[\\\/\?\*\[\]:]/g, '').slice(0, 28) || ('Sheet' + (idx + 1));
-            if (usedNames[nm.toLowerCase()]) nm = nm.slice(0, 24) + '_' + (idx + 1);
-            usedNames[nm.toLowerCase()] = true;
-            var ws = window.XLSX.utils.aoa_to_sheet(sh.aoa || []);
-            if (Array.isArray(sh.cols) && sh.cols.length > 0) ws['!cols'] = sh.cols;
-            if (Array.isArray(sh.merges) && sh.merges.length > 0) ws['!merges'] = sh.merges;
+            var nm = sanitizeExcelSheetName(sh && sh.name, 'Sheet' + (idx + 1), usedNames);
+            var cleanAoa = (Array.isArray(sh && sh.aoa) ? sh.aoa : []).map(function (row) {
+              return (Array.isArray(row) ? row : []).map(function (cell) {
+                if (typeof cell === 'number') return isFinite(cell) ? cell : '';
+                if (typeof cell === 'boolean' || cell === null || cell === undefined) return cell;
+                return sanitizeExcelXmlText(cell);
+              });
+            });
+            var ws = window.XLSX.utils.aoa_to_sheet(cleanAoa);
+            if (Array.isArray(sh && sh.cols) && sh.cols.length > 0) ws['!cols'] = sh.cols;
+            if (Array.isArray(sh && sh.merges) && sh.merges.length > 0) ws['!merges'] = sh.merges;
             window.XLSX.utils.book_append_sheet(wb, ws, nm);
           });
           var wbOut = window.XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
           var bytes = wbOut instanceof Uint8Array ? wbOut : new Uint8Array(wbOut);
-          downloadBlob(bytes, safeBase + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-          showToast('Downloaded Excel (.xlsx): ' + safeBase + '.xlsx');
-          return true;
+          if (isValidXlsxZipBytes(bytes)) return bytes;
         } catch (errXlsx) {}
       }
-      var xmlDoc = buildSpreadsheetMlXml(list);
-      downloadBlob(xmlDoc, safeBase + '.xls', 'application/vnd.ms-excel;charset=utf-8;');
-      showToast('Downloaded Excel (.xls): ' + safeBase + '.xls');
+      return buildNativeXlsxBytes(list);
+    }
+
+    async function downloadWorkbookAsExcel(sheets, baseFilename) {
+      var safeBase = sanitizeExportFilenamePart(baseFilename, 'TableBot_Export');
+      var list = Array.isArray(sheets) ? sheets : [];
+      if (!(window.XLSX && window.XLSX.utils) && isAppOnline()) {
+        showToast('Preparing Excel (.xlsx) exporter...');
+        await ensureXlsxSdkLoaded(5000);
+      }
+      var bytes = buildWorkbookXlsxBytesSafe(list);
+      downloadBlob(bytes, safeBase + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      showToast('Downloaded Excel (.xlsx): ' + safeBase + '.xlsx');
       return true;
     }
 
@@ -32151,6 +32503,7 @@
       if (!clean) { showToast('Please enter a table name'); return false; }
       var oldName = b.name;
       if (oldName === clean) return true;
+      var oldFolder = normalizeFolderName(b.folder);
       b.name = clean;
       b.updatedAt = new Date().toISOString();
       b.lastEditedBy = getCurrentActor();
@@ -32159,7 +32512,7 @@
       recordFolderSnapshot(b, 'RENAMED', 'Renamed "' + oldName + '" to "' + clean + '"', true);
       recordAudit('EDIT', b, 'Renamed table "' + oldName + '" to "' + clean + '"');
       scheduleSupabasePush(b);
-      if (typeof scheduleOneDriveSyncForBot === 'function') scheduleOneDriveSyncForBot(b, 'rename_table');
+      if (typeof scheduleOneDriveSyncForBot === 'function') scheduleOneDriveSyncForBot(b, 'rename_table', { oldName: oldName, oldFolder: oldFolder });
       showToast('Renamed "' + clean + '"');
       return true;
     }
@@ -36509,12 +36862,30 @@
       lastError: '',
       queuedBots: {},
       queuedFolders: {},
+      pendingCleanupByBot: {},
       queuedFullWorkspace: false,
+      reconnectHint: '',
       browsingPath: '',
       browseItems: [],
       browseLoading: false,
       browseError: ''
     };
+    var STORAGE_ONEDRIVE_PENDING_PKCE = 'tablebot_od_pending_pkce_v1';
+    var STORAGE_ONEDRIVE_HANDOFF = 'tablebot_od_auth_handoff_v1';
+    var STORAGE_ONEDRIVE_SYNCED_MAP = 'tablebot_onedrive_synced_map_v1';
+    var _odSyncedFileMap = (function () {
+      try {
+        var r = localStorage.getItem(STORAGE_ONEDRIVE_SYNCED_MAP);
+        var p = r ? JSON.parse(r) : null;
+        return (p && typeof p === 'object') ? p : {};
+      } catch (e) { return {}; }
+    })();
+    function saveOneDriveSyncedFileMap() {
+      try { localStorage.setItem(STORAGE_ONEDRIVE_SYNCED_MAP, JSON.stringify(_odSyncedFileMap)); } catch (e) {}
+    }
+    function stripExcelExtForOneDrive(name) {
+      return String(name || '').trim().replace(/\.(xlsx|xls|xlsm|xlsb|csv)$/i, '').trim();
+    }
 
     function odYieldToMainThread() {
       return new Promise(function (resolve) { setTimeout(resolve, 16); });
@@ -36864,15 +37235,18 @@
       try {
         var botIds = Object.keys(_odState.queuedBots || {});
         var folders = Object.keys(_odState.queuedFolders || {});
+        var cleanups = _odState.pendingCleanupByBot || {};
+        var hasCleanups = Object.keys(cleanups).length > 0;
         var fullWs = Boolean(_odState.queuedFullWorkspace);
-        if (!botIds.length && !folders.length && !fullWs) {
+        if (!botIds.length && !folders.length && !fullWs && !hasCleanups) {
           localStorage.removeItem(STORAGE_ONEDRIVE_QUEUE);
           return;
         }
         localStorage.setItem(STORAGE_ONEDRIVE_QUEUE, JSON.stringify({
           botIds: botIds,
           folders: folders,
-          fullWorkspace: fullWs
+          fullWorkspace: fullWs,
+          pendingCleanupByBot: cleanups
         }));
       } catch (eQSv) {}
     }
@@ -36895,8 +37269,76 @@
             if (clean) _odState.queuedFolders[clean] = 'resumed';
           });
         }
+        if (parsed.pendingCleanupByBot && typeof parsed.pendingCleanupByBot === 'object') {
+          _odState.pendingCleanupByBot = parsed.pendingCleanupByBot;
+        }
         if (parsed.fullWorkspace) _odState.queuedFullWorkspace = true;
       } catch (eQLd) {}
+    }
+
+    function saveOdPendingPkce(meta) {
+      _odPendingPkce = meta || null;
+      try {
+        if (!meta) localStorage.removeItem(STORAGE_ONEDRIVE_PENDING_PKCE);
+        else localStorage.setItem(STORAGE_ONEDRIVE_PENDING_PKCE, JSON.stringify(Object.assign({}, meta, { createdAt: Date.now() })));
+      } catch (e) {}
+    }
+
+    function loadOdPendingPkce() {
+      if (_odPendingPkce) return _odPendingPkce;
+      try {
+        var raw = localStorage.getItem(STORAGE_ONEDRIVE_PENDING_PKCE);
+        if (!raw) return null;
+        var p = JSON.parse(raw);
+        if (!p || !p.state || !p.codeVerifier) return null;
+        if (Date.now() - Number(p.createdAt || 0) > 10 * 60 * 1000) {
+          localStorage.removeItem(STORAGE_ONEDRIVE_PENDING_PKCE);
+          return null;
+        }
+        return p;
+      } catch (e) { return null; }
+    }
+
+    async function consumeOdAuthHandoffIfPresent() {
+      var raw = '';
+      try { raw = localStorage.getItem(STORAGE_ONEDRIVE_HANDOFF) || ''; } catch (e) {}
+      if (!raw) return false;
+      try { localStorage.removeItem(STORAGE_ONEDRIVE_HANDOFF); } catch (eRm) {}
+      var payload = null;
+      try { payload = JSON.parse(raw); } catch (ePrs) {}
+      if (!payload || typeof payload !== 'object') return false;
+      if (Date.now() - Number(payload.ts || 0) > 10 * 60 * 1000) return false;
+      if (payload.type === 'OAUTH_PKCE_CODE' && payload.code && payload.state) {
+        var pendingMeta = loadOdPendingPkce();
+        saveOdPendingPkce(null);
+        if (!pendingMeta || payload.state !== pendingMeta.state) {
+          _odState.lastError = 'Invalid or expired OneDrive OAuth state. Please try connecting again.';
+          return false;
+        }
+        try {
+          await exchangeOneDriveSpaPkceCode(payload.code, pendingMeta);
+          _odState.connecting = false;
+          refreshOneDriveUiWidgets();
+          showToast('Microsoft OneDrive connected!');
+          if (state.modal && state.modal.type === 'onedrive') {
+            state.modal.statusType = 'success';
+            state.modal.statusMsg = 'Connected to Microsoft OneDrive!';
+            renderOneDriveModal(state.modal);
+          }
+          flushOneDriveSyncOnOnline('post_connect');
+          return true;
+        } catch (errH) {
+          _odState.connecting = false;
+          _odState.lastError = errH && errH.message ? errH.message : 'Could not finish OneDrive sign-in.';
+          return false;
+        }
+      }
+      if (payload.type === 'OAUTH_AUTH_ERROR') {
+        saveOdPendingPkce(null);
+        _odState.connecting = false;
+        _odState.lastError = payload.error || 'OneDrive sign-in cancelled.';
+      }
+      return false;
     }
 
     async function refreshOneDriveStatus(opts) {
@@ -36905,6 +37347,7 @@
       _odStatusRefreshPromise = (async function () {
         try {
           restoreOneDriveQueueMeta();
+          await consumeOdAuthHandoffIfPresent();
           if (hasBackendApiServer() && isAppOnline()) {
             try {
               var resp = await fetch('/api/auth/status', { credentials: 'include', cache: 'no-store' });
@@ -36912,10 +37355,12 @@
                 var data = await resp.json();
                 _odState.hasServerSecret = Boolean(data && data.hasServerSecret);
                 _odState.serverInfo = data || null;
+                _odState.reconnectHint = (data && data.reconnectHint) ? String(data.reconnectHint) : '';
                 if (data && data.connected) {
                   _odState.connected = true;
                   _odState.mode = 'server';
                   _odState.account = data.account || null;
+                  _odState.reconnectHint = '';
                   if (data.account) {
                     var nextName = data.account.name || _odCfg.lastAccountName;
                     var nextEmail = data.account.email || _odCfg.lastAccountEmail;
@@ -36936,7 +37381,7 @@
             } catch (eStat) {}
           }
 
-          // Restore persistent SPA session from WebCrypto-encrypted IndexedDB vault (GitHub Pages / fallback)
+          // Restore persistent session from WebCrypto-encrypted IndexedDB vault (Desktop Chrome, Phone Chrome & Telegram fallback)
           if (!_odState.memAccessToken) {
             var vaulted = await odLoadVaultSession();
             if (vaulted && (vaulted.refreshToken || (vaulted.accessToken && Date.now() < Number(vaulted.expiresAt || 0)))) {
@@ -36947,9 +37392,30 @@
               _odState.account = vaulted.account || _odState.account;
               var hasFreshAccessTok = Boolean(_odState.memAccessToken && Date.now() < _odState.memExpiresAt - 60000);
               _odState.connected = Boolean(_odState.memAccessToken || _odState.memRefreshToken);
-              if (!opts.isStartup && isAppOnline() && !hasFreshAccessTok) {
-                var validTok = await getValidSpaOneDriveAccessToken();
+              if (isAppOnline()) {
+                var validTok = hasFreshAccessTok ? _odState.memAccessToken : await getValidSpaOneDriveAccessToken();
                 _odState.connected = Boolean(validTok);
+                // Silently re-promote restored vault session back to server if backend cookie was cleared/restarted
+                if (validTok && hasBackendApiServer()) {
+                  try {
+                    var reProm = await fetch('/api/onedrive/session', {
+                      method: 'POST',
+                      credentials: 'include',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        accessToken: _odState.memAccessToken,
+                        refreshToken: _odState.memRefreshToken,
+                        expiresIn: Math.max(60, Math.round((_odState.memExpiresAt - Date.now()) / 1000)),
+                        clientId: vaulted.clientId || _odCfg.clientId || DEFAULT_ONEDRIVE_CLIENT_ID,
+                        tenant: vaulted.tenant || _odCfg.tenant || 'common'
+                      })
+                    });
+                    if (reProm.ok) {
+                      _odState.mode = 'server';
+                      _odState.connected = true;
+                    }
+                  } catch (eReProm) {}
+                }
               }
               refreshOneDriveUiWidgets();
               if (opts.reRenderModal && state.modal && state.modal.type === 'onedrive') renderOneDriveModal(state.modal);
@@ -37033,9 +37499,17 @@
         }
       } catch (eMe) {}
 
-      // Keep session permanently connected: promote to HttpOnly 90-day server cookie on Express,
-      // and store WebCrypto-encrypted vault in IndexedDB for static GitHub Pages / cookie fallback.
-      var promotedToServer = false;
+      // Always save encrypted vault backup on this browser/phone/Telegram WebView so cookie drops never force reconnect
+      await odSaveVaultSession({
+        accessToken: _odState.memAccessToken,
+        refreshToken: _odState.memRefreshToken,
+        expiresAt: _odState.memExpiresAt,
+        clientId: pkceMeta.clientId,
+        tenant: pkceMeta.tenant || 'common',
+        account: _odState.account
+      });
+
+      // Also promote to persistent 90-day server workspace session so Desktop Chrome, Phone Chrome & Telegram share one-time login
       if (hasBackendApiServer()) {
         try {
           var promResp = await fetch('/api/onedrive/session', {
@@ -37051,95 +37525,96 @@
             })
           });
           if (promResp.ok) {
-            promotedToServer = true;
             _odState.mode = 'server';
-            _odState.memAccessToken = '';
-            _odState.memRefreshToken = '';
-            _odState.memExpiresAt = 0;
-            await odClearVaultSession();
+            _odState.reconnectHint = '';
           }
         } catch (eProm) {}
       }
-      if (!promotedToServer) {
-        await odSaveVaultSession({
-          accessToken: _odState.memAccessToken,
-          refreshToken: _odState.memRefreshToken,
-          expiresAt: _odState.memExpiresAt,
-          clientId: pkceMeta.clientId,
-          tenant: pkceMeta.tenant || 'common',
-          account: _odState.account
-        });
-      }
     }
 
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('message', async function (event) {
-        if (!event || event.origin !== window.location.origin) return;
-        if (!_odPopupRef || event.source !== _odPopupRef) return;
-        var payload = event.data && typeof event.data === 'object' ? event.data : null;
-        if (!payload) return;
-
-        if (payload.type === 'OAUTH_AUTH_SUCCESS') {
-          stopOneDrivePopupPolling();
-          _odPopupRef = null;
+    async function handleIncomingOneDriveAuthMessage(payload) {
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.type === 'OAUTH_AUTH_SUCCESS') {
+        stopOneDrivePopupPolling();
+        _odPopupRef = null;
+        _odState.connecting = false;
+        _odState.lastError = '';
+        await refreshOneDriveStatus();
+        showToast('Microsoft OneDrive connected!');
+        if (state.modal && state.modal.type === 'onedrive') {
+          state.modal.statusType = 'success';
+          state.modal.statusMsg = 'Connected to Microsoft OneDrive!';
+          renderOneDriveModal(state.modal);
+        }
+        flushOneDriveSyncOnOnline('post_connect');
+      } else if (payload.type === 'OAUTH_PKCE_CODE') {
+        stopOneDrivePopupPolling();
+        _odPopupRef = null;
+        var pendingMeta = loadOdPendingPkce();
+        saveOdPendingPkce(null);
+        if (!pendingMeta || !payload.code || payload.state !== pendingMeta.state) {
           _odState.connecting = false;
-          _odState.lastError = '';
-          await refreshOneDriveStatus();
+          _odState.lastError = 'Invalid or expired OneDrive OAuth state. Please try again.';
+          if (state.modal && state.modal.type === 'onedrive') {
+            state.modal.statusType = 'error';
+            state.modal.statusMsg = _odState.lastError;
+            renderOneDriveModal(state.modal);
+          }
+          return;
+        }
+        try {
+          await exchangeOneDriveSpaPkceCode(payload.code, pendingMeta);
+          _odState.connecting = false;
+          refreshOneDriveUiWidgets();
           showToast('Microsoft OneDrive connected!');
           if (state.modal && state.modal.type === 'onedrive') {
             state.modal.statusType = 'success';
-            state.modal.statusMsg = 'Connected to Microsoft OneDrive!';
+            state.modal.statusMsg = 'Connected to Microsoft OneDrive (' + ((_odState.account && _odState.account.email) || 'Active') + ')!';
             renderOneDriveModal(state.modal);
           }
           flushOneDriveSyncOnOnline('post_connect');
-        } else if (payload.type === 'OAUTH_PKCE_CODE') {
-          stopOneDrivePopupPolling();
-          _odPopupRef = null;
-          var pendingMeta = _odPendingPkce;
-          _odPendingPkce = null;
-          if (!pendingMeta || !payload.code || payload.state !== pendingMeta.state) {
-            _odState.connecting = false;
-            _odState.lastError = 'Invalid or expired OneDrive OAuth state. Please try again.';
-            if (state.modal && state.modal.type === 'onedrive') {
-              state.modal.statusType = 'error';
-              state.modal.statusMsg = _odState.lastError;
-              renderOneDriveModal(state.modal);
-            }
-            return;
-          }
-          try {
-            await exchangeOneDriveSpaPkceCode(payload.code, pendingMeta);
-            _odState.connecting = false;
-            refreshOneDriveUiWidgets();
-            showToast('Microsoft OneDrive connected!');
-            if (state.modal && state.modal.type === 'onedrive') {
-              state.modal.statusType = 'success';
-              state.modal.statusMsg = 'Connected to Microsoft OneDrive (' + ((_odState.account && _odState.account.email) || 'Active') + ')!';
-              renderOneDriveModal(state.modal);
-            }
-            flushOneDriveSyncOnOnline('post_connect');
-          } catch (errEx) {
-            _odState.connecting = false;
-            _odState.lastError = errEx && errEx.message ? errEx.message : 'Could not finish OneDrive sign-in.';
-            if (state.modal && state.modal.type === 'onedrive') {
-              state.modal.statusType = 'error';
-              state.modal.statusMsg = _odState.lastError;
-              renderOneDriveModal(state.modal);
-            }
-          }
-        } else if (payload.type === 'OAUTH_AUTH_ERROR') {
-          stopOneDrivePopupPolling();
-          _odPopupRef = null;
-          _odPendingPkce = null;
+        } catch (errEx) {
           _odState.connecting = false;
-          _odState.lastError = payload.error || 'OneDrive authentication cancelled or failed.';
+          _odState.lastError = errEx && errEx.message ? errEx.message : 'Could not finish OneDrive sign-in.';
           if (state.modal && state.modal.type === 'onedrive') {
             state.modal.statusType = 'error';
             state.modal.statusMsg = _odState.lastError;
             renderOneDriveModal(state.modal);
           }
         }
+      } else if (payload.type === 'OAUTH_AUTH_ERROR') {
+        stopOneDrivePopupPolling();
+        _odPopupRef = null;
+        saveOdPendingPkce(null);
+        _odState.connecting = false;
+        _odState.lastError = payload.error || 'OneDrive authentication cancelled or failed.';
+        if (state.modal && state.modal.type === 'onedrive') {
+          state.modal.statusType = 'error';
+          state.modal.statusMsg = _odState.lastError;
+          renderOneDriveModal(state.modal);
+        }
+      }
+    }
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('message', function (event) {
+        if (!event || event.origin !== window.location.origin) return;
+        if (!_odPopupRef || event.source !== _odPopupRef) return;
+        handleIncomingOneDriveAuthMessage(event.data);
       });
+      window.addEventListener('storage', function (ev) {
+        if (ev && ev.key === STORAGE_ONEDRIVE_HANDOFF && ev.newValue) {
+          consumeOdAuthHandoffIfPresent();
+        }
+      });
+      try {
+        if (typeof BroadcastChannel === 'function') {
+          var _odBcListener = new BroadcastChannel('tablebot_onedrive_auth');
+          _odBcListener.onmessage = function (ev) {
+            if (ev && ev.data) handleIncomingOneDriveAuthMessage(ev.data);
+          };
+        }
+      } catch (eBcL) {}
     }
 
     async function connectOneDrivePopup(modalRef) {
@@ -37158,23 +37633,21 @@
       }
 
       // Open popup synchronously inside user click so Safari/mobile popup blockers never block it
-      var popup = window.open('about:blank', 'tb_onedrive_oauth', 'width=560,height=680,resizable=yes,scrollbars=yes');
-      if (!popup) {
-        var popMsg = 'Popup blocked! Please allow popups for this site and tap Connect OneDrive again.';
-        _odState.lastError = popMsg;
-        if (modalRef) { modalRef.statusType = 'error'; modalRef.statusMsg = popMsg; renderOneDriveModal(modalRef); }
-        else showToast(popMsg);
-        return;
-      }
+      var popup = null;
       try {
-        if (popup.document && popup.document.body) {
-          popup.document.title = 'Connecting to Microsoft OneDrive...';
-          popup.document.body.style.fontFamily = 'sans-serif';
-          popup.document.body.style.padding = '24px';
-          popup.document.body.style.textAlign = 'center';
-          popup.document.body.textContent = 'Connecting to Microsoft OneDrive...';
-        }
-      } catch (eDoc) {}
+        popup = window.open('about:blank', 'tb_onedrive_oauth', 'width=560,height=680,resizable=yes,scrollbars=yes');
+      } catch (ePopOpen) { popup = null; }
+      if (popup) {
+        try {
+          if (popup.document && popup.document.body) {
+            popup.document.title = 'Connecting to Microsoft OneDrive...';
+            popup.document.body.style.fontFamily = 'sans-serif';
+            popup.document.body.style.padding = '24px';
+            popup.document.body.style.textAlign = 'center';
+            popup.document.body.textContent = 'Connecting to Microsoft OneDrive...';
+          }
+        } catch (eDoc) {}
+      }
 
       _odPopupRef = popup;
       _odState.connecting = true;
@@ -37204,13 +37677,13 @@
           var redirects = getOneDriveRedirectUrls();
           var targetRedirect = resolveOneDriveSpaRedirectUri(_odCfg.redirectMode, redirects);
           var pkce = await odCreatePkcePairClient();
-          _odPendingPkce = {
+          saveOdPendingPkce({
             state: pkce.state,
             codeVerifier: pkce.codeVerifier,
             clientId: clientId,
             tenant: tenant,
             redirectUri: targetRedirect
-          };
+          });
           var params = new URLSearchParams({
             client_id: clientId,
             response_type: 'code',
@@ -37225,6 +37698,22 @@
           authUrl = 'https://login.microsoftonline.com/' + encodeURIComponent(tenant) + '/oauth2/v2.0/authorize?' + params.toString();
         }
 
+        if (!popup) {
+          // Telegram WebView / mobile popup blocker fallback: only allow top-level redirect when not embedded in cross-origin iframe
+          var isFramed = false;
+          try { isFramed = (window.self !== window.top); } catch (eFr) { isFramed = true; }
+          if (!isFramed && authUrl) {
+            window.location.href = authUrl;
+            return;
+          }
+          var popMsg = 'Popup blocked! Please allow popups for this site or tap "Code Sign-In (No URI)" to connect once.';
+          _odState.connecting = false;
+          _odState.lastError = popMsg;
+          if (modalRef) { modalRef.statusType = 'error'; modalRef.statusMsg = popMsg; renderOneDriveModal(modalRef); }
+          else showToast(popMsg);
+          return;
+        }
+
         popup.location.href = authUrl;
         stopOneDrivePopupPolling();
         _odPollTimer = setInterval(async function () {
@@ -37233,6 +37722,7 @@
             if (_odState.connecting) {
               _odPopupRef = null;
               _odState.connecting = false;
+              await consumeOdAuthHandoffIfPresent();
               if (hasBackendApiServer()) await refreshOneDriveStatus({ reRenderModal: true });
               else if (state.modal && state.modal.type === 'onedrive') renderOneDriveModal(state.modal);
             }
@@ -37240,9 +37730,9 @@
         }, 500);
       } catch (errOpen) {
         stopOneDrivePopupPolling();
-        try { popup.close(); } catch (eCls) {}
+        if (popup) { try { popup.close(); } catch (eCls) {} }
         _odPopupRef = null;
-        _odPendingPkce = null;
+        saveOdPendingPkce(null);
         _odState.connecting = false;
         _odState.lastError = errOpen && errOpen.message ? errOpen.message : 'Could not open OneDrive sign-in';
         if (modalRef) {
@@ -37625,30 +38115,45 @@
       return odSpaUploadBytes(token, fullFolder, fileName, u8, contentType);
     }
 
+    async function deleteFileFromOneDriveReal(folderRelPath, fileName) {
+      var root = sanitizeOneDriveSegmentClient(_odCfg.rootFolder, 'TableBot_Data');
+      var cleanRel = sanitizeOneDrivePathClient(folderRelPath);
+      var fullFolder = cleanRel ? (root + '/' + cleanRel) : root;
+      var safeFile = sanitizeOneDriveSegmentClient(fileName, '');
+      if (!safeFile) return false;
+      try {
+        if (_odState.mode === 'server') {
+          await fetch('/api/onedrive/file', {
+            method: 'DELETE',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ folderPath: fullFolder, fileName: safeFile })
+          });
+          return true;
+        }
+        var token = await getValidSpaOneDriveAccessToken();
+        if (!token) return false;
+        var fullPath = fullFolder + '/' + safeFile;
+        await fetch('https://graph.microsoft.com/v1.0/me/drive/root:/' + encodeGraphPathClient(fullPath), {
+          method: 'DELETE',
+          headers: { Authorization: 'Bearer ' + token }
+        });
+        return true;
+      } catch (eDel) {
+        return false;
+      }
+    }
+
     function buildBotExcelPayloadForOneDrive(bot) {
       var sh = buildStructuredTableExcelSheet(bot);
-      var safeFileBase = sanitizeOneDriveSegmentClient(bot.name, 'Table');
-      if (window.XLSX && window.XLSX.utils && typeof window.XLSX.write === 'function') {
-        try {
-          var wb = window.XLSX.utils.book_new();
-          var ws = window.XLSX.utils.aoa_to_sheet(sh.aoa || []);
-          if (Array.isArray(sh.cols) && sh.cols.length > 0) ws['!cols'] = sh.cols;
-          if (Array.isArray(sh.merges) && sh.merges.length > 0) ws['!merges'] = sh.merges;
-          window.XLSX.utils.book_append_sheet(wb, ws, sh.name || 'Sheet1');
-          var wbOut = window.XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
-          var bytes = wbOut instanceof Uint8Array ? wbOut : new Uint8Array(wbOut);
-          return {
-            fileName: safeFileBase + '.xlsx',
-            bytes: bytes,
-            mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-          };
-        } catch (errXlsxOd) {}
-      }
-      var xmlDoc = buildSpreadsheetMlXml([sh]);
+      var cleanBase = stripExcelExtForOneDrive(bot && bot.name) || 'Table';
+      var safeFileBase = sanitizeOneDriveSegmentClient(cleanBase, 'Table');
+      var bytes = buildWorkbookXlsxBytesSafe([sh]);
       return {
-        fileName: safeFileBase + '.xls',
-        bytes: new TextEncoder().encode(xmlDoc),
-        mime: 'application/vnd.ms-excel'
+        fileName: safeFileBase + '.xlsx',
+        baseName: safeFileBase,
+        bytes: bytes,
+        mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
       };
     }
 
@@ -37656,12 +38161,13 @@
       if (!bot || !bot.id || isBotTombstoned(bot)) return false;
       opts = opts || {};
       var sig = getOdBotSyncSig(bot);
-      if (!opts.force && _odLastSyncedRevByBot[bot.id] === sig) {
+      var pendingClean = _odState.pendingCleanupByBot && _odState.pendingCleanupByBot[bot.id];
+      if (!opts.force && !pendingClean && _odLastSyncedRevByBot[bot.id] === sig) {
         return false;
       }
       await odYieldToMainThread();
       if (!(window.XLSX && window.XLSX.utils) && isAppOnline()) {
-        await ensureXlsxSdkLoaded(10000);
+        await ensureXlsxSdkLoaded(5000);
       }
       var folderName = sanitizeOneDriveSegmentClient(normalizeFolderName(bot.folder), 'General');
       var payload = buildBotExcelPayloadForOneDrive(bot);
@@ -37671,10 +38177,42 @@
 
       if (_odCfg.syncJsonBackup !== false) {
         await odYieldToMainThread();
-        var jsonFile = sanitizeOneDriveSegmentClient(bot.name, 'Table') + '__' + sanitizeOneDriveSegmentClient(bot.id, 'id') + '.json';
+        var jsonFile = payload.baseName + '__' + sanitizeOneDriveSegmentClient(bot.id, 'id') + '.json';
         var jsonBytes = new TextEncoder().encode(JSON.stringify(bot));
         await uploadBytesToOneDriveReal(folderName + '/_backups', jsonFile, jsonBytes, 'application/json');
       }
+
+      // Clean up legacy unsupported .xls copy and stale renamed file(s) so OneDrive always opens the valid renamed .xlsx
+      var prevMeta = _odSyncedFileMap[bot.id] || null;
+      var cleanupCandidates = [];
+      cleanupCandidates.push({ folder: folderName, file: payload.baseName + '.xls' });
+      if (pendingClean && pendingClean.oldName) {
+        var oldBase = sanitizeOneDriveSegmentClient(stripExcelExtForOneDrive(pendingClean.oldName), '');
+        var oldFld = sanitizeOneDriveSegmentClient(normalizeFolderName(pendingClean.oldFolder || bot.folder), 'General');
+        if (oldBase && (oldBase.toLowerCase() !== payload.baseName.toLowerCase() || oldFld.toLowerCase() !== folderName.toLowerCase())) {
+          cleanupCandidates.push({ folder: oldFld, file: oldBase + '.xlsx' });
+          cleanupCandidates.push({ folder: oldFld, file: oldBase + '.xls' });
+          if (_odCfg.syncJsonBackup !== false) {
+            cleanupCandidates.push({ folder: oldFld + '/_backups', file: oldBase + '__' + sanitizeOneDriveSegmentClient(bot.id, 'id') + '.json' });
+          }
+        }
+      }
+      if (prevMeta && prevMeta.base && (prevMeta.base.toLowerCase() !== payload.baseName.toLowerCase() || String(prevMeta.folder || '').toLowerCase() !== folderName.toLowerCase())) {
+        cleanupCandidates.push({ folder: prevMeta.folder || folderName, file: prevMeta.base + '.xlsx' });
+        cleanupCandidates.push({ folder: prevMeta.folder || folderName, file: prevMeta.base + '.xls' });
+      }
+      for (var ci = 0; ci < cleanupCandidates.length; ci++) {
+        var cc = cleanupCandidates[ci];
+        if (cc.folder.toLowerCase() === folderName.toLowerCase() && cc.file.toLowerCase() === payload.fileName.toLowerCase()) continue;
+        await deleteFileFromOneDriveReal(cc.folder, cc.file);
+      }
+      _odSyncedFileMap[bot.id] = { folder: folderName, base: payload.baseName };
+      saveOneDriveSyncedFileMap();
+      if (_odState.pendingCleanupByBot && _odState.pendingCleanupByBot[bot.id]) {
+        delete _odState.pendingCleanupByBot[bot.id];
+        persistOneDriveQueueMeta();
+      }
+
       _odLastSyncedRevByBot[bot.id] = sig;
       return true;
     }
@@ -37696,9 +38234,16 @@
       return true;
     }
 
-    function scheduleOneDriveSyncForBot(bot, reason) {
+    function scheduleOneDriveSyncForBot(bot, reason, meta) {
       if (!bot || !bot.id || isBotTombstoned(bot)) return;
       _odState.queuedBots[bot.id] = bot;
+      if (meta && meta.oldName) {
+        if (!_odState.pendingCleanupByBot) _odState.pendingCleanupByBot = {};
+        _odState.pendingCleanupByBot[bot.id] = {
+          oldName: String(meta.oldName),
+          oldFolder: normalizeFolderName(meta.oldFolder || bot.folder)
+        };
+      }
       if (bot.folder) _odState.queuedFolders[normalizeFolderName(bot.folder)] = reason || 'bot_change';
       _odState.queuedFullWorkspace = true;
       persistOneDriveQueueMeta();
@@ -37990,9 +38535,12 @@
         : (cfg.lastAccountEmail || '');
       var activeBot = getActiveBot();
       var queuedCnt = getOneDriveQueuedCount();
-      var msgNote = m.statusMsg
-        ? '<div style="padding:10px 12px;border-radius:10px;font-size:12px;font-weight:600;background:' + (m.statusType === 'error' ? '#FEF2F2;color:#991B1B;border:1px solid #FECACA;' : '#ECFDF5;color:#065F46;border:1px solid #A7F3D0;') + '">' + esc(m.statusMsg) + '</div>'
+      var hintNote = (!connected && _odState.reconnectHint)
+        ? '<div style="padding:10px 12px;border-radius:10px;font-size:12px;font-weight:600;background:#FFFBEB;color:#92400E;border:1px solid #FDE68A;">' + esc(_odState.reconnectHint) + '</div>'
         : '';
+      var msgNote = (m.statusMsg
+        ? '<div style="padding:10px 12px;border-radius:10px;font-size:12px;font-weight:600;background:' + (m.statusType === 'error' ? '#FEF2F2;color:#991B1B;border:1px solid #FECACA;' : '#ECFDF5;color:#065F46;border:1px solid #A7F3D0;') + '">' + esc(m.statusMsg) + '</div>'
+        : '') + hintNote;
 
       var modeBadgeTxt = shouldUseExpressOneDriveBackend()
         ? 'Express Server OAuth (Confidential)'
@@ -50845,6 +51393,15 @@
           });
         } else if (typeof flushOneDriveSyncOnOnline === 'function') {
           flushOneDriveSyncOnOnline('online');
+        }
+      });
+      var _lastOdVisCheck = 0;
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible' && Date.now() - _lastOdVisCheck > 15000) {
+          _lastOdVisCheck = Date.now();
+          if (typeof refreshOneDriveStatus === 'function') {
+            refreshOneDriveStatus({ reRenderModal: Boolean(state.modal && state.modal.type === 'onedrive') });
+          }
         }
       });
     }

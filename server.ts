@@ -13,6 +13,7 @@ import {
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   STATE_COOKIE_NAME,
+  clearAllOAuthSessions,
   consumeOAuthState,
   createOAuthState,
   createPkcePair,
@@ -24,6 +25,7 @@ import {
   getOAuthSession,
   getPendingDeviceCode,
   getRedirectUri,
+  getWorkspacePrimarySessionId,
   isAllowedRequestOrigin,
   renderOAuthCallbackHtml,
   sanitizeMicrosoftClientId,
@@ -3834,6 +3836,38 @@ async function startServer(): Promise<void> {
   const odRefreshInFlight = new Map<string, Promise<{ session: OAuthSessionEntry; accessToken: string } | null>>();
   const odVerifiedFolderCache = new Map<string, number>();
   const OD_FOLDER_CACHE_TTL_MS = 10 * 60 * 1000;
+  let odLastReconnectHint = '';
+
+  function isTrustedOneDriveReadRequest(req: Request): boolean {
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+    if (fetchSite === 'cross-site') {
+      // Still allow embedded preview iframe when Origin matches APP_URL
+      if (!isAllowedRequestOrigin(req.headers.origin)) return false;
+    }
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    if (originHeader) {
+      if (isAllowedRequestOrigin(originHeader)) return true;
+      try {
+        const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+        const originHost = new URL(originHeader).host.toLowerCase();
+        return Boolean(reqHost && originHost === reqHost);
+      } catch {
+        return false;
+      }
+    }
+    const referer = typeof req.headers.referer === 'string' ? req.headers.referer : '';
+    if (referer) {
+      try {
+        const refOrigin = new URL(referer).origin;
+        if (isAllowedRequestOrigin(refOrigin)) return true;
+        const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+        return Boolean(reqHost && new URL(referer).host.toLowerCase() === reqHost);
+      } catch {
+        return false;
+      }
+    }
+    return fetchSite === '' || fetchSite === 'same-origin' || fetchSite === 'same-site' || fetchSite === 'none';
+  }
 
   function clearVerifiedOneDriveFolderCache(folderPath?: string): void {
     if (!folderPath) {
@@ -3893,14 +3927,22 @@ async function startServer(): Promise<void> {
           refresh_token?: string;
           expires_in?: number;
           error?: string;
+          error_description?: string;
         };
         if (!resp.ok || !data.access_token) {
           if (data.error === 'invalid_grant') {
+            const desc = String(data.error_description || '');
+            if (/AADSTS700084|single page app/i.test(desc)) {
+              odLastReconnectHint = 'Microsoft expired the 24-hour SPA browser token. Use "Code Sign-In (No URI)" once for long-term 90-day auto-connect across Desktop, Phone & Telegram.';
+            } else {
+              odLastReconnectHint = 'Microsoft session expired. Reconnect once using "Code Sign-In (No URI)" for persistent auto-connect.';
+            }
             deleteOAuthSession(sessionId);
             return null;
           }
           return Date.now() < session.expiresAt ? { session, accessToken: session.accessToken } : null;
         }
+        odLastReconnectHint = '';
         const nextExpires = Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000;
         const updated: Omit<OAuthSessionEntry, 'sessionExpiresAt'> = {
           accessToken: data.access_token,
@@ -3912,7 +3954,9 @@ async function startServer(): Promise<void> {
           source,
           origin: session.origin,
         };
-        saveOAuthSession(sessionId, updated);
+        saveOAuthSession(sessionId, updated, {
+          markWorkspacePrimary: getWorkspacePrimarySessionId() === sessionId,
+        });
         return {
           session: { ...updated, sessionExpiresAt: Date.now() + SESSION_TTL_MS },
           accessToken: data.access_token,
@@ -3927,6 +3971,38 @@ async function startServer(): Promise<void> {
     odRefreshInFlight.set(sessionId, refreshPromise);
     return refreshPromise;
   }
+
+  async function resolveActiveOneDriveSession(req: Request): Promise<{
+    sessionId: string;
+    session: OAuthSessionEntry;
+    accessToken: string;
+    usedFallback: boolean;
+  } | null> {
+    const cookieSid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    if (cookieSid) {
+      const fromCookie = await ensureValidOneDriveSession(cookieSid);
+      if (fromCookie) {
+        return { sessionId: cookieSid, session: fromCookie.session, accessToken: fromCookie.accessToken, usedFallback: false };
+      }
+    }
+    if (!isTrustedOneDriveReadRequest(req)) return null;
+    const primarySid = getWorkspacePrimarySessionId();
+    if (!primarySid || primarySid === cookieSid) return null;
+    const fromPrimary = await ensureValidOneDriveSession(primarySid);
+    if (!fromPrimary) return null;
+    return { sessionId: primarySid, session: fromPrimary.session, accessToken: fromPrimary.accessToken, usedFallback: true };
+  }
+
+  const odKeepAliveTimer = setInterval(() => {
+    const primarySid = getWorkspacePrimarySessionId();
+    if (!primarySid) return;
+    const entry = getOAuthSession(primarySid);
+    if (!entry || !entry.refreshToken) return;
+    if (Date.now() >= entry.expiresAt - 25 * 60 * 1000) {
+      ensureValidOneDriveSession(primarySid).catch(() => {});
+    }
+  }, 35 * 60 * 1000);
+  if (typeof odKeepAliveTimer.unref === 'function') odKeepAliveTimer.unref();
 
   async function ensureOneDriveFolderHierarchy(accessToken: string, folderPath: string, forceVerify = false): Promise<void> {
     const cleanRel = sanitizeOneDrivePath(folderPath);
@@ -4231,10 +4307,9 @@ async function startServer(): Promise<void> {
 
   app.get(['/api/auth/status', '/api/onedrive/status'], async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const valid = await ensureValidOneDriveSession(sid);
-    if (valid && sid) {
-      res.cookie(SESSION_COOKIE_NAME, sid, {
+    const valid = await resolveActiveOneDriveSession(req);
+    if (valid) {
+      res.cookie(SESSION_COOKIE_NAME, valid.sessionId, {
         ...BASE_COOKIE_OPTIONS,
         maxAge: SESSION_TTL_MS,
       });
@@ -4244,6 +4319,8 @@ async function startServer(): Promise<void> {
       connected: Boolean(valid),
       account: valid ? valid.session.account : null,
       expiresAt: valid ? valid.session.expiresAt : null,
+      sessionSource: valid ? (valid.session.source || 'web') : null,
+      reconnectHint: valid ? '' : odLastReconnectHint,
       hasServerSecret: Boolean(String(process.env['MICROSOFT_CLIENT_SECRET'] || '').trim()),
       defaultClientId: sanitizeMicrosoftClientId(process.env['MICROSOFT_CLIENT_ID']),
       defaultTenant: sanitizeMicrosoftTenant(process.env['MICROSOFT_TENANT_ID']),
@@ -4279,8 +4356,9 @@ async function startServer(): Promise<void> {
       return;
     }
     const prevSid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    if (prevSid) deleteOAuthSession(prevSid);
+    if (prevSid) deleteOAuthSession(prevSid, { clearPrimary: false });
     const sessionId = crypto.randomBytes(32).toString('hex');
+    odLastReconnectHint = '';
     saveOAuthSession(sessionId, {
       accessToken,
       refreshToken,
@@ -4303,8 +4381,8 @@ async function startServer(): Promise<void> {
       res.status(403).json({ ok: false, error: 'Forbidden origin' });
       return;
     }
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    deleteOAuthSession(sid);
+    odLastReconnectHint = '';
+    clearAllOAuthSessions();
     res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
     res.json({ ok: true });
   });
@@ -4446,10 +4524,9 @@ async function startServer(): Promise<void> {
       res.status(403).json({ ok: false, error: 'Forbidden origin' });
       return;
     }
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const valid = await ensureValidOneDriveSession(sid);
+    const valid = await resolveActiveOneDriveSession(req);
     if (!valid) {
-      res.status(401).json({ ok: false, error: 'Not connected to OneDrive' });
+      res.status(401).json({ ok: false, error: odLastReconnectHint || 'Not connected to OneDrive' });
       return;
     }
     const rawPath = req.body && typeof req.body === 'object' ? (req.body as { folderPath?: unknown }).folderPath : '';
@@ -4472,10 +4549,9 @@ async function startServer(): Promise<void> {
       res.status(403).json({ ok: false, error: 'Forbidden origin' });
       return;
     }
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const valid = await ensureValidOneDriveSession(sid);
+    const valid = await resolveActiveOneDriveSession(req);
     if (!valid) {
-      res.status(401).json({ ok: false, error: 'Not connected to OneDrive' });
+      res.status(401).json({ ok: false, error: odLastReconnectHint || 'Not connected to OneDrive' });
       return;
     }
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
@@ -4496,10 +4572,20 @@ async function startServer(): Promise<void> {
       res.status(400).json({ ok: false, error: 'Invalid or oversized file payload (max 20 MB)' });
       return;
     }
+    // Verify real OpenXML (.xlsx) zip container before uploading to OneDrive
+    if (/\.xlsx$/i.test(fileName)) {
+      const isZip = buf.length >= 22 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
+      if (!isZip) {
+        res.status(400).json({ ok: false, error: 'Generated Excel file is not a valid OpenXML (.xlsx) archive.' });
+        return;
+      }
+    }
     const contentType =
       typeof body.contentType === 'string' && /^[a-z0-9.+/-]{3,120}(?:;\s*charset=[a-z0-9-]+)?$/i.test(body.contentType.trim())
         ? body.contentType.trim()
-        : 'application/octet-stream';
+        : (/\.xlsx$/i.test(fileName)
+            ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            : 'application/octet-stream');
     try {
       const item = await uploadBufferToOneDrive(valid.accessToken, folderPath, fileName, buf, contentType);
       res.json({ ok: true, item });
@@ -4509,12 +4595,49 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/onedrive/files', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const valid = await ensureValidOneDriveSession(sid);
+  app.delete('/api/onedrive/file', async (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin' });
+      return;
+    }
+    const valid = await resolveActiveOneDriveSession(req);
     if (!valid) {
       res.status(401).json({ ok: false, error: 'Not connected to OneDrive' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      folderPath?: unknown;
+      fileName?: unknown;
+    };
+    const folderPath = sanitizeOneDrivePath(body.folderPath ?? req.query['folderPath']);
+    const fileName = sanitizeOneDriveSegment(body.fileName ?? req.query['fileName'], '');
+    if (!fileName) {
+      res.status(400).json({ ok: false, error: 'Missing file name' });
+      return;
+    }
+    const fullPath = folderPath ? `${folderPath}/${fileName}` : fileName;
+    try {
+      const resp = await fetch(`https://graph.microsoft.com/v1.0/me/drive/root:/${encodeGraphPath(fullPath)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${valid.accessToken}` },
+      });
+      if (resp.status === 404 || resp.status === 204 || resp.ok) {
+        res.json({ ok: true, deleted: resp.status !== 404, path: `/${fullPath}` });
+        return;
+      }
+      const errTxt = await resp.text().catch(() => '');
+      res.status(400).json({ ok: false, error: errTxt.slice(0, 200) || `OneDrive delete failed (${resp.status})` });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not delete OneDrive file';
+      res.status(400).json({ ok: false, error: message });
+    }
+  });
+
+  app.get('/api/onedrive/files', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const valid = await resolveActiveOneDriveSession(req);
+    if (!valid) {
+      res.status(401).json({ ok: false, error: odLastReconnectHint || 'Not connected to OneDrive' });
       return;
     }
     const cleanFolder = sanitizeOneDrivePath(req.query['folderPath']);
@@ -4554,10 +4677,9 @@ async function startServer(): Promise<void> {
 
   app.get('/api/onedrive/file-content', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const valid = await ensureValidOneDriveSession(sid);
+    const valid = await resolveActiveOneDriveSession(req);
     if (!valid) {
-      res.status(401).json({ ok: false, error: 'Not connected to OneDrive' });
+      res.status(401).json({ ok: false, error: odLastReconnectHint || 'Not connected to OneDrive' });
       return;
     }
     const itemId = String(req.query['itemId'] || '').trim();
