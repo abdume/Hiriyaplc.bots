@@ -10821,6 +10821,35 @@
           else delete outRow._fillColor;
           if (fillWinRow._fillColorTs) outRow._fillColorTs = fillWinRow._fillColorTs;
         }
+        if (rA._cellFillColors || rB._cellFillColors || rA._cellFillColorsTs || rB._cellFillColorsTs) {
+          var cfKeyMap = {};
+          var cfSources = [rA._cellFillColors, rB._cellFillColors, rA._cellFillColorsTs, rB._cellFillColorsTs];
+          for (var cfsi = 0; cfsi < cfSources.length; cfsi++) {
+            var cfObj = cfSources[cfsi];
+            if (!cfObj || typeof cfObj !== 'object') continue;
+            var cfKeys = Object.keys(cfObj);
+            for (var cfki = 0; cfki < cfKeys.length; cfki++) {
+              cfKeyMap[cfKeys[cfki]] = true;
+            }
+          }
+          var cfOut = {};
+          var cfTsOut = {};
+          Object.keys(cfKeyMap).forEach(function (cfColId) {
+            var rawTsA = (rA._cellFillColorsTs && rA._cellFillColorsTs[cfColId]) ? rA._cellFillColorsTs[cfColId] : '';
+            var rawTsB = (rB._cellFillColorsTs && rB._cellFillColorsTs[cfColId]) ? rB._cellFillColorsTs[cfColId] : '';
+            var cfTsA = rawTsA ? (Date.parse(rawTsA) || 0) : ((rA._cellFillColors && rA._cellFillColors[cfColId]) ? tA : 0);
+            var cfTsB = rawTsB ? (Date.parse(rawTsB) || 0) : ((rB._cellFillColors && rB._cellFillColors[cfColId]) ? tB : 0);
+            var cfWinRow = cfTsA >= cfTsB ? rA : rB;
+            var cfWinColor = (cfWinRow._cellFillColors && cfWinRow._cellFillColors[cfColId]) ? String(cfWinRow._cellFillColors[cfColId]).trim() : '';
+            var cfWinTs = (cfWinRow._cellFillColorsTs && cfWinRow._cellFillColorsTs[cfColId]) ? cfWinRow._cellFillColorsTs[cfColId] : '';
+            if (cfWinColor) cfOut[cfColId] = cfWinColor;
+            if (cfWinTs) cfTsOut[cfColId] = cfWinTs;
+          });
+          if (Object.keys(cfOut).length > 0) outRow._cellFillColors = cfOut;
+          else delete outRow._cellFillColors;
+          if (Object.keys(cfTsOut).length > 0) outRow._cellFillColorsTs = cfTsOut;
+          else delete outRow._cellFillColorsTs;
+        }
         if (rA._comments || rB._comments) {
           var cMap = {};
           [loseRow._comments || {}, winRow._comments || {}].forEach(function (cm) {
@@ -19154,6 +19183,7 @@
       state.rowDragSelectPending = null;
       state.cmRowFillScope = 'auto';
       state.toolbarRowColorScope = 'auto';
+      state.toolbarCellColorScope = 'auto';
       state.editingCell = null;
       state.tableSearchOpen = false;
       state.tableSearchQuery = '';
@@ -22573,9 +22603,12 @@
 
         var st = col.style || {};
         var isCellFrmVal = isCellFormulaValue(val);
+        var rawCellFill = (row && row._cellFillColors && col && row._cellFillColors[col.id]) ? String(row._cellFillColors[col.id]).trim() : '';
+        var cellFill = /^#[0-9A-Fa-f]{3,8}$/.test(rawCellFill) ? rawCellFill : '';
         var resolvedCellBg = '';
         if (!isEd) {
-          if (rowFill) resolvedCellBg = rowFill;
+          if (cellFill) resolvedCellBg = cellFill;
+          else if (rowFill) resolvedCellBg = rowFill;
           else if (isSel) resolvedCellBg = '#DBEAFE';
           else if (st.bgColor && st.bgColor !== '#FFFFFF') resolvedCellBg = st.bgColor;
           else if (cIdx === 0) resolvedCellBg = (idx % 2 === 1 ? '#FAFBFC' : '#FFFFFF');
@@ -23637,6 +23670,7 @@
             (canEditTbl ? '<button type="button" class="ftb-btn' + (state.toolbarSubMode === 'comment' ? ' active' : '') + '" data-ftb="comment" title="Add or view comment">Comment</button>' : '') +
             (canEditTbl ? '<button type="button" class="ftb-btn" data-ftb="clear" title="Clear contents (Del)">Clear</button>' : '') +
             (canEditTbl ? '<button type="button" class="ftb-btn' + (state.toolbarSubMode === 'fill' ? ' active' : '') + '" data-ftb="fill" title="Fill down, right, series, or value">Fill</button>' : '') +
+            (canEditTbl ? '<button type="button" class="ftb-btn' + (state.toolbarSubMode === 'cell_color' ? ' active' : '') + '" data-ftb="cell_color" title="Single Cell Fill Color (or Selected Cells)">Cell Color</button>' : '') +
             (canEditTbl ? '<button type="button" class="ftb-btn' + (state.toolbarSubMode === 'row_color' ? ' active' : '') + '" data-ftb="row_color" title="Row Fill Color (Single Row or Drag-Selected Rows)">Row Color</button>' : '') +
             (canEditTbl ? '<button type="button" class="ftb-btn' + (state.toolbarSubMode === 'bulk_edit' ? ' active' : '') + '" data-ftb="edit" title="Edit cell(s)">Edit</button>' : '') +
             (canDelTbl ? '<button type="button" class="ftb-btn danger' + (state.toolbarSubMode === 'delete' ? ' active' : '') + '" data-ftb="delete" title="Delete row or shift cells">Delete</button>' : '') +
@@ -23689,6 +23723,37 @@
               '<button type="button" class="ftb-sub-btn" id="ftb-fill-down">↓ Fill Down</button>' +
               '<button type="button" class="ftb-sub-btn" id="ftb-fill-right">→ Fill Right</button>' +
               '<button type="button" class="ftb-sub-btn" id="ftb-fill-series"># Series (1, 2...)</button>' +
+              '<button type="button" class="ftb-sub-btn" id="ftb-cancel-sub">Close</button>' +
+            '</div>' +
+          '</div>';
+        } else if (state.toolbarSubMode === 'cell_color' && canEditTbl) {
+          var ftbCcSwatches = ['#FFF9C4', '#DCEDC8', '#BBDEFB', '#FFCDD2', '#F3E5F5', '#F5F5F5'];
+          var ftbCcFocusRow = focusMeta ? focusMeta.row : null;
+          var ftbCcFocusCol = focusMeta ? focusMeta.col : null;
+          var ftbCcFocusRIdx = focusMeta ? focusMeta.rIdx : 0;
+          var ftbCcCurFill = (ftbCcFocusRow && ftbCcFocusRow._cellFillColors && ftbCcFocusCol && ftbCcFocusRow._cellFillColors[ftbCcFocusCol.id])
+            ? String(ftbCcFocusRow._cellFillColors[ftbCcFocusCol.id]).trim().toUpperCase()
+            : '';
+          var ftbCcPickerDef = /^#[0-9A-F]{6}$/.test(ftbCcCurFill) ? ftbCcCurFill : '#FFF9C4';
+          var effFtbCcScope = selCountCells > 1
+            ? (state.toolbarCellColorScope === 'single' ? 'single' : 'selected')
+            : 'single';
+          html += '<div class="ftb-subpanel">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">' +
+              '<span style="font-size:11px;font-weight:700;color:#475569;">Cell Fill Color (' + (effFtbCcScope === 'single' ? ('Row #' + (ftbCcFocusRIdx + 1) + (ftbCcFocusCol ? ' &middot; ' + esc(ftbCcFocusCol.name) : '')) : (selCountCells + ' Selected Cells')) + '):</span>' +
+              '<div class="cm-row-fill-scope-row" style="min-width:140px;">' +
+                '<button type="button" class="cm-row-fill-scope-btn' + (effFtbCcScope === 'single' ? ' is-active' : '') + '" data-ftb-cc-scope="single">Single Cell</button>' +
+                (selCountCells > 1 ? '<button type="button" class="cm-row-fill-scope-btn' + (effFtbCcScope === 'selected' ? ' is-active' : '') + '" data-ftb-cc-scope="selected">Selected (' + selCountCells + ')</button>' : '') +
+              '</div>' +
+            '</div>' +
+            '<div class="cm-row-fill-swatches">' +
+              ftbCcSwatches.map(function (hex) {
+                return '<button type="button" class="cm-row-fill-swatch' + (ftbCcCurFill === hex ? ' is-active' : '') + '" data-ftb-cc-fill="' + hex + '" style="background:' + hex + ';" title="Set Cell Fill ' + hex + '"></button>';
+              }).join('') +
+            '</div>' +
+            '<div class="ftb-sub-actions">' +
+              '<label class="cm-row-fill-picker-lbl" style="flex:0 0 auto;" title="Custom Cell Fill Color"><input type="color" id="ftb-cc-picker" value="' + esc(ftbCcPickerDef) + '" /><span>Custom</span></label>' +
+              '<button type="button" class="ftb-sub-btn" id="ftb-cc-clear">Clear Color</button>' +
               '<button type="button" class="ftb-sub-btn" id="ftb-cancel-sub">Close</button>' +
             '</div>' +
           '</div>';
@@ -23779,11 +23844,27 @@
           var cmAvailableMultiCount = cmCheckedRows.length > 1
             ? cmCheckedRows.length
             : (cmCellUniqueCount > 1 ? cmCellUniqueCount : 0);
-          var cmEffScope = cmAvailableMultiCount > 1
-            ? (state.cmRowFillScope === 'single' ? 'single' : 'selected')
-            : 'single';
+          var cmCurCellFill = (cmTargetRow && cmTargetRow._cellFillColors && cmCol && cmTargetRow._cellFillColors[cmCol.id])
+            ? String(cmTargetRow._cellFillColors[cmCol.id]).trim().toUpperCase()
+            : '';
+          var cmCanMultiCells = cmMultiCount > 1 && cmCellIncludesAnchor;
+          var cmEffScope = state.cmRowFillScope;
+          if (!cmEffScope || cmEffScope === 'auto') {
+            if (cmCheckedRows.length > 1) cmEffScope = 'selected';
+            else if (cmCanMultiCells) cmEffScope = 'cells';
+            else cmEffScope = 'cell';
+          }
+          if (cmEffScope === 'selected' && cmAvailableMultiCount <= 1) cmEffScope = 'single';
+          if (cmEffScope === 'cells' && !cmCanMultiCells) cmEffScope = 'cell';
+          var cmIsCellMode = (cmEffScope === 'cell' || cmEffScope === 'cells');
+          var cmActiveFillHex = cmIsCellMode ? cmCurCellFill : cmRowFill;
           var cmFillTargetsMulti = cmEffScope === 'selected' && cmAvailableMultiCount > 1;
-          var cmPickerDefault = /^#[0-9A-F]{6}$/.test(cmRowFill) ? cmRowFill : '#FFF9C4';
+          var cmPickerDefault = /^#[0-9A-F]{6}$/.test(cmActiveFillHex) ? cmActiveFillHex : '#FFF9C4';
+          var cmFillHeadLabel = cmEffScope === 'cells'
+            ? ('Cell Fill (' + cmMultiCount + ' cells)')
+            : (cmEffScope === 'cell'
+              ? ('Cell Fill · R#' + (cmRowIdx + 1) + (cmCol ? ' · ' + esc(cmCol.name) : ''))
+              : ('Row Fill Color' + (cmFillTargetsMulti ? ' (' + cmAvailableMultiCount + ' rows)' : (' · Row #' + (cmRowIdx + 1)))));
           var leftPx = Math.max(8, Math.min((window.innerWidth || 800) - 256, Number(state.cellMenu.x) || 24));
           var topPx = Math.max(8, Math.min((window.innerHeight || 600) - 480, Number(state.cellMenu.y) || 80));
           html += '<div id="cell-context-menu" class="cell-dropdown-menu" style="left:' + leftPx + 'px;top:' + topPx + 'px;">' +
@@ -23795,23 +23876,27 @@
             (canEditTbl ? (
               '<div class="cm-row-fill-box">' +
                 '<div class="cm-row-fill-head">' +
-                  '<span>Row Fill Color' + (cmFillTargetsMulti ? ' (' + cmAvailableMultiCount + ' rows)' : (' · Row #' + (cmRowIdx + 1))) + '</span>' +
-                  (cmRowFill ? ('<span class="mono" style="font-size:10px;color:#0D47A1;">' + esc(cmRowFill) + '</span>') : '') +
+                  '<span class="truncate">' + cmFillHeadLabel + '</span>' +
+                  (cmActiveFillHex ? ('<span class="mono" style="font-size:10px;color:#0D47A1;">' + esc(cmActiveFillHex) + '</span>') : '') +
                 '</div>' +
                 '<div class="cm-row-fill-scope-row">' +
-                  '<button type="button" class="cm-row-fill-scope-btn' + (cmEffScope === 'single' ? ' is-active' : '') + '" data-cm-fill-scope="single" title="Fill only Row #' + (cmRowIdx + 1) + '">Single Row (#' + (cmRowIdx + 1) + ')</button>' +
+                  '<button type="button" class="cm-row-fill-scope-btn' + (cmEffScope === 'cell' ? ' is-active' : '') + '" data-cm-fill-scope="cell" title="Fill only this single cell (Row #' + (cmRowIdx + 1) + (cmCol ? ' · ' + esc(cmCol.name) : '') + ')">Single Cell</button>' +
+                  (cmCanMultiCells
+                    ? ('<button type="button" class="cm-row-fill-scope-btn' + (cmEffScope === 'cells' ? ' is-active' : '') + '" data-cm-fill-scope="cells" title="Fill all ' + cmMultiCount + ' selected cells">Cells (' + cmMultiCount + ')</button>')
+                    : '') +
+                  '<button type="button" class="cm-row-fill-scope-btn' + (cmEffScope === 'single' ? ' is-active' : '') + '" data-cm-fill-scope="single" title="Fill only Row #' + (cmRowIdx + 1) + '">Row #' + (cmRowIdx + 1) + '</button>' +
                   (cmAvailableMultiCount > 1
-                    ? ('<button type="button" class="cm-row-fill-scope-btn' + (cmEffScope === 'selected' ? ' is-active' : '') + '" data-cm-fill-scope="selected" title="Fill all ' + cmAvailableMultiCount + ' selected rows">Selected (' + cmAvailableMultiCount + ')</button>')
+                    ? ('<button type="button" class="cm-row-fill-scope-btn' + (cmEffScope === 'selected' ? ' is-active' : '') + '" data-cm-fill-scope="selected" title="Fill all ' + cmAvailableMultiCount + ' selected rows">Rows (' + cmAvailableMultiCount + ')</button>')
                     : '') +
                   '<button type="button" class="cm-row-fill-scope-btn is-drag-btn" id="cm-row-fill-drag-btn" title="Start from Row #' + (cmRowIdx + 1) + ' and drag-select multiple rows to fill">Drag Select</button>' +
                 '</div>' +
                 '<div class="cm-row-fill-swatches">' +
                   cmRowFillSwatches.map(function (hex) {
-                    return '<button type="button" class="cm-row-fill-swatch' + (cmRowFill === hex ? ' is-active' : '') + '" data-cm-fill="' + hex + '" style="background:' + hex + ';" title="Set Row Fill ' + hex + '" aria-label="Row fill color ' + hex + '"></button>';
+                    return '<button type="button" class="cm-row-fill-swatch' + (cmActiveFillHex === hex ? ' is-active' : '') + '" data-cm-fill="' + hex + '" style="background:' + hex + ';" title="' + (cmIsCellMode ? 'Set Cell Fill ' : 'Set Row Fill ') + hex + '" aria-label="' + (cmIsCellMode ? 'Cell' : 'Row') + ' fill color ' + hex + '"></button>';
                   }).join('') +
                 '</div>' +
                 '<div class="cm-row-fill-controls">' +
-                  '<label class="cm-row-fill-picker-lbl" title="Pick Custom Row Fill Color">' +
+                  '<label class="cm-row-fill-picker-lbl" title="Pick Custom ' + (cmIsCellMode ? 'Cell' : 'Row') + ' Fill Color">' +
                     '<input type="color" id="cm-row-fill-picker" value="' + esc(cmPickerDefault) + '" />' +
                     '<span>Custom</span>' +
                   '</label>' +
@@ -24752,6 +24837,63 @@
         showToast(cleanHex ? ('Applied row color to ' + targetRows.length + ' row' + (targetRows.length === 1 ? '' : 's')) : ('Cleared color on ' + targetRows.length + ' row' + (targetRows.length === 1 ? '' : 's')));
       };
 
+      var applyCellFillColorTargets = function (targetCells, hexColor, anchorRowId, opts) {
+        opts = opts || {};
+        if (!guardWriteAction('Cell Fill Color', 'editRow', bot)) return;
+        if (!Array.isArray(targetCells) || targetCells.length === 0) return;
+        var cleanHex = hexColor ? String(hexColor).trim() : '';
+        if (cleanHex && !/^#[0-9A-Fa-f]{3,8}$/.test(cleanHex)) return;
+        if (opts.previewOnly) {
+          var previewWrapElC = document.querySelector('.table-wrap');
+          targetCells.forEach(function (tc) {
+            if (!tc || !tc.row || !tc.colId) return;
+            var trElC = findTableRowElById(previewWrapElC, tc.row.id);
+            if (!trElC) return;
+            var tdElC = null;
+            trElC.querySelectorAll('td[data-col-id]').forEach(function (td) {
+              if (td.getAttribute('data-col-id') === tc.colId) tdElC = td;
+            });
+            if (!tdElC) return;
+            var fallbackRowBg = (tc.row._fillColor && /^#[0-9A-Fa-f]{3,8}$/.test(String(tc.row._fillColor).trim())) ? String(tc.row._fillColor).trim() : '';
+            tdElC.style.background = cleanHex || fallbackRowBg || '';
+          });
+          return;
+        }
+        var nowIsoC = new Date().toISOString();
+        var touchedRowsMap = {};
+        var touchedRowsList = [];
+        targetCells.forEach(function (tc) {
+          if (!tc || !tc.row || !tc.colId) return;
+          var rObj = tc.row;
+          if (!rObj._cellFillColorsTs || typeof rObj._cellFillColorsTs !== 'object') rObj._cellFillColorsTs = {};
+          if (cleanHex) {
+            if (!rObj._cellFillColors || typeof rObj._cellFillColors !== 'object') rObj._cellFillColors = {};
+            rObj._cellFillColors[tc.colId] = cleanHex;
+          } else if (rObj._cellFillColors && typeof rObj._cellFillColors === 'object') {
+            delete rObj._cellFillColors[tc.colId];
+            if (Object.keys(rObj._cellFillColors).length === 0) delete rObj._cellFillColors;
+          }
+          rObj._cellFillColorsTs[tc.colId] = nowIsoC;
+          rObj._updatedAt = nowIsoC;
+          if (!touchedRowsMap[rObj.id]) {
+            touchedRowsMap[rObj.id] = true;
+            touchedRowsList.push(rObj);
+          }
+        });
+        if (touchedRowsList.length === 0) return;
+        bot.updatedAt = nowIsoC;
+        if (opts.closeMenu) state.cellMenu = null;
+        if (opts.clearToolbarSub) state.toolbarSubMode = null;
+        state._scrollAnchorRowId = anchorRowId || (touchedRowsList[0] && touchedRowsList[0].id) || null;
+        updateBot(bot, 'EDIT', (cleanHex ? ('Set cell fill color ' + cleanHex) : 'Cleared cell fill color') + ' on ' + targetCells.length + ' cell(s)', {
+          deferPersist: true,
+          editedRow: touchedRowsList.length === 1 ? touchedRowsList[0] : undefined,
+          permission: 'editRow'
+        });
+        renderTableView(bot);
+        showToast(cleanHex ? ('Applied cell color to ' + targetCells.length + ' cell' + (targetCells.length === 1 ? '' : 's')) : ('Cleared color on ' + targetCells.length + ' cell' + (targetCells.length === 1 ? '' : 's')));
+      };
+
       var getSelectedRowObjects = function () {
         return bot.rows.filter(function (r) { return Boolean(r && state.selectedRowIds && state.selectedRowIds[r.id]); });
       };
@@ -25656,6 +25798,12 @@
           renderTableView(bot);
           var fi = document.getElementById('ftb-fill-input');
           if (fi) { fi.focus(); try { fi.select(); } catch (e2) {} }
+        } else if (act === 'cell_color') {
+          if (!guardWriteAction('Cell Fill Color', 'editRow', bot)) return;
+          var openingCc = !(state.toolbarSubMode === 'cell_color' && !targetsOverride);
+          if (openingCc) state.toolbarCellColorScope = 'auto';
+          state.toolbarSubMode = openingCc ? 'cell_color' : null;
+          renderTableView(bot);
         } else if (act === 'row_color') {
           if (!guardWriteAction('Row Fill Color', 'editRow', bot)) return;
           var openingRc = !(state.toolbarSubMode === 'row_color' && !targetsOverride);
@@ -25805,9 +25953,52 @@
           return [anchorRow];
         };
 
+        var resolveCmEffectiveFillScope = function (anchorRowId) {
+          var sc = state.cmRowFillScope;
+          var selIds = state.selectedRowIds || {};
+          var checkedCnt = selIds[anchorRowId] ? bot.rows.filter(function (r) { return !!selIds[r.id]; }).length : 0;
+          var uniqRows = {};
+          var anchorInCells = false;
+          if (selectedCellsMeta && selectedCellsMeta.length > 0) {
+            selectedCellsMeta.forEach(function (m) {
+              if (!m || !m.row) return;
+              uniqRows[m.row.id] = true;
+              if (m.row.id === anchorRowId) anchorInCells = true;
+            });
+          }
+          var multiRowsCnt = checkedCnt > 1 ? checkedCnt : (anchorInCells ? Object.keys(uniqRows).length : 0);
+          var canMultiCellsNow = selectedCellsMeta && selectedCellsMeta.length > 1 && anchorInCells;
+          if (!sc || sc === 'auto') {
+            if (checkedCnt > 1) sc = 'selected';
+            else if (canMultiCellsNow) sc = 'cells';
+            else sc = 'cell';
+          }
+          if (sc === 'selected' && multiRowsCnt <= 1) sc = 'single';
+          if (sc === 'cells' && !canMultiCellsNow) sc = 'cell';
+          return sc;
+        };
+
         var applyCmRowFillColor = function (hexColor, commitAndClose) {
           var cmSnap = state.cellMenu;
           if (!cmSnap) return;
+          var effCmScope = resolveCmEffectiveFillScope(cmSnap.rowId);
+          if (effCmScope === 'cell' || effCmScope === 'cells') {
+            var targetCellsCm = [];
+            if (effCmScope === 'cells' && selectedCellsMeta && selectedCellsMeta.length > 1) {
+              selectedCellsMeta.forEach(function (m) {
+                if (m && m.row && m.col && m.col.id) targetCellsCm.push({ row: m.row, colId: m.col.id });
+              });
+            } else {
+              var ancRowCm = bot.rows.find(function (r) { return r.id === cmSnap.rowId; });
+              if (ancRowCm && cmSnap.colId) targetCellsCm.push({ row: ancRowCm, colId: cmSnap.colId });
+            }
+            if (targetCellsCm.length === 0) return;
+            applyCellFillColorTargets(targetCellsCm, hexColor, cmSnap.rowId, {
+              previewOnly: !commitAndClose,
+              closeMenu: !!commitAndClose
+            });
+            return;
+          }
           var targetRows = resolveCmFillTargetRows(cmSnap.rowId);
           if (targetRows.length === 0) return;
           applyRowFillColorTargets(targetRows, hexColor, cmSnap.rowId, {
@@ -25819,8 +26010,8 @@
         cmEl.querySelectorAll('[data-cm-fill-scope]').forEach(function (scBtn) {
           scBtn.onclick = function (e) {
             e.stopPropagation();
-            var nextSc = scBtn.getAttribute('data-cm-fill-scope') === 'single' ? 'single' : 'selected';
-            state.cmRowFillScope = nextSc;
+            var rawNextSc = scBtn.getAttribute('data-cm-fill-scope');
+            state.cmRowFillScope = (rawNextSc === 'cell' || rawNextSc === 'cells' || rawNextSc === 'single' || rawNextSc === 'selected') ? rawNextSc : 'cell';
             renderTableView(bot);
           };
         });
@@ -26491,6 +26682,56 @@
           renderTableView(bot);
           showToast('Filled smart series (' + Math.max(updatedCntS, selectedCellsMeta.length) + ' cells)');
         };
+
+        // Cell Color Sub-Panel Handlers (Single Cell vs Selected Cells)
+        if (state.toolbarSubMode === 'cell_color') {
+          var resolveFtbCcTargets = function () {
+            var fmCc = selectedCellsMeta[0];
+            if (selBounds) {
+              var faCc = selectedCellsMeta.find(function (m) { return m.rIdx === selBounds.anchorR && m.cIdx === selBounds.anchorC; });
+              if (faCc) fmCc = faCc;
+            }
+            if (!fmCc || !fmCc.row || !fmCc.col) return [];
+            if (selectedCellsMeta.length > 1 && state.toolbarCellColorScope !== 'single') {
+              return selectedCellsMeta
+                .filter(function (m) { return m && m.row && m.col && m.col.id; })
+                .map(function (m) { return { row: m.row, colId: m.col.id }; });
+            }
+            return [{ row: fmCc.row, colId: fmCc.col.id }];
+          };
+          ftbEl.querySelectorAll('[data-ftb-cc-scope]').forEach(function (scBtn) {
+            scBtn.onclick = function () {
+              state.toolbarCellColorScope = scBtn.getAttribute('data-ftb-cc-scope') === 'single' ? 'single' : 'selected';
+              renderTableView(bot);
+            };
+          });
+          ftbEl.querySelectorAll('[data-ftb-cc-fill]').forEach(function (swBtn) {
+            swBtn.onclick = function () {
+              var ccTargets = resolveFtbCcTargets();
+              if (ccTargets.length > 0) {
+                applyCellFillColorTargets(ccTargets, swBtn.getAttribute('data-ftb-cc-fill') || '', ccTargets[0].row.id, { clearToolbarSub: true });
+              }
+            };
+          });
+          var ftbCcPicker = document.getElementById('ftb-cc-picker');
+          if (ftbCcPicker) {
+            ftbCcPicker.oninput = function () {
+              var ccTargets = resolveFtbCcTargets();
+              if (ccTargets.length > 0) applyCellFillColorTargets(ccTargets, ftbCcPicker.value, ccTargets[0].row.id, { previewOnly: true });
+            };
+            ftbCcPicker.onchange = function () {
+              var ccTargets = resolveFtbCcTargets();
+              if (ccTargets.length > 0) applyCellFillColorTargets(ccTargets, ftbCcPicker.value, ccTargets[0].row.id, { clearToolbarSub: true });
+            };
+          }
+          var ftbCcClear = document.getElementById('ftb-cc-clear');
+          if (ftbCcClear) {
+            ftbCcClear.onclick = function () {
+              var ccTargets = resolveFtbCcTargets();
+              if (ccTargets.length > 0) applyCellFillColorTargets(ccTargets, '', ccTargets[0].row.id, { clearToolbarSub: true });
+            };
+          }
+        }
 
         // Row Color Sub-Panel Handlers (Single Row vs Drag-Selected Rows)
         if (state.toolbarSubMode === 'row_color') {
