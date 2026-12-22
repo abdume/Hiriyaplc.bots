@@ -5593,18 +5593,23 @@ export const TableView: React.FC<TableViewProps> = React.memo(
           <table className="min-w-full w-max border-separate border-spacing-0 text-xs sm:text-sm bg-white">
             {/* Sticky Column Headers */}
             <thead>
-              <tr className="bg-[#F8FAFC] text-gray-700 select-none">
+              <tr className="bg-white text-[#111827] select-none font-['Inter',sans-serif]">
                 {/* Frozen Left Row Number Header */}
-                <th className="sticky left-0 top-0 z-40 bg-[#F1F5F9] w-12 min-w-[48px] max-w-[48px] border-r border-b border-gray-300 text-center font-bold text-gray-500 py-3">
-                  <input
-                    type="checkbox"
-                    checked={
-                      visibleRows.length > 0 && selectedRowIds.size === visibleRows.length
-                    }
-                    onChange={handleSelectAllRows}
-                    className="rounded text-[#1976D2] focus:ring-0 cursor-pointer"
-                    title="Select all"
-                  />
+                <th className="sticky left-0 top-0 z-40 h-11 bg-white w-12 min-w-[48px] max-w-[48px] border-t border-r border-b border-[#E5E7EB] text-center align-middle font-semibold text-[#64748B] px-1.5 shadow-[1px_1px_3px_rgba(15,23,42,0.04)]">
+                  <div className="flex items-center justify-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={
+                        visibleRows.length > 0 && selectedRowIds.size === visibleRows.length
+                      }
+                      onChange={handleSelectAllRows}
+                      className="h-[15px] w-[15px] rounded-[4px] border border-[#CBD5E1] accent-[#111827] focus:ring-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#64748B]/25 cursor-pointer"
+                      title="Select all"
+                    />
+                    <span className="text-[10px] font-semibold text-[#64748B] leading-none" aria-hidden="true">
+                      #
+                    </span>
+                  </div>
                 </th>
 
                 {/* Data Column Headers (Tap to open Edit Column Properties) */}
@@ -5615,17 +5620,17 @@ export const TableView: React.FC<TableViewProps> = React.memo(
                       key={meta.col.id}
                       onClick={() => onOpenColumnProperties(meta.col)}
                       style={meta.widthStyle}
-                      className="sticky top-0 z-20 bg-[#F8FAFC] border-r border-b border-gray-300 px-3 py-3 text-left font-bold text-gray-800 hover:bg-blue-50 transition cursor-pointer group"
+                      className="sticky top-0 z-20 h-11 bg-white border-t border-r border-b border-[#E5E7EB] px-3 py-1.5 text-left align-middle font-semibold text-[12.5px] tracking-[-0.006em] text-[#111827] shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-colors cursor-pointer group"
                       title="Tap to Edit Column Properties"
                     >
-                      <div className="flex items-center justify-between gap-1 min-w-0">
-                        <span className="truncate group-hover:text-[#0D47A1]">
-                          <span className="text-[10px] font-mono text-gray-400 mr-1">
+                      <div className="flex items-center justify-between gap-2 min-w-0 min-h-[30px] px-1.5 -mx-1.5 rounded-[8px] group-hover:bg-[#F8FAFC] transition-colors">
+                        <span className="truncate text-[#111827]">
+                          <span className="text-[10px] font-medium text-[#64748B] mr-1.5">
                             {letter}
                           </span>
                           {meta.col.name}
                         </span>
-                        <span className="text-[10px] font-mono uppercase bg-gray-200/80 group-hover:bg-blue-200 text-gray-600 px-1 py-0.5 rounded shrink-0">
+                        <span className="text-[10px] font-medium uppercase tracking-wide bg-white border border-[#E5E7EB] text-[#64748B] px-1.5 py-0.5 rounded-[6px] shrink-0">
                           {meta.col.type}
                         </span>
                       </div>
