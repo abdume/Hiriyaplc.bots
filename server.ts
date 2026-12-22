@@ -377,6 +377,12 @@ interface TrackedUserRecord {
   homepageRuleUpdatedAt?: string;
   homepageFolders?: string[];
   homepageTables?: HomepageTableReceipt[];
+  cloudConnected?: boolean;
+  cloudLoggedIn?: boolean;
+  cloudUserId?: string;
+  cloudEmail?: string;
+  lastCloudSyncAt?: string;
+  lastInsertAt?: string;
 }
 
 interface ActivityLogRecord {
@@ -1880,6 +1886,12 @@ function upsertServerTrackedUser(input: {
   summary?: string;
   deltaSeconds?: number;
   timestamp?: string;
+  cloudConnected?: boolean;
+  cloudLoggedIn?: boolean;
+  cloudUserId?: string;
+  cloudEmail?: string;
+  lastCloudSyncAt?: string;
+  lastInsertAt?: string;
 }): { user: TrackedUserRecord; isNew: boolean } {
   const nowIso = input.timestamp || new Date().toISOString();
   const actorRaw = String(input.actor || '').trim();
@@ -1987,6 +1999,21 @@ function upsertServerTrackedUser(input: {
     existing.activeSeconds = (existing.activeSeconds || 0) + Math.round(delta);
   }
 
+  if (typeof input.cloudConnected === 'boolean') existing.cloudConnected = input.cloudConnected;
+  if (typeof input.cloudLoggedIn === 'boolean') existing.cloudLoggedIn = input.cloudLoggedIn;
+  if (input.cloudUserId) existing.cloudUserId = String(input.cloudUserId).slice(0, 120);
+  if (input.cloudEmail) existing.cloudEmail = String(input.cloudEmail).slice(0, 160);
+  if (input.lastCloudSyncAt) {
+    const srcSyncMs = Date.parse(input.lastCloudSyncAt) || 0;
+    const prevSyncMs = existing.lastCloudSyncAt ? Date.parse(existing.lastCloudSyncAt) || 0 : 0;
+    if (srcSyncMs >= prevSyncMs && srcSyncMs > 0) existing.lastCloudSyncAt = input.lastCloudSyncAt;
+  }
+  if (input.lastInsertAt) {
+    const srcInsMs = Date.parse(input.lastInsertAt) || 0;
+    const prevInsMs = existing.lastInsertAt ? Date.parse(existing.lastInsertAt) || 0 : 0;
+    if (srcInsMs >= prevInsMs && srcInsMs > 0) existing.lastInsertAt = input.lastInsertAt;
+  }
+
   const actUp = String(input.action || '').toUpperCase();
   if (input.action) existing.lastAction = input.action;
   if (input.botName) existing.lastBotName = input.botName;
@@ -2005,6 +2032,7 @@ function upsertServerTrackedUser(input: {
     const prevChMs = existing.lastChangedAt ? Date.parse(existing.lastChangedAt) || 0 : 0;
     if (seenMs >= prevChMs) {
       existing.lastChangedAt = nowIso;
+      existing.lastInsertAt = nowIso;
       if (input.botId) existing.lastChangedBotId = input.botId;
       if (input.botName) existing.lastChangedBotName = input.botName;
       existing.lastChangeAction = actUp;
@@ -2403,6 +2431,12 @@ async function startServer(): Promise<void> {
         source,
         ip,
         deltaSeconds,
+        cloudConnected: typeof body.cloudConnected === 'boolean' ? body.cloudConnected : undefined,
+        cloudLoggedIn: typeof body.cloudLoggedIn === 'boolean' ? body.cloudLoggedIn : undefined,
+        cloudUserId: body.cloudUserId ? String(body.cloudUserId).trim() : undefined,
+        cloudEmail: body.cloudEmail ? String(body.cloudEmail).trim() : undefined,
+        lastCloudSyncAt: body.lastCloudSyncAt ? String(body.lastCloudSyncAt).trim() : undefined,
+        lastInsertAt: body.lastInsertAt ? String(body.lastInsertAt).trim() : undefined,
       });
       trackedUserRef = up.user;
       if (telegramFullName && up && up.user) up.user.telegramFullName = telegramFullName;
