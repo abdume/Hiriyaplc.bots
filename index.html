@@ -8557,7 +8557,27 @@
       var purgedFromTomb = purgeTombstonedDataFromState();
       var remoteTs = remote.updatedAt ? (Date.parse(remote.updatedAt) || 0) : 0;
       var localTs = (state.adminConfig && state.adminConfig.securityUpdatedAt) ? (Date.parse(state.adminConfig.securityUpdatedAt) || 0) : 0;
+      var forceRev = Boolean(opts && opts.forceRemoteRevoked);
       if (remoteTs <= 0 || (localTs > 0 && remoteTs < localTs)) {
+        if (forceRev && remote.revokedUsers && typeof remote.revokedUsers === 'object') {
+          var prevForceRevJson = JSON.stringify(state.adminConfig.revokedUsers || {});
+          state.adminConfig.revokedUsers = remote.revokedUsers;
+          var forceRec = (typeof reconcileBlockedUsersWithRevokedMap === 'function')
+            ? reconcileBlockedUsersWithRevokedMap({ fromRemoteSecurity: true, updatedAt: remote.updatedAt })
+            : false;
+          var forceRevChanged = (JSON.stringify(state.adminConfig.revokedUsers || {}) !== prevForceRevJson) || forceRec;
+          if (forceRevChanged) {
+            state.adminConfig.securityUpdatedAt = remote.updatedAt || new Date().toISOString();
+            saveAdminState();
+            if (!isCurrentUserRevoked()) {
+              state.serverBlockInfo = { blocked: false, deviceBlocked: false };
+              state.revokedNotice = '';
+              state.revokedSwitchError = '';
+            }
+            if (!(opts && opts.silent)) renderApp(true);
+            return true;
+          }
+        }
         if ((tombMerged || purgedFromTomb) && !(opts && opts.silent)) {
           renderApp(true);
         }
@@ -8702,10 +8722,11 @@
       pushSecurityConfigToSupabase(payload);
     }
 
-    async function pullSharedSecurityState(reason, timeoutMs) {
+    async function pullSharedSecurityState(reason, timeoutMs, opts) {
+      var pullOpts = opts || {};
       if (!hasBackendApiServer()) {
         if (typeof pullSecurityConfigFromSupabase === 'function' && state.supabaseConfig && state.supabaseConfig.isConnected) {
-          return await pullSecurityConfigFromSupabase();
+          return await pullSecurityConfigFromSupabase(pullOpts);
         }
         return false;
       }
@@ -8721,7 +8742,7 @@
         var data = await res.json();
         if (data && data.ok && data.state) {
           if (data.state.updatedAt) {
-            return applySharedSecurityState(data.state, { from: reason || 'server' });
+            return applySharedSecurityState(data.state, { from: reason || 'server', forceRemoteRevoked: Boolean(pullOpts.forceRemoteRevoked) });
           } else {
             var localTs = state.adminConfig.securityUpdatedAt ? (Date.parse(state.adminConfig.securityUpdatedAt) || 0) : 0;
             var hasTombstones = state.deletedTombstones && (Object.keys(state.deletedTombstones.folders || {}).length > 0 || Object.keys(state.deletedTombstones.botIds || {}).length > 0);
@@ -19856,7 +19877,7 @@
       }
     }
 
-    async function pullSecurityConfigFromSupabase() {
+    async function pullSecurityConfigFromSupabase(opts) {
       if (!state.supabaseConfig.isConnected || !isAppOnline()) return false;
       await ensureSupabaseSdkLoaded();
       var client = getSbClient();
@@ -19867,7 +19888,10 @@
         state.authSession = { id: user.id, email: user.email };
         var res = await client.from('user_bots').select('id, bot_data, updated_at').eq('id', SECURITY_BOT_ID).maybeSingle();
         if (!res.error && res.data && res.data.bot_data) {
-          return applySharedSecurityState(res.data.bot_data, { from: 'supabase' });
+          return applySharedSecurityState(res.data.bot_data, {
+            from: 'supabase',
+            forceRemoteRevoked: Boolean(opts && opts.forceRemoteRevoked)
+          });
         }
       } catch (e) {}
       return false;
@@ -32069,19 +32093,23 @@
       if (rcBtn) rcBtn.onclick = async function () {
         rcBtn.disabled = true;
         rcBtn.textContent = 'Checking unblock status...';
-        await pullSharedSecurityState('revoked_recheck');
+        var didSync = false;
+        try { didSync = Boolean(await pullSharedSecurityState('revoked_recheck', 8000, { forceRemoteRevoked: true })); } catch (eS) {}
         if (typeof pullSecurityConfigFromSupabase === 'function' && hasBackendApiServer()) {
-          try { await pullSecurityConfigFromSupabase(); } catch (e0) {}
+          try { if (await pullSecurityConfigFromSupabase({ forceRemoteRevoked: true })) didSync = true; } catch (e0) {}
         }
-        await pullServerActivityState('revoked_recheck');
+        try { await pullServerActivityState('revoked_recheck'); } catch (eA) {}
         if (!isCurrentUserRevoked()) {
           state.revokedNotice = '';
           state.revokedCheckMsg = '';
           state.revokedSwitchError = '';
           state.serverBlockInfo = { blocked: false, deviceBlocked: false };
           showToast('Your access was unblocked!');
+        } else if (!hasBackendApiServer() && (!state.supabaseConfig || !state.supabaseConfig.isConnected || _sbLastSessionStatus !== 'ok') && !didSync) {
+          state.revokedCheckMsg = 'Cloud sync is signed out on this browser — this block is saved only on this Chrome. Tap "Admin Unlock (' + mgr + ' Cyber PIN)" below to unlock right now.';
+          showToast('Use Admin Unlock (Cyber PIN) below');
         } else {
-          state.revokedCheckMsg = 'Still blocked as of ' + new Date().toLocaleTimeString() + '. Ask Admin to click Unblock Now in Cyber Control.';
+          state.revokedCheckMsg = 'Still blocked on cloud as of ' + new Date().toLocaleTimeString() + '. Ask Admin to click Unblock Now in Cyber Control or use Admin Unlock below.';
           showToast('Still blocked by Admin / Cyber Control');
         }
         renderApp(true);
