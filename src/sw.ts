@@ -15,7 +15,7 @@ interface SyncEvent extends ExtendableEvent {
   readonly lastChance: boolean;
 }
 
-const SHELL_CACHE = 'tb-shell-v2';
+const SHELL_CACHE = 'tb-shell-v3';
 const API_CACHE = 'tb-api-v1';
 const ASSETS_CACHE = 'tb-assets-v1';
 const CDN_CACHE = 'tb-cdn-v1';
@@ -169,7 +169,7 @@ registerRoute(
       }
       const fastNetwork = await Promise.race([
         networkPromise,
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 900)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
       ]);
       if (fastNetwork && fastNetwork.ok) return fastNetwork;
       return cached;

@@ -98,7 +98,7 @@
       .header-inner { padding: 8px 10px; gap: 5px; }
       .header-left { gap: 6px; flex: 1 1 auto; overflow: hidden; }
       .header-right { gap: 5px; }
-      .sync-pill { padding: 3px 7px; font-size: 10px; max-width: 96px; overflow: hidden; }
+      .sync-pill { padding: 3px 8px; font-size: 10px; max-width: 118px; overflow: hidden; }
       .sync-pill span:last-child { overflow: hidden; text-overflow: ellipsis; }
     }
     .icon-btn {
@@ -11032,7 +11032,7 @@
           } else if (it.kind === 'supabase_security') {
             if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
             if (!sbQUser) {
-              if (_sbLastSessionStatus !== 'network') removeSyncItemById(it.id);
+              if (_sbLastSessionStatus !== 'network' && _sbLastSessionStatus !== 'checking' && _sbLastSessionStatus !== 'none' && !state.isAuthLoading) removeSyncItemById(it.id);
               continue;
             }
             var okSec = await pushSecurityConfigToSupabase(it.payload || null, { fromQueue: true });
@@ -11040,7 +11040,7 @@
           } else if (it.kind === 'supabase_notifications') {
             if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
             if (!sbQUser) {
-              if (_sbLastSessionStatus !== 'network') removeSyncItemById(it.id);
+              if (_sbLastSessionStatus !== 'network' && _sbLastSessionStatus !== 'checking' && _sbLastSessionStatus !== 'none' && !state.isAuthLoading) removeSyncItemById(it.id);
               continue;
             }
             var okNtf = await pushNotificationsToSupabase({ fromQueue: true });
@@ -11048,7 +11048,7 @@
           } else if (it.kind === 'supabase_activity') {
             if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
             if (!sbQUser) {
-              if (_sbLastSessionStatus !== 'network') removeSyncItemById(it.id);
+              if (_sbLastSessionStatus !== 'network' && _sbLastSessionStatus !== 'checking' && _sbLastSessionStatus !== 'none' && !state.isAuthLoading) removeSyncItemById(it.id);
               continue;
             }
             var okAct = (typeof pushActivityToSupabase === 'function') ? await pushActivityToSupabase({ fromQueue: true }) : true;
@@ -11056,7 +11056,7 @@
           } else if (it.kind === 'supabase_bot_delete' && it.botId) {
             if (!state.supabaseConfig.isConnected) { removeSyncItemById(it.id); continue; }
             if (!sbQUser) {
-              if (_sbLastSessionStatus !== 'network') removeSyncItemById(it.id);
+              if (_sbLastSessionStatus !== 'network' && _sbLastSessionStatus !== 'checking' && _sbLastSessionStatus !== 'none' && !state.isAuthLoading) removeSyncItemById(it.id);
               continue;
             }
             if (sbQClient) {
@@ -19577,6 +19577,8 @@
     var _sbLastSessionStatus = 'none';
     var _sbAuthResolved = false;
     var _sbExplicitSignOut = false;
+    var _sbInvalidTokenKey = '';
+    var _sbInvalidTokenCount = 0;
     var _sbRetryTimer = null;
     var _sbRetryAttempts = 0;
 
@@ -19584,16 +19586,64 @@
       var lockFn = typeof fn === 'function' ? fn : (typeof acquireTimeout === 'function' ? acquireTimeout : null);
       if (!lockFn) return Promise.resolve();
       var key = String(name || 'sb_lock');
-      var prev = _sbMemLocks[key] || Promise.resolve();
-      var next = prev.catch(function () {}).then(function () {
-        return lockFn();
+      var runMem = function () {
+        var prev = _sbMemLocks[key] || Promise.resolve();
+        var next = prev.catch(function () {}).then(function () {
+          return lockFn();
+        });
+        _sbMemLocks[key] = next.then(function () {}, function () {});
+        return next;
+      };
+      try {
+        if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function' && !isLikelyTelegramEnvironment()) {
+          var lockOpts = { mode: 'exclusive' };
+          var ctrl = null;
+          var tmr = null;
+          if (typeof AbortController !== 'undefined') {
+            ctrl = new AbortController();
+            lockOpts.signal = ctrl.signal;
+            var waitMs = (typeof acquireTimeout === 'number' && acquireTimeout > 0) ? Math.min(acquireTimeout, 8000) : 6000;
+            tmr = setTimeout(function () { try { ctrl.abort(); } catch (eAb) {} }, waitMs);
+          }
+          return navigator.locks.request('tb_sb_' + key, lockOpts, function () {
+            if (tmr) { clearTimeout(tmr); tmr = null; }
+            return runMem();
+          }).catch(function () {
+            if (tmr) { clearTimeout(tmr); tmr = null; }
+            return runMem();
+          });
+        }
+      } catch (eLock) {}
+      return runMem();
+    }
+
+    function withSbTimeout(promise, ms) {
+      var limit = (typeof ms === 'number' && ms > 0) ? ms : 12000;
+      return new Promise(function (resolve, reject) {
+        var done = false;
+        var timer = setTimeout(function () {
+          if (done) return;
+          done = true;
+          var err = new Error('Supabase auth request timed out');
+          err.name = 'AbortError';
+          reject(err);
+        }, limit);
+        Promise.resolve(promise).then(function (val) {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve(val);
+        }, function (err) {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          reject(err);
+        });
       });
-      _sbMemLocks[key] = next.then(function () {}, function () {});
-      return next;
     }
 
     function getStoredSupabaseSessionInfo(url) {
-      var info = { hasToken: false, hasRefreshToken: false, expired: false };
+      var info = { hasToken: false, hasRefreshToken: false, refreshToken: '', expired: false };
       try {
         var ref = typeof extractSupabaseRef === 'function' ? extractSupabaseRef(url || '') : '';
         var targetKey = ref ? ('sb-' + ref + '-auth-token') : '';
@@ -19603,9 +19653,15 @@
           info.hasToken = true;
           try {
             var parsed = JSON.parse(raw);
+            if (Array.isArray(parsed) && parsed[1]) {
+              info.hasRefreshToken = true;
+              info.refreshToken = String(parsed[1]);
+              return true;
+            }
             var sess = (parsed && parsed.currentSession) || (parsed && parsed.session) || parsed;
             if (sess && sess.refresh_token) {
               info.hasRefreshToken = true;
+              info.refreshToken = String(sess.refresh_token);
               var expSec = Number(sess.expires_at || 0);
               info.expired = expSec > 0 && expSec * 1000 <= Date.now();
               return true;
@@ -19748,18 +19804,57 @@
         _sbLastSessionStatus = 'checking';
         if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
       }
-      _sbSessionEnsurePromise = (async function () {
+      async function resolveInvalidTokenSafely(client, err, prevRefreshToken) {
+        var msg = String((err && (err.message || err.error_description)) || '').toLowerCase();
+        var isAlreadyUsed = /already used/i.test(msg);
+        await new Promise(function (resolve) { setTimeout(resolve, 250); });
         try {
-          var sessRes = await client.auth.getSession();
+          var reStored = getStoredSupabaseSessionInfo(state.supabaseConfig.url);
+          if (reStored.hasRefreshToken && prevRefreshToken && reStored.refreshToken && reStored.refreshToken !== prevRefreshToken) {
+            var reSess = await withSbTimeout(client.auth.getSession(), 8000);
+            var reU = reSess && reSess.data && reSess.data.session && reSess.data.session.user;
+            if (reU) {
+              _sbInvalidTokenKey = '';
+              _sbInvalidTokenCount = 0;
+              _sbExplicitSignOut = false;
+              _sbAuthResolved = true;
+              state.isAuthLoading = false;
+              _sbLastSessionStatus = 'ok';
+              _sbRetryAttempts = 0;
+              return { status: 'ok', user: reU };
+            }
+            _sbLastSessionStatus = 'network';
+            state.isAuthLoading = false;
+            scheduleSbRecoveryRetry();
+            return { status: 'network', user: null };
+          }
+        } catch (eRec) {}
+        var strikeKey = prevRefreshToken || 'none';
+        if (_sbInvalidTokenKey === strikeKey) _sbInvalidTokenCount++;
+        else { _sbInvalidTokenKey = strikeKey; _sbInvalidTokenCount = 1; }
+        if (isAlreadyUsed || _sbInvalidTokenCount < 2) {
+          _sbLastSessionStatus = 'network';
+          state.isAuthLoading = false;
+          scheduleSbRecoveryRetry();
+          return { status: 'network', user: null };
+        }
+        _sbLastSessionStatus = 'invalid_token';
+        _sbAuthResolved = true;
+        state.isAuthLoading = false;
+        try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClrInv) {}
+        return { status: 'invalid_token', user: null };
+      }
+
+      _sbSessionEnsurePromise = (async function () {
+        var initialStored = getStoredSupabaseSessionInfo(state.supabaseConfig.url);
+        try {
+          var sessRes = await withSbTimeout(client.auth.getSession(), 12000);
           var sessErr = sessRes && sessRes.error;
           var sess = sessRes && sessRes.data && sessRes.data.session;
           if (sessErr && !sess) {
             if (isConfirmedInvalidRefreshError(sessErr)) {
-              _sbLastSessionStatus = 'invalid_token';
-              _sbAuthResolved = true;
-              state.isAuthLoading = false;
-              try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClrE) {}
-              return null;
+              var inv0 = await resolveInvalidTokenSafely(client, sessErr, initialStored.refreshToken);
+              return inv0.user;
             }
             _sbLastSessionStatus = 'network';
             state.isAuthLoading = false;
@@ -19768,12 +19863,15 @@
           }
           if (sess && sess.user) {
             var expSec = Number(sess.expires_at || 0);
+            var activeRt = String(sess.refresh_token || initialStored.refreshToken || '');
             if (expSec > 0 && expSec * 1000 < Date.now() + 25000 && typeof client.auth.refreshSession === 'function') {
               if ((Date.now() - _sbLastRefreshAt) > 15000) {
                 _sbLastRefreshAt = Date.now();
                 try {
-                  var refSoon = await client.auth.refreshSession();
+                  var refSoon = await withSbTimeout(client.auth.refreshSession(), 12000);
                   if (refSoon && refSoon.data && refSoon.data.session && refSoon.data.session.user) {
+                    _sbInvalidTokenKey = '';
+                    _sbInvalidTokenCount = 0;
                     _sbExplicitSignOut = false;
                     _sbAuthResolved = true;
                     state.isAuthLoading = false;
@@ -19782,19 +19880,13 @@
                     return refSoon.data.session.user;
                   }
                   if (refSoon && refSoon.error && isConfirmedInvalidRefreshError(refSoon.error) && expSec * 1000 <= Date.now()) {
-                    _sbLastSessionStatus = 'invalid_token';
-                    _sbAuthResolved = true;
-                    state.isAuthLoading = false;
-                    try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClr0) {}
-                    return null;
+                    var inv1 = await resolveInvalidTokenSafely(client, refSoon.error, activeRt);
+                    return inv1.user;
                   }
                 } catch (eRef1) {
                   if (isConfirmedInvalidRefreshError(eRef1) && expSec * 1000 <= Date.now()) {
-                    _sbLastSessionStatus = 'invalid_token';
-                    _sbAuthResolved = true;
-                    state.isAuthLoading = false;
-                    try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClrR1) {}
-                    return null;
+                    var inv2 = await resolveInvalidTokenSafely(client, eRef1, activeRt);
+                    return inv2.user;
                   }
                   if (expSec * 1000 <= Date.now()) {
                     _sbLastSessionStatus = 'network';
@@ -19811,6 +19903,8 @@
                 return null;
               }
             }
+            _sbInvalidTokenKey = '';
+            _sbInvalidTokenCount = 0;
             _sbExplicitSignOut = false;
             _sbAuthResolved = true;
             state.isAuthLoading = false;
@@ -19828,10 +19922,12 @@
             return null;
           }
 
-          await new Promise(function (resolve) { setTimeout(resolve, 200); });
-          var sessRes2 = await client.auth.getSession();
+          await new Promise(function (resolve) { setTimeout(resolve, 220); });
+          var sessRes2 = await withSbTimeout(client.auth.getSession(), 12000);
           var sess2 = sessRes2 && sessRes2.data && sessRes2.data.session;
           if (sess2 && sess2.user) {
+            _sbInvalidTokenKey = '';
+            _sbInvalidTokenCount = 0;
             _sbExplicitSignOut = false;
             _sbAuthResolved = true;
             state.isAuthLoading = false;
@@ -19840,10 +19936,13 @@
             return sess2.user;
           }
 
-          if (stored.hasRefreshToken && typeof client.auth.refreshSession === 'function' && (Date.now() - _sbLastRefreshAt) > 15000) {
+          var storedBeforeRef = getStoredSupabaseSessionInfo(state.supabaseConfig.url);
+          if (storedBeforeRef.hasRefreshToken && typeof client.auth.refreshSession === 'function' && (Date.now() - _sbLastRefreshAt) > 15000) {
             _sbLastRefreshAt = Date.now();
-            var refRes = await client.auth.refreshSession();
+            var refRes = await withSbTimeout(client.auth.refreshSession(), 12000);
             if (refRes && refRes.data && refRes.data.session && refRes.data.session.user) {
+              _sbInvalidTokenKey = '';
+              _sbInvalidTokenCount = 0;
               _sbExplicitSignOut = false;
               _sbAuthResolved = true;
               state.isAuthLoading = false;
@@ -19853,11 +19952,8 @@
             }
             if (refRes && refRes.error) {
               if (isConfirmedInvalidRefreshError(refRes.error)) {
-                _sbLastSessionStatus = 'invalid_token';
-                _sbAuthResolved = true;
-                state.isAuthLoading = false;
-                try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClr2) {}
-                return null;
+                var inv3 = await resolveInvalidTokenSafely(client, refRes.error, storedBeforeRef.refreshToken);
+                return inv3.user;
               }
               _sbLastSessionStatus = 'network';
               state.isAuthLoading = false;
@@ -19871,15 +19967,12 @@
           return null;
         } catch (e) {
           if (isConfirmedInvalidRefreshError(e)) {
-            _sbLastSessionStatus = 'invalid_token';
-            _sbAuthResolved = true;
-            state.isAuthLoading = false;
-            try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClr3) {}
-          } else {
-            _sbLastSessionStatus = 'network';
-            state.isAuthLoading = false;
-            scheduleSbRecoveryRetry();
+            var inv4 = await resolveInvalidTokenSafely(client, e, initialStored.refreshToken);
+            return inv4.user;
           }
+          _sbLastSessionStatus = 'network';
+          state.isAuthLoading = false;
+          scheduleSbRecoveryRetry();
           return null;
         } finally {
           _sbSessionEnsurePromise = null;
@@ -19907,6 +20000,8 @@
         if (!state.sbAuthSub && state.sbClient.auth && state.sbClient.auth.onAuthStateChange) {
           state.sbAuthSub = state.sbClient.auth.onAuthStateChange(function (event, session) {
             if (session && session.user) {
+              _sbInvalidTokenKey = '';
+              _sbInvalidTokenCount = 0;
               _sbExplicitSignOut = false;
               _sbAuthResolved = true;
               state.isAuthLoading = false;
@@ -19921,6 +20016,16 @@
               }
               if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
             } else if (event === 'SIGNED_OUT') {
+              if (!_sbExplicitSignOut && getStoredSupabaseSessionInfo(state.supabaseConfig.url).hasRefreshToken) {
+                _sbLastSessionStatus = 'network';
+                state.isAuthLoading = !state.authSession;
+                state.syncStatus = isAppOnline() ? (state.authSession ? 'syncing' : 'checking') : 'offline';
+                scheduleSbRecoveryRetry();
+                if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+                return;
+              }
+              _sbInvalidTokenKey = '';
+              _sbInvalidTokenCount = 0;
               _sbAuthResolved = true;
               state.isAuthLoading = false;
               _sbLastSessionStatus = 'no_token';
@@ -20393,7 +20498,16 @@
       if (state.syncInFlight) return;
       await ensureSupabaseSdkLoaded();
       var client = getSbClient();
-      if (!client) { state.syncStatus = 'local'; renderHeaderSyncOnly(); return; }
+      if (!client) {
+        if (hasActiveSupabaseAuthIntent() && isAppOnline()) {
+          state.syncStatus = 'checking';
+          scheduleSbRecoveryRetry();
+        } else {
+          state.syncStatus = 'local';
+        }
+        renderHeaderSyncOnly();
+        return;
+      }
       state.syncInFlight = true;
       state.syncStatus = state.isAuthLoading ? 'checking' : 'syncing';
       renderHeaderSyncOnly();
@@ -46845,6 +46959,25 @@
       pushActivityHeartbeat(1);
     });
     window.addEventListener('storage', function (e) {
+      if (e.key === STORAGE_SB_AUTH_ACTIVE || (e.key && e.key.indexOf('sb-') === 0 && e.key.indexOf('-auth-token') !== -1)) {
+        if (e.newValue) {
+          _sbRetryAttempts = 0;
+          _sbInvalidTokenKey = '';
+          _sbInvalidTokenCount = 0;
+          _sbExplicitSignOut = false;
+          if (state.supabaseConfig.isConnected && isAppOnline()) {
+            pullAndMergeSupabase('storage_auth');
+          }
+        } else if (e.key === STORAGE_SB_AUTH_ACTIVE && !e.newValue && !getStoredSupabaseSessionInfo(state.supabaseConfig.url).hasRefreshToken) {
+          _sbAuthResolved = true;
+          state.isAuthLoading = false;
+          _sbLastSessionStatus = 'no_token';
+          state.authSession = null;
+          state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
+          renderHeaderSyncOnly();
+        }
+        return;
+      }
       if (e.key === STORAGE_NOTIFICATIONS) {
         var nextNotifs = loadJsonStorage(STORAGE_NOTIFICATIONS, []);
         mergeNotificationsList(nextNotifs, { triggerAlerts: true });
