@@ -8218,12 +8218,32 @@
       })(),
       isIosDevice: (function () {
         try { return /iPad|iPhone|iPod/.test(navigator.userAgent || ''); } catch (e) { return false; }
-      })()
+      })(),
+      isAuthLoading: false
     };
     var botUndoBaseMap = {};
+    var _bootHasSbIntent = false;
+    try {
+      if (localStorage.getItem(STORAGE_SB_AUTH_ACTIVE) === '1') {
+        _bootHasSbIntent = true;
+      } else {
+        for (var _bi = 0; _bi < localStorage.length; _bi++) {
+          var _bk = localStorage.key(_bi) || '';
+          if (_bk.indexOf('sb-') === 0 && _bk.indexOf('-auth-token') !== -1 && _bk.indexOf('code-verifier') === -1) {
+            _bootHasSbIntent = true;
+            break;
+          }
+        }
+      }
+      if (!_bootHasSbIntent && typeof window !== 'undefined' && window.location) {
+        var _bLoc = String((window.location.hash || '') + ' ' + (window.location.search || ''));
+        if (/access_token=|refresh_token=|code=|type=recovery/i.test(_bLoc)) _bootHasSbIntent = true;
+      }
+    } catch (eBi) {}
+    state.isAuthLoading = Boolean(state.supabaseConfig.isConnected && _bootHasSbIntent && !(typeof navigator !== 'undefined' && navigator.onLine === false));
     state.syncStatus = (typeof navigator !== 'undefined' && navigator.onLine === false)
       ? 'offline'
-      : (state.supabaseConfig.isConnected ? 'syncing' : 'local');
+      : (state.supabaseConfig.isConnected ? (state.isAuthLoading ? 'checking' : 'syncing') : 'local');
     if (!state.adminConfig.cyberSecurityManager) state.adminConfig.cyberSecurityManager = 'Abdulfeta';
     if (!state.adminConfig.cyberSecurityTitle) state.adminConfig.cyberSecurityTitle = 'Manager of Cyber Security';
     if (!state.workspaceUsers.some(function (u) { return String(u.id).toLowerCase() === 'abdulfeta'; })) {
@@ -11053,7 +11073,7 @@
               continue;
             }
             if (!sbQUser) {
-              if (_sbLastSessionStatus !== 'network') removeSyncItemById(it.id);
+              if (_sbLastSessionStatus !== 'network' && _sbLastSessionStatus !== 'checking' && _sbLastSessionStatus !== 'none' && !state.isAuthLoading) removeSyncItemById(it.id);
               continue;
             }
             var okUp = await pushBotToSupabase(latestBot, { fromQueue: true });
@@ -11066,9 +11086,9 @@
       } finally {
         _tbOutboxFlushInFlight = false;
         if (!isAppOnline()) state.syncStatus = 'offline';
-        else if (state.syncStatus === 'offline' || (state.syncStatus === 'syncing' && !state.syncInFlight)) {
+        else if (state.syncStatus === 'offline' || ((state.syncStatus === 'syncing' || state.syncStatus === 'checking') && !state.syncInFlight)) {
           state.syncStatus = state.supabaseConfig.isConnected
-            ? (state.authSession ? 'synced' : (_sbLastSessionStatus === 'network' ? 'syncing' : (hasBackendApiServer() ? 'local' : 'auth_required')))
+            ? (state.authSession ? 'synced' : getAuthFallbackSyncStatus())
             : 'local';
         }
         if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
@@ -19555,6 +19575,8 @@
     var _sbSessionEnsurePromise = null;
     var _sbLastRefreshAt = 0;
     var _sbLastSessionStatus = 'none';
+    var _sbAuthResolved = false;
+    var _sbExplicitSignOut = false;
     var _sbRetryTimer = null;
     var _sbRetryAttempts = 0;
 
@@ -19606,9 +19628,19 @@
       return info;
     }
 
+    function hasUrlSupabaseAuthParams() {
+      try {
+        if (typeof window === 'undefined' || !window.location) return false;
+        var locStr = String((window.location.hash || '') + ' ' + (window.location.search || ''));
+        return /access_token=|refresh_token=|code=|type=recovery/i.test(locStr);
+      } catch (e) {}
+      return false;
+    }
+
     function hasActiveSupabaseAuthIntent() {
       try {
         if (localStorage.getItem(STORAGE_SB_AUTH_ACTIVE) === '1') return true;
+        if (hasUrlSupabaseAuthParams()) return true;
         return getStoredSupabaseSessionInfo(state && state.supabaseConfig ? state.supabaseConfig.url : '').hasRefreshToken;
       } catch (e) {}
       return false;
@@ -19618,24 +19650,61 @@
       if (!err) return false;
       var msg = String(err.message || err.error_description || '').toLowerCase();
       var name = String(err.name || '').toLowerCase();
-      if (name.indexOf('retryable') !== -1) return true;
-      if (/invalid refresh token|already used|refresh token not found|session not found/i.test(msg)) return false;
-      if (err.status === 0 || (typeof err.status === 'number' && err.status >= 500)) return true;
-      return /network|fetch|timeout|lock|temporarily|econn|offline/i.test(msg);
+      if (name.indexOf('retryable') !== -1 || name === 'aborterror') return true;
+      if (/invalid refresh token|already used|refresh token not found|session not found|invalid_grant/i.test(msg)) return false;
+      if (err.status === 0 || err.status === 429 || (typeof err.status === 'number' && err.status >= 500)) return true;
+      return /network|fetch|timeout|timed out|abort|lock|temporarily|econn|offline|load failed/i.test(msg);
+    }
+
+    function isConfirmedInvalidRefreshError(err) {
+      if (!err) return false;
+      var msg = String(err.message || err.error_description || '').toLowerCase();
+      if (/invalid refresh token|already used|refresh token not found|session not found|invalid_grant/i.test(msg)) return true;
+      if (!isRetryableSbAuthError(err) && (err.status === 400 || err.status === 401) && /refresh|token|session|grant/i.test(msg)) return true;
+      return false;
+    }
+
+    function getAuthFallbackSyncStatus() {
+      if (!isAppOnline()) return 'offline';
+      if (!state.supabaseConfig.isConnected) return 'local';
+      if (state.authSession) {
+        return (_sbLastSessionStatus === 'network' || state.syncInFlight) ? 'syncing' : 'synced';
+      }
+      if (state.isAuthLoading || _sbLastSessionStatus === 'checking' || _sbLastSessionStatus === 'none') {
+        return hasActiveSupabaseAuthIntent() ? 'checking' : (hasBackendApiServer() ? 'local' : 'checking');
+      }
+      if (_sbLastSessionStatus === 'network') {
+        return 'syncing';
+      }
+      if (_sbLastSessionStatus === 'invalid_token') {
+        return hasBackendApiServer() ? 'local' : 'auth_required';
+      }
+      if (_sbLastSessionStatus === 'no_token' && _sbAuthResolved && !hasActiveSupabaseAuthIntent()) {
+        return hasBackendApiServer() ? 'local' : 'auth_required';
+      }
+      return hasActiveSupabaseAuthIntent() ? 'checking' : (hasBackendApiServer() ? 'local' : 'auth_required');
+    }
+
+    function canClearAuthSessionOnMissingUser() {
+      if (_sbExplicitSignOut) return true;
+      if (_sbLastSessionStatus === 'invalid_token') return true;
+      if (_sbLastSessionStatus === 'no_token' && _sbAuthResolved && !hasActiveSupabaseAuthIntent()) return true;
+      return false;
     }
 
     function scheduleSbRecoveryRetry() {
       if (_sbRetryTimer || !isAppOnline() || !state.supabaseConfig.isConnected) return;
-      if (_sbRetryAttempts >= 3) return;
-      var stored = getStoredSupabaseSessionInfo(state.supabaseConfig.url);
-      if (!stored.hasRefreshToken) return;
+      if (_sbRetryAttempts >= 6) return;
+      if (!hasActiveSupabaseAuthIntent()) return;
+      var delays = [2500, 5000, 10000, 15000, 20000, 25000];
+      var waitMs = delays[Math.min(_sbRetryAttempts, delays.length - 1)];
       _sbRetryAttempts++;
       _sbRetryTimer = setTimeout(function () {
         _sbRetryTimer = null;
         if (isAppOnline() && state.supabaseConfig.isConnected) {
           syncAllNow('sb_retry');
         }
-      }, 2500);
+      }, waitMs);
     }
 
     function resetSbClientInstance() {
@@ -19643,6 +19712,7 @@
       _sbSessionEnsurePromise = null;
       _sbClientSig = '';
       _sbLastSessionStatus = 'none';
+      _sbAuthResolved = false;
       if (state.sbUnsub) {
         try { state.sbUnsub(); } catch (eU) {}
         state.sbUnsub = null;
@@ -19662,21 +19732,39 @@
 
     async function ensureValidSupabaseSession(client) {
       if (!client || !client.auth) {
-        _sbLastSessionStatus = 'no_token';
+        if (!hasActiveSupabaseAuthIntent()) {
+          _sbLastSessionStatus = 'no_token';
+          _sbAuthResolved = true;
+          state.isAuthLoading = false;
+        } else {
+          _sbLastSessionStatus = 'network';
+          state.isAuthLoading = false;
+        }
         return null;
       }
       if (_sbSessionEnsurePromise) return _sbSessionEnsurePromise;
+      if (!_sbAuthResolved && hasActiveSupabaseAuthIntent()) {
+        state.isAuthLoading = true;
+        _sbLastSessionStatus = 'checking';
+        if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+      }
       _sbSessionEnsurePromise = (async function () {
         try {
           var sessRes = await client.auth.getSession();
           var sessErr = sessRes && sessRes.error;
           var sess = sessRes && sessRes.data && sessRes.data.session;
           if (sessErr && !sess) {
-            if (isRetryableSbAuthError(sessErr)) {
-              _sbLastSessionStatus = 'network';
-              scheduleSbRecoveryRetry();
+            if (isConfirmedInvalidRefreshError(sessErr)) {
+              _sbLastSessionStatus = 'invalid_token';
+              _sbAuthResolved = true;
+              state.isAuthLoading = false;
+              try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClrE) {}
               return null;
             }
+            _sbLastSessionStatus = 'network';
+            state.isAuthLoading = false;
+            scheduleSbRecoveryRetry();
+            return null;
           }
           if (sess && sess.user) {
             var expSec = Number(sess.expires_at || 0);
@@ -19686,18 +19774,31 @@
                 try {
                   var refSoon = await client.auth.refreshSession();
                   if (refSoon && refSoon.data && refSoon.data.session && refSoon.data.session.user) {
+                    _sbExplicitSignOut = false;
+                    _sbAuthResolved = true;
+                    state.isAuthLoading = false;
                     _sbLastSessionStatus = 'ok';
                     _sbRetryAttempts = 0;
                     return refSoon.data.session.user;
                   }
-                  if (refSoon && refSoon.error && !isRetryableSbAuthError(refSoon.error) && expSec * 1000 <= Date.now()) {
+                  if (refSoon && refSoon.error && isConfirmedInvalidRefreshError(refSoon.error) && expSec * 1000 <= Date.now()) {
                     _sbLastSessionStatus = 'invalid_token';
+                    _sbAuthResolved = true;
+                    state.isAuthLoading = false;
                     try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClr0) {}
                     return null;
                   }
                 } catch (eRef1) {
-                  if (isRetryableSbAuthError(eRef1) && expSec * 1000 <= Date.now()) {
+                  if (isConfirmedInvalidRefreshError(eRef1) && expSec * 1000 <= Date.now()) {
+                    _sbLastSessionStatus = 'invalid_token';
+                    _sbAuthResolved = true;
+                    state.isAuthLoading = false;
+                    try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClrR1) {}
+                    return null;
+                  }
+                  if (expSec * 1000 <= Date.now()) {
                     _sbLastSessionStatus = 'network';
+                    state.isAuthLoading = false;
                     scheduleSbRecoveryRetry();
                     return null;
                   }
@@ -19705,60 +19806,79 @@
               }
               if (expSec * 1000 <= Date.now()) {
                 _sbLastSessionStatus = 'network';
+                state.isAuthLoading = false;
                 scheduleSbRecoveryRetry();
                 return null;
               }
             }
+            _sbExplicitSignOut = false;
+            _sbAuthResolved = true;
+            state.isAuthLoading = false;
             _sbLastSessionStatus = 'ok';
             _sbRetryAttempts = 0;
             return sess.user;
           }
 
           var stored = getStoredSupabaseSessionInfo(state.supabaseConfig.url);
-          if (!stored.hasRefreshToken) {
+          if (!stored.hasRefreshToken && !hasUrlSupabaseAuthParams()) {
             _sbLastSessionStatus = 'no_token';
+            _sbAuthResolved = true;
+            state.isAuthLoading = false;
             try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClr1) {}
             return null;
           }
 
-          await new Promise(function (resolve) { setTimeout(resolve, 120); });
+          await new Promise(function (resolve) { setTimeout(resolve, 200); });
           var sessRes2 = await client.auth.getSession();
           var sess2 = sessRes2 && sessRes2.data && sessRes2.data.session;
           if (sess2 && sess2.user) {
+            _sbExplicitSignOut = false;
+            _sbAuthResolved = true;
+            state.isAuthLoading = false;
             _sbLastSessionStatus = 'ok';
             _sbRetryAttempts = 0;
             return sess2.user;
           }
 
-          if (typeof client.auth.refreshSession === 'function' && (Date.now() - _sbLastRefreshAt) > 15000) {
+          if (stored.hasRefreshToken && typeof client.auth.refreshSession === 'function' && (Date.now() - _sbLastRefreshAt) > 15000) {
             _sbLastRefreshAt = Date.now();
             var refRes = await client.auth.refreshSession();
             if (refRes && refRes.data && refRes.data.session && refRes.data.session.user) {
+              _sbExplicitSignOut = false;
+              _sbAuthResolved = true;
+              state.isAuthLoading = false;
               _sbLastSessionStatus = 'ok';
               _sbRetryAttempts = 0;
               return refRes.data.session.user;
             }
             if (refRes && refRes.error) {
-              if (isRetryableSbAuthError(refRes.error)) {
-                _sbLastSessionStatus = 'network';
-                scheduleSbRecoveryRetry();
+              if (isConfirmedInvalidRefreshError(refRes.error)) {
+                _sbLastSessionStatus = 'invalid_token';
+                _sbAuthResolved = true;
+                state.isAuthLoading = false;
+                try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClr2) {}
                 return null;
               }
-              _sbLastSessionStatus = 'invalid_token';
-              try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClr2) {}
+              _sbLastSessionStatus = 'network';
+              state.isAuthLoading = false;
+              scheduleSbRecoveryRetry();
               return null;
             }
           }
           _sbLastSessionStatus = 'network';
+          state.isAuthLoading = false;
           scheduleSbRecoveryRetry();
           return null;
         } catch (e) {
-          if (isRetryableSbAuthError(e)) {
-            _sbLastSessionStatus = 'network';
-            scheduleSbRecoveryRetry();
-          } else {
+          if (isConfirmedInvalidRefreshError(e)) {
             _sbLastSessionStatus = 'invalid_token';
+            _sbAuthResolved = true;
+            state.isAuthLoading = false;
             try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eClr3) {}
+          } else {
+            _sbLastSessionStatus = 'network';
+            state.isAuthLoading = false;
+            scheduleSbRecoveryRetry();
           }
           return null;
         } finally {
@@ -19786,14 +19906,56 @@
         });
         if (!state.sbAuthSub && state.sbClient.auth && state.sbClient.auth.onAuthStateChange) {
           state.sbAuthSub = state.sbClient.auth.onAuthStateChange(function (event, session) {
-            state.authSession = session && session.user ? { id: session.user.id, email: session.user.email } : null;
-            if (state.authSession && state.authSession.email) {
+            if (session && session.user) {
+              _sbExplicitSignOut = false;
+              _sbAuthResolved = true;
+              state.isAuthLoading = false;
               _sbLastSessionStatus = 'ok';
               _sbRetryAttempts = 0;
               if (_sbRetryTimer) { clearTimeout(_sbRetryTimer); _sbRetryTimer = null; }
-              localStorage.setItem(STORAGE_SB_EMAIL, state.authSession.email);
-              try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eS) {}
-              state.supabaseConfig.userEmail = state.authSession.email;
+              state.authSession = { id: session.user.id, email: session.user.email };
+              if (state.authSession.email) {
+                localStorage.setItem(STORAGE_SB_EMAIL, state.authSession.email);
+                try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eS) {}
+                state.supabaseConfig.userEmail = state.authSession.email;
+              }
+              if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+            } else if (event === 'SIGNED_OUT') {
+              _sbAuthResolved = true;
+              state.isAuthLoading = false;
+              _sbLastSessionStatus = 'no_token';
+              state.authSession = null;
+              try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eS2) {}
+              state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
+              renderApp();
+              return;
+            } else if (event === 'INITIAL_SESSION') {
+              if (!hasActiveSupabaseAuthIntent()) {
+                _sbAuthResolved = true;
+                state.isAuthLoading = false;
+                _sbLastSessionStatus = 'no_token';
+                state.authSession = null;
+                state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
+              } else if (!state.authSession) {
+                state.isAuthLoading = true;
+                _sbLastSessionStatus = 'checking';
+                state.syncStatus = isAppOnline() ? 'checking' : 'offline';
+                if (isAppOnline()) scheduleSbRecoveryRetry();
+              }
+              if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+              return;
+            } else if (event === 'TOKEN_REFRESHED') {
+              _sbLastSessionStatus = 'network';
+              state.syncStatus = isAppOnline() ? 'syncing' : 'offline';
+              scheduleSbRecoveryRetry();
+              if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+              return;
+            } else if (canClearAuthSessionOnMissingUser()) {
+              state.isAuthLoading = false;
+              state.authSession = null;
+              state.syncStatus = getAuthFallbackSyncStatus();
+              if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+              return;
             }
             if (event === 'PASSWORD_RECOVERY') {
               openModal('supabase', { recoveryMode: true, authTab: 'recovery', statusType: 'success', statusMsg: 'Password recovery verified! Enter your new password below.' });
@@ -19803,13 +19965,9 @@
               recordAudit('AUTH', null, 'Signed in via Supabase (' + (state.authSession ? state.authSession.email : '') + ')', { source: 'Browser' });
               flushOfflineSyncQueue('auth_signin').then(function () { return pullAndMergeSupabase('auth_signin'); });
             } else if ((event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED') && session && session.user) {
-              if (state.syncStatus === 'auth_required' || state.syncStatus === 'local' || state.syncStatus === 'offline' || state.syncStatus === 'error' || _tbOfflineOutboxMem.length > 0) {
+              if (state.syncStatus === 'auth_required' || state.syncStatus === 'checking' || state.syncStatus === 'local' || state.syncStatus === 'offline' || state.syncStatus === 'error' || _tbOfflineOutboxMem.length > 0) {
                 flushOfflineSyncQueue('auth_recovered').then(function () { return pullAndMergeSupabase('auth_recovered'); });
               }
-            } else if (event === 'SIGNED_OUT') {
-              try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eS2) {}
-              state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
-              renderApp();
             }
           });
         }
@@ -20165,23 +20323,28 @@
       await ensureSupabaseSdkLoaded();
       var client = getSbClient();
       if (!client) { state.lastSupabaseError = 'Supabase client unavailable'; return false; }
-      state.syncStatus = 'syncing';
+      state.syncStatus = state.isAuthLoading ? 'checking' : 'syncing';
       renderHeaderSyncOnly();
       try {
         var user = await ensureValidSupabaseSession(client);
         if (!user) {
-          state.authSession = null;
-          if (_sbLastSessionStatus === 'network') {
-            state.syncStatus = isAppOnline() ? 'syncing' : 'offline';
-            state.lastSupabaseError = 'Network error checking Supabase session';
-            if (!(opts && opts.fromQueue)) enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: bot });
-          } else {
+          if (canClearAuthSessionOnMissingUser()) {
+            state.authSession = null;
             state.syncStatus = hasBackendApiServer() ? 'local' : 'auth_required';
             state.lastSupabaseError = 'Supabase login session expired or not signed in';
+          } else {
+            state.syncStatus = getAuthFallbackSyncStatus();
+            state.lastSupabaseError = 'Checking Supabase session or temporary network error';
+            if (!(opts && opts.fromQueue) && (_sbLastSessionStatus === 'network' || hasActiveSupabaseAuthIntent())) {
+              enqueueSyncItem({ id: 'sb_bot_' + bot.id, kind: 'supabase_bot_upsert', botId: bot.id, bot: bot });
+            }
           }
           renderHeaderSyncOnly();
           return false;
         }
+        _sbExplicitSignOut = false;
+        _sbAuthResolved = true;
+        state.isAuthLoading = false;
         state.authSession = { id: user.id, email: user.email };
         try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSa) {}
         var payloadBot = Object.assign({}, bot, {
@@ -20232,19 +20395,28 @@
       var client = getSbClient();
       if (!client) { state.syncStatus = 'local'; renderHeaderSyncOnly(); return; }
       state.syncInFlight = true;
-      state.syncStatus = 'syncing';
+      state.syncStatus = state.isAuthLoading ? 'checking' : 'syncing';
       renderHeaderSyncOnly();
       try {
         var user = await ensureValidSupabaseSession(client);
         if (!user) {
-          state.authSession = null;
-          state.syncStatus = (_sbLastSessionStatus === 'network')
-            ? (isAppOnline() ? 'syncing' : 'offline')
-            : (hasBackendApiServer() ? 'local' : 'auth_required');
+          var hadSessionBefore = Boolean(state.authSession);
+          var shouldClearAuth = canClearAuthSessionOnMissingUser();
+          if (shouldClearAuth) {
+            state.authSession = null;
+          }
+          state.syncStatus = getAuthFallbackSyncStatus();
           state.syncInFlight = false;
-          renderApp();
+          if (shouldClearAuth && hadSessionBefore) {
+            renderApp();
+          } else {
+            renderHeaderSyncOnly();
+          }
           return;
         }
+        _sbExplicitSignOut = false;
+        _sbAuthResolved = true;
+        state.isAuthLoading = false;
         state.authSession = { id: user.id, email: user.email };
         try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSa2) {}
         localStorage.setItem(STORAGE_SB_EMAIL, user.email || state.supabaseConfig.userEmail);
@@ -20948,16 +21120,29 @@
       if (!online || state.syncStatus === 'offline') {
         return { cls: 'dot-offline', pillExtra: ' is-offline', txt: 'Offline' + (pending > 0 ? (' · ' + pending) : '') };
       }
-      var cls = state.syncStatus === 'synced' ? 'dot-synced'
-        : state.syncStatus === 'syncing' ? 'dot-syncing'
-        : (state.syncStatus === 'error' || state.syncStatus === 'auth_required') ? 'dot-error'
+      var hasAuthIntent = (typeof hasActiveSupabaseAuthIntent === 'function') && hasActiveSupabaseAuthIntent();
+      var isCheckingAuth = Boolean(
+        state.isAuthLoading ||
+        state.syncStatus === 'checking' ||
+        (state.supabaseConfig.isConnected && !state.authSession && hasAuthIntent && _sbLastSessionStatus !== 'invalid_token' && !(_sbLastSessionStatus === 'no_token' && _sbAuthResolved))
+      );
+      if (isCheckingAuth) {
+        return { cls: 'dot-syncing', pillExtra: '', txt: 'Checking...' + (pending > 0 ? (' · ' + pending) : '') };
+      }
+      var effStatus = state.syncStatus;
+      if (effStatus === 'auth_required' && (state.authSession || _sbLastSessionStatus === 'network')) {
+        effStatus = state.syncInFlight ? 'syncing' : (state.authSession ? 'synced' : 'syncing');
+      }
+      var cls = effStatus === 'synced' ? 'dot-synced'
+        : effStatus === 'syncing' ? 'dot-syncing'
+        : (effStatus === 'error' || effStatus === 'auth_required') ? 'dot-error'
         : 'dot-local';
-      var txt = state.syncStatus === 'synced' ? 'Live Cloud'
-        : state.syncStatus === 'syncing' ? 'Syncing...'
-        : state.syncStatus === 'auth_required' ? 'Sign In Req'
-        : state.syncStatus === 'error' ? 'Sync Error'
+      var txt = effStatus === 'synced' ? 'Live Cloud'
+        : effStatus === 'syncing' ? 'Syncing...'
+        : effStatus === 'auth_required' ? 'Sign In Req'
+        : effStatus === 'error' ? 'Sync Error'
         : (state.supabaseConfig.isConnected ? 'Cloud' : 'Local');
-      if (pending > 0 && state.syncStatus !== 'syncing') {
+      if (pending > 0 && effStatus !== 'syncing') {
         txt = txt + ' · ' + pending + ' queued';
       }
       return { cls: cls, pillExtra: '', txt: txt };
@@ -31577,12 +31762,16 @@
           return;
         }
         var prevActor = getCurrentActor();
+        _sbExplicitSignOut = true;
         try {
           await ensureSupabaseSdkLoaded();
           var client = getSbClient();
           if (client && client.auth) await client.auth.signOut();
         } catch (e) {}
         if (state.sbUnsub) { try { state.sbUnsub(); } catch (e2) {} state.sbUnsub = null; }
+        _sbAuthResolved = true;
+        state.isAuthLoading = false;
+        _sbLastSessionStatus = 'no_token';
         state.authSession = null;
         try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eSa3) {}
         localStorage.setItem(STORAGE_SB_EMAIL, 'guest@tablebot.local');
@@ -41710,7 +41899,11 @@
       var loBtn = document.getElementById('sb-logout-btn');
       if (loBtn) loBtn.onclick = async function () {
         var prev = getCurrentActor();
+        _sbExplicitSignOut = true;
         try { await ensureSupabaseSdkLoaded(); var c = getSbClient(); if (c && c.auth) await c.auth.signOut(); } catch (e) {}
+        _sbAuthResolved = true;
+        state.isAuthLoading = false;
+        _sbLastSessionStatus = 'no_token';
         state.authSession = null;
         try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eSa4) {}
         state.syncStatus = (state.supabaseConfig.isConnected && !hasBackendApiServer()) ? 'auth_required' : 'local';
@@ -41741,6 +41934,10 @@
           } else {
             var res = mode === 'up' ? await client.auth.signUp({ email: em, password: pw }) : await client.auth.signInWithPassword({ email: em, password: pw });
             if (res.error) throw res.error;
+            _sbExplicitSignOut = false;
+            _sbAuthResolved = true;
+            state.isAuthLoading = false;
+            _sbLastSessionStatus = 'ok';
             try { localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1'); } catch (eSa5) {}
             m.statusType = 'success'; m.statusMsg = mode === 'up' ? 'Account created! Check email or sign in.' : 'Logged in as ' + em + ' — Cloud Sync Active!';
             await initSupabaseCloud();
@@ -41752,6 +41949,10 @@
       document.getElementById('sb-signup').onclick = function () { doAuth('up'); };
       document.getElementById('sb-magic').onclick = function () { doAuth('magic'); };
       document.getElementById('sb-offline').onclick = function () {
+        _sbExplicitSignOut = true;
+        _sbAuthResolved = true;
+        state.isAuthLoading = false;
+        _sbLastSessionStatus = 'no_token';
         try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (eSa6) {}
         saveCfg('', '', document.getElementById('sb-email').value.trim() || 'offline-user@local.app');
         state.authSession = null; state.syncStatus = 'local'; closeModal(); renderApp(); showToast('Operating in Local Storage Mode');
@@ -46589,6 +46790,7 @@
     var _tbLastFocusRefreshAt = Date.now();
     window.addEventListener('focus', function () {
       refreshWelcomeDateIfNeeded();
+      _sbRetryAttempts = 0;
       var nowF = Date.now();
       var restedFocus = (nowF - _tbLastFocusRefreshAt) > 15000;
       _tbLastFocusRefreshAt = nowF;
@@ -46606,6 +46808,7 @@
         _tbLastHiddenAt = Date.now();
         return;
       }
+      _sbRetryAttempts = 0;
       var awayMs = _tbLastHiddenAt > 0 ? (Date.now() - _tbLastHiddenAt) : 0;
       var wasAwayLong = awayMs > 120000;
       var wasResting = awayMs > 15000;
@@ -46622,6 +46825,7 @@
       if (state.adminConfig.autoSyncOnOpen) syncAllNow('visibility');
     });
     window.addEventListener('pageshow', function (ev) {
+      _sbRetryAttempts = 0;
       var fromBfCache = Boolean(ev && ev.persisted);
       var psFmt = markAppOpenedNow(null, 'resume');
       pullSharedSecurityState('pageshow');
@@ -46634,7 +46838,8 @@
       showToast('Offline Mode — edits are saved locally and queued to sync');
     });
     window.addEventListener('online', function () {
-      state.syncStatus = state.supabaseConfig.isConnected ? 'syncing' : 'local';
+      _sbRetryAttempts = 0;
+      state.syncStatus = state.supabaseConfig.isConnected ? (state.isAuthLoading ? 'checking' : 'syncing') : 'local';
       renderHeaderSyncOnly();
       syncAllNow('online');
       pushActivityHeartbeat(1);
