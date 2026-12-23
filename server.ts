@@ -910,7 +910,7 @@ function loadPersistedActivityStore(): ActivityStore {
         const parsed = JSON.parse(raw) as Partial<ActivityStore>;
         const defaults = createDefaultActivityStore();
         const users = Array.isArray(parsed.users) && parsed.users.length > 0 ? parsed.users : defaults.users;
-        const logs = Array.isArray(parsed.logs) ? parsed.logs.slice(0, 400) : [];
+        const logs = Array.isArray(parsed.logs) ? parsed.logs : [];
         const notifications = Array.isArray(parsed.notifications) ? parsed.notifications.slice(0, 200) : [];
         const homepageReceipts = parsed.homepageReceipts && typeof parsed.homepageReceipts === 'object'
           ? (parsed.homepageReceipts as Record<string, UserHomepageReceipt>)
@@ -1036,30 +1036,115 @@ function readHistorySnapshotFile(snapId: string): unknown | null {
   }
 }
 
+function getServerHistoryDayKey(tsStr: string): string {
+  const d = new Date(tsStr || '');
+  if (Number.isNaN(d.getTime())) return 'unknown';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function isProtectedServerHistoryCheckpoint(rec: FileHistoryMetaRecord): boolean {
+  const ct = String(rec.changeType || '').toUpperCase();
+  return ct === 'DELETED' || ct === 'DELETED_DATA' || ct === 'MISSING_DATA' ||
+    ct === 'FOLDER_DELETED' || ct === 'BACKUP' || ct === 'RESTORED' ||
+    ct === 'IMPORT_EXCEL' || ct === 'REPLACED_EXCEL' || ct === 'CREATED';
+}
+
 function pruneFileHistoryMetaAndDisk(): void {
   const maxPerBot = 3000;
-  const maxGlobal = 15000;
+  const maxGlobal = 30000;
   const cutoffMs = Date.now() - MAX_HISTORY_AGE_MS;
   fileHistoryMetaStore.sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
-  const countsByBot = new Map<string, number>();
-  const kept: FileHistoryMetaRecord[] = [];
+
+  const byBot = new Map<string, FileHistoryMetaRecord[]>();
+  const botOrder: string[] = [];
   const removedIds: string[] = [];
+
   for (const rec of fileHistoryMetaStore) {
+    if (!rec || !rec.id) continue;
     const tsMs = Date.parse(rec.timestamp) || 0;
     if (tsMs > 0 && tsMs < cutoffMs) {
-      if (rec.id) removedIds.push(rec.id);
+      removedIds.push(rec.id);
       continue;
     }
     const bid = String(rec.botId || '');
-    const c = (countsByBot.get(bid) || 0) + 1;
-    if (c <= maxPerBot && kept.length < maxGlobal) {
-      countsByBot.set(bid, c);
-      kept.push(rec);
-    } else if (rec.id) {
-      removedIds.push(rec.id);
+    if (!byBot.has(bid)) {
+      byBot.set(bid, []);
+      botOrder.push(bid);
+    }
+    byBot.get(bid)!.push(rec);
+  }
+
+  const selectedIds = new Set<string>();
+  const perBotKept = new Map<string, FileHistoryMetaRecord[]>();
+  const perBotBudget = botOrder.length > 0 ? Math.max(350, Math.min(maxPerBot, Math.floor(maxGlobal / botOrder.length))) : maxPerBot;
+
+  for (const bid of botOrder) {
+    const list = byBot.get(bid) || [];
+    const daySeen = new Set<string>();
+    const bKept: FileHistoryMetaRecord[] = [];
+    const overflow: FileHistoryMetaRecord[] = [];
+    for (const rec of list) {
+      const dk = getServerHistoryDayKey(rec.timestamp);
+      const isDayFirst = !daySeen.has(dk);
+      if (isDayFirst) daySeen.add(dk);
+      if (isDayFirst || isProtectedServerHistoryCheckpoint(rec) || bKept.length < 120) {
+        if (bKept.length < maxPerBot) {
+          bKept.push(rec);
+          selectedIds.add(rec.id);
+        }
+      } else {
+        overflow.push(rec);
+      }
+    }
+    for (const rec of overflow) {
+      if (bKept.length >= perBotBudget) break;
+      bKept.push(rec);
+      selectedIds.add(rec.id);
+    }
+    perBotKept.set(bid, bKept);
+  }
+
+  let totalCount = 0;
+  for (const list of perBotKept.values()) totalCount += list.length;
+  if (totalCount < maxGlobal) {
+    const extraPools = new Map<string, FileHistoryMetaRecord[]>();
+    const extraCursors = new Map<string, number>();
+    for (const bid of botOrder) {
+      const list = byBot.get(bid) || [];
+      extraPools.set(bid, list.filter((r) => !selectedIds.has(r.id)));
+      extraCursors.set(bid, 0);
+    }
+    let addedAny = true;
+    while (totalCount < maxGlobal && addedAny) {
+      addedAny = false;
+      for (const bid of botOrder) {
+        if (totalCount >= maxGlobal) break;
+        const bKept = perBotKept.get(bid)!;
+        if (bKept.length >= maxPerBot) continue;
+        const pool = extraPools.get(bid)!;
+        const cur = extraCursors.get(bid) || 0;
+        if (cur < pool.length) {
+          const rec = pool[cur];
+          extraCursors.set(bid, cur + 1);
+          bKept.push(rec);
+          selectedIds.add(rec.id);
+          totalCount++;
+          addedAny = true;
+        }
+      }
     }
   }
+
+  const kept: FileHistoryMetaRecord[] = [];
+  for (const bid of botOrder) {
+    for (const rec of perBotKept.get(bid) || []) kept.push(rec);
+  }
+  for (const rec of fileHistoryMetaStore) {
+    if (rec && rec.id && !selectedIds.has(rec.id)) removedIds.push(rec.id);
+  }
+  kept.sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
   fileHistoryMetaStore = kept;
+
   for (const rid of removedIds) {
     const safeId = sanitizeHistorySnapId(rid);
     if (!safeId) continue;
@@ -3741,8 +3826,8 @@ async function startServer(): Promise<void> {
   app.get('/api/file-history', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const botIdFilter = typeof req.query?.botId === 'string' ? req.query.botId.trim() : '';
-    const limitRaw = typeof req.query?.limit === 'string' ? parseInt(req.query.limit, 10) : 5000;
-    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 15000) : 5000;
+    const limitRaw = typeof req.query?.limit === 'string' ? parseInt(req.query.limit, 10) : 10000;
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 30000) : 10000;
     const cutoffMs = Date.now() - MAX_HISTORY_AGE_MS;
     const list = fileHistoryMetaStore.filter((r) => {
       if (botIdFilter && r.botId !== botIdFilter) return false;

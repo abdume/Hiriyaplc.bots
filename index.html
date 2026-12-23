@@ -9228,10 +9228,11 @@
         }
       });
       if (backfilledActivity) {
-        state.auditLogs.sort(function (a, b) {
-          return new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime();
-        });
-        if (state.auditLogs.length > 250) state.auditLogs = state.auditLogs.slice(0, 250);
+        state.auditLogs = (typeof pruneAuditLogs300Days === 'function')
+          ? pruneAuditLogs300Days(state.auditLogs)
+          : state.auditLogs.sort(function (a, b) {
+              return new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime();
+            });
         saveAdminState({ defer: true });
       }
       var merged = Object.keys(byId).map(function (k) { return byId[k]; }).sort(function (a, b) {
@@ -9827,9 +9828,12 @@
         var byId = {};
         data.logs.forEach(function (sl) { if (sl && sl.id) byId[sl.id] = sl; });
         (state.auditLogs || []).forEach(function (ll) { if (ll && ll.id && !byId[ll.id]) byId[ll.id] = ll; });
-        state.auditLogs = Object.keys(byId).map(function (k) { return byId[k]; }).sort(function (a, b) {
-          return new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime();
-        }).slice(0, 250);
+        var mergedSrvLogs = Object.keys(byId).map(function (k) { return byId[k]; });
+        state.auditLogs = (typeof pruneAuditLogs300Days === 'function')
+          ? pruneAuditLogs300Days(mergedSrvLogs)
+          : mergedSrvLogs.sort(function (a, b) {
+              return new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime();
+            });
         dirty = true;
       }
       if (Array.isArray(data.notifications)) {
@@ -9914,7 +9918,7 @@
           '&deviceId=' + encodeURIComponent(dev.deviceId) +
           (tgU && tgU.id ? ('&telegramId=' + encodeURIComponent(tgU.id)) : '') +
           (tgU && tgU.username ? ('&telegramUsername=' + encodeURIComponent(tgU.username)) : '') +
-          '&ts=' + Date.now();
+          '&limit=8000&ts=' + Date.now();
         var res = await fetch('/api/activity-state?' + qs, { cache: 'no-store' });
         if (!res || !res.ok) return false;
         var data = await res.json();
@@ -11170,6 +11174,9 @@
     }
 
     var _tbIdbMirrorScheduled = false;
+    var _tbIdbHydrated = false;
+    var _tbPendingIdbAdminWrite = false;
+    var _tbPendingIdbVaultWrite = false;
     async function hydrateOfflineCacheFromIdb() {
       try {
         await listOfflineSyncItems();
@@ -11228,7 +11235,7 @@
             mergedDel.push(d);
           });
           mergedDel.sort(function (a, b) { return (Date.parse(b.deletedAt || '') || 0) - (Date.parse(a.deletedAt || '') || 0); });
-          state.deletedVault = mergedDel.slice(0, 500);
+          state.deletedVault = mergedDel.slice(0, 2000);
         }
         var cachedAudit = await idbGetKv(STORAGE_AUDIT_LOGS);
         if (Array.isArray(cachedAudit) && cachedAudit.length > 0) {
@@ -11242,6 +11249,22 @@
         var cachedHist = await idbGetKv(STORAGE_FOLDER_HISTORY);
         if (Array.isArray(cachedHist) && cachedHist.length > 0 && typeof mergeExternalHistoryRecords === 'function') {
           mergeExternalHistoryRecords(cachedHist, { skipServerSync: true });
+        }
+        _tbIdbHydrated = true;
+        if (_tbPendingIdbAdminWrite) {
+          _tbPendingIdbAdminWrite = false;
+          if (typeof pruneAuditLogs300Days === 'function') state.auditLogs = pruneAuditLogs300Days(state.auditLogs);
+          idbPutKv(STORAGE_AUDIT_LOGS, Array.isArray(state.auditLogs) ? state.auditLogs : []);
+          idbPutKv(STORAGE_ADMIN_CFG, state.adminConfig);
+          idbPutKv(STORAGE_USERS, state.workspaceUsers);
+        }
+        if (_tbPendingIdbVaultWrite) {
+          _tbPendingIdbVaultWrite = false;
+          if (typeof trimHeavyFolderHistorySnapshots === 'function') trimHeavyFolderHistorySnapshots();
+          var metaFlush = (state.folderHistory || []).map(stripSnapshotForMeta).filter(Boolean);
+          idbPutKv(STORAGE_FOLDER_HISTORY, metaFlush);
+          idbPutKv(STORAGE_DELETED_VAULT, state.deletedVault);
+          idbPutKv(STORAGE_FOLDER_MANIFEST, state.folderManifest);
         }
         if (typeof ensureInitialFolderManifest === 'function') ensureInitialFolderManifest();
         if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
@@ -11261,7 +11284,9 @@
             setTimeout(function () { pullServerFileHistory(); }, 2200);
           }
         }
-      } catch (e) {}
+      } catch (e) {
+        _tbIdbHydrated = true;
+      }
     }
 
     function scheduleIdleOrTimeout(fn, delayMs, maxTimeoutMs) {
@@ -11355,9 +11380,13 @@
       } catch (e) {
         try { localStorage.setItem(STORAGE_AUDIT_LOGS, JSON.stringify(allLogs.slice(0, 120))); } catch (e2) {}
       }
-      idbPutKv(STORAGE_ADMIN_CFG, state.adminConfig);
-      idbPutKv(STORAGE_USERS, state.workspaceUsers);
-      idbPutKv(STORAGE_AUDIT_LOGS, allLogs);
+      if (_tbIdbHydrated) {
+        idbPutKv(STORAGE_ADMIN_CFG, state.adminConfig);
+        idbPutKv(STORAGE_USERS, state.workspaceUsers);
+        idbPutKv(STORAGE_AUDIT_LOGS, allLogs);
+      } else {
+        _tbPendingIdbAdminWrite = true;
+      }
     }
     function saveAdminState(opts) {
       if (opts && opts.defer) {
@@ -13376,8 +13405,9 @@
         var days = Math.floor(hrs / 24);
         if (days < 30) return days + ' day' + (days === 1 ? '' : 's') + ' ago';
         var mos = Math.floor(days / 30);
-        if (days <= 90) return mos + ' mo ' + (days % 30) + 'd ago';
-        return '3+ mo (' + days + 'd ago)';
+        var remD = days % 30;
+        if (days <= 300) return mos + ' mo' + (remD ? (' ' + remD + 'd') : '') + ' (' + days + 'd ago)';
+        return '300d max (' + days + 'd ago)';
       } catch (e) { return 'Recently'; }
     }
 
@@ -13524,21 +13554,28 @@
       }
       var keys = Object.keys(_fhServerSyncQueue);
       if (!keys.length) return;
+      var batchKeys = keys.slice(0, 20);
       var payloadRecords = [];
-      for (var i = 0; i < keys.length; i++) {
-        var item = _fhServerSyncQueue[keys[i]];
+      for (var i = 0; i < batchKeys.length; i++) {
+        var k = batchKeys[i];
+        var item = _fhServerSyncQueue[k];
+        delete _fhServerSyncQueue[k];
         if (!item || !item.record) continue;
         payloadRecords.push(item);
       }
-      _fhServerSyncQueue = {};
-      if (!payloadRecords.length) return;
-      try {
-        fetch('/api/file-history', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ records: payloadRecords.slice(0, 20) })
-        }).catch(function () {});
-      } catch (e) {}
+      var hasMore = Object.keys(_fhServerSyncQueue).length > 0;
+      if (payloadRecords.length) {
+        try {
+          fetch('/api/file-history', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ records: payloadRecords })
+          }).catch(function () {});
+        } catch (e) {}
+      }
+      if (hasMore) {
+        _fhServerSyncTimer = setTimeout(flushServerFileHistoryQueue, 180);
+      }
     }
 
     function enqueueFileHistoryServerSync(snap, fullBot, immediate) {
@@ -13568,16 +13605,30 @@
       enqueueFileHistoryServerSync(snap, fullBot, Boolean(immediate));
     }
 
+    function getHistoryRetentionDayKey(tsStr) {
+      var d = new Date(tsStr || '');
+      if (isNaN(d.getTime())) return 'unknown';
+      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    }
+
+    function isProtectedHistoryCheckpoint(h) {
+      if (!h) return false;
+      var ct = String(h.changeType || '').toUpperCase();
+      return ct === 'DELETED' || ct === 'DELETED_DATA' || ct === 'MISSING_DATA' ||
+        ct === 'FOLDER_DELETED' || ct === 'BACKUP' || ct === 'RESTORED' ||
+        ct === 'IMPORT_EXCEL' || ct === 'REPLACED_EXCEL' || ct === 'CREATED';
+    }
+
     function enforceMultiDayHistoryRetention() {
       var cutoffMs = Date.now() - MAX_HISTORY_MS;
       if (!Array.isArray(state.folderHistory)) { state.folderHistory = []; }
       state.folderHistory.sort(function (a, b) {
         return (Date.parse((b && b.timestamp) || '') || 0) - (Date.parse((a && a.timestamp) || '') || 0);
       });
-      var perBotCounts = {};
-      var kept = [];
       var maxPerBot = 3000;
-      var maxGlobal = 6000;
+      var maxGlobal = 30000;
+      var byBot = {};
+      var botOrder = [];
       for (var i = 0; i < state.folderHistory.length; i++) {
         var h = state.folderHistory[i];
         if (!h || !h.id || !h.botId) continue;
@@ -13586,22 +13637,98 @@
           if (_fhSnapCache[h.id]) delete _fhSnapCache[h.id];
           continue;
         }
-        var cnt = (perBotCounts[h.botId] || 0) + 1;
-        if (cnt <= maxPerBot && kept.length < maxGlobal) {
-          perBotCounts[h.botId] = cnt;
-          kept.push(h);
-        } else if (_fhSnapCache[h.id]) {
-          delete _fhSnapCache[h.id];
+        if (!byBot[h.botId]) {
+          byBot[h.botId] = [];
+          botOrder.push(h.botId);
+        }
+        byBot[h.botId].push(h);
+      }
+
+      // Guarantee fair per-table 300-day coverage: every table keeps its newest minute/hour entries,
+      // at least 1 entry per calendar day across all 300 days, and critical delete/backup/restore checkpoints.
+      var selectedIds = {};
+      var kept = [];
+      var perBotKept = {};
+      var perBotBudget = botOrder.length > 0 ? Math.max(350, Math.min(maxPerBot, Math.floor(maxGlobal / botOrder.length))) : maxPerBot;
+
+      for (var bi = 0; bi < botOrder.length; bi++) {
+        var bid = botOrder[bi];
+        var list = byBot[bid];
+        var daySeen = {};
+        var bKept = [];
+        var overflow = [];
+        for (var j = 0; j < list.length; j++) {
+          var rec = list[j];
+          var dayKey = getHistoryRetentionDayKey(rec.timestamp);
+          var isDayFirst = !daySeen[dayKey];
+          if (isDayFirst) daySeen[dayKey] = true;
+          if (isDayFirst || isProtectedHistoryCheckpoint(rec) || bKept.length < 120) {
+            if (bKept.length < maxPerBot) {
+              bKept.push(rec);
+              selectedIds[rec.id] = true;
+            }
+          } else {
+            overflow.push(rec);
+          }
+        }
+        for (var oi = 0; oi < overflow.length && bKept.length < perBotBudget; oi++) {
+          bKept.push(overflow[oi]);
+          selectedIds[overflow[oi].id] = true;
+        }
+        perBotKept[bid] = bKept;
+      }
+
+      // Second pass: if global capacity remains, fill remaining slots round-robin from extra minute/hour entries
+      var totalCount = 0;
+      for (var bk = 0; bk < botOrder.length; bk++) totalCount += perBotKept[botOrder[bk]].length;
+      if (totalCount < maxGlobal) {
+        var extraCursors = {};
+        var addedAny = true;
+        var extraPools = {};
+        for (var bp = 0; bp < botOrder.length; bp++) {
+          var pid = botOrder[bp];
+          extraPools[pid] = byBot[pid].filter(function (x) { return !selectedIds[x.id]; });
+          extraCursors[pid] = 0;
+        }
+        while (totalCount < maxGlobal && addedAny) {
+          addedAny = false;
+          for (var rr = 0; rr < botOrder.length && totalCount < maxGlobal; rr++) {
+            var rid = botOrder[rr];
+            if (perBotKept[rid].length >= maxPerBot) continue;
+            var cur = extraCursors[rid];
+            if (cur < extraPools[rid].length) {
+              var extraRec = extraPools[rid][cur];
+              extraCursors[rid] = cur + 1;
+              perBotKept[rid].push(extraRec);
+              selectedIds[extraRec.id] = true;
+              totalCount++;
+              addedAny = true;
+            }
+          }
         }
       }
+
+      for (var m = 0; m < botOrder.length; m++) {
+        var bList = perBotKept[botOrder[m]];
+        for (var n = 0; n < bList.length; n++) kept.push(bList[n]);
+      }
+      for (var d = 0; d < state.folderHistory.length; d++) {
+        var oldRec = state.folderHistory[d];
+        if (oldRec && oldRec.id && !selectedIds[oldRec.id] && _fhSnapCache[oldRec.id]) {
+          delete _fhSnapCache[oldRec.id];
+        }
+      }
+      kept.sort(function (a, b) {
+        return (Date.parse((b && b.timestamp) || '') || 0) - (Date.parse((a && a.timestamp) || '') || 0);
+      });
       state.folderHistory = kept;
 
       if (Array.isArray(state.deletedVault)) {
-        state.deletedVault = state.deletedVault.filter(function (d) {
-          if (!d) return false;
-          var dTs = Date.parse(d.deletedAt || '') || 0;
+        state.deletedVault = state.deletedVault.filter(function (dItem) {
+          if (!dItem) return false;
+          var dTs = Date.parse(dItem.deletedAt || '') || 0;
           return dTs <= 0 || dTs >= cutoffMs;
-        }).slice(0, 500);
+        }).slice(0, 2000);
       }
     }
 
@@ -13651,7 +13778,7 @@
 
     function pullServerFileHistory(botId) {
       if (typeof hasBackendApiServer !== 'function' || !hasBackendApiServer()) return Promise.resolve(false);
-      var url = '/api/file-history?limit=15000' + (botId ? ('&botId=' + encodeURIComponent(botId)) : '');
+      var url = '/api/file-history?limit=30000' + (botId ? ('&botId=' + encodeURIComponent(botId)) : '');
       return fetch(url, { cache: 'no-store' }).then(function (res) {
         if (!res || !res.ok) return null;
         return res.json();
@@ -13663,21 +13790,20 @@
           if (data.versions[i] && data.versions[i].id) serverIds[data.versions[i].id] = true;
         }
         var changed = mergeExternalHistoryRecords(data.versions);
-        // Backfill any local snapshots that are missing on server disk
-        var toUpload = [];
-        for (var j = 0; j < state.folderHistory.length && toUpload.length < 24; j++) {
+        // Backfill local snapshots missing on server disk in queued batches (no drops past 20)
+        var backfilled = 0;
+        for (var j = 0; j < state.folderHistory.length && backfilled < 120; j++) {
           var lh = state.folderHistory[j];
           if (lh && lh.id && !serverIds[lh.id]) {
             var sb = getHistorySnapshotObj(lh);
-            if (sb) toUpload.push({ record: stripSnapshotForMeta(lh), botSnapshot: sb });
+            if (sb) {
+              _fhServerSyncQueue[lh.id] = { record: stripSnapshotForMeta(lh), botSnapshot: sb };
+              backfilled++;
+            }
           }
         }
-        if (toUpload.length > 0) {
-          fetch('/api/file-history', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ records: toUpload })
-          }).catch(function () {});
+        if (backfilled > 0) {
+          flushServerFileHistoryQueue();
         }
         if (changed && state.modal && (state.modal.type === 'file_history' || state.modal.type === 'backup')) {
           renderModal();
@@ -13745,14 +13871,85 @@
       }
     }
 
-    function buildLocalStorageHistoryPayload(maxInlineSmall) {
+    function buildLocalStorageHistoryPayload(maxInlineSmall, maxTotalOpt) {
       var list = Array.isArray(state.folderHistory) ? state.folderHistory : [];
+      var maxTotal = (typeof maxTotalOpt === 'number' && maxTotalOpt > 0) ? maxTotalOpt : 2500;
+      var limitInline = typeof maxInlineSmall === 'number' ? maxInlineSmall : 6;
+      // Distribute localStorage slots fairly across all tables + keep at least 1 version per day per table
+      var byBot = {};
+      var botOrder = [];
+      for (var i = 0; i < list.length; i++) {
+        var item = list[i];
+        if (!item || !item.id || !item.botId) continue;
+        if (!byBot[item.botId]) {
+          byBot[item.botId] = [];
+          botOrder.push(item.botId);
+        }
+        byBot[item.botId].push(item);
+      }
+      var picked = [];
+      var pickedIds = {};
+      var perBotDayFirst = {};
+      var perBotPools = {};
+      for (var b = 0; b < botOrder.length; b++) {
+        var bid = botOrder[b];
+        var bList = byBot[bid];
+        var daySeen = {};
+        var dayFirstArr = [];
+        var rest = [];
+        for (var j = 0; j < bList.length; j++) {
+          var rec = bList[j];
+          var dk = (typeof getHistoryRetentionDayKey === 'function') ? getHistoryRetentionDayKey(rec.timestamp) : String(rec.timestamp || '').slice(0, 10);
+          if (!daySeen[dk]) {
+            daySeen[dk] = true;
+            dayFirstArr.push(rec);
+          } else {
+            rest.push(rec);
+          }
+        }
+        perBotDayFirst[bid] = dayFirstArr;
+        perBotPools[bid] = rest;
+      }
+      // Round-robin day checkpoints across ALL tables first
+      var dayCursors = {};
+      for (var dc = 0; dc < botOrder.length; dc++) dayCursors[botOrder[dc]] = 0;
+      var addedDay = true;
+      while (picked.length < maxTotal && addedDay) {
+        addedDay = false;
+        for (var rrd = 0; rrd < botOrder.length && picked.length < maxTotal; rrd++) {
+          var dbid = botOrder[rrd];
+          var dCur = dayCursors[dbid];
+          if (dCur < perBotDayFirst[dbid].length) {
+            var dRec = perBotDayFirst[dbid][dCur];
+            picked.push(dRec);
+            pickedIds[dRec.id] = true;
+            dayCursors[dbid] = dCur + 1;
+            addedDay = true;
+          }
+        }
+      }
+      var cursors = {};
+      var added = true;
+      for (var bc = 0; bc < botOrder.length; bc++) cursors[botOrder[bc]] = 0;
+      while (picked.length < maxTotal && added) {
+        added = false;
+        for (var rr = 0; rr < botOrder.length && picked.length < maxTotal; rr++) {
+          var rid = botOrder[rr];
+          var c = cursors[rid];
+          if (c < perBotPools[rid].length) {
+            picked.push(perBotPools[rid][c]);
+            cursors[rid] = c + 1;
+            added = true;
+          }
+        }
+      }
+      picked.sort(function (a, b) {
+        return (Date.parse((b && b.timestamp) || '') || 0) - (Date.parse((a && a.timestamp) || '') || 0);
+      });
       var out = [];
       var keptInline = 0;
-      var limitInline = typeof maxInlineSmall === 'number' ? maxInlineSmall : 6;
-      for (var i = 0; i < list.length && out.length < 2500; i++) {
-        var h = list[i];
-        if (!h || !h.id) continue;
+      for (var k = 0; k < picked.length; k++) {
+        var h = picked[k];
         var sb = getHistorySnapshotObj(h);
         var meta = stripSnapshotForMeta(h);
         if (sb && keptInline < limitInline && (Array.isArray(sb.rows) ? sb.rows.length : 0) <= 200) {
@@ -13773,22 +13970,26 @@
       trimHeavyFolderHistorySnapshots();
       var metaAll = (state.folderHistory || []).map(stripSnapshotForMeta).filter(Boolean);
       if (typeof idbPutKv === 'function') {
-        idbPutKv(STORAGE_FOLDER_HISTORY, metaAll);
-        idbPutKv(STORAGE_DELETED_VAULT, state.deletedVault);
-        idbPutKv(STORAGE_FOLDER_MANIFEST, state.folderManifest);
+        if (_tbIdbHydrated) {
+          idbPutKv(STORAGE_FOLDER_HISTORY, metaAll);
+          idbPutKv(STORAGE_DELETED_VAULT, state.deletedVault);
+          idbPutKv(STORAGE_FOLDER_MANIFEST, state.folderManifest);
+        } else {
+          _tbPendingIdbVaultWrite = true;
+        }
       }
       try {
-        localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(buildLocalStorageHistoryPayload(6)));
+        localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(buildLocalStorageHistoryPayload(6, 2500)));
         localStorage.setItem(STORAGE_DELETED_VAULT, JSON.stringify(state.deletedVault));
         localStorage.setItem(STORAGE_FOLDER_MANIFEST, JSON.stringify(state.folderManifest));
       } catch (e) {
         try {
-          localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(buildLocalStorageHistoryPayload(0).slice(0, 600)));
-          localStorage.setItem(STORAGE_DELETED_VAULT, JSON.stringify((state.deletedVault || []).slice(0, 40)));
+          localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(buildLocalStorageHistoryPayload(0, 900)));
+          localStorage.setItem(STORAGE_DELETED_VAULT, JSON.stringify((state.deletedVault || []).slice(0, 120)));
           localStorage.setItem(STORAGE_FOLDER_MANIFEST, JSON.stringify(state.folderManifest));
         } catch (e2) {
           try {
-            localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(buildLocalStorageHistoryPayload(0).slice(0, 180)));
+            localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(buildLocalStorageHistoryPayload(0, 300)));
           } catch (e3) {}
         }
       }
@@ -14708,7 +14909,7 @@
       if (targets.length === 0) {
         recordAudit('DELETE', null, 'Deleted empty folder "' + cleanTarget + '"');
       }
-      state.deletedVault = state.deletedVault.slice(0, 300);
+      state.deletedVault = state.deletedVault.slice(0, 2000);
       var idSet = {};
       targets.forEach(function (t) { idSet[t.id] = true; });
       state.bots = state.bots.filter(function (b) { return !idSet[b.id]; });
@@ -20831,7 +21032,7 @@
           ? state.adminConfig.userHomepageReceipts
           : {},
         workspaceUsers: (state.workspaceUsers || []).slice(0, 120),
-        logs: (state.auditLogs || []).slice(0, 500),
+        logs: (state.auditLogs || []).slice(0, 1500),
         updatedAt: new Date().toISOString()
       };
     }
@@ -21239,7 +21440,7 @@
 
         // Pull optional remote audit logs if table exists
         try {
-          var logRes = await client.from('bot_audit_logs').select('*').order('created_at', { ascending: false }).limit(300);
+          var logRes = await client.from('bot_audit_logs').select('*').order('created_at', { ascending: false }).limit(2000);
           if (!logRes.error && Array.isArray(logRes.data) && logRes.data.length) {
             var existingIds = {};
             state.auditLogs.forEach(function (l) { if (l && l.id) existingIds[l.id] = true; });
@@ -21316,7 +21517,7 @@
                     reason: 'Archived prior to remote Realtime delete',
                     botSnapshot: fastCloneBotObj(existingDelBot)
                   });
-                  if (state.deletedVault.length > 500) state.deletedVault = state.deletedVault.slice(0, 500);
+                  if (state.deletedVault.length > 2000) state.deletedVault = state.deletedVault.slice(0, 2000);
                   if (typeof recordFolderSnapshot === 'function') {
                     recordFolderSnapshot(existingDelBot, 'DELETED', 'Remote delete backup ("' + existingDelBot.name + '", ' + (existingDelBot.rows || []).length + ' rows)', true);
                   }
@@ -22593,7 +22794,7 @@
           reason: 'Bot table deleted',
           botSnapshot: JSON.parse(JSON.stringify(target))
         });
-        if (state.deletedVault.length > 500) state.deletedVault = state.deletedVault.slice(0, 500);
+        if (state.deletedVault.length > 2000) state.deletedVault = state.deletedVault.slice(0, 2000);
         if (typeof enforceMultiDayHistoryRetention === 'function') enforceMultiDayHistoryRetention();
         recordFolderSnapshot(target, 'DELETED', 'Deleted "' + target.name + '" (' + (target.rows || []).length + ' rows backed up to Restore Vault)', true);
 
@@ -45122,7 +45323,7 @@
         reason: 'Replaced with Updated Excel "' + String(replacementFileName || '') + '"',
         botSnapshot: JSON.parse(JSON.stringify(targetBot))
       });
-      if (state.deletedVault.length > 300) state.deletedVault = state.deletedVault.slice(0, 300);
+      if (state.deletedVault.length > 2000) state.deletedVault = state.deletedVault.slice(0, 2000);
       recordFolderSnapshot(targetBot, 'REPLACED_EXCEL', 'Replaced "' + targetBot.name + '" with updated Excel "' + String(replacementFileName || '') + '"', true);
 
       if (!state.deletedTombstones || typeof state.deletedTombstones !== 'object') {
@@ -47301,7 +47502,7 @@
                   '<select id="fvh-compare-sel" class="form-select" style="width:auto;max-width:210px;padding:3px 7px;font-size:11px;">' +
                     '<option value="__PREV__"' + (m.compareSnapId === '__PREV__' ? ' selected' : '') + '>Compare: Previous</option>' +
                     ((!isLiveSelected && activeLiveBot) ? '<option value="__LIVE__"' + (m.compareSnapId === '__LIVE__' ? ' selected' : '') + '>Compare: Live Table</option>' : '') +
-                    allVersionsForFile.filter(function (v) { return !selectedSnap || v.id !== selectedSnap.id; }).slice(0, 60).map(function (v) {
+                    allVersionsForFile.filter(function (v) { return !selectedSnap || v.id !== selectedSnap.id; }).slice(0, 300).map(function (v) {
                       return '<option value="' + esc(v.id) + '"' + (m.compareSnapId === v.id ? ' selected' : '') + '>Compare: ' + esc(getLocalCalendarYmd(v.timestamp) + ' ' + formatExcelVersionTime(v.timestamp, true) + ' (' + (Number(v.rowCount) || 0) + 'r)') + '</option>';
                     }).join('') +
                   '</select>' +
@@ -47928,10 +48129,21 @@
         state.deletedTombstones = loadDeletedTombstonesRaw();
         state.customFolders = loadJsonStorage(STORAGE_CUSTOM_FOLDERS, state.customFolders);
         state.bots = loadBots();
-        state.auditLogs = loadJsonStorage(STORAGE_AUDIT_LOGS, state.auditLogs);
+        var lsAuditSt = loadJsonStorage(STORAGE_AUDIT_LOGS, []);
+        if (typeof mergeRemoteAuditLogsList === 'function') mergeRemoteAuditLogsList(lsAuditSt);
         state.workspaceUsers = loadJsonStorage(STORAGE_USERS, state.workspaceUsers);
-        state.folderHistory = loadJsonStorage(STORAGE_FOLDER_HISTORY, state.folderHistory);
-        state.deletedVault = loadJsonStorage(STORAGE_DELETED_VAULT, state.deletedVault);
+        var lsHistSt = loadJsonStorage(STORAGE_FOLDER_HISTORY, []);
+        if (typeof mergeExternalHistoryRecords === 'function') mergeExternalHistoryRecords(lsHistSt, { skipServerSync: true });
+        var lsDelSt = loadJsonStorage(STORAGE_DELETED_VAULT, []);
+        if (Array.isArray(lsDelSt) && lsDelSt.length > 0) {
+          var seenDelSt = {};
+          var mergedDelSt = [];
+          (state.deletedVault || []).concat(lsDelSt).forEach(function (dv) {
+            if (dv && dv.id && !seenDelSt[dv.id]) { seenDelSt[dv.id] = true; mergedDelSt.push(dv); }
+          });
+          mergedDelSt.sort(function (a, b) { return (Date.parse(b.deletedAt || '') || 0) - (Date.parse(a.deletedAt || '') || 0); });
+          state.deletedVault = mergedDelSt.slice(0, 2000);
+        }
         var prevReceiptsSt = (state.adminConfig && state.adminConfig.userHomepageReceipts) ? state.adminConfig.userHomepageReceipts : {};
         var loadedAdmSt = loadJsonStorage(STORAGE_ADMIN_CFG, {});
         state.adminConfig = Object.assign({}, DEFAULT_ADMIN_CFG, loadedAdmSt);
@@ -47958,10 +48170,21 @@
         state.deletedTombstones = loadDeletedTombstonesRaw();
         state.customFolders = loadJsonStorage(STORAGE_CUSTOM_FOLDERS, state.customFolders);
         state.bots = loadBots();
-        state.auditLogs = loadJsonStorage(STORAGE_AUDIT_LOGS, state.auditLogs);
+        var lsAuditBc = loadJsonStorage(STORAGE_AUDIT_LOGS, []);
+        if (typeof mergeRemoteAuditLogsList === 'function') mergeRemoteAuditLogsList(lsAuditBc);
         state.workspaceUsers = loadJsonStorage(STORAGE_USERS, state.workspaceUsers);
-        state.folderHistory = loadJsonStorage(STORAGE_FOLDER_HISTORY, state.folderHistory);
-        state.deletedVault = loadJsonStorage(STORAGE_DELETED_VAULT, state.deletedVault);
+        var lsHistBc = loadJsonStorage(STORAGE_FOLDER_HISTORY, []);
+        if (typeof mergeExternalHistoryRecords === 'function') mergeExternalHistoryRecords(lsHistBc, { skipServerSync: true });
+        var lsDelBc = loadJsonStorage(STORAGE_DELETED_VAULT, []);
+        if (Array.isArray(lsDelBc) && lsDelBc.length > 0) {
+          var seenDelBc = {};
+          var mergedDelBc = [];
+          (state.deletedVault || []).concat(lsDelBc).forEach(function (dv) {
+            if (dv && dv.id && !seenDelBc[dv.id]) { seenDelBc[dv.id] = true; mergedDelBc.push(dv); }
+          });
+          mergedDelBc.sort(function (a, b) { return (Date.parse(b.deletedAt || '') || 0) - (Date.parse(a.deletedAt || '') || 0); });
+          state.deletedVault = mergedDelBc.slice(0, 2000);
+        }
         var prevReceiptsBc = (state.adminConfig && state.adminConfig.userHomepageReceipts) ? state.adminConfig.userHomepageReceipts : {};
         var loadedAdmBc = loadJsonStorage(STORAGE_ADMIN_CFG, {});
         state.adminConfig = Object.assign({}, DEFAULT_ADMIN_CFG, loadedAdmBc);
@@ -55605,7 +55828,7 @@
     }, 550);
     if (state.auditLogs.length > 0 && isAppOnline()) {
       setTimeout(function () {
-        pushActivityLogToServer(state.auditLogs.slice(0, 30).map(function (lg) {
+        pushActivityLogToServer(state.auditLogs.slice(0, 200).map(function (lg) {
           return Object.assign({}, lg, { skipNotify: true });
         }));
       }, 650);
