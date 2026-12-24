@@ -1016,6 +1016,31 @@
       padding: 0 4px; margin-left: 5px; vertical-align: middle;
       max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
+    .cell-user-mark-dot {
+      position: absolute; top: 2px; left: 2px; width: 6px; height: 6px;
+      border-radius: 50%; pointer-events: none; z-index: 2;
+      box-shadow: 0 0 0 1px rgba(255,255,255,0.85);
+    }
+    .user-edit-marks-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      flex-wrap: wrap; padding: 6px 14px;
+      background: #FFFBEB; border-bottom: 1px solid #FDE68A;
+      font-size: 11.5px; color: #78350F;
+    }
+    .uem-chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 9px; border-radius: 999px;
+      border: 1px solid rgba(15,23,42,0.16);
+      font-size: 11px; font-weight: 700; color: #0F172A;
+      cursor: pointer; transition: transform 0.1s ease, box-shadow 0.12s ease;
+    }
+    .uem-chip:hover { box-shadow: 0 2px 6px rgba(15,23,42,0.14); transform: translateY(-0.5px); }
+    .uem-chip-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+    @keyframes uemPulseAnim {
+      0%, 100% { outline: 3px solid rgba(234,88,12,0.9); outline-offset: -3px; }
+      50% { outline: 3px solid rgba(234,88,12,0.2); outline-offset: -1px; }
+    }
+    .uem-cell-pulse { animation: uemPulseAnim 0.55s ease-in-out 3; }
     .floating-cell-toolbar {
       position: fixed; left: 8px; top: 112px; z-index: 90;
       width: max-content; max-width: calc(100vw - 16px);
@@ -10725,6 +10750,15 @@
         }
         copy._comments = cMap;
       }
+      if (r._cellEditedBy && typeof r._cellEditedBy === 'object') {
+        var ebMap = {};
+        var ebKeys = Object.keys(r._cellEditedBy);
+        for (var ebi = 0; ebi < ebKeys.length; ebi++) {
+          var ebk = ebKeys[ebi];
+          ebMap[ebk] = r._cellEditedBy[ebk] && typeof r._cellEditedBy[ebk] === 'object' ? Object.assign({}, r._cellEditedBy[ebk]) : r._cellEditedBy[ebk];
+        }
+        copy._cellEditedBy = ebMap;
+      }
       return copy;
     }
 
@@ -13061,12 +13095,161 @@
       return filtered.slice(0, 8000);
     }
 
-    function stampCellEditTimestamp(row, colId, tsIso) {
+    var USER_EDIT_CELL_PALETTE = [
+      { bg: '#FEF08A', accent: '#CA8A04' },
+      { bg: '#BBF7D0', accent: '#16A34A' },
+      { bg: '#BAE6FD', accent: '#0284C7' },
+      { bg: '#FED7AA', accent: '#EA580C' },
+      { bg: '#DDD6FE', accent: '#7C3AED' },
+      { bg: '#FBCFE8', accent: '#DB2777' },
+      { bg: '#99F6E4', accent: '#0D9488' },
+      { bg: '#FDE68A', accent: '#D97706' }
+    ];
+
+    function pickUserEditCellStyle(identityKey) {
+      var s = String(identityKey || 'user').trim().toLowerCase() || 'user';
+      var h = 2166136261;
+      for (var i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = (h * 16777619) >>> 0;
+      }
+      return USER_EDIT_CELL_PALETTE[h % USER_EDIT_CELL_PALETTE.length];
+    }
+
+    function getUserEditMarkKey(mark) {
+      if (!mark || typeof mark !== 'object') return '';
+      if (mark.tgId) return 'tg:' + String(mark.tgId).trim();
+      var act = String(mark.actor || '').trim().toLowerCase();
+      return act ? ('u:' + act) : '';
+    }
+
+    function isActiveUserEditMark(mark) {
+      return Boolean(mark && typeof mark === 'object' && !mark.cleared && mark.actor);
+    }
+
+    function formatUserEditMarkTooltip(mark) {
+      if (!isActiveUserEditMark(mark)) return '';
+      var verb = mark.action === 'ADD' ? 'Added' : 'Edited';
+      var who = String(mark.actor || 'User').trim();
+      if (mark.tgUn && who.indexOf(mark.tgUn) === -1) who += ' (' + mark.tgUn + ')';
+      var tsTxt = '';
+      if (mark.ts) {
+        if (typeof formatDateAndMinutes === 'function') tsTxt = formatDateAndMinutes(mark.ts);
+        else tsTxt = String(mark.ts).slice(0, 16).replace('T', ' ');
+      }
+      return verb + ' by ' + who + (tsTxt ? (' · ' + tsTxt) : '');
+    }
+
+    function getTableUserEditMarksSummary(bot) {
+      var out = { totalCells: 0, users: [], byUserMap: {} };
+      if (!bot || !Array.isArray(bot.rows)) return out;
+      var colValid = null;
+      if (Array.isArray(bot.columns) && bot.columns.length > 0) {
+        colValid = {};
+        for (var vci = 0; vci < bot.columns.length; vci++) {
+          if (bot.columns[vci] && bot.columns[vci].id) colValid[bot.columns[vci].id] = true;
+        }
+      }
+      for (var ri = 0; ri < bot.rows.length; ri++) {
+        var row = bot.rows[ri];
+        if (!row || !row._cellEditedBy || typeof row._cellEditedBy !== 'object') continue;
+        var colKeys = Object.keys(row._cellEditedBy);
+        for (var ci = 0; ci < colKeys.length; ci++) {
+          var cid = colKeys[ci];
+          if (colValid && !colValid[cid]) continue;
+          var mk = row._cellEditedBy[cid];
+          if (!isActiveUserEditMark(mk)) continue;
+          var uKey = getUserEditMarkKey(mk);
+          if (!uKey) continue;
+          out.totalCells++;
+          var rec = out.byUserMap[uKey];
+          if (!rec) {
+            var pal = pickUserEditCellStyle(mk.tgId || mk.actor);
+            rec = {
+              key: uKey,
+              actor: String(mk.actor || 'User'),
+              tgId: mk.tgId ? String(mk.tgId) : '',
+              tgUn: mk.tgUn ? String(mk.tgUn) : '',
+              color: /^#[0-9A-Fa-f]{3,8}$/.test(String(mk.color || '')) ? String(mk.color) : pal.bg,
+              accent: /^#[0-9A-Fa-f]{3,8}$/.test(String(mk.accent || '')) ? String(mk.accent) : pal.accent,
+              count: 0,
+              cells: []
+            };
+            out.byUserMap[uKey] = rec;
+            out.users.push(rec);
+          }
+          rec.count++;
+          rec.cells.push({ rowId: row.id, colId: cid });
+        }
+      }
+      out.users.sort(function (a, b) { return b.count - a.count; });
+      return out;
+    }
+
+    function clearTableUserEditMarks(bot, targetUserKey) {
+      if (!bot || !Array.isArray(bot.rows)) return 0;
+      var nowIso = new Date().toISOString();
+      var clearedCount = 0;
+      var filterKey = targetUserKey ? String(targetUserKey) : '';
+      for (var ri = 0; ri < bot.rows.length; ri++) {
+        var row = bot.rows[ri];
+        if (!row || !row._cellEditedBy || typeof row._cellEditedBy !== 'object') continue;
+        var colKeys = Object.keys(row._cellEditedBy);
+        var rowChanged = false;
+        for (var ci = 0; ci < colKeys.length; ci++) {
+          var cid = colKeys[ci];
+          var mk = row._cellEditedBy[cid];
+          if (!isActiveUserEditMark(mk)) continue;
+          if (filterKey && getUserEditMarkKey(mk) !== filterKey) continue;
+          row._cellEditedBy[cid] = { cleared: true, ts: nowIso };
+          rowChanged = true;
+          clearedCount++;
+        }
+        if (rowChanged) {
+          row._updatedAt = nowIso;
+        }
+      }
+      if (clearedCount > 0) {
+        bot.updatedAt = nowIso;
+        if (typeof updateBot === 'function') {
+          updateBot(bot, 'EDIT', 'Reviewed & cleared ' + clearedCount + ' user cell highlight mark(s)', { deferPersist: false, skipUndo: false });
+        }
+      }
+      return clearedCount;
+    }
+
+    function stampCellEditTimestamp(row, colId, tsIso, metaOpt) {
       if (!row || typeof row !== 'object' || !colId) return;
       var stamp = tsIso || new Date().toISOString();
       if (!row._cellTs || typeof row._cellTs !== 'object') row._cellTs = {};
       row._cellTs[colId] = stamp;
       row._updatedAt = stamp;
+      if (metaOpt && metaOpt.skipUserMark) return;
+      var isAdm = (metaOpt && typeof metaOpt.isAdmin === 'boolean')
+        ? metaOpt.isAdmin
+        : (typeof isFullWorkspaceAdmin === 'function' ? isFullWorkspaceAdmin() : false);
+      if (!isAdm) {
+        var actorName = (metaOpt && metaOpt.actor)
+          ? String(metaOpt.actor).trim()
+          : (typeof getCurrentActor === 'function' ? String(getCurrentActor() || '').trim() : '');
+        if (!actorName) actorName = 'User';
+        var tgId = (metaOpt && metaOpt.telegramId) ? String(metaOpt.telegramId).trim() : '';
+        var tgUn = (metaOpt && metaOpt.telegramUsername) ? String(metaOpt.telegramUsername).trim() : '';
+        var stylePair = pickUserEditCellStyle(tgId || actorName);
+        if (!row._cellEditedBy || typeof row._cellEditedBy !== 'object') row._cellEditedBy = {};
+        var markEntry = {
+          actor: actorName,
+          action: (metaOpt && metaOpt.action === 'ADD') ? 'ADD' : 'EDIT',
+          ts: stamp,
+          color: stylePair.bg,
+          accent: stylePair.accent
+        };
+        if (tgId) markEntry.tgId = tgId;
+        if (tgUn) markEntry.tgUn = tgUn;
+        row._cellEditedBy[colId] = markEntry;
+      } else if (row._cellEditedBy && row._cellEditedBy[colId] && !row._cellEditedBy[colId].cleared) {
+        row._cellEditedBy[colId] = { cleared: true, ts: stamp };
+      }
     }
 
     function markRowDeletedTombstone(bot, rowOrId, tsIso) {
@@ -13218,6 +13401,26 @@
             });
           });
           if (Object.keys(cMap).length > 0) outRow._comments = cMap;
+        }
+        if (rA._cellEditedBy || rB._cellEditedBy) {
+          var ebOut = {};
+          var ebSources = [loseRow._cellEditedBy || {}, winRow._cellEditedBy || {}];
+          for (var ebsi = 0; ebsi < ebSources.length; ebsi++) {
+            var ebSrc = ebSources[ebsi];
+            if (!ebSrc || typeof ebSrc !== 'object') continue;
+            var ebSrcKeys = Object.keys(ebSrc);
+            for (var ebki = 0; ebki < ebSrcKeys.length; ebki++) {
+              var ebCid = ebSrcKeys[ebki];
+              var ebCur = ebSrc[ebCid];
+              if (!ebCur || typeof ebCur !== 'object') continue;
+              var ebPrev = ebOut[ebCid];
+              if (!ebPrev || (Date.parse(ebCur.ts || '') || 0) >= (Date.parse(ebPrev.ts || '') || 0)) {
+                ebOut[ebCid] = Object.assign({}, ebCur);
+              }
+            }
+          }
+          if (Object.keys(ebOut).length > 0) outRow._cellEditedBy = ebOut;
+          else delete outRow._cellEditedBy;
         }
         if (Array.isArray(rA._paymentHistory) || Array.isArray(rB._paymentHistory)) {
           var phMap = {};
@@ -14511,7 +14714,7 @@
           if (typeof stampCellEditTimestamp === 'function') {
             liveCols.forEach(function (c) {
               if (c && c.id && copyR[c.id] !== undefined && copyR[c.id] !== null && String(copyR[c.id]) !== '') {
-                stampCellEditTimestamp(copyR, c.id, nowIso);
+                stampCellEditTimestamp(copyR, c.id, nowIso, { skipUserMark: true });
               }
             });
           }
@@ -14546,7 +14749,7 @@
             }
             if (liveEmpty && !snapEmpty) {
               lrMatch[cid] = snapVal;
-              if (typeof stampCellEditTimestamp === 'function') stampCellEditTimestamp(lrMatch, cid, nowIso);
+              if (typeof stampCellEditTimestamp === 'function') stampCellEditTimestamp(lrMatch, cid, nowIso, { skipUserMark: true });
               restoredCellsCount++;
               cellUpdatedAny = true;
             }
@@ -14620,7 +14823,7 @@
       if (typeof stampCellEditTimestamp === 'function' && Array.isArray(liveBot.columns)) {
         liveBot.columns.forEach(function (c) {
           if (c && c.id && cloneR[c.id] !== undefined && cloneR[c.id] !== null && String(cloneR[c.id]) !== '') {
-            stampCellEditTimestamp(cloneR, c.id, nowIso);
+            stampCellEditTimestamp(cloneR, c.id, nowIso, { skipUserMark: true });
           }
         });
       }
@@ -21889,11 +22092,18 @@
             });
             if (targetRow) {
               var tgEditIso = new Date().toISOString();
+              var tgSigE = (typeof getUserIdentitySignals === 'function') ? getUserIdentitySignals() : {};
+              var tgIsAdmE = (typeof matchesAdminIdentityToken === 'function') && Boolean(
+                matchesAdminIdentityToken(tgUserId, tgSigE) ||
+                matchesAdminIdentityToken(tgUsername, tgSigE) ||
+                matchesAdminIdentityToken(tgFullName, tgSigE)
+              );
+              var tgStampMetaE = { actor: tgActor, isAdmin: tgIsAdmE, action: 'EDIT', telegramId: tgUserId, telegramUsername: tgUsername };
               bot.columns.forEach(function (c) {
                 var cname = c.name.toLowerCase();
-                if ((c.type === 'amount' || c.type === 'number') && editAmtM) { targetRow[c.id] = parseFloat(editAmtM[1]); stampCellEditTimestamp(targetRow, c.id, tgEditIso); }
-                else if (c.type === 'date') { targetRow[c.id] = formatAutoDateStr(c, msgTimeMs); stampCellEditTimestamp(targetRow, c.id, tgEditIso); }
-                else if (cname.indexOf('user') === -1 && cname.indexOf('customer') === -1 && cname.indexOf('buyer') === -1 && !isFormulaCol(c) && c.type !== 'checkbox') { targetRow[c.id] = editTxt; stampCellEditTimestamp(targetRow, c.id, tgEditIso); }
+                if ((c.type === 'amount' || c.type === 'number') && editAmtM) { targetRow[c.id] = parseFloat(editAmtM[1]); stampCellEditTimestamp(targetRow, c.id, tgEditIso, tgStampMetaE); }
+                else if (c.type === 'date') { targetRow[c.id] = formatAutoDateStr(c, msgTimeMs); stampCellEditTimestamp(targetRow, c.id, tgEditIso, tgStampMetaE); }
+                else if (cname.indexOf('user') === -1 && cname.indexOf('customer') === -1 && cname.indexOf('buyer') === -1 && !isFormulaCol(c) && c.type !== 'checkbox') { targetRow[c.id] = editTxt; stampCellEditTimestamp(targetRow, c.id, tgEditIso, tgStampMetaE); }
               });
               targetRow._actor = tgActor;
               targetRow._updatedAt = tgEditIso;
@@ -21903,13 +22113,24 @@
             return;
           }
 
-          var nr = { id: rid, _msgId: msgObj.message_id || null, _actor: tgActor, _createdAt: new Date(msgTimeMs).toISOString(), _updatedAt: new Date().toISOString() };
+          var tgAddIso = new Date().toISOString();
+          var tgSigA = (typeof getUserIdentitySignals === 'function') ? getUserIdentitySignals() : {};
+          var tgIsAdmA = (typeof matchesAdminIdentityToken === 'function') && Boolean(
+            matchesAdminIdentityToken(tgUserId, tgSigA) ||
+            matchesAdminIdentityToken(tgUsername, tgSigA) ||
+            matchesAdminIdentityToken(tgFullName, tgSigA)
+          );
+          var tgStampMetaA = { actor: tgActor, isAdmin: tgIsAdmA, action: 'ADD', telegramId: tgUserId, telegramUsername: tgUsername };
+          var nr = { id: rid, _msgId: msgObj.message_id || null, _actor: tgActor, _createdAt: new Date(msgTimeMs).toISOString(), _updatedAt: tgAddIso };
           bot.columns.forEach(function (c) {
             var cname = c.name.toLowerCase();
             if (c.type === 'amount' || c.type === 'number') nr[c.id] = amtM ? parseFloat(amtM[1]) : '';
             else if (c.type === 'date') nr[c.id] = formatAutoDateStr(c, msgTimeMs);
             else if (cname.indexOf('user') !== -1 || cname.indexOf('customer') !== -1 || cname.indexOf('buyer') !== -1) nr[c.id] = tgActor;
             else nr[c.id] = txt;
+            if (nr[c.id] !== undefined && nr[c.id] !== null && String(nr[c.id]) !== '') {
+              stampCellEditTimestamp(nr, c.id, tgAddIso, tgStampMetaA);
+            }
           });
           bot.rows.unshift(nr);
           existingRowIds[rid] = true;
@@ -25963,19 +26184,32 @@
         var isCellFrmVal = isCellFormulaValue(val);
         var rawCellFill = (row && row._cellFillColors && col && row._cellFillColors[col.id]) ? String(row._cellFillColors[col.id]).trim() : '';
         var cellFill = /^#[0-9A-Fa-f]{3,8}$/.test(rawCellFill) ? rawCellFill : '';
+        var showUMarksHere = Boolean(preCtx && preCtx.isAdmin && preCtx.showUserEditMarks !== false);
+        var uMarkObj = (showUMarksHere && row && row._cellEditedBy && col && row._cellEditedBy[col.id] && typeof isActiveUserEditMark === 'function' && isActiveUserEditMark(row._cellEditedBy[col.id]))
+          ? row._cellEditedBy[col.id]
+          : null;
+        var uMarkPal = uMarkObj ? pickUserEditCellStyle(uMarkObj.tgId || uMarkObj.actor) : null;
+        var uMarkBg = uMarkObj ? (/^#[0-9A-Fa-f]{3,8}$/.test(String(uMarkObj.color || '')) ? String(uMarkObj.color) : uMarkPal.bg) : '';
+        var uMarkAccent = uMarkObj ? (/^#[0-9A-Fa-f]{3,8}$/.test(String(uMarkObj.accent || '')) ? String(uMarkObj.accent) : uMarkPal.accent) : '';
+        var uMarkTipText = uMarkObj ? formatUserEditMarkTooltip(uMarkObj) : '';
+        var uMarkDotHtml = uMarkObj ? '<span class="cell-user-mark-dot" style="background:' + esc(uMarkAccent) + ';" title="' + esc(uMarkTipText) + '"></span>' : '';
+        var uMarkShadowCss = (uMarkObj && !isEd) ? ('box-shadow:inset 3px 0 0 ' + uMarkAccent + ',inset 0 0 0 1px rgba(15,23,42,0.12);') : '';
         var resolvedCellBg = '';
         if (!isEd) {
           if (cellFill) resolvedCellBg = cellFill;
+          else if (uMarkObj) resolvedCellBg = uMarkBg;
           else if (rowFill) resolvedCellBg = rowFill;
           else if (isSel) resolvedCellBg = '#DBEAFE';
           else if (st.bgColor && st.bgColor !== '#FFFFFF') resolvedCellBg = st.bgColor;
           else if (cIdx === 0) resolvedCellBg = (idx % 2 === 1 ? '#FAFBFC' : '#FFFFFF');
         }
-        var bg = resolvedCellBg ? 'background:' + resolvedCellBg + ';' : '';
+        var bg = (resolvedCellBg ? 'background:' + resolvedCellBg + ';' : '') + uMarkShadowCss;
         var align = 'text-align:' + (st.align || ((isFormulaCol(col) || col.type === 'number' || col.type === 'amount' || isCellFrmVal) ? 'right' : 'left')) + ';';
 
         if (col.type === 'checkbox') {
-          rowHtml += '<td class="cell-menu-target cell-selectable' + frozenFirstCls + cellSelClass + '" data-row-id="' + esc(row.id) + '" data-col-id="' + esc(col.id) + '" data-r-idx="' + idx + '" data-c-idx="' + cIdx + '" style="text-align:center;' + bg + '">' +
+          var chkTipAttr = uMarkTipText ? (' title="' + esc(uMarkTipText) + '"') : '';
+          rowHtml += '<td class="cell-menu-target cell-selectable' + frozenFirstCls + cellSelClass + '" data-row-id="' + esc(row.id) + '" data-col-id="' + esc(col.id) + '" data-r-idx="' + idx + '" data-c-idx="' + cIdx + '"' + chkTipAttr + ' style="text-align:center;' + bg + '">' +
+            uMarkDotHtml +
             commentMarkHtml +
             '<input type="checkbox" class="chk-cell" data-row-id="' + esc(row.id) + '" data-col-id="' + esc(col.id) + '" ' + (val ? 'checked' : '') + ((preCtx && preCtx.canEditRow === false) ? ' disabled' : '') + ' />' +
             handleHtml +
@@ -26031,13 +26265,14 @@
                 : ('<button type="button" class="cell-pay-hist-badge is-add" data-pay-hist-row="' + esc(row.id) + '" title="Add Paid Amount with Paid Date (updates Paid, Paid Date &amp; Rominbalce)">+ Pay Date</button>'))
             : '';
           var commentTip = commentObj && commentObj.text ? ' | Comment: ' + commentObj.text : '';
+          var uMarkTipSuffix = uMarkTipText ? (' | ' + uMarkTipText) : '';
           var titleTip = isCellFrmVal
-            ? ' title="Cell Formula: ' + esc(String(val).trim()) + ' (click to edit)' + esc(commentTip) + '"'
+            ? ' title="Cell Formula: ' + esc(String(val).trim()) + ' (click to edit)' + esc(commentTip + uMarkTipSuffix) + '"'
             : (isFrm && col.formulaExpr
-              ? ' title="Formula: =' + esc(col.formulaExpr) + ' (click to edit; drag or right-click for toolbar)' + esc(commentTip) + '"'
+              ? ' title="Formula: =' + esc(col.formulaExpr) + ' (click to edit; drag or right-click for toolbar)' + esc(commentTip + uMarkTipSuffix) + '"'
               : (isCustNameCell
-                ? ' title="Click cell or Statement button to view ' + esc(cleanCustCell) + ' account transactions, all columns & balance' + esc(commentTip) + '"'
-                : ' title="Click to write/edit · Drag, long-press, or right-click for toolbar' + esc(commentTip) + '"'));
+                ? ' title="Click cell or Statement button to view ' + esc(cleanCustCell) + ' account transactions, all columns & balance' + esc(commentTip + uMarkTipSuffix) + '"'
+                : ' title="Click to write/edit · Drag, long-press, or right-click for toolbar' + esc(commentTip + uMarkTipSuffix) + '"'));
           var innerSpanHtml = '<span class="' + ((isAmt || isFrm || isNum || isCellFrmVal) ? 'mono' : '') + (isAmt ? ' cell-amount' : '') + '" style="color:' + esc(effectiveCellColor) + ';font-weight:' + (isCustNameCell ? '700' : fw) + ';font-style:' + fs + ';font-size:' + cellFontSize + 'px;line-height:1.35;">' + esc(dispCellTxt) + '</span>' + payHistBadgeHtml;
           var cellContentHtml = (isCustNameCell && canStmtInCell)
             ? ('<div class="cell-cust-wrap">' + innerSpanHtml + '<button type="button" class="cell-cust-stmt-btn" data-cust-stmt-name="' + esc(cleanCustCell) + '" title="Open ' + esc(cleanCustCell) + ' Statement">' + icon('ledger', 11) + '<span>Statement</span></button></div>')
@@ -26045,6 +26280,7 @@
           var isLongFormulaText = (isFrm || isCellFrmVal) && (String(dispCellTxt || '').length > 26 || /EC:|→|\|/.test(String(dispCellTxt || '')));
           var isNowrapType = !isLongFormulaText && (isAmt || isFrm || isNum || isCellFrmVal || isEffectiveDateCol(col));
           rowHtml += '<td class="cell-clickable cell-menu-target cell-selectable' + frozenFirstCls + (isNowrapType ? ' col-nowrap' : '') + cellSelClass + '" data-row-id="' + esc(row.id) + '" data-col-id="' + esc(col.id) + '" data-r-idx="' + idx + '" data-c-idx="' + cIdx + '"' + titleTip + ' style="cursor:' + (isCustNameCell ? 'pointer' : 'text') + ';' + align + bg + '">' +
+            uMarkDotHtml +
             commentMarkHtml +
             cellContentHtml +
             commentBadgeHtml +
@@ -26376,6 +26612,8 @@
         return;
       }
       var isAdmTbl = isFullWorkspaceAdmin();
+      var userMarksSummary = isAdmTbl && typeof getTableUserEditMarksSummary === 'function' ? getTableUserEditMarksSummary(bot) : null;
+      var showUserEditMarks = Boolean(isAdmTbl && state.hideUserEditHighlights !== true);
       var canAddFileTbl = hasUserPermission('addFile', bot);
       var canInsertTbl = hasUserPermission('insertData', bot);
       var canAddRowsTbl = hasUserPermission('addRows', bot);
@@ -26536,6 +26774,9 @@
               ((canEditTbl || isAdmTbl) ? '<button type="button" class="header-action-btn" id="btn-table-settings" title="Table Settings">' + icon('settings', 14) + '<span>Settings</span></button>' : '') +
               (canAddColsTbl ? '<button type="button" class="header-action-btn" id="btn-table-add-col" title="Add New Column">' + icon('plus', 14) + '<span>' + esc(t('add_column')) + '</span></button>' : '') +
               '<button type="button" class="header-action-btn" id="btn-table-sync" title="Immediately sync table updates">' + icon('refresh', 14) + '<span>' + esc(t('sync')) + '</span></button>' +
+              ((isAdmTbl && userMarksSummary && userMarksSummary.totalCells > 0)
+                ? '<button type="button" class="header-action-btn' + (showUserEditMarks ? ' is-active' : '') + '" id="btn-table-user-marks" title="Show/Hide single-cell fill colors for data added or edited by users" style="' + (showUserEditMarks ? 'background:#FEF08A;border-color:#CA8A04;color:#713F12;' : '') + '"><span>User Edits (' + userMarksSummary.totalCells + ')</span></button>'
+                : '') +
             '</div>' +
             '<div class="dash-subbar-group">' +
               '<button type="button" class="header-action-btn' + (state.tableDesktopFit !== false ? ' is-active' : '') + '" id="btn-table-col-fit" title="Toggle Fit All Columns to PC Screen vs Wide Horizontal Scroll">' + icon('table', 14) + '<span>' + (state.tableDesktopFit !== false ? 'Fit Cols: ON' : 'Wide Scroll') + '</span></button>' +
@@ -26582,6 +26823,24 @@
           '<div style="display:flex;align-items:center;gap:6px;">' +
             '<button type="button" id="btn-edit-active-filter" class="btn btn-outline" style="padding:3px 9px;font-size:11px;background:#fff;">Edit Filter</button>' +
             '<button type="button" id="btn-clear-active-filter" class="btn btn-primary" style="padding:3px 9px;font-size:11px;">Show All ' + bot.rows.length + ' Rows</button>' +
+          '</div>' +
+        '</div>';
+      }
+      if (isAdmTbl && userMarksSummary && userMarksSummary.totalCells > 0 && showUserEditMarks) {
+        html += '<div id="tbl-user-marks-bar" class="user-edit-marks-bar">' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+            '<span style="font-weight:800;">User Edits (' + userMarksSummary.totalCells + ' cell' + (userMarksSummary.totalCells === 1 ? '' : 's') + '):</span>' +
+            userMarksSummary.users.map(function (uRec) {
+              var lbl = uRec.actor + (uRec.tgUn && uRec.actor.indexOf(uRec.tgUn) === -1 ? (' ' + uRec.tgUn) : '') + ' (' + uRec.count + ')';
+              return '<button type="button" class="uem-chip" data-uem-jump-user="' + esc(uRec.key) + '" style="background:' + esc(uRec.color) + ';border-color:' + esc(uRec.accent) + ';" title="Click to jump to next cell added/edited by ' + esc(uRec.actor) + '">' +
+                '<span class="uem-chip-dot" style="background:' + esc(uRec.accent) + ';"></span>' +
+                '<span>' + esc(lbl) + '</span>' +
+              '</button>';
+            }).join('') +
+          '</div>' +
+          '<div style="display:flex;align-items:center;gap:6px;">' +
+            '<button type="button" id="btn-uem-hide" class="btn btn-outline" style="padding:3px 9px;font-size:11px;background:#fff;">Hide</button>' +
+            '<button type="button" id="btn-uem-clear-all" class="btn btn-outline" style="padding:3px 9px;font-size:11px;background:#fff;border-color:#F59E0B;color:#92400E;" title="Clear highlight colors only (keeps all saved cell values)">Clear Marks</button>' +
           '</div>' +
         '</div>';
       }
@@ -26779,7 +27038,7 @@
       }
       var preRowDet = (typeof detectLedgerColumns === 'function') ? detectLedgerColumns(bot) : null;
       var preCustCol = preRowDet ? preRowDet.custCol : ((typeof getTableCustomerCol === 'function') ? getTableCustomerCol(bot) : null);
-      var preRowCtx = { rowDet: preRowDet, custColMatch: preCustCol, canEditRow: canEditTbl, canStmtShow: canStmtTbl };
+      var preRowCtx = { rowDet: preRowDet, custColMatch: preCustCol, canEditRow: canEditTbl, canStmtShow: canStmtTbl, isAdmin: isAdmTbl, showUserEditMarks: showUserEditMarks };
 
       var renderSliceLen = Math.max(0, winEnd - winStart);
       var rowHtmlParts = new Array(renderSliceLen);
@@ -27429,6 +27688,57 @@
         try { localStorage.setItem(STORAGE_TABLE_DESKTOP_FIT, state.tableDesktopFit ? '1' : '0'); } catch (e) {}
         renderTableView(bot);
       };
+      var uMarksToggleBtn = document.getElementById('btn-table-user-marks');
+      if (uMarksToggleBtn) uMarksToggleBtn.onclick = function () {
+        state.hideUserEditHighlights = !(state.hideUserEditHighlights === true);
+        renderTableView(bot);
+      };
+      var uemHideBtn = document.getElementById('btn-uem-hide');
+      if (uemHideBtn) uemHideBtn.onclick = function () {
+        state.hideUserEditHighlights = true;
+        renderTableView(bot);
+      };
+      var uemClearAllBtn = document.getElementById('btn-uem-clear-all');
+      if (uemClearAllBtn) uemClearAllBtn.onclick = function () {
+        var clearedN = clearTableUserEditMarks(bot);
+        if (clearedN > 0) showToast('Cleared ' + clearedN + ' highlight mark(s). All data kept.');
+        renderTableView(bot);
+      };
+      var uemJumpBtns = document.querySelectorAll('[data-uem-jump-user]');
+      for (var ujb = 0; ujb < uemJumpBtns.length; ujb++) {
+        uemJumpBtns[ujb].onclick = function () {
+          var uKey = this.getAttribute('data-uem-jump-user') || '';
+          if (!uKey) return;
+          var sumNow = getTableUserEditMarksSummary(bot);
+          var uRec = sumNow.byUserMap[uKey];
+          if (!uRec || !uRec.cells || !uRec.cells.length) return;
+          if (!state._uemCursorByUser || typeof state._uemCursorByUser !== 'object') state._uemCursorByUser = {};
+          var cKey = bot.id + '::' + uKey;
+          var idxNow = (Number(state._uemCursorByUser[cKey]) || 0) % uRec.cells.length;
+          state._uemCursorByUser[cKey] = idxNow + 1;
+          var targetCell = uRec.cells[idxNow];
+          if (typeof window._tbFlushAllTableRows === 'function') window._tbFlushAllTableRows();
+          var wrapJump = document.querySelector('.table-wrap');
+          if (!wrapJump) return;
+          var trJump = findTableRowElById(wrapJump, targetCell.rowId);
+          if (!trJump) return;
+          var tdJump = null;
+          var tdsInRow = trJump.querySelectorAll('td[data-col-id]');
+          for (var tdi = 0; tdi < tdsInRow.length; tdi++) {
+            if (tdsInRow[tdi].getAttribute('data-col-id') === targetCell.colId) { tdJump = tdsInRow[tdi]; break; }
+          }
+          var scrollTarget = tdJump || trJump;
+          if (scrollTarget.scrollIntoView) {
+            try { scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' }); } catch (e) { scrollTarget.scrollIntoView(true); }
+          }
+          if (tdJump) {
+            tdJump.classList.remove('uem-cell-pulse');
+            void tdJump.offsetWidth;
+            tdJump.classList.add('uem-cell-pulse');
+          }
+          showToast(uRec.actor + ' · Cell ' + (idxNow + 1) + '/' + uRec.cells.length);
+        };
+      }
       var applyTableZoom = function (nextZoom) {
         var clamped = Math.max(0.6, Math.min(1.6, Math.round((Number(nextZoom) || 1) * 10) / 10));
         state.tableZoom = clamped;
@@ -29514,10 +29824,17 @@
               if (!guardWriteAction('Paste Row', 'insertData', bot)) return;
               bot.columns.forEach(function (c) {
                 var k = String(c.name || '').trim().toLowerCase();
+                var prevPv = targetRow[c.id];
+                var didPaste = false;
                 if (state.rowClipboard.byId && Object.prototype.hasOwnProperty.call(state.rowClipboard.byId, c.id)) {
                   targetRow[c.id] = state.rowClipboard.byId[c.id];
+                  didPaste = true;
                 } else if (state.rowClipboard.byName && Object.prototype.hasOwnProperty.call(state.rowClipboard.byName, k)) {
                   targetRow[c.id] = state.rowClipboard.byName[k];
+                  didPaste = true;
+                }
+                if (didPaste && String(prevPv === undefined || prevPv === null ? '' : prevPv) !== String(targetRow[c.id] === undefined || targetRow[c.id] === null ? '' : targetRow[c.id])) {
+                  stampCellEditTimestamp(targetRow, c.id, nowIso, { action: 'EDIT' });
                 }
               });
               targetRow._actor = getCurrentActor();
@@ -29538,6 +29855,9 @@
                   pastedRow[c.id] = state.rowClipboard.byId[c.id];
                 } else if (state.rowClipboard.byName && Object.prototype.hasOwnProperty.call(state.rowClipboard.byName, k)) {
                   pastedRow[c.id] = state.rowClipboard.byName[k];
+                }
+                if (pastedRow[c.id] !== undefined && pastedRow[c.id] !== null && String(pastedRow[c.id]) !== '') {
+                  stampCellEditTimestamp(pastedRow, c.id, nowIso, { action: 'ADD' });
                 }
               });
               var prevPasteInsFrontier = (typeof getEffectiveFrontierRow1 === 'function') ? getEffectiveFrontierRow1(bot) : bot.rows.length;
@@ -49505,6 +49825,17 @@
           bot.rows.push(nr);
         }
       }
+      if (typeof stampCellEditTimestamp === 'function' && Array.isArray(bot.columns)) {
+        var stampAddRows = [nr];
+        if (typeof nrPay !== 'undefined' && nrPay) stampAddRows.push(nrPay);
+        stampAddRows.forEach(function (srObj) {
+          bot.columns.forEach(function (scObj) {
+            if (scObj && scObj.id && srObj[scObj.id] !== undefined && srObj[scObj.id] !== null && String(srObj[scObj.id]) !== '') {
+              stampCellEditTimestamp(srObj, scObj.id, nowIso, { action: 'ADD' });
+            }
+          });
+        });
+      }
 
       recalculateLedgerBotBalances(bot);
       if (typeof syncAutoFormulasOnDataEdited === 'function') syncAutoFormulasOnDataEdited(bot);
@@ -49816,17 +50147,31 @@
       row._updatedAt = nowIso;
 
       if (det.payAmtCol && !isFormulaCol(det.payAmtCol)) {
-        row[det.payAmtCol.id] = cleanHist.length > 0 ? totalPaidVal : '';
+        var prevPayAmtV = row[det.payAmtCol.id];
+        var nextPayAmtV = cleanHist.length > 0 ? totalPaidVal : '';
+        row[det.payAmtCol.id] = nextPayAmtV;
+        if (String(prevPayAmtV === undefined || prevPayAmtV === null ? '' : prevPayAmtV) !== String(nextPayAmtV)) {
+          stampCellEditTimestamp(row, det.payAmtCol.id, nowIso, { action: 'EDIT' });
+        }
       }
       if (det.payDateCol) {
+        var prevPayDateV = row[det.payDateCol.id];
         row[det.payDateCol.id] = latestDateStr;
         if (latestDateStr) row._dateEdited = true;
+        if (String(prevPayDateV === undefined || prevPayDateV === null ? '' : prevPayDateV) !== String(latestDateStr)) {
+          stampCellEditTimestamp(row, det.payDateCol.id, nowIso, { action: 'EDIT' });
+        }
       }
 
       var activeSaleCol = det.saleAmtCol || det.genericTotalCol;
       var sAmt = activeSaleCol ? readLedgerNumericCell(row, activeSaleCol, bot) : 0;
       if (det.balCol && !isFormulaCol(det.balCol) && sAmt > 0) {
-        row[det.balCol.id] = roundEtb2(sAmt - totalPaidVal);
+        var prevBalV = row[det.balCol.id];
+        var nextBalV = roundEtb2(sAmt - totalPaidVal);
+        row[det.balCol.id] = nextBalV;
+        if (String(prevBalV === undefined || prevBalV === null ? '' : prevBalV) !== String(nextBalV)) {
+          stampCellEditTimestamp(row, det.balCol.id, nowIso, { action: 'EDIT' });
+        }
       }
 
       if (isLedgerBot(bot) && typeof recalculateLedgerBotBalances === 'function') {
