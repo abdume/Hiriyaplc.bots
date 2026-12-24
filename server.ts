@@ -2010,11 +2010,16 @@ function upsertServerTrackedUser(input: {
     );
   }
   if (!existing && devId) {
-    existing = activityStore.users.find(
-      (u) =>
+    existing = activityStore.users.find((u) => {
+      if (tgId && u.telegramId && normKey(u.telegramId) !== normKey(tgId)) return false;
+      if (tgId && !u.telegramId && u.source !== 'Telegram') return false;
+      if (!tgId && u.telegramId && input.source !== 'Telegram') return false;
+      if (actorRaw && u.actor && normKey(u.actor) !== normKey(actorRaw) && !normKey(u.id).startsWith('dev_')) return false;
+      return (
         (u.deviceId && normKey(u.deviceId) === normKey(devId)) ||
-        (Array.isArray(u.deviceIds) && u.deviceIds.some((d) => normKey(d) === normKey(devId))),
-    );
+        (Array.isArray(u.deviceIds) && u.deviceIds.some((d) => normKey(d) === normKey(devId)))
+      );
+    });
   }
 
   const isNew = !existing;
@@ -2102,7 +2107,7 @@ function upsertServerTrackedUser(input: {
   const actUp = String(input.action || '').toUpperCase();
   if (input.action) existing.lastAction = input.action;
   if (input.botName) existing.lastBotName = input.botName;
-  if (actUp === 'OPEN') {
+  if (actUp === 'OPEN' || actUp === 'APP_OPEN') {
     existing.opens = (existing.opens || 0) + 1;
     const prevOpenMs = existing.lastOpenedAt ? Date.parse(existing.lastOpenedAt) || 0 : 0;
     if (seenMs >= prevOpenMs) {

@@ -9957,7 +9957,7 @@
             cloudEmail: cloudSnapHb.cloudEmail,
             lastCloudSyncAt: cloudSnapHb.lastCloudSyncAt,
             deltaSeconds: document.hidden ? 0 : (Number(explicitDeltaSec) || 0),
-            skipIncrementIfKnown: actionOpt !== 'OPEN' && actionOpt !== 'ADD' && actionOpt !== 'EDIT' && actionOpt !== 'DELETE'
+            skipIncrementIfKnown: actionOpt !== 'OPEN' && actionOpt !== 'APP_OPEN' && actionOpt !== 'ADD' && actionOpt !== 'EDIT' && actionOpt !== 'DELETE'
           });
         }
         if (actionOpt === 'APP_OPEN' || optsClient.appOpened) {
@@ -12938,13 +12938,18 @@
       var realDevId = meta.deviceId || dev.deviceId || '';
       var realDevLabel = meta.deviceLabel || (dev.deviceLabel && dev.deviceLabel !== 'Browser' ? dev.deviceLabel : '');
       var u = state.workspaceUsers.find(function (x) {
-        return (meta.ruleId && x.ruleId && String(x.ruleId) === String(meta.ruleId)) ||
-          (meta.telegramId && x.telegramId && String(x.telegramId) === String(meta.telegramId)) ||
-          (meta.telegramUsername && x.telegramUsername && normalizeAccessIdentityToken(x.telegramUsername) === normalizeAccessIdentityToken(meta.telegramUsername)) ||
-          (meta.deviceId && x.deviceId && String(x.deviceId) === String(meta.deviceId)) ||
-          String(x.id || '').toLowerCase() === lower ||
-          String(x.actor || '').toLowerCase() === lower ||
-          String(x.label || '').toLowerCase() === lower;
+        if (!x) return false;
+        if (meta.ruleId && x.ruleId && String(x.ruleId) === String(meta.ruleId)) return true;
+        if (meta.telegramId && x.telegramId) return String(x.telegramId) === String(meta.telegramId);
+        if (meta.telegramId && !x.telegramId && x.source !== 'Telegram' && String(x.actor || '').toLowerCase() !== lower && String(x.id || '').toLowerCase() !== lower) return false;
+        if (!meta.telegramId && x.telegramId && !isTg) return false;
+        if (meta.telegramUsername && x.telegramUsername && normalizeAccessIdentityToken(x.telegramUsername) === normalizeAccessIdentityToken(meta.telegramUsername)) return true;
+        if (String(x.id || '').toLowerCase() === lower || String(x.actor || '').toLowerCase() === lower || String(x.label || '').toLowerCase() === lower) return true;
+        if (meta.deviceId && x.deviceId && String(x.deviceId) === String(meta.deviceId)) {
+          if (x.actor && norm && String(x.actor).toLowerCase() !== lower && String(x.id || '').indexOf('dev_') !== 0 && norm.indexOf('dev_') !== 0) return false;
+          return true;
+        }
+        return false;
       });
       var nowIso = meta.timestamp ? String(meta.timestamp) : new Date().toISOString();
       var nowMs = Date.parse(nowIso) || Date.now();
@@ -12999,7 +13004,7 @@
       if (actUp) u.lastAction = actUp;
       if (botName) u.lastBotName = botName;
       if (!meta.skipIncrementIfKnown || isNewUser) {
-        if (actUp === 'OPEN') u.opens = (u.opens || 0) + 1;
+        if (actUp === 'OPEN' || actUp === 'APP_OPEN') u.opens = (u.opens || 0) + 1;
         else if (actUp === 'ADD') u.adds = (u.adds || 0) + 1;
         else if (actUp === 'EDIT') u.edits = (u.edits || 0) + 1;
         else if (actUp === 'DELETE') u.deletes = (u.deletes || 0) + 1;
@@ -13018,7 +13023,7 @@
         var nextInsMs = Date.parse(meta.lastInsertAt) || 0;
         if (nextInsMs >= prevInsMs && nextInsMs > 0) u.lastInsertAt = String(meta.lastInsertAt);
       }
-      if (actUp === 'OPEN') {
+      if (actUp === 'OPEN' || actUp === 'APP_OPEN') {
         var prevOpenMs = u.lastOpenedAt ? (Date.parse(u.lastOpenedAt) || 0) : 0;
         if (nowMs >= prevOpenMs) {
           u.lastOpenedAt = nowIso;
@@ -21021,7 +21026,7 @@
           if (prevSig !== nextSig) changed = true;
         }
       });
-      if (changed) state.workspaceUsers = merged.slice(0, 120);
+      if (changed) state.workspaceUsers = merged.slice(0, 400);
       return changed;
     }
 
@@ -21031,7 +21036,7 @@
         homepageReceipts: (state.adminConfig && state.adminConfig.userHomepageReceipts && typeof state.adminConfig.userHomepageReceipts === 'object')
           ? state.adminConfig.userHomepageReceipts
           : {},
-        workspaceUsers: (state.workspaceUsers || []).slice(0, 120),
+        workspaceUsers: (state.workspaceUsers || []).slice(0, 400),
         logs: (state.auditLogs || []).slice(0, 1500),
         updatedAt: new Date().toISOString()
       };
@@ -24851,7 +24856,7 @@
       var dashOverdueTgBtn = document.getElementById('btn-dash-overdue-tg');
       if (dashOverdueTgBtn) dashOverdueTgBtn.onclick = function () {
         if (!isFullWorkspaceAdmin()) return;
-        var preFld = (state.selectedFolder && state.selectedFolder !== 'all') ? state.selectedFolder : (state.activeBotId ? ('bot:' + state.activeBotId) : '');
+        var preFld = typeof getPreferredOverdueScope === 'function' ? getPreferredOverdueScope() : (state.activeBotId ? ('bot:' + state.activeBotId) : ((state.selectedFolder && state.selectedFolder !== 'all') ? state.selectedFolder : ''));
         openModal('overdue_telegram', { folder: preFld });
       };
 
@@ -25379,7 +25384,7 @@
       if (sbNtf) sbNtf.onclick = function () { openModal('notifications', { tab: 'inbox' }); };
       var sbOverdueTg = document.getElementById('sb-nav-overdue-tg');
       if (sbOverdueTg) sbOverdueTg.onclick = function () {
-        var preFld = (state.selectedFolder && state.selectedFolder !== 'all') ? state.selectedFolder : (state.activeBotId ? ('bot:' + state.activeBotId) : '');
+        var preFld = typeof getPreferredOverdueScope === 'function' ? getPreferredOverdueScope() : (state.activeBotId ? ('bot:' + state.activeBotId) : ((state.selectedFolder && state.selectedFolder !== 'all') ? state.selectedFolder : ''));
         openModal('overdue_telegram', { folder: preFld });
       };
       var sbHlp = document.getElementById('sb-nav-help');
@@ -32690,7 +32695,7 @@
           else if (v === 'all_bots') { closeFocusedFolder(); state.activeBotId = null; renderApp(); }
           else if (v === 'cyber_control') openModal('cyber_control', { tab: 'control' });
           else if (v === 'notifications') openModal('notifications', { tab: 'inbox' });
-          else if (v === 'overdue_telegram') openModal('overdue_telegram', { folder: (state.selectedFolder && state.selectedFolder !== 'all') ? state.selectedFolder : (state.activeBotId ? ('bot:' + state.activeBotId) : '') });
+          else if (v === 'overdue_telegram') openModal('overdue_telegram', { folder: (typeof getPreferredOverdueScope === 'function' ? getPreferredOverdueScope() : (state.activeBotId ? ('bot:' + state.activeBotId) : ((state.selectedFolder && state.selectedFolder !== 'all') ? state.selectedFolder : ''))) });
           else if (v === 'admin') openModal('admin', { tab: 'settings' });
           else if (v === 'access_code') openModal('access_code');
           else if (v === 'folder_lock') openModal('folder_lock');
@@ -42891,16 +42896,42 @@
       var syncMs = u.lastCloudSyncAt ? (Date.parse(u.lastCloudSyncAt) || 0) : 0;
       var insMs = u.lastInsertAt ? (Date.parse(u.lastInsertAt) || 0) : 0;
       var chgMs = u.lastChangedAt ? (Date.parse(u.lastChangedAt) || 0) : 0;
+      var openMs = u.lastOpenedAt ? (Date.parse(u.lastOpenedAt) || 0) : 0;
+      var hpMs = u.homepageSeenAt ? (Date.parse(u.homepageSeenAt) || 0) : 0;
+      var latestOpenMs = Math.max(openMs, hpMs);
       var latestInsertMs = Math.max(insMs, chgMs);
       var latestInsertAt = latestInsertMs > 0 ? new Date(latestInsertMs).toISOString() : '';
+      var latestOpenAt = latestOpenMs > 0 ? new Date(latestOpenMs).toISOString() : '';
       var lastSeenMs = u.lastSeen ? (Date.parse(u.lastSeen) || 0) : 0;
       var nowMs = Date.now();
       var isCloudSyncRecent = syncMs > 0 && (nowMs - syncMs) <= 30 * 60 * 1000;
       var isCloudConnected = Boolean(u.cloudConnected || isCloudLogin || syncMs > 0);
+      var totalOpens = Number(u.opens) || 0;
       var totalChanges = (Number(u.adds) || 0) + (Number(u.edits) || 0) + (Number(u.deletes) || 0);
       var hasInsert = Boolean(latestInsertMs > 0 || totalChanges > 0);
-      var isActive = !isBlocked && (isCloudLogin || isCloudConnected || isLiveNow || hasInsert);
-      var statusLabel = 'Active User';
+      var hasOpened = Boolean(totalOpens > 0 || latestOpenMs > 0 || lastSeenMs > 0);
+      var srcStr = String(u.source || '').toLowerCase();
+      var platStr = String(u.platform || '').toLowerCase();
+      var actorStr = String(u.actor || u.id || '').trim();
+      var isTelegram = Boolean(
+        u.telegramId ||
+        u.telegramUsername ||
+        srcStr.indexOf('telegram') !== -1 ||
+        platStr.indexOf('telegram') !== -1 ||
+        /^@\w+/.test(actorStr) ||
+        /^tg_\d+$/i.test(actorStr) ||
+        /^-?\d{5,}$/.test(actorStr)
+      );
+      var isBrowser = Boolean(
+        !isTelegram ||
+        srcStr.indexOf('browser') !== -1 ||
+        platStr.indexOf('browser') !== -1 ||
+        platStr.indexOf('phone') !== -1 ||
+        platStr.indexOf('desktop') !== -1 ||
+        Boolean(u.deviceId)
+      );
+      var isActive = !isBlocked && (isCloudLogin || isCloudConnected || isLiveNow || hasInsert || hasOpened || isTelegram);
+      var statusLabel = 'App Opened';
       var statusBg = '#F1F5F9';
       var statusColor = '#334155';
       var statusBorder = '#CBD5E1';
@@ -42909,6 +42940,36 @@
         statusBg = '#DCFCE7';
         statusColor = '#166534';
         statusBorder = '#86EFAC';
+      } else if (hasInsert && isLiveNow) {
+        statusLabel = 'Edited · Live Now';
+        statusBg = '#DCFCE7';
+        statusColor = '#166534';
+        statusBorder = '#86EFAC';
+      } else if (isLiveNow) {
+        statusLabel = 'Live Online';
+        statusBg = '#ECFDF5';
+        statusColor = '#047857';
+        statusBorder = '#6EE7B7';
+      } else if (hasInsert && isTelegram) {
+        statusLabel = 'Telegram · Edited';
+        statusBg = '#E0F2FE';
+        statusColor = '#075985';
+        statusBorder = '#7DD3FC';
+      } else if (isTelegram && isCloudConnected) {
+        statusLabel = 'Telegram · Cloud';
+        statusBg = '#E0F2FE';
+        statusColor = '#075985';
+        statusBorder = '#7DD3FC';
+      } else if (isTelegram) {
+        statusLabel = hasOpened ? 'Telegram · Opened' : 'Telegram User';
+        statusBg = '#E0F2FE';
+        statusColor = '#0369A1';
+        statusBorder = '#BAE6FD';
+      } else if (hasInsert && isCloudConnected) {
+        statusLabel = 'Cloud + Data Edit';
+        statusBg = '#EDE9FE';
+        statusColor = '#5B21B6';
+        statusBorder = '#C4B5FD';
       } else if (isCloudLogin) {
         statusLabel = 'Cloud Login';
         statusBg = '#DBEAFE';
@@ -42919,33 +42980,23 @@
         statusBg = '#CCFBF1';
         statusColor = '#115E59';
         statusBorder = '#5EEAD4';
-      } else if (hasInsert && isCloudConnected) {
-        statusLabel = 'Cloud + Data Insert';
-        statusBg = '#EDE9FE';
-        statusColor = '#5B21B6';
-        statusBorder = '#C4B5FD';
+      } else if (hasInsert) {
+        statusLabel = 'Browser · Edited';
+        statusBg = '#FEF3C7';
+        statusColor = '#92400E';
+        statusBorder = '#FCD34D';
       } else if (isCloudConnected) {
         statusLabel = 'Cloud Connected';
         statusBg = '#E0F2FE';
         statusColor = '#075985';
         statusBorder = '#7DD3FC';
-      } else if (hasInsert && isLiveNow) {
-        statusLabel = 'Data Insert · Live';
-        statusBg = '#FEF3C7';
-        statusColor = '#92400E';
-        statusBorder = '#FCD34D';
-      } else if (isLiveNow) {
-        statusLabel = 'Live Online';
-        statusBg = '#ECFDF5';
-        statusColor = '#047857';
-        statusBorder = '#6EE7B7';
-      } else if (hasInsert) {
-        statusLabel = 'Data Insert';
-        statusBg = '#FEF3C7';
-        statusColor = '#92400E';
-        statusBorder = '#FCD34D';
+      } else if (hasOpened) {
+        statusLabel = 'Browser · Opened';
+        statusBg = '#F1F5F9';
+        statusColor = '#334155';
+        statusBorder = '#CBD5E1';
       }
-      var latestStampMs = Math.max(lastSeenMs, syncMs, latestInsertMs);
+      var latestStampMs = Math.max(lastSeenMs, syncMs, latestInsertMs, latestOpenMs);
       var latestStamp = latestStampMs > 0 ? new Date(latestStampMs).toISOString() : (u.lastSeen || '');
       return {
         isActive: isActive,
@@ -42955,8 +43006,13 @@
         isCloudConnected: isCloudConnected,
         isCloudSyncRecent: isCloudSyncRecent,
         hasInsert: hasInsert,
+        hasOpened: hasOpened,
+        isTelegram: isTelegram,
+        isBrowser: isBrowser,
+        totalOpens: totalOpens,
         totalChanges: totalChanges,
         latestInsertAt: latestInsertAt,
+        latestOpenAt: latestOpenAt,
         latestStamp: latestStamp,
         latestStampMs: latestStampMs,
         statusLabel: statusLabel,
@@ -42971,11 +43027,241 @@
       var devNow = (typeof detectClientDeviceInfo === 'function') ? detectClientDeviceInfo() : {};
       var idNow = (typeof getClientIdentityDetails === 'function') ? getClientIdentityDetails() : {};
       var cloudNow = getCurrentCloudStatusSnapshot();
-      var enriched = list.map(function (orig) {
+      var blockedRecords = list.filter(function (x) { return x && x.blocked; });
+      var isActorBlockedInMap = function (rec) {
+        if (!rec) return false;
+        if (rec.blocked) return true;
+        var keys = [rec.telegramId, rec.telegramUsername, rec.cloudEmail, rec.actor, rec.id, rec.deviceId].filter(Boolean);
+        return blockedRecords.some(function (bu) {
+          return keys.some(function (k) {
+            if (typeof matchesUserRecordKey === 'function') return matchesUserRecordKey(bu, k);
+            return String(bu.id || '').toLowerCase() === String(k).toLowerCase();
+          });
+        });
+      };
+
+      var merged = [];
+      var findExistingActiveRec = function (cand) {
+        var cTg = cand.telegramId ? String(cand.telegramId).trim() : '';
+        var cUn = cand.telegramUsername ? String(cand.telegramUsername).replace(/^@/, '').trim().toLowerCase() : '';
+        var cEm = cand.cloudEmail ? String(cand.cloudEmail).trim().toLowerCase() : '';
+        var cAct = String(cand.actor || cand.id || '').trim().toLowerCase();
+        var cDev = cand.deviceId ? String(cand.deviceId).trim() : '';
+        var cRule = cand.ruleId ? String(cand.ruleId).trim() : '';
+        for (var i = 0; i < merged.length; i++) {
+          var ex = merged[i];
+          var eTg = ex.telegramId ? String(ex.telegramId).trim() : '';
+          var eUn = ex.telegramUsername ? String(ex.telegramUsername).replace(/^@/, '').trim().toLowerCase() : '';
+          var eEm = ex.cloudEmail ? String(ex.cloudEmail).trim().toLowerCase() : '';
+          var eAct = String(ex.actor || ex.id || '').trim().toLowerCase();
+          var eDev = ex.deviceId ? String(ex.deviceId).trim() : '';
+          var eRule = ex.ruleId ? String(ex.ruleId).trim() : '';
+          if (cTg && eTg) { if (cTg === eTg) return ex; continue; }
+          if (cUn && eUn) { if (cUn === eUn) return ex; continue; }
+          if (cRule && eRule && cRule === eRule) return ex;
+          if (cEm && eEm && cEm === eEm) return ex;
+          if (cAct && eAct && cAct === eAct) {
+            if ((cTg && eTg && cTg !== eTg) || (cEm && eEm && cEm !== eEm)) continue;
+            return ex;
+          }
+          if (cDev && eDev && cDev === eDev && !cTg && !eTg) {
+            if (cAct && eAct && cAct !== eAct && cAct.indexOf('dev_') !== 0 && eAct.indexOf('dev_') !== 0 && cAct !== 'local user' && eAct !== 'local user') continue;
+            return ex;
+          }
+        }
+        return null;
+      };
+
+      var mergeIntoPool = function (raw) {
+        if (!raw || raw.blocked) return;
+        var normRec = Object.assign({}, raw);
+        var actTxt = String(normRec.actor || normRec.label || normRec.telegramUsername || normRec.telegramId || normRec.cloudEmail || normRec.deviceId || '').trim();
+        if (!actTxt) return;
+        if (!normRec.id) normRec.id = normRec.telegramId ? ('tg_' + normRec.telegramId) : actTxt;
+        if (!normRec.actor) normRec.actor = actTxt;
+        if (!normRec.label) normRec.label = normRec.telegramFullName || actTxt;
+        var ex = findExistingActiveRec(normRec);
+        if (!ex) {
+          merged.push(normRec);
+          return;
+        }
+        if (typeof mergeWorkspaceUserRecordFields === 'function') {
+          mergeWorkspaceUserRecordFields(ex, normRec);
+        } else {
+          if ((normRec.opens || 0) > (ex.opens || 0)) ex.opens = normRec.opens;
+          if ((normRec.adds || 0) > (ex.adds || 0)) ex.adds = normRec.adds;
+          if ((normRec.edits || 0) > (ex.edits || 0)) ex.edits = normRec.edits;
+          if ((normRec.deletes || 0) > (ex.deletes || 0)) ex.deletes = normRec.deletes;
+        }
+        if (normRec.telegramId && !ex.telegramId) ex.telegramId = normRec.telegramId;
+        if (normRec.telegramUsername && !ex.telegramUsername) ex.telegramUsername = normRec.telegramUsername;
+        if (normRec.telegramFullName && !ex.telegramFullName) ex.telegramFullName = normRec.telegramFullName;
+        if (normRec.label && (!ex.label || /^dev_/i.test(ex.label) || /^\d+$/.test(ex.label))) ex.label = normRec.label;
+        if (normRec.deviceId && !ex.deviceId) ex.deviceId = normRec.deviceId;
+        if (normRec.deviceLabel && (!ex.deviceLabel || ex.deviceLabel === 'Browser')) ex.deviceLabel = normRec.deviceLabel;
+        if (normRec.source === 'Telegram' || normRec.platform === 'Telegram') {
+          ex._seenTelegram = true;
+        }
+        if (normRec.source && String(normRec.source).toLowerCase().indexOf('browser') !== -1) {
+          ex._seenBrowser = true;
+        }
+      };
+
+      // 1. Tracked workspace users
+      list.forEach(function (orig) {
+        if (!orig || orig.blocked) return;
+        mergeIntoPool(orig);
+      });
+
+      // 2. Synthesize & enrich ALL Telegram and Browser users from auditLogs (300 days)
+      var logAggMap = {};
+      var allLogs = Array.isArray(state.auditLogs) ? state.auditLogs : [];
+      for (var li = 0; li < allLogs.length; li++) {
+        var lg = allLogs[li];
+        if (!lg) continue;
+        var actUp = String(lg.action || '').toUpperCase();
+        if (actUp !== 'OPEN' && actUp !== 'APP_OPEN' && actUp !== 'ADD' && actUp !== 'EDIT' && actUp !== 'DELETE' && actUp !== 'AUTH' && actUp !== 'SYNC' && actUp !== 'TRANSMIT') continue;
+        var lgTgId = lg.telegramId ? String(lg.telegramId).trim() : '';
+        var lgTgUn = lg.telegramUsername ? String(lg.telegramUsername).trim() : '';
+        var lgActor = String(lg.actor || lg.telegramFullName || lgTgUn || lgTgId || '').trim();
+        if (!lgActor && !lgTgId && !lg.deviceId) continue;
+        var lgKey = lgTgId
+          ? ('tg:' + lgTgId)
+          : (lgTgUn
+              ? ('un:' + lgTgUn.replace(/^@/, '').toLowerCase())
+              : ('ac:' + lgActor.toLowerCase()));
+        var agg = logAggMap[lgKey];
+        if (!agg) {
+          var lgSrc = String(lg.source || (lgTgId || lgTgUn ? 'Telegram' : 'Browser'));
+          var lgIsTg = Boolean(lgTgId || lgTgUn || lgSrc.toLowerCase().indexOf('telegram') !== -1 || String(lg.platform || '').toLowerCase().indexOf('telegram') !== -1);
+          agg = {
+            id: lgTgId ? ('tg_' + lgTgId) : (lgActor || lg.deviceId || lgKey),
+            label: lg.telegramFullName || lgActor || lgTgUn || lgTgId || lg.deviceId,
+            actor: lgActor || lgTgUn || lgTgId || lg.deviceId,
+            source: lgIsTg ? 'Telegram' : lgSrc,
+            platform: lgIsTg ? 'Telegram' : (lg.platform || 'Browser'),
+            deviceId: lg.deviceId || '',
+            deviceLabel: lg.deviceLabel || (lgIsTg ? 'Telegram App / Bot' : 'Browser'),
+            telegramId: lgTgId,
+            telegramUsername: lgTgUn,
+            telegramFullName: lg.telegramFullName || '',
+            ruleId: lg.ruleId || '',
+            blocked: false,
+            opens: 0,
+            adds: 0,
+            edits: 0,
+            deletes: 0,
+            firstSeen: lg.timestamp || '',
+            lastSeen: lg.timestamp || '',
+            lastOpenedAt: '',
+            lastChangedAt: '',
+            lastInsertAt: '',
+            lastBotName: lg.botName || '',
+            lastChangedBotName: '',
+            lastChangeAction: '',
+            _fromLogs: true
+          };
+          logAggMap[lgKey] = agg;
+        }
+        var lgTs = lg.timestamp || '';
+        var lgMs = lgTs ? (Date.parse(lgTs) || 0) : 0;
+        var prevLastMs = agg.lastSeen ? (Date.parse(agg.lastSeen) || 0) : 0;
+        var prevFirstMs = agg.firstSeen ? (Date.parse(agg.firstSeen) || 0) : 0;
+        if (lgMs >= prevLastMs && lgTs) {
+          agg.lastSeen = lgTs;
+          if (lg.botName && lg.botName !== 'Workspace') agg.lastBotName = lg.botName;
+          if (lg.deviceLabel && (!agg.deviceLabel || agg.deviceLabel === 'Browser')) agg.deviceLabel = lg.deviceLabel;
+          if (lg.deviceId && !agg.deviceId) agg.deviceId = lg.deviceId;
+        }
+        if (lgMs > 0 && (!prevFirstMs || lgMs < prevFirstMs)) agg.firstSeen = lgTs;
+        if (actUp === 'OPEN' || actUp === 'APP_OPEN') {
+          agg.opens++;
+          var prevOpMs = agg.lastOpenedAt ? (Date.parse(agg.lastOpenedAt) || 0) : 0;
+          if (lgMs >= prevOpMs && lgTs) agg.lastOpenedAt = lgTs;
+        } else if (actUp === 'ADD' || actUp === 'EDIT' || actUp === 'DELETE') {
+          if (actUp === 'ADD') agg.adds++;
+          else if (actUp === 'EDIT') agg.edits++;
+          else if (actUp === 'DELETE') agg.deletes++;
+          var prevChMs = agg.lastChangedAt ? (Date.parse(agg.lastChangedAt) || 0) : 0;
+          if (lgMs >= prevChMs && lgTs) {
+            agg.lastChangedAt = lgTs;
+            agg.lastInsertAt = lgTs;
+            agg.lastChangeAction = actUp;
+            if (lg.botName) agg.lastChangedBotName = lg.botName;
+          }
+        }
+      }
+      Object.keys(logAggMap).forEach(function (lk) {
+        var aggRec = logAggMap[lk];
+        if (!isActorBlockedInMap(aggRec)) mergeIntoPool(aggRec);
+      });
+
+      // 3. Include users from Homepage Receipts (who opened the app homepage)
+      var receipts = (state.adminConfig && state.adminConfig.userHomepageReceipts && typeof state.adminConfig.userHomepageReceipts === 'object')
+        ? state.adminConfig.userHomepageReceipts
+        : {};
+      Object.keys(receipts).forEach(function (rk) {
+        var rc = receipts[rk];
+        if (!rc || typeof rc !== 'object') return;
+        var rcRec = {
+          id: rc.telegramId ? ('tg_' + rc.telegramId) : (rc.actor || rc.ruleLabel || rc.deviceId || rk),
+          label: rc.ruleLabel || rc.actor || rc.telegramUsername || rc.telegramId || rk,
+          actor: rc.actor || rc.ruleLabel || rc.telegramUsername || rc.telegramId || rk,
+          ruleId: rc.ruleId || '',
+          source: rc.telegramId ? 'Telegram' : (rc.source || 'Browser'),
+          platform: rc.telegramId ? 'Telegram' : (rc.platform || 'Browser'),
+          deviceId: rc.deviceId || '',
+          deviceLabel: rc.deviceLabel || (rc.telegramId ? 'Telegram App' : 'Browser'),
+          telegramId: rc.telegramId ? String(rc.telegramId) : '',
+          telegramUsername: rc.telegramUsername || '',
+          blocked: false,
+          opens: 1,
+          adds: 0,
+          edits: 0,
+          deletes: 0,
+          homepageSeenAt: rc.seenAt || rc.updatedAt || '',
+          lastOpenedAt: rc.seenAt || rc.updatedAt || '',
+          lastSeen: rc.seenAt || rc.updatedAt || ''
+        };
+        if (!isActorBlockedInMap(rcRec)) mergeIntoPool(rcRec);
+      });
+
+      // 4. Include known Telegram Bot /start users
+      var knownChats = (state.adminConfig && Array.isArray(state.adminConfig.telegramKnownChats))
+        ? state.adminConfig.telegramKnownChats
+        : [];
+      knownChats.forEach(function (kc) {
+        if (!kc || !kc.chatId) return;
+        var lbl = String(kc.label || kc.chatId).trim();
+        var atM = lbl.match(/@([a-zA-Z0-9_]+)/);
+        var uname = atM ? ('@' + atM[1]) : '';
+        var cleanName = lbl.replace(/\(\s*-?\d+\s*\)/g, '').replace(/@[a-zA-Z0-9_]+/g, '').trim() || uname || String(kc.chatId);
+        var kcRec = {
+          id: 'tg_' + String(kc.chatId),
+          label: cleanName,
+          actor: uname || cleanName || String(kc.chatId),
+          source: 'Telegram',
+          platform: 'Telegram',
+          deviceLabel: 'Telegram Bot Chat',
+          telegramId: String(kc.chatId),
+          telegramUsername: uname,
+          telegramFullName: cleanName,
+          blocked: false,
+          opens: 0,
+          adds: 0,
+          edits: 0,
+          deletes: 0,
+          lastSeen: kc.updatedAt || ''
+        };
+        if (!isActorBlockedInMap(kcRec)) mergeIntoPool(kcRec);
+      });
+
+      var enriched = merged.map(function (orig) {
         if (!orig) return null;
         var u = Object.assign({}, orig);
         var isSelf = Boolean(
-          (idNow.deviceId && u.deviceId && String(u.deviceId) === String(idNow.deviceId)) ||
+          (idNow.telegramId && u.telegramId && String(u.telegramId) === String(idNow.telegramId)) ||
+          (!idNow.telegramId && !u.telegramId && idNow.deviceId && u.deviceId && String(u.deviceId) === String(idNow.deviceId)) ||
           (idNow.actor && u.actor && String(u.actor).toLowerCase() === String(idNow.actor).toLowerCase()) ||
           (idNow.actor && u.id && String(u.id).toLowerCase() === String(idNow.actor).toLowerCase())
         );
@@ -43003,26 +43289,29 @@
       }).filter(function (entry) { return entry && entry.meta.isActive; });
 
       var hasSelf = enriched.some(function (e) {
-        return (idNow.deviceId && e.user.deviceId && String(e.user.deviceId) === String(idNow.deviceId)) ||
+        return (idNow.telegramId && e.user.telegramId && String(e.user.telegramId) === String(idNow.telegramId)) ||
+          (idNow.deviceId && e.user.deviceId && String(e.user.deviceId) === String(idNow.deviceId)) ||
           (idNow.actor && String(e.user.id || e.user.actor || '').toLowerCase() === String(idNow.actor).toLowerCase());
       });
-      if (!hasSelf && !isCurrentUserRevoked() && (cloudNow.cloudConnected || cloudNow.cloudLoggedIn || idNow.actor)) {
+      if (!hasSelf && !isCurrentUserRevoked() && (cloudNow.cloudConnected || cloudNow.cloudLoggedIn || idNow.actor || idNow.telegramId)) {
         var selfRec = {
-          id: idNow.actor || idNow.deviceId || 'current_user',
-          label: idNow.actor || cloudNow.cloudEmail || 'Current User',
-          actor: idNow.actor || cloudNow.cloudEmail || 'Current User',
-          source: idNow.source || 'Browser',
-          platform: idNow.platform || 'Browser',
+          id: idNow.telegramId ? ('tg_' + idNow.telegramId) : (idNow.actor || idNow.deviceId || 'current_user'),
+          label: idNow.telegramFullName || idNow.actor || cloudNow.cloudEmail || 'Current User',
+          actor: idNow.actor || cloudNow.cloudEmail || idNow.telegramUsername || idNow.telegramId || 'Current User',
+          source: idNow.source || (idNow.telegramId ? 'Telegram' : 'Browser'),
+          platform: idNow.platform || (idNow.telegramId ? 'Telegram' : 'Browser'),
           deviceId: idNow.deviceId || '',
           deviceLabel: idNow.deviceLabel || devNow.deviceLabel || 'Browser',
           telegramId: idNow.telegramId || '',
           telegramUsername: idNow.telegramUsername || '',
+          telegramFullName: idNow.telegramFullName || '',
           blocked: false,
           opens: 1,
           adds: 0,
           edits: 0,
           deletes: 0,
           activeSeconds: 0,
+          lastOpenedAt: new Date().toISOString(),
           lastSeen: new Date().toISOString(),
           cloudConnected: cloudNow.cloudConnected,
           cloudLoggedIn: cloudNow.cloudLoggedIn,
@@ -43035,8 +43324,8 @@
       }
 
       enriched.sort(function (a, b) {
-        var aScore = (a.meta.isCloudLogin && a.meta.isLiveNow ? 8 : 0) + (a.meta.isCloudLogin ? 4 : 0) + (a.meta.isCloudSyncRecent ? 3 : 0) + (a.meta.isCloudConnected ? 2 : 0) + (a.meta.isLiveNow ? 1 : 0);
-        var bScore = (b.meta.isCloudLogin && b.meta.isLiveNow ? 8 : 0) + (b.meta.isCloudLogin ? 4 : 0) + (b.meta.isCloudSyncRecent ? 3 : 0) + (b.meta.isCloudConnected ? 2 : 0) + (b.meta.isLiveNow ? 1 : 0);
+        var aScore = (a.meta.isLiveNow ? 10 : 0) + (a.meta.hasInsert ? 4 : 0) + (a.meta.isCloudLogin ? 3 : 0) + (a.meta.isCloudSyncRecent ? 2 : 0) + (a.meta.isTelegram ? 1 : 0);
+        var bScore = (b.meta.isLiveNow ? 10 : 0) + (b.meta.hasInsert ? 4 : 0) + (b.meta.isCloudLogin ? 3 : 0) + (b.meta.isCloudSyncRecent ? 2 : 0) + (b.meta.isTelegram ? 1 : 0);
         if (aScore !== bScore) return bScore - aScore;
         return (b.meta.latestStampMs || 0) - (a.meta.latestStampMs || 0);
       });
@@ -43053,19 +43342,25 @@
       var qVal = String(m.activeSearch || '').trim();
       var qLow = qVal.toLowerCase();
       var cntAll = entries.length;
-      var cntLogin = entries.filter(function (e) { return e.meta.isCloudLogin; }).length;
-      var cntSync = entries.filter(function (e) { return e.meta.isCloudConnected || e.meta.isCloudSyncRecent; }).length;
+      var cntTg = entries.filter(function (e) { return e.meta.isTelegram; }).length;
+      var cntBr = entries.filter(function (e) { return e.meta.isBrowser && !e.meta.isTelegram; }).length;
+      var cntOpen = entries.filter(function (e) { return e.meta.hasOpened; }).length;
       var cntIns = entries.filter(function (e) { return e.meta.hasInsert; }).length;
       var cntLive = entries.filter(function (e) { return e.meta.isLiveNow; }).length;
+      var cntLogin = entries.filter(function (e) { return e.meta.isCloudLogin; }).length;
+      var cntSync = entries.filter(function (e) { return e.meta.isCloudConnected || e.meta.isCloudSyncRecent; }).length;
 
       var shown = entries.filter(function (e) {
-        if (fKey === 'cloud_login' && !e.meta.isCloudLogin) return false;
-        if (fKey === 'cloud_sync' && !(e.meta.isCloudConnected || e.meta.isCloudSyncRecent)) return false;
+        if (fKey === 'telegram' && !e.meta.isTelegram) return false;
+        if (fKey === 'browser' && !(e.meta.isBrowser && !e.meta.isTelegram)) return false;
+        if (fKey === 'opened' && !e.meta.hasOpened) return false;
         if (fKey === 'inserts' && !e.meta.hasInsert) return false;
         if (fKey === 'live' && !e.meta.isLiveNow) return false;
+        if (fKey === 'cloud_login' && !e.meta.isCloudLogin) return false;
+        if (fKey === 'cloud_sync' && !(e.meta.isCloudConnected || e.meta.isCloudSyncRecent)) return false;
         if (qLow) {
           var u = e.user;
-          var hay = [u.label, u.actor, u.id, u.cloudEmail, u.cloudUserId, u.telegramId, u.telegramUsername, u.deviceLabel, u.deviceId, u.platform, u.source, u.lastChangedBotName, u.lastBotName, e.meta.statusLabel].join(' ').toLowerCase();
+          var hay = [u.label, u.actor, u.id, u.cloudEmail, u.cloudUserId, u.telegramId, u.telegramUsername, u.telegramFullName, u.deviceLabel, u.deviceId, u.platform, u.source, u.lastChangedBotName, u.lastBotName, e.meta.statusLabel].join(' ').toLowerCase();
           if (hay.indexOf(qLow) === -1) return false;
         }
         return true;
@@ -43073,10 +43368,13 @@
 
       var filterDefs = [
         { k: 'all', l: 'All Active (' + cntAll + ')' },
+        { k: 'telegram', l: 'Telegram (' + cntTg + ')' },
+        { k: 'browser', l: 'Browser (' + cntBr + ')' },
+        { k: 'opened', l: 'App Open (' + cntOpen + ')' },
+        { k: 'inserts', l: 'Edited / Insert (' + cntIns + ')' },
+        { k: 'live', l: 'Live Now (' + cntLive + ')' },
         { k: 'cloud_login', l: 'Cloud Login (' + cntLogin + ')' },
-        { k: 'cloud_sync', l: 'Cloud Sync (' + cntSync + ')' },
-        { k: 'inserts', l: 'Data Insert (' + cntIns + ')' },
-        { k: 'live', l: 'Live Now (' + cntLive + ')' }
+        { k: 'cloud_sync', l: 'Cloud Sync (' + cntSync + ')' }
       ];
 
       var cloudStatusText = (state.supabaseConfig && state.supabaseConfig.isConnected)
@@ -43084,14 +43382,14 @@
         : 'Local / Waiting for Cloud Connection';
 
       var rowsHtml = shown.length === 0
-        ? '<div style="padding:26px 16px;text-align:center;color:#64748B;font-size:12.5px;border:1px dashed #CBD5E1;border-radius:12px;background:#F8FAFC;">No active users match this filter. Connect Cloud, sign in, or tap <strong>Refresh Active</strong>.</div>'
+        ? '<div style="padding:26px 16px;text-align:center;color:#64748B;font-size:12.5px;border:1px dashed #CBD5E1;border-radius:12px;background:#F8FAFC;">No active users match this filter. Tap <strong>All Active</strong> or <strong>Refresh Active</strong>.</div>'
         : '<div style="overflow-x:auto;border:1px solid #E2E8F0;border-radius:12px;background:#FFFFFF;">' +
-            '<table style="width:100%;min-width:680px;border-collapse:collapse;font-size:12px;">' +
+            '<table style="width:100%;min-width:720px;border-collapse:collapse;font-size:12px;">' +
               '<thead><tr style="background:#F8FAFC;border-bottom:1px solid #E2E8F0;color:#475569;text-align:left;">' +
                 '<th style="padding:9px 10px;width:54px;font-size:11px;font-weight:800;">#</th>' +
-                '<th style="padding:9px 10px;font-size:11px;font-weight:800;">Name &amp; User ID</th>' +
-                '<th style="padding:9px 10px;font-size:11px;font-weight:800;">Cloud / Sync Status</th>' +
-                '<th style="padding:9px 10px;font-size:11px;font-weight:800;">Browser / Phone</th>' +
+                '<th style="padding:9px 10px;font-size:11px;font-weight:800;">User Name &amp; User ID</th>' +
+                '<th style="padding:9px 10px;font-size:11px;font-weight:800;">Channel &amp; Activity</th>' +
+                '<th style="padding:9px 10px;font-size:11px;font-weight:800;">Browser / Phone / TG</th>' +
                 '<th style="padding:9px 10px;font-size:11px;font-weight:800;">Time &amp; Date Stamp</th>' +
               '</tr></thead>' +
               '<tbody>' +
@@ -43099,39 +43397,45 @@
                 var u = e.user;
                 var mt = e.meta;
                 var displayNum = idx + 1;
-                var primaryName = u.label || u.actor || u.cloudEmail || u.id || 'Active User';
+                var primaryName = u.telegramFullName || u.label || u.actor || u.cloudEmail || u.telegramUsername || u.telegramId || u.id || 'Active User';
                 var idParts = [];
-                if (u.id && String(u.id).toLowerCase() !== String(primaryName).toLowerCase()) idParts.push('ID: ' + u.id);
+                if (u.telegramId) idParts.push('TG ID: ' + u.telegramId);
+                if (u.telegramUsername) idParts.push('TG: ' + (String(u.telegramUsername).indexOf('@') === 0 ? u.telegramUsername : ('@' + u.telegramUsername)));
+                if (u.actor && String(u.actor).toLowerCase() !== String(primaryName).toLowerCase() && String(u.actor) !== String(u.telegramUsername || '') && String(u.actor) !== String(u.telegramId || '')) idParts.push('User: ' + u.actor);
+                if (u.id && String(u.id).toLowerCase() !== String(primaryName).toLowerCase() && String(u.id) !== ('tg_' + u.telegramId)) idParts.push('ID: ' + u.id);
                 if (u.cloudUserId) idParts.push('UID: ' + String(u.cloudUserId).slice(0, 12));
                 if (u.cloudEmail && String(u.cloudEmail).toLowerCase() !== String(primaryName).toLowerCase()) idParts.push(u.cloudEmail);
-                if (u.telegramId) idParts.push('TG: ' + (u.telegramUsername ? (u.telegramUsername + ' · ') : '') + u.telegramId);
                 if (u.deviceId) idParts.push('Dev: ' + u.deviceId);
-                var browserPhone = u.deviceLabel || u.platform || u.source || 'Browser';
+                var channelBadge = mt.isTelegram
+                  ? '<span style="display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:800;background:#E0F2FE;color:#0369A1;border:1px solid #7DD3FC;margin-left:5px;">Telegram</span>'
+                  : '<span style="display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:800;background:#F1F5F9;color:#334155;border:1px solid #CBD5E1;margin-left:5px;">Browser</span>';
+                var browserPhone = u.deviceLabel || (mt.isTelegram ? 'Telegram App' : (u.platform || u.source || 'Browser'));
                 var platformSub = [u.platform, u.source].filter(Boolean).filter(function (v, i, arr) { return arr.indexOf(v) === i && v !== browserPhone; }).join(' · ');
                 var primaryStamp = mt.latestStamp ? formatDateAndMinutes(mt.latestStamp) : '—';
                 var primaryAgo = mt.latestStamp ? timeAgo(mt.latestStamp) : '';
+                var openStamp = mt.latestOpenAt ? formatDateAndMinutes(mt.latestOpenAt) : '';
                 var syncStamp = u.lastCloudSyncAt ? formatDateAndMinutes(u.lastCloudSyncAt) : '';
                 var insStamp = mt.latestInsertAt ? formatDateAndMinutes(mt.latestInsertAt) : '';
-                return '<tr style="border-bottom:1px solid #F1F5F9;vertical-align:top;' + (mt.isLiveNow ? 'background:#F0FDF4;' : '') + '">' +
+                return '<tr style="border-bottom:1px solid #F1F5F9;vertical-align:top;' + (mt.isLiveNow ? 'background:#F0FDF4;' : (mt.isTelegram ? 'background:#F8FCFF;' : '')) + '">' +
                   '<td style="padding:10px;">' +
-                    '<div style="width:30px;height:30px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;font-weight:900;font-size:13px;background:' + (mt.isCloudLogin ? '#1E3A8A' : (mt.isLiveNow ? '#047857' : '#334155')) + ';color:#FFFFFF;">' + displayNum + '</div>' +
+                    '<div style="width:30px;height:30px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;font-weight:900;font-size:13px;background:' + (mt.isLiveNow ? '#047857' : (mt.isTelegram ? '#0284C7' : (mt.isCloudLogin ? '#1E3A8A' : '#334155'))) + ';color:#FFFFFF;">' + displayNum + '</div>' +
                     (e.rank !== displayNum ? '<div style="font-size:9.5px;color:#64748B;margin-top:2px;">#' + e.rank + '</div>' : '') +
                   '</td>' +
-                  '<td style="padding:10px;max-width:230px;">' +
-                    '<div style="font-weight:800;color:#0F172A;word-break:break-word;">' + esc(primaryName) + '</div>' +
-                    (idParts.length > 0 ? '<div style="font-size:10.5px;color:#475569;margin-top:3px;line-height:1.35;word-break:break-all;">' + idParts.map(function (p) { return esc(p); }).join('<br/>') + '</div>' : '<div style="font-size:10.5px;color:#64748B;margin-top:2px;">ID: ' + esc(u.id || u.actor || '—') + '</div>') +
+                  '<td style="padding:10px;max-width:250px;">' +
+                    '<div style="font-weight:800;color:#0F172A;word-break:break-word;">' + esc(primaryName) + channelBadge + '</div>' +
+                    (idParts.length > 0 ? '<div style="font-size:10.5px;color:#475569;margin-top:3px;line-height:1.38;word-break:break-all;">' + idParts.map(function (p) { return esc(p); }).join('<br/>') + '</div>' : '<div style="font-size:10.5px;color:#64748B;margin-top:2px;">ID: ' + esc(u.id || u.actor || '—') + '</div>') +
                   '</td>' +
                   '<td style="padding:10px;">' +
                     '<span style="display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;font-size:10.5px;font-weight:800;background:' + mt.statusBg + ';color:' + mt.statusColor + ';border:1px solid ' + mt.statusBorder + ';white-space:nowrap;">' +
                       (mt.isLiveNow ? '<span style="width:6px;height:6px;border-radius:50%;background:#16A34A;display:inline-block;"></span>' : '') +
                       esc(mt.statusLabel) +
                     '</span>' +
-                    '<div style="font-size:10.5px;color:#64748B;margin-top:4px;line-height:1.35;">' +
-                      (mt.totalChanges > 0 ? ('Adds ' + (u.adds || 0) + ' · Edits ' + (u.edits || 0) + ' · Del ' + (u.deletes || 0)) : 'Connected / Viewing') +
+                    '<div style="font-size:10.5px;color:#475569;margin-top:4px;line-height:1.4;">' +
+                      'Open: <strong>' + mt.totalOpens + '</strong> · Add: <strong>' + (u.adds || 0) + '</strong> · Edit: <strong>' + (u.edits || 0) + '</strong> · Del: <strong>' + (u.deletes || 0) + '</strong>' +
                       (u.lastChangedBotName ? ('<br/>Table: <strong style="color:#1E293B;">' + esc(u.lastChangedBotName) + '</strong>') : (u.lastBotName ? ('<br/>Table: <strong style="color:#1E293B;">' + esc(u.lastBotName) + '</strong>') : '')) +
                     '</div>' +
                   '</td>' +
-                  '<td style="padding:10px;max-width:160px;">' +
+                  '<td style="padding:10px;max-width:170px;">' +
                     '<div style="font-weight:700;color:#0F172A;word-break:break-word;">' + esc(browserPhone) + '</div>' +
                     (platformSub ? '<div style="font-size:10.5px;color:#64748B;margin-top:2px;">' + esc(platformSub) + '</div>' : '') +
                     (u.ip ? '<div style="font-size:10px;color:#94A3B8;margin-top:2px;">IP: ' + esc(u.ip) + '</div>' : '') +
@@ -43139,8 +43443,9 @@
                   '<td style="padding:10px;white-space:nowrap;">' +
                     '<div style="font-weight:800;color:#0F172A;">' + esc(primaryStamp) + '</div>' +
                     (primaryAgo ? '<div style="font-size:10.5px;color:' + (mt.isLiveNow ? '#047857;font-weight:700;' : '#64748B;') + '">' + esc(primaryAgo) + '</div>' : '') +
-                    (syncStamp ? '<div style="font-size:10px;color:#0369A1;margin-top:3px;">Sync: ' + esc(syncStamp) + '</div>' : '') +
-                    (insStamp ? '<div style="font-size:10px;color:#6D28D9;margin-top:1px;">Insert: ' + esc(insStamp) + (u.lastChangeAction ? (' (' + esc(u.lastChangeAction) + ')') : '') + '</div>' : '') +
+                    (openStamp ? '<div style="font-size:10px;color:#334155;margin-top:2px;">Open: ' + esc(openStamp) + '</div>' : '') +
+                    (insStamp ? '<div style="font-size:10px;color:#6D28D9;margin-top:1px;">Edit: ' + esc(insStamp) + (u.lastChangeAction ? (' (' + esc(u.lastChangeAction) + ')') : '') + '</div>' : '') +
+                    (syncStamp ? '<div style="font-size:10px;color:#0369A1;margin-top:1px;">Sync: ' + esc(syncStamp) + '</div>' : '') +
                   '</td>' +
                 '</tr>';
               }).join('') +
@@ -43148,13 +43453,13 @@
 
       return '<div style="display:flex;flex-direction:column;gap:12px;">' +
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;">' +
-          '<div style="padding:10px 12px;border-radius:10px;background:#ECFDF5;border:1px solid #A7F3D0;"><div style="font-size:10.5px;font-weight:700;color:#065F46;text-transform:uppercase;letter-spacing:.03em;">Active Users</div><div style="font-size:20px;font-weight:900;color:#047857;margin-top:2px;">' + cntAll + '</div></div>' +
-          '<div style="padding:10px 12px;border-radius:10px;background:#EFF6FF;border:1px solid #BFDBFE;"><div style="font-size:10.5px;font-weight:700;color:#1E40AF;text-transform:uppercase;letter-spacing:.03em;">Cloud Login</div><div style="font-size:20px;font-weight:900;color:#1D4ED8;margin-top:2px;">' + cntLogin + '</div></div>' +
-          '<div style="padding:10px 12px;border-radius:10px;background:#F0FDFA;border:1px solid #99F6E4;"><div style="font-size:10.5px;font-weight:700;color:#115E59;text-transform:uppercase;letter-spacing:.03em;">Cloud Sync</div><div style="font-size:20px;font-weight:900;color:#0F766E;margin-top:2px;">' + cntSync + '</div></div>' +
-          '<div style="padding:10px 12px;border-radius:10px;background:#FEF3C7;border:1px solid #FDE68A;"><div style="font-size:10.5px;font-weight:700;color:#92400E;text-transform:uppercase;letter-spacing:.03em;">Data Inserts</div><div style="font-size:20px;font-weight:900;color:#B45309;margin-top:2px;">' + cntIns + '</div></div>' +
+          '<div style="padding:10px 12px;border-radius:10px;background:#ECFDF5;border:1px solid #A7F3D0;"><div style="font-size:10.5px;font-weight:700;color:#065F46;text-transform:uppercase;letter-spacing:.03em;">All Active</div><div style="font-size:20px;font-weight:900;color:#047857;margin-top:2px;">' + cntAll + '</div></div>' +
+          '<div style="padding:10px 12px;border-radius:10px;background:#E0F2FE;border:1px solid #7DD3FC;"><div style="font-size:10.5px;font-weight:700;color:#075985;text-transform:uppercase;letter-spacing:.03em;">Telegram</div><div style="font-size:20px;font-weight:900;color:#0284C7;margin-top:2px;">' + cntTg + '</div></div>' +
+          '<div style="padding:10px 12px;border-radius:10px;background:#EFF6FF;border:1px solid #BFDBFE;"><div style="font-size:10.5px;font-weight:700;color:#1E40AF;text-transform:uppercase;letter-spacing:.03em;">Browser</div><div style="font-size:20px;font-weight:900;color:#1D4ED8;margin-top:2px;">' + cntBr + '</div></div>' +
+          '<div style="padding:10px 12px;border-radius:10px;background:#FEF3C7;border:1px solid #FDE68A;"><div style="font-size:10.5px;font-weight:700;color:#92400E;text-transform:uppercase;letter-spacing:.03em;">Edited / Insert</div><div style="font-size:20px;font-weight:900;color:#B45309;margin-top:2px;">' + cntIns + '</div></div>' +
         '</div>' +
         '<div style="padding:10px 12px;border-radius:10px;background:#F8FAFC;border:1px solid #E2E8F0;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
-          '<div style="font-size:11.5px;font-weight:700;color:#1E293B;">&#9729; ' + esc(cloudStatusText) + '</div>' +
+          '<div style="font-size:11.5px;font-weight:700;color:#1E293B;">&#9729; ' + esc(cloudStatusText) + ' · Telegram &amp; Browser Users</div>' +
           '<button type="button" class="btn btn-green" id="' + idPrefix + '-act-refresh" style="padding:5px 11px;font-size:11.5px;">Refresh Active</button>' +
         '</div>' +
         '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
@@ -43163,8 +43468,8 @@
             return '<button type="button" class="btn ' + (active ? 'btn-blue' : 'btn-outline') + ' ' + idPrefix + '-act-fbtn" data-actf="' + fd.k + '" style="padding:5px 10px;font-size:11px;">' + esc(fd.l) + '</button>';
           }).join('') +
         '</div>' +
-        '<input id="' + idPrefix + '-act-search" class="form-input" value="' + esc(qVal) + '" placeholder="Search active user name, ID, email, Telegram ID, browser or phone..." />' +
-        '<div style="font-size:11px;color:#475569;font-weight:600;">Showing <strong>' + shown.length + '</strong> of <strong>' + cntAll + '</strong> active user(s) numbered <strong>1, 2, ...</strong> (Cloud connected, Cloud login, Cloud sync &amp; Data inserts).</div>' +
+        '<input id="' + idPrefix + '-act-search" class="form-input" value="' + esc(qVal) + '" placeholder="Search user name, user ID, Telegram ID, @username, email, browser or phone..." />' +
+        '<div style="font-size:11px;color:#475569;font-weight:600;">Showing <strong>' + shown.length + '</strong> of <strong>' + cntAll + '</strong> user(s) numbered <strong>1, 2, ...</strong> (all app-open &amp; edit users across Telegram &amp; Browser, plus Cloud Login &amp; Sync).</div>' +
         rowsHtml +
       '</div>';
     }
@@ -50853,6 +51158,22 @@
       return parts.join(', ');
     }
 
+    function getPreferredOverdueScope() {
+      if (state.activeBotId) {
+        var openBot = (state.bots || []).find(function (b) { return b && b.id === state.activeBotId && !isBotTombstoned(b); });
+        if (openBot) return 'bot:' + openBot.id;
+      }
+      if (state.selectedFolder && state.selectedFolder !== 'all') {
+        var fLow = String(state.selectedFolder).trim().toLowerCase();
+        var botsInSel = (state.bots || []).filter(function (b) {
+          return b && !isBotTombstoned(b) && normalizeFolderName(b.folder).toLowerCase() === fLow;
+        });
+        if (botsInSel.length === 1) return 'bot:' + botsInSel[0].id;
+        return state.selectedFolder;
+      }
+      return '';
+    }
+
     function buildFolderOverdueReportData(opts) {
       opts = opts || {};
       var folderFilter = opts.folder || 'all';
@@ -50863,14 +51184,14 @@
       var todayUtcDayMs = nowCtx.utcDayMs;
 
       var isSingleBotScope = typeof folderFilter === 'string' && folderFilter.indexOf('bot:') === 0;
-      var singleBotId = isSingleBotScope ? folderFilter.slice(4) : '';
+      var singleBotId = isSingleBotScope ? folderFilter.slice(4).trim() : '';
       var targetBotObj = isSingleBotScope
         ? (state.bots || []).find(function (b) { return b && b.id === singleBotId && !isBotTombstoned(b); })
         : null;
 
       var allMatchingBots = (state.bots || []).filter(function (b) {
         if (!b || isBotTombstoned(b)) return false;
-        if (isSingleBotScope) return b.id === singleBotId;
+        if (isSingleBotScope) return String(b.id) === String(singleBotId);
         if (folderFilter && folderFilter !== 'all') {
           if (normalizeFolderName(b.folder).toLowerCase() !== String(folderFilter).trim().toLowerCase()) return false;
         }
@@ -50890,6 +51211,7 @@
 
       var lockedFoldersMap = {};
       var scopeBots = allMatchingBots.filter(function (b) {
+        if (isSingleBotScope && String(b.id) !== String(singleBotId)) return false;
         if (!isBotUnlocked(b)) {
           var bf = normalizeFolderName(b.folder);
           lockedFoldersMap[bf] = true;
@@ -50900,6 +51222,7 @@
 
       var rawEntries = [];
       scopeBots.forEach(function (b) {
+        if (isSingleBotScope && String(b.id) !== String(singleBotId)) return;
         var det = detectLedgerColumns(b);
         var rows = Array.isArray(b.rows) ? b.rows : [];
         var lastNamedCust = '';
@@ -50919,9 +51242,11 @@
           var extracted = extractLedgerEntriesFromRow(rowObj, det, b, i, inheritedCust);
           for (var j = 0; j < extracted.length; j++) {
             var ent = extracted[j];
+            if (isSingleBotScope && String(ent.botId) !== String(singleBotId)) continue;
             ent._det = det;
             ent._botRef = b;
             ent._prodText = extractRowProductsSummary(rowObj, det, b);
+            ent._directBal = (det && det.balCol && rowObj) ? readLedgerNumericCell(rowObj, det.balCol, b) : NaN;
             rawEntries.push(ent);
           }
         }
@@ -50937,11 +51262,15 @@
 
       var custGroups = {};
       rawEntries.forEach(function (e) {
+        if (isSingleBotScope && String(e.botId) !== String(singleBotId)) return;
         var fNorm = normalizeFolderName(e.folder);
-        var gKey = fNorm.toLowerCase() + '::' + e.customerName.toLowerCase();
+        var bScopeKey = e.botId ? String(e.botId).toLowerCase() : fNorm.toLowerCase();
+        var gKey = bScopeKey + '::' + e.customerName.toLowerCase();
         if (!custGroups[gKey]) {
           custGroups[gKey] = {
             key: gKey,
+            botId: e.botId || '',
+            botName: e.botName || '',
             folder: fNorm,
             customerName: e.customerName,
             sales: [],
@@ -50951,11 +51280,17 @@
             allProducts: [],
             allDataSnippets: [],
             totalCredit: 0,
-            totalPaid: 0
+            totalPaid: 0,
+            latestDirectBal: NaN,
+            latestDirectBalSeq: -1
           };
         }
         var g = custGroups[gKey];
         if (e.botName) g.tableNamesMap[e.botName] = true;
+        if (typeof e._directBal === 'number' && isFinite(e._directBal) && e._directBal > 0) {
+          g.latestDirectBal = roundEtb2(e._directBal);
+          g.latestDirectBalSeq = typeof e.origIdx === 'number' ? e.origIdx : g.latestDirectBalSeq;
+        }
         if (e.kind === 'sale') {
           g.sales.push(e);
           g.totalCredit = roundEtb2(g.totalCredit + (e.saleAmount || 0));
@@ -51013,6 +51348,7 @@
           }
 
           var isRowRedCard = ageDays > 20 || (minDays >= 20 && ageDays >= 20);
+          var directRowBal = (typeof s._directBal === 'number' && isFinite(s._directBal) && s._directBal >= 0) ? roundEtb2(s._directBal) : null;
           var rowRec = {
             folder: g.folder,
             botId: s.botId,
@@ -51029,6 +51365,7 @@
             paidAmount: roundEtb2(paidTowardThis),
             paidDateDisplay: g.allPaidDates.join(', ') || '—',
             rominbalce: unpaidOnSale,
+            directRominbalce: directRowBal,
             customerTotalRominbalce: totalBalance,
             allData: s.allColsSummary || prodTxt || '—'
           };
@@ -51040,6 +51377,8 @@
           var isCustRedCard = maxDays > 20 || (minDays >= 20 && maxDays >= 20);
           overdueCustomers.push({
             folder: g.folder,
+            botId: g.botId || '',
+            tableName: g.botName || '',
             tableNames: Object.keys(g.tableNamesMap).join(', '),
             customerName: g.customerName,
             products: prodSet.join(' | ') || '—',
@@ -51050,6 +51389,7 @@
             totalPaid: g.totalPaid,
             paidDatesDisplay: g.allPaidDates.join(', ') || '—',
             rominbalce: totalBalance,
+            directRominbalce: (typeof g.latestDirectBal === 'number' && isFinite(g.latestDirectBal)) ? g.latestDirectBal : null,
             overduePortion: overdueAmountSum,
             allData: extraDataSet.join(' || ') || prodSet.join(' | ') || '—',
             overdueSales: qualifyingSales
@@ -51083,6 +51423,9 @@
       var isRedCardModeFlag = Boolean(opts.isRedCardMode || minDays >= 20);
       return {
         folder: folderFilter,
+        isSingleBotScope: isSingleBotScope,
+        singleBotId: singleBotId,
+        tableName: targetBotObj ? targetBotObj.name : '',
         folderDisplay: isSingleBotScope
           ? (targetBotObj ? (targetBotObj.name + ' (' + normalizeFolderName(targetBotObj.folder) + ')') : 'Selected Table')
           : ((!folderFilter || folderFilter === 'all') ? 'All Folders' : folderFilter),
@@ -51308,7 +51651,10 @@
           var subLines = folderSub ? wrapCanvasText(ctxTest, folderSub, cols[1].w - 18, 1) : [];
 
           ctxTest.font = '13.5px "Noto Sans Ethiopic", Inter, Arial, sans-serif';
-          var prodLines = wrapCanvasText(ctxTest, r.products || '—', cols[2].w - 18, 3);
+          var prodLines = wrapCanvasText(ctxTest, r.products || '—', cols[2].w - 18, 2);
+          var rawExtraTxt = (r.allData && r.allData !== '—' && r.allData !== r.products) ? String(r.allData).trim() : '';
+          ctxTest.font = '10.5px "Noto Sans Ethiopic", Inter, Arial, sans-serif';
+          var extraDataLines = rawExtraTxt ? wrapCanvasText(ctxTest, rawExtraTxt, cols[2].w - 18, 2) : [];
 
           ctxTest.font = '11.5px "Noto Sans Ethiopic", Inter, Arial, sans-serif';
           var paidDateLines = (paidDt && paidDt !== '—') ? wrapCanvasText(ctxTest, paidDt, cols[5].w - 18, 3) : [];
@@ -51316,16 +51662,17 @@
           var maxLinesCnt = Math.max(
             1,
             nameLines.length + subLines.length,
-            prodLines.length,
+            prodLines.length + (extraDataLines.length > 0 ? Math.max(1, extraDataLines.length * 0.8) : 0),
             2, // sale date + overdue / red card badge
             1 + paidDateLines.length
           );
-          var rowH = Math.max(54, maxLinesCnt * 20 + 18);
+          var rowH = Math.max(54, Math.ceil(maxLinesCnt * 20) + 18);
           return {
             globalNum: globalNum,
             nameLines: nameLines,
             subLines: subLines,
             prodLines: prodLines,
+            extraDataLines: extraDataLines,
             saleDt: saleDt,
             daysVal: daysVal,
             rowRedCard: rowRedCard,
@@ -51416,15 +51763,16 @@
         var kpiGap = 10;
         var kpiW = (TABLE_W - 40 - kpiGap * 3) / 4;
         var timeOnlyStr = nowStr.indexOf('·') !== -1 ? nowStr.split('·').slice(1).join('·').trim() : nowStr;
+        var scopeKpiLbl = report.isSingleBotScope ? 'SELECTED TABLE ONLY' : 'FOLDER / TABLE';
         var kpiItems = isRedCardReport
           ? [
-              { lbl: 'FOLDER / TABLE', val: report.folderDisplay, accent: '#FECACA', bg: 'rgba(255,255,255,0.12)', border: 'rgba(254,202,202,0.45)' },
+              { lbl: scopeKpiLbl, val: report.tableName || report.folderDisplay, accent: '#FECACA', bg: 'rgba(255,255,255,0.12)', border: 'rgba(254,202,202,0.45)' },
               { lbl: 'RED CARD RULE', val: (report.strictGreater ? '> ' : '>= ') + report.minDays + 'd · ' + report.todayDisplay, accent: '#FEF08A', bg: 'rgba(220,38,38,0.35)', border: 'rgba(252,165,165,0.65)' },
               { lbl: 'RED CARD LIST', val: report.totalOverdueCustomers + ' Stopped · ' + timeOnlyStr, accent: '#FFFFFF', bg: 'rgba(255,255,255,0.12)', border: 'rgba(255,255,255,0.28)' },
               { lbl: 'TOTAL ROMINBALCE', val: formatEtbAmount(report.totalRominbalce), accent: '#FDE68A', bg: 'rgba(245,158,11,0.28)', border: 'rgba(252,211,77,0.75)' }
             ]
           : [
-              { lbl: 'FOLDER / TABLE', val: report.folderDisplay, accent: '#6EE7B7', bg: 'rgba(16,185,129,0.20)', border: 'rgba(110,231,183,0.45)' },
+              { lbl: scopeKpiLbl, val: report.tableName || report.folderDisplay, accent: '#6EE7B7', bg: 'rgba(16,185,129,0.20)', border: 'rgba(110,231,183,0.45)' },
               { lbl: 'FILTER & DATE', val: (report.strictGreater ? '> ' : '>= ') + report.minDays + 'd · ' + report.todayDisplay, accent: '#E2E8F0', bg: 'rgba(255,255,255,0.11)', border: 'rgba(255,255,255,0.22)' },
               { lbl: 'CUSTOMERS & TIME', val: report.totalOverdueCustomers + ' Overdue · ' + timeOnlyStr, accent: '#93C5FD', bg: 'rgba(59,130,246,0.18)', border: 'rgba(147,197,253,0.35)' },
               { lbl: 'TOTAL ROMINBALCE', val: formatEtbAmount(report.totalRominbalce), accent: '#FDE68A', bg: 'rgba(245,158,11,0.24)', border: 'rgba(252,211,77,0.65)' }
@@ -51554,9 +51902,19 @@
               ctx.textAlign = 'left';
               ctx.fillStyle = '#1E293B';
               ctx.font = '13.5px "Noto Sans Ethiopic", Inter, Arial, sans-serif';
-              mr.prodLines.forEach(function (ln, li) {
-                ctx.fillText(ln, cx + 10, curY + 24 + li * 20);
+              var pyProd = curY + 24;
+              mr.prodLines.forEach(function (ln) {
+                ctx.fillText(ln, cx + 10, pyProd);
+                pyProd += 20;
               });
+              if (mr.extraDataLines && mr.extraDataLines.length > 0) {
+                ctx.fillStyle = '#64748B';
+                ctx.font = '10.5px "Noto Sans Ethiopic", Inter, Arial, sans-serif';
+                mr.extraDataLines.forEach(function (eln) {
+                  ctx.fillText(eln, cx + 10, pyProd - 2);
+                  pyProd += 14;
+                });
+              }
             } else if (ci === 3) {
               ctx.textAlign = 'left';
               ctx.fillStyle = '#0F172A';
@@ -52096,9 +52454,20 @@
       }
       var routesMapPre = (state.adminConfig && state.adminConfig.folderTelegramRoutes) || {};
       if (!m.folder) {
-        if (state.selectedFolder && state.selectedFolder !== 'all') {
+        if (state.activeBotId) {
+          var activeOpenBot = activeBots.find(function (b) { return b.id === state.activeBotId; });
+          if (activeOpenBot) m.folder = 'bot:' + activeOpenBot.id;
+        }
+        if (!m.folder && state.selectedFolder && state.selectedFolder !== 'all') {
           var selExact = folders.find(function (f) { return f.toLowerCase() === String(state.selectedFolder).trim().toLowerCase(); });
-          m.folder = selExact || '';
+          if (selExact) {
+            var selMeta = folderMetaMap[selExact.toLowerCase()];
+            if (selMeta && Array.isArray(selMeta.bots) && selMeta.bots.length === 1) {
+              m.folder = 'bot:' + selMeta.bots[0].id;
+            } else {
+              m.folder = selExact;
+            }
+          }
         }
         if (!m.folder) {
           var firstSavedRoute = Object.keys(routesMapPre).find(function (rk) {
@@ -52121,7 +52490,7 @@
             return meta && !meta.isGeneric && meta.bots.length > 0;
           });
           var firstFinBot = financialBots.find(function (b) { return hasStatementFinancialSupport(b) || isLedgerBot(b); }) || financialBots[0];
-          m.folder = firstNamed || (firstFinBot ? ('bot:' + firstFinBot.id) : (folders[0] || 'all'));
+          m.folder = firstFinBot ? ('bot:' + firstFinBot.id) : (firstNamed || folders[0] || 'all');
         }
       }
       if (m.minDays === undefined) m.minDays = (state.adminConfig && typeof state.adminConfig.overdueMinDays === 'number') ? state.adminConfig.overdueMinDays : 10;
@@ -52200,11 +52569,27 @@
           '</div>'
         : '';
 
+      var curFolderMetaSel = (m.folder && m.folder !== 'all' && String(m.folder).indexOf('bot:') !== 0)
+        ? (folderMetaMap[String(m.folder).trim().toLowerCase()] || null)
+        : null;
       var allFolderWarn = m.folder === 'all'
         ? '<div style="padding:8px 12px;background:#FFF7ED;border:1px solid #FDBA74;border-radius:10px;font-size:11.5px;color:#9A3412;font-weight:700;">' +
-            '⚠️ Currently set to <strong>All Folders</strong>. To send ONLY one folder (e.g. <strong>shmsesale</strong> or <strong>Sisayisale</strong>), pick it in <strong>Select Folder or Table</strong> below.' +
+            '⚠️ Currently set to <strong>All Folders</strong>. To send ONLY one table (no mixing), pick a table under <strong>Individual Tables</strong> below.' +
           '</div>'
-        : '';
+        : (report.isSingleBotScope
+            ? '<div style="padding:8px 12px;background:#ECFDF5;border:1px solid #6EE7B7;border-radius:10px;font-size:11.5px;color:#065F46;font-weight:700;">' +
+                '✓ Single Table Only: <strong>' + esc(report.tableName || report.folderDisplay) + '</strong> — ONLY this table\'s rominbalce &amp; data will be sent (no other tables mixed).' +
+              '</div>'
+            : ((curFolderMetaSel && curFolderMetaSel.bots && curFolderMetaSel.bots.length > 1)
+                ? '<div style="padding:9px 12px;background:#FFFBEB;border:1px solid #FCD34D;border-radius:10px;font-size:11.5px;color:#92400E;display:flex;flex-direction:column;gap:6px;">' +
+                    '<div style="font-weight:700;">⚠️ Folder <strong>' + esc(m.folder) + '</strong> has <strong>' + curFolderMetaSel.bots.length + ' tables</strong>. Tap one table below to send <strong>ONLY that table</strong> (each customer\'s rominbalce stays strictly per table):</div>' +
+                    '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+                      curFolderMetaSel.bots.map(function (fb) {
+                        return '<button type="button" class="ovtg-jump-folder" data-fld="' + esc('bot:' + fb.id) + '" style="padding:4px 9px;border-radius:7px;border:1px solid #F59E0B;background:#FFFFFF;color:#92400E;font-size:11px;font-weight:800;cursor:pointer;">📄 Only ' + esc(fb.name) + '</button>';
+                      }).join('') +
+                    '</div>' +
+                  '</div>'
+                : ''));
 
       var lockedNotice = (report.lockedFolders && report.lockedFolders.length > 0)
         ? '<div style="padding:9px 12px;background:#FFFBEB;border:1px solid #FCD34D;border-radius:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;color:#92400E;">' +
@@ -52584,7 +52969,13 @@
       });
       document.querySelectorAll('.ovtg-send-route-now').forEach(function (btn) {
         btn.onclick = async function () {
-          var targetFld = btn.getAttribute('data-fld') || 'all';
+          var targetFld = String(btn.getAttribute('data-fld') || '').trim();
+          if (!targetFld) {
+            m.statusType = 'error';
+            m.statusMsg = 'Could not determine which table or folder to send. Please select it manually.';
+            rerenderFn();
+            return;
+          }
           var routeDisp = getFolderDisplayLabelForKey(targetFld);
           var targets = getAssignedRecipientsForScope(targetFld);
           if (targets.length === 0) {
