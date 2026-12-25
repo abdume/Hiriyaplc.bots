@@ -23309,8 +23309,15 @@
     function exportBotPdf(bot) {
       if (!bot) return;
       var cols = (bot.columns || []).map(function (c) {
+        var nm = String(c.name || 'Column').trim();
+        var isTiny = /^(#|no\.?|id|row|s\/n)$/i.test(nm);
         var isNum = (c.type === 'amount' || c.type === 'number' || isFormulaCol(c));
-        return { label: c.name || 'Column', align: isNum ? 'right' : 'left', weight: isNum ? 1.0 : 1.35 };
+        return {
+          label: nm,
+          align: isTiny ? 'center' : (isNum ? 'right' : 'left'),
+          weight: isTiny ? 0.55 : (isNum ? 1.15 : 1.4),
+          bold: isNum
+        };
       });
       var rows = (bot.rows || []).map(function (r, idx) {
         return (bot.columns || []).map(function (c) {
@@ -23324,7 +23331,7 @@
         subtitle: 'Folder: ' + (bot.folder || 'General') + ' · Rows: ' + rows.length + ' · Exported ' + formatDmyDate(new Date()),
         columns: cols,
         rows: rows,
-        landscape: cols.length > 5,
+        landscape: cols.length > 4,
         filename: safeName + '_' + new Date().toISOString().slice(0, 10) + '.pdf'
       });
     }
@@ -23891,9 +23898,9 @@
       if (Array.isArray(spec.totalsRow) && spec.totalsRow.length > 0) {
         lines.push('TOTALS: ' + spec.totalsRow.join(' | '));
       }
-      var streamParts = ['BT', '/F1 10 Tf', '36 760 Td', '13 TL'];
+      var streamParts = ['BT', '/F1 12 Tf', '36 756 Td', '16 TL'];
       lines.forEach(function (ln, idx) {
-        streamParts.push((idx === 0 ? '' : 'T* ') + '(' + escapePdfAsciiText(ln.slice(0, 120)) + ') Tj');
+        streamParts.push((idx === 0 ? '' : 'T* ') + '(' + escapePdfAsciiText(ln.slice(0, 140)) + ') Tj');
       });
       streamParts.push('ET');
       var streamStr = streamParts.join('\n');
@@ -23916,7 +23923,8 @@
       return encodeAsciiBytes(out);
     }
 
-    function buildPdfBytesFromCanvasPages(pageCanvases, ptWidth, ptHeight) {
+    function buildPdfBytesFromCanvasPages(pageCanvases, ptWidth, ptHeight, jpegQuality) {
+      var qLevel = (typeof jpegQuality === 'number' && jpegQuality >= 0.6 && jpegQuality <= 1.0) ? jpegQuality : 0.96;
       var chunks = [encodeAsciiBytes('%PDF-1.4\n%\xFF\xFF\xFF\xFF\n')];
       var offsets = [0];
       var curOffset = chunks[0].length;
@@ -23940,7 +23948,7 @@
       var nextObj = 3;
       for (var p = 0; p < pageCanvases.length; p++) {
         var cv = pageCanvases[p];
-        var dataUrl = cv.toDataURL('image/jpeg', 0.90);
+        var dataUrl = cv.toDataURL('image/jpeg', qLevel);
         var b64 = dataUrl.split(',')[1] || '';
         var binStr = atob(b64);
         var jpgBytes = new Uint8Array(binStr.length);
@@ -23979,7 +23987,8 @@
       return concatUint8Arrays(chunks);
     }
 
-    function wrapPdfTextLines(ctx, text, maxWidth) {
+    function wrapPdfTextLines(ctx, text, maxWidth, maxLinesCap) {
+      var limit = (typeof maxLinesCap === 'number' && maxLinesCap > 0) ? maxLinesCap : 4;
       var s = String(text === undefined || text === null ? '' : text).replace(/\s+/g, ' ').trim();
       if (!s) return [''];
       if (ctx.measureText(s).width <= maxWidth) return [s];
@@ -24010,7 +24019,29 @@
         }
       }
       if (cur) lines.push(cur);
-      return lines.slice(0, 3);
+      return lines.slice(0, limit);
+    }
+
+    function fitPdfSingleLineText(ctx, text, maxWidth, weight, baseSize, minSize, fontStack) {
+      var s = String(text === undefined || text === null ? '' : text).trim();
+      var sz = baseSize;
+      ctx.font = weight + ' ' + sz + 'px ' + fontStack;
+      if (!s || maxWidth <= 8 || ctx.measureText(s).width <= maxWidth) {
+        return { text: s, size: sz };
+      }
+      var floorSz = Math.max(10, minSize || (baseSize * 0.72));
+      while (sz > floorSz && ctx.measureText(s).width > maxWidth) {
+        sz = Math.max(floorSz, sz - 0.8);
+        ctx.font = weight + ' ' + sz + 'px ' + fontStack;
+      }
+      if (ctx.measureText(s).width > maxWidth && s.length > 3) {
+        var trimmed = s;
+        while (trimmed.length > 2 && ctx.measureText(trimmed + '…').width > maxWidth) {
+          trimmed = trimmed.slice(0, -1);
+        }
+        s = trimmed + '…';
+      }
+      return { text: s, size: sz };
     }
 
     function buildStructuredPdfBytes(spec) {
@@ -24023,26 +24054,72 @@
       } catch (eCv) { testCtx = null; }
       if (!testCtx) return buildTextFallbackPdfBytes(spec);
 
-      var isLandscape = Boolean(spec.landscape || (spec.columns && spec.columns.length > 6));
+      var cols = Array.isArray(spec.columns) ? spec.columns : [];
+      var rows = Array.isArray(spec.rows) ? spec.rows : [];
+      var isLandscape = Boolean(spec.landscape || cols.length > 4);
       var W = isLandscape ? 1754 : 1240;
       var H = isLandscape ? 1240 : 1754;
       var ptW = isLandscape ? 841.89 : 595.28;
       var ptH = isLandscape ? 595.28 : 841.89;
-      var M = 44;
+      // High-DPI crisp rendering: 2.0x = true 300 DPI print quality (2480x3508 / 3508x2480 px)
+      var renderScale = rows.length > 1000 ? 1.35 : (rows.length > 400 ? 1.55 : (rows.length > 180 ? 1.75 : 2.0));
+      var M = 40;
       var usableW = W - M * 2;
-      var fontStack = "'Plus Jakarta Sans', 'Noto Sans Ethiopic', Arial, sans-serif";
-      var cols = Array.isArray(spec.columns) ? spec.columns : [];
-      var totalWeight = cols.reduce(function (acc, c) { return acc + (c.weight || 1); }, 0) || 1;
-      var colWidths = cols.map(function (c) { return ((c.weight || 1) / totalWeight) * usableW; });
-      var fontSizeBody = cols.length > 10 ? 12 : (cols.length > 7 ? 13.5 : 15);
-      var lineH = fontSizeBody + 5;
+      var fontStack = "'Inter', 'Noto Sans Ethiopic', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif";
+      var cellPadX = cols.length > 10 ? 7 : 10;
+
+      // Smart column width balancing: combine caller weight with actual header/content width sample
+      var sampleRows = rows.slice(0, 60);
+      var computedWeights = cols.map(function (c, ci) {
+        var baseW = Number(c.weight) > 0 ? Number(c.weight) : 1.0;
+        var maxLen = String(c.label || '').length;
+        for (var si = 0; si < sampleRows.length; si++) {
+          var sr = Array.isArray(sampleRows[si]) ? sampleRows[si] : (sampleRows[si].cells || []);
+          var cellLen = String(sr[ci] !== undefined && sr[ci] !== null ? sr[ci] : '').trim().length;
+          if (cellLen > maxLen) maxLen = cellLen;
+        }
+        if (Array.isArray(spec.totalsRow) && spec.totalsRow[ci] !== undefined) {
+          var tLen = String(spec.totalsRow[ci] || '').trim().length;
+          if (tLen > maxLen) maxLen = tLen;
+        }
+        var lenHint = Math.max(0.55, Math.min(2.6, maxLen / 10));
+        return Math.max(0.45, baseW * 0.65 + lenHint * 0.35);
+      });
+      var totalWeight = computedWeights.reduce(function (acc, w) { return acc + w; }, 0) || 1;
+      var colWidths = computedWeights.map(function (w) { return (w / totalWeight) * usableW; });
+
+      // Generous, crisp print-readable font sizes (logical px @ 1240/1754; ~2.08 logical px = 1 pt)
+      var fontSizeBody = cols.length <= 4 ? 23
+        : (cols.length <= 6 ? 21.5
+        : (cols.length <= 8 ? 20
+        : (cols.length <= 10 ? 18.5
+        : (cols.length <= 13 ? 16.5 : 15))));
+      var lineH = Math.round(fontSizeBody * 1.38);
+      var fontSizeHdr = Math.min(24, fontSizeBody + 1);
+      var hdrLineH = Math.round(fontSizeHdr * 1.32);
 
       var pages = [];
       var newPage = function () {
         var cv = document.createElement('canvas');
-        cv.width = W;
-        cv.height = H;
+        var effScale = renderScale;
+        try {
+          cv.width = Math.round(W * effScale);
+          cv.height = Math.round(H * effScale);
+        } catch (eSz) {
+          effScale = 1.25;
+          cv.width = Math.round(W * effScale);
+          cv.height = Math.round(H * effScale);
+        }
         var ctx = cv.getContext('2d');
+        if (!ctx) {
+          effScale = 1.0;
+          cv.width = W;
+          cv.height = H;
+          ctx = cv.getContext('2d');
+        }
+        ctx.setTransform(effScale, 0, 0, effScale, 0, 0);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, W, H);
         pages.push(cv);
@@ -24051,114 +24128,165 @@
 
       var p = newPage();
       // Page 1 Header Banner
+      var bannerH = 92;
       p.ctx.fillStyle = '#0F172A';
-      p.ctx.fillRect(M, p.y, usableW, 64);
+      p.ctx.fillRect(M, p.y, usableW, bannerH);
       p.ctx.fillStyle = '#FFFFFF';
-      p.ctx.font = '800 22px ' + fontStack;
       p.ctx.textBaseline = 'middle';
-      p.ctx.fillText(String(spec.title || 'TableBot Report').slice(0, 95), M + 18, p.y + 24);
-      p.ctx.fillStyle = '#A7F3D0';
-      p.ctx.font = '600 13.5px ' + fontStack;
-      p.ctx.fillText(String(spec.subtitle || '').slice(0, 125), M + 18, p.y + 47);
-      p.y += 76;
+      p.ctx.textAlign = 'left';
+      var titleFit = fitPdfSingleLineText(p.ctx, String(spec.title || 'TableBot Report'), usableW - 40, '800', 30, 19, fontStack);
+      p.ctx.font = '800 ' + titleFit.size + 'px ' + fontStack;
+      p.ctx.fillText(titleFit.text, M + 20, p.y + 33);
+      var subTxt = String(spec.subtitle || '');
+      if (subTxt) {
+        p.ctx.fillStyle = '#A7F3D0';
+        var subFit = fitPdfSingleLineText(p.ctx, subTxt, usableW - 40, '600', 17.5, 12.5, fontStack);
+        p.ctx.font = '600 ' + subFit.size + 'px ' + fontStack;
+        p.ctx.fillText(subFit.text, M + 20, p.y + 66);
+      }
+      p.y += bannerH + 14;
 
       // KPI Strip
       var kpis = Array.isArray(spec.kpis) ? spec.kpis : [];
       if (kpis.length > 0) {
-        var gap = 12;
+        var gap = 14;
+        var kH = 88;
         var kW = (usableW - gap * (kpis.length - 1)) / kpis.length;
         kpis.forEach(function (kpi, ki) {
           var kx = M + ki * (kW + gap);
           p.ctx.fillStyle = '#F8FAFC';
-          p.ctx.fillRect(kx, p.y, kW, 62);
-          p.ctx.strokeStyle = '#CBD5E1';
-          p.ctx.lineWidth = 1.5;
-          p.ctx.strokeRect(kx, p.y, kW, 62);
-          p.ctx.fillStyle = '#64748B';
-          p.ctx.font = '700 12px ' + fontStack;
+          p.ctx.fillRect(kx, p.y, kW, kH);
+          p.ctx.strokeStyle = '#94A3B8';
+          p.ctx.lineWidth = 1.6;
+          p.ctx.strokeRect(kx, p.y, kW, kH);
+          p.ctx.textAlign = 'left';
           p.ctx.textBaseline = 'top';
-          p.ctx.fillText(String(kpi.label || '').toUpperCase(), kx + 12, p.y + 10);
-          p.ctx.fillStyle = kpi.color || '#0F172A';
-          p.ctx.font = '800 20px ' + fontStack;
-          p.ctx.fillText(String(kpi.value || ''), kx + 12, p.y + 30);
+          p.ctx.fillStyle = '#334155';
+          var klFit = fitPdfSingleLineText(p.ctx, String(kpi.label || '').toUpperCase(), kW - 28, '800', 14, 10.5, fontStack);
+          p.ctx.font = '800 ' + klFit.size + 'px ' + fontStack;
+          p.ctx.fillText(klFit.text, kx + 14, p.y + 13);
+          p.ctx.fillStyle = kpi.color || '#0B1220';
+          var kvFit = fitPdfSingleLineText(p.ctx, String(kpi.value || ''), kW - 28, '800', 26, 15, fontStack);
+          p.ctx.font = '800 ' + kvFit.size + 'px ' + fontStack;
+          p.ctx.fillText(kvFit.text, kx + 14, p.y + 40);
         });
-        p.y += 76;
+        p.y += kH + 16;
       }
 
       var drawTableHeader = function (pageObj) {
         if (cols.length === 0) return;
-        var hdrH = 38;
-        pageObj.ctx.fillStyle = '#EFF6FF';
+        pageObj.ctx.font = '800 ' + fontSizeHdr + 'px ' + fontStack;
+        var hdrWrapped = cols.map(function (col, ci) {
+          return wrapPdfTextLines(pageObj.ctx, String(col.label || ''), Math.max(24, colWidths[ci] - cellPadX * 2), 2);
+        });
+        var maxHdrLines = hdrWrapped.reduce(function (mx, arr) { return Math.max(mx, arr.length); }, 1);
+        var hdrH = Math.max(48, maxHdrLines * hdrLineH + 18);
+
+        pageObj.ctx.fillStyle = '#E2E8F0';
         pageObj.ctx.fillRect(M, pageObj.y, usableW, hdrH);
-        pageObj.ctx.strokeStyle = '#94A3B8';
-        pageObj.ctx.lineWidth = 1.2;
+        pageObj.ctx.strokeStyle = '#475569';
+        pageObj.ctx.lineWidth = 1.6;
         pageObj.ctx.strokeRect(M, pageObj.y, usableW, hdrH);
+
         var cx = M;
-        pageObj.ctx.font = '800 ' + fontSizeBody + 'px ' + fontStack;
         pageObj.ctx.textBaseline = 'middle';
         cols.forEach(function (col, ci) {
           var w = colWidths[ci];
-          pageObj.ctx.fillStyle = '#0F172A';
+          var linesH = hdrWrapped[ci];
+          var blockH = linesH.length * hdrLineH;
+          var startY = pageObj.y + (hdrH - blockH) / 2 + hdrLineH / 2;
+          pageObj.ctx.fillStyle = '#0B1220';
+          pageObj.ctx.font = '800 ' + fontSizeHdr + 'px ' + fontStack;
           pageObj.ctx.textAlign = col.align === 'right' ? 'right' : (col.align === 'center' ? 'center' : 'left');
-          var tx = col.align === 'right' ? (cx + w - 8) : (col.align === 'center' ? (cx + w / 2) : (cx + 8));
-          var lbl = String(col.label || '');
-          while (lbl.length > 2 && pageObj.ctx.measureText(lbl).width > w - 14) lbl = lbl.slice(0, -1);
-          pageObj.ctx.fillText(lbl, tx, pageObj.y + hdrH / 2);
+          var tx = col.align === 'right' ? (cx + w - cellPadX) : (col.align === 'center' ? (cx + w / 2) : (cx + cellPadX));
+          linesH.forEach(function (ln, li) {
+            var lnFit = fitPdfSingleLineText(pageObj.ctx, ln, Math.max(22, w - cellPadX * 2), '800', fontSizeHdr, Math.max(11, fontSizeHdr * 0.72), fontStack);
+            pageObj.ctx.font = '800 ' + lnFit.size + 'px ' + fontStack;
+            pageObj.ctx.fillText(lnFit.text, tx, startY + li * hdrLineH);
+          });
           if (ci > 0) {
             pageObj.ctx.beginPath();
+            pageObj.ctx.strokeStyle = '#64748B';
+            pageObj.ctx.lineWidth = 1.2;
             pageObj.ctx.moveTo(cx, pageObj.y);
             pageObj.ctx.lineTo(cx, pageObj.y + hdrH);
             pageObj.ctx.stroke();
           }
           cx += w;
         });
+        // Crisp bottom border under header
+        pageObj.ctx.beginPath();
+        pageObj.ctx.strokeStyle = '#1E293B';
+        pageObj.ctx.lineWidth = 2.0;
+        pageObj.ctx.moveTo(M, pageObj.y + hdrH);
+        pageObj.ctx.lineTo(M + usableW, pageObj.y + hdrH);
+        pageObj.ctx.stroke();
         pageObj.ctx.textAlign = 'left';
         pageObj.y += hdrH;
       };
 
       drawTableHeader(p);
 
-      var rows = Array.isArray(spec.rows) ? spec.rows : [];
-      var maxY = H - M - 40;
+      var maxY = H - M - 52;
       rows.forEach(function (rawRow, rIdx) {
         var cells = Array.isArray(rawRow) ? rawRow : (rawRow.cells || []);
         var rowKind = !Array.isArray(rawRow) ? rawRow.kind : '';
-        p.ctx.font = '500 ' + fontSizeBody + 'px ' + fontStack;
-        var wrappedPerCol = cols.map(function (col, ci) {
-          return wrapPdfTextLines(p.ctx, cells[ci] !== undefined ? cells[ci] : '', Math.max(24, colWidths[ci] - 14));
+        var preparedCols = cols.map(function (col, ci) {
+          var rawVal = cells[ci] !== undefined && cells[ci] !== null ? String(cells[ci]) : '';
+          var isBoldCell = Boolean(col.bold || (rowKind === 'payment' && col.isPayColor) || col.align === 'right');
+          var wStr = isBoldCell ? '700' : '600';
+          var maxCellW = Math.max(24, colWidths[ci] - cellPadX * 2);
+          p.ctx.font = wStr + ' ' + fontSizeBody + 'px ' + fontStack;
+          // Keep single-token numeric/amount values crisp on ONE line without breaking digits
+          var trimmedVal = rawVal.trim();
+          var isSingleNumericToken = Boolean(col.align === 'right' && trimmedVal && trimmedVal.indexOf(' ') === -1);
+          if (isSingleNumericToken) {
+            var fittedNum = fitPdfSingleLineText(p.ctx, trimmedVal, maxCellW, wStr, fontSizeBody, Math.max(11, fontSizeBody * 0.68), fontStack);
+            return { lines: [fittedNum.text], fontSize: fittedNum.size, weight: wStr };
+          }
+          var lines = wrapPdfTextLines(p.ctx, rawVal, maxCellW, 4);
+          return { lines: lines, fontSize: fontSizeBody, weight: wStr };
         });
-        var maxLines = wrappedPerCol.reduce(function (mx, arr) { return Math.max(mx, arr.length); }, 1);
-        var rowH = Math.max(30, maxLines * lineH + 12);
+
+        var maxLines = preparedCols.reduce(function (mx, pc) { return Math.max(mx, pc.lines.length); }, 1);
+        var rowH = Math.max(fontSizeBody + 22, maxLines * lineH + 16);
 
         if (p.y + rowH > maxY) {
           p = newPage();
-          p.ctx.fillStyle = '#475569';
-          p.ctx.font = '700 13px ' + fontStack;
+          p.ctx.fillStyle = '#1E293B';
+          p.ctx.textAlign = 'left';
           p.ctx.textBaseline = 'top';
-          p.ctx.fillText(String(spec.title || 'TableBot Report') + ' (cont.)', M, p.y);
-          p.y += 26;
+          var contFit = fitPdfSingleLineText(p.ctx, String(spec.title || 'TableBot Report') + ' (cont.)', usableW, '800', 18, 13, fontStack);
+          p.ctx.font = '800 ' + contFit.size + 'px ' + fontStack;
+          p.ctx.fillText(contFit.text, M, p.y);
+          p.y += 30;
           drawTableHeader(p);
         }
 
-        p.ctx.fillStyle = rowKind === 'payment' ? '#ECFDF5' : (rIdx % 2 === 1 ? '#F8FAFC' : '#FFFFFF');
+        p.ctx.fillStyle = rowKind === 'payment' ? '#ECFDF5' : (rIdx % 2 === 1 ? '#F1F5F9' : '#FFFFFF');
         p.ctx.fillRect(M, p.y, usableW, rowH);
-        p.ctx.strokeStyle = '#CBD5E1';
-        p.ctx.lineWidth = 1;
+        p.ctx.strokeStyle = '#94A3B8';
+        p.ctx.lineWidth = 1.15;
         p.ctx.strokeRect(M, p.y, usableW, rowH);
 
         var cx = M;
         p.ctx.textBaseline = 'top';
         cols.forEach(function (col, ci) {
           var w = colWidths[ci];
-          p.ctx.fillStyle = (rowKind === 'payment' && col.isPayColor) ? '#047857' : (col.isCreditColor ? '#1E40AF' : '#0F172A');
-          p.ctx.font = (col.bold || rowKind === 'payment' && col.isPayColor) ? ('700 ' + fontSizeBody + 'px ' + fontStack) : ('500 ' + fontSizeBody + 'px ' + fontStack);
+          var pc = preparedCols[ci];
+          p.ctx.fillStyle = (rowKind === 'payment' && col.isPayColor) ? '#065F46' : (col.isCreditColor ? '#1E3A8A' : '#0B1220');
+          p.ctx.font = pc.weight + ' ' + pc.fontSize + 'px ' + fontStack;
           p.ctx.textAlign = col.align === 'right' ? 'right' : (col.align === 'center' ? 'center' : 'left');
-          var tx = col.align === 'right' ? (cx + w - 8) : (col.align === 'center' ? (cx + w / 2) : (cx + 8));
-          wrappedPerCol[ci].forEach(function (lineStr, li) {
-            p.ctx.fillText(lineStr, tx, p.y + 7 + li * lineH);
+          var tx = col.align === 'right' ? (cx + w - cellPadX) : (col.align === 'center' ? (cx + w / 2) : (cx + cellPadX));
+          var contentH = pc.lines.length * lineH;
+          var startY = (pc.lines.length === 1) ? (p.y + (rowH - pc.fontSize) / 2) : (p.y + Math.max(8, (rowH - contentH) / 2 + 2));
+          pc.lines.forEach(function (lineStr, li) {
+            p.ctx.fillText(lineStr, tx, startY + li * lineH);
           });
           if (ci > 0) {
             p.ctx.beginPath();
+            p.ctx.strokeStyle = '#94A3B8';
+            p.ctx.lineWidth = 1.0;
             p.ctx.moveTo(cx, p.y);
             p.ctx.lineTo(cx, p.y + rowH);
             p.ctx.stroke();
@@ -24170,45 +24298,62 @@
       });
 
       if (Array.isArray(spec.totalsRow) && spec.totalsRow.length > 0) {
-        var totH = 38;
+        var totH = Math.max(48, fontSizeBody + 28);
         if (p.y + totH > maxY) {
           p = newPage();
           drawTableHeader(p);
         }
         p.ctx.fillStyle = '#DBEAFE';
         p.ctx.fillRect(M, p.y, usableW, totH);
-        p.ctx.strokeStyle = '#64748B';
-        p.ctx.lineWidth = 1.2;
+        p.ctx.strokeStyle = '#1E3A8A';
+        p.ctx.lineWidth = 1.8;
         p.ctx.strokeRect(M, p.y, usableW, totH);
         var cxT = M;
-        p.ctx.font = '800 ' + fontSizeBody + 'px ' + fontStack;
         p.ctx.textBaseline = 'middle';
         cols.forEach(function (col, ci) {
           var w = colWidths[ci];
-          p.ctx.fillStyle = '#0F172A';
+          p.ctx.fillStyle = '#0B1220';
           p.ctx.textAlign = col.align === 'right' ? 'right' : (col.align === 'center' ? 'center' : 'left');
-          var tx = col.align === 'right' ? (cxT + w - 8) : (col.align === 'center' ? (cxT + w / 2) : (cxT + 8));
+          var tx = col.align === 'right' ? (cxT + w - cellPadX) : (col.align === 'center' ? (cxT + w / 2) : (cxT + cellPadX));
           var valTxt = String(spec.totalsRow[ci] !== undefined ? spec.totalsRow[ci] : '');
-          while (valTxt.length > 2 && p.ctx.measureText(valTxt).width > w - 12) valTxt = valTxt.slice(0, -1);
-          p.ctx.fillText(valTxt, tx, p.y + totH / 2);
+          var totFit = fitPdfSingleLineText(p.ctx, valTxt, Math.max(22, w - cellPadX * 2), '800', fontSizeHdr, Math.max(11, fontSizeHdr * 0.65), fontStack);
+          p.ctx.font = '800 ' + totFit.size + 'px ' + fontStack;
+          p.ctx.fillText(totFit.text, tx, p.y + totH / 2);
+          if (ci > 0) {
+            p.ctx.beginPath();
+            p.ctx.strokeStyle = '#64748B';
+            p.ctx.lineWidth = 1.0;
+            p.ctx.moveTo(cxT, p.y);
+            p.ctx.lineTo(cxT, p.y + totH);
+            p.ctx.stroke();
+          }
           cxT += w;
         });
         p.ctx.textAlign = 'left';
       }
 
-      // Page footers
+      // Page footers (drawn in logical coordinates with high-DPI transform already set)
       pages.forEach(function (pgCv, pIdx) {
         var fCtx = pgCv.getContext('2d');
-        fCtx.fillStyle = '#64748B';
-        fCtx.font = '600 12px ' + fontStack;
+        fCtx.beginPath();
+        fCtx.strokeStyle = '#CBD5E1';
+        fCtx.lineWidth = 1.0;
+        fCtx.moveTo(M, H - 44);
+        fCtx.lineTo(W - M, H - 44);
+        fCtx.stroke();
+        fCtx.fillStyle = '#334155';
+        fCtx.font = '700 15px ' + fontStack;
         fCtx.textBaseline = 'bottom';
         fCtx.textAlign = 'left';
-        fCtx.fillText(String(spec.footerText || 'Hiriya Salt Production PLC · TableBot'), M, H - 18);
+        var footFit = fitPdfSingleLineText(fCtx, String(spec.footerText || 'Hiriya Salt Production PLC · TableBot'), usableW - 180, '700', 15, 11, fontStack);
+        fCtx.font = '700 ' + footFit.size + 'px ' + fontStack;
+        fCtx.fillText(footFit.text, M, H - 18);
+        fCtx.font = '700 15px ' + fontStack;
         fCtx.textAlign = 'right';
         fCtx.fillText('Page ' + (pIdx + 1) + ' of ' + pages.length, W - M, H - 18);
       });
 
-      return buildPdfBytesFromCanvasPages(pages, ptW, ptH);
+      return buildPdfBytesFromCanvasPages(pages, ptW, ptH, 0.96);
     }
 
     function downloadStructuredPdfDocument(spec) {
@@ -51424,12 +51569,12 @@
       }
 
       return '<!doctype html><' + 'html><' + 'head><meta charset="UTF-8"><title>Customer Account Ledger - ' + esc(custTitle) + '</title>' +
-        '<style>body{font-family:Inter,Arial,sans-serif;padding:28px;color:#0F172A;font-size:12px;}h1{margin:0 0 4px;font-size:18px;color:#0F172A;}' +
-        '.sub{color:#475569;font-size:12px;margin-bottom:14px;}.kpis{display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap;}' +
-        '.kpi{flex:1;min-width:150px;border:1px solid #CBD5E1;border-radius:8px;padding:10px 12px;background:#F8FAFC;}' +
-        '.kpi-l{font-size:10px;text-transform:uppercase;color:#64748B;font-weight:700;}.kpi-v{font-size:16px;font-weight:800;margin-top:4px;font-family:monospace;}' +
-        'table{width:100%;border-collapse:collapse;font-size:11.5px;}th,td{border:1px solid #CBD5E1;padding:7px 8px;}th{background:#F1F5F9;text-align:left;font-weight:800;}' +
-        'tfoot td{background:#EFF6FF;font-weight:800;}@media print{.np{display:none;}}</style><' + '/head>' +
+        '<style>@page{size:landscape;margin:10mm;}body{font-family:Inter,"Noto Sans Ethiopic",Arial,sans-serif;padding:20px;color:#0B1220;font-size:13.5px;-webkit-print-color-adjust:exact;print-color-adjust:exact;}h1{margin:0 0 6px;font-size:22px;color:#0B1220;}' +
+        '.sub{color:#334155;font-size:13px;margin-bottom:14px;line-height:1.45;}.kpis{display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap;}' +
+        '.kpi{flex:1;min-width:155px;border:1.5px solid #94A3B8;border-radius:8px;padding:11px 14px;background:#F8FAFC;}' +
+        '.kpi-l{font-size:11px;text-transform:uppercase;color:#334155;font-weight:800;}.kpi-v{font-size:19px;font-weight:800;margin-top:4px;font-family:"Inter",monospace;font-variant-numeric:tabular-nums;}' +
+        'table{width:100%;border-collapse:collapse;font-size:13px;}th,td{border:1px solid #94A3B8;padding:8px 10px;line-height:1.35;}th{background:#E2E8F0;color:#0B1220;text-align:left;font-weight:800;border-bottom:2px solid #1E293B;}' +
+        'tbody td{font-weight:600;}tfoot td{background:#DBEAFE;font-weight:800;border-top:2px solid #1E3A8A;color:#0B1220;}@media print{.np{display:none;}}</style><' + '/head>' +
         '<' + 'body>' +
         '<h1>Hiriya Salt Production PLC &middot; MA’ED Table Salt</h1>' +
         '<div class="sub"><strong>Customer Account Ledger Statement</strong> &middot; Folder: <strong>' + esc(folderTitle) + '</strong> &middot; Customer: <strong>' + esc(custTitle) + '</strong> &middot; View: <strong>' + esc(viewLabel) + '</strong> &middot; Date Range: <strong>' + esc(rangeTitle) + '</strong> &middot; Calendar: ' + esc(calTag) + ' &middot; Generated: ' + esc(genDate) + '</div>' +
