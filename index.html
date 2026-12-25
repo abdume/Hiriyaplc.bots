@@ -718,8 +718,9 @@
       letter-spacing: -0.006em; overflow: hidden; text-overflow: ellipsis;
     }
     .sheet-table thead th svg { color: #64748B; stroke: #64748B; flex-shrink: 0; }
-    .sheet-table thead th[data-edit-col]:hover { background: #FFFFFF; }
-    .sheet-table thead th[data-edit-col]:hover .th-col-inner { background: #F8FAFC; }
+    .sheet-table thead th[data-edit-col]:not(.has-custom-hdr-bg):hover { background: #FFFFFF; }
+    .sheet-table thead th[data-edit-col]:not(.has-custom-hdr-bg):hover .th-col-inner { background: #F8FAFC; }
+    .sheet-table thead th.has-custom-hdr-bg:hover .th-col-inner { background: rgba(15,23,42,0.08); }
     .sheet-table thead th.th-add-col {
       background: #FFFFFF;
       color: #64748B;
@@ -26208,13 +26209,80 @@
       return '#1E293B';
     }
 
+    var COLUMN_FILL_SWATCHES = ['#FFFFFF', '#FFF9C4', '#DCEDC8', '#BBDEFB', '#FFCDD2', '#F3E5F5', '#FFE0B2', '#B2DFDB', '#F1F5F9', '#1E3A8A', '#065F46', '#6D28D9'];
+
+    function normalizeHexColor(hex) {
+      var s = String(hex === undefined || hex === null ? '' : hex).trim();
+      if (!s) return '';
+      if (/^#[0-9A-Fa-f]{3}$/.test(s)) {
+        return ('#' + s.charAt(1) + s.charAt(1) + s.charAt(2) + s.charAt(2) + s.charAt(3) + s.charAt(3)).toUpperCase();
+      }
+      if (/^#[0-9A-Fa-f]{6}$/.test(s)) return s.toUpperCase();
+      if (/^#[0-9A-Fa-f]{8}$/.test(s)) return s.slice(0, 7).toUpperCase();
+      return '';
+    }
+
+    function hexToRgbTuple(hex) {
+      var h = normalizeHexColor(hex);
+      if (!h) return null;
+      return [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+    }
+
+    function rgbTupleToHex(r, g, b) {
+      var toH = function (n) {
+        var c = Math.max(0, Math.min(255, Math.round(n)));
+        var s = c.toString(16);
+        return s.length < 2 ? ('0' + s) : s;
+      };
+      return ('#' + toH(r) + toH(g) + toH(b)).toUpperCase();
+    }
+
+    function getAutoReadableTextColorForBg(bgHex) {
+      var rgb = hexToRgbTuple(bgHex);
+      if (!rgb) return '#0F172A';
+      var lum = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
+      return lum < 0.48 ? '#FFFFFF' : '#0F172A';
+    }
+
+    function getSimilarMatchingTextColorForBg(bgHex) {
+      var norm = normalizeHexColor(bgHex);
+      if (!norm || norm === '#FFFFFF' || norm === '#FAFBFC' || norm === '#F8FAFC') return '';
+      var rgb = hexToRgbTuple(norm);
+      if (!rgb) return '';
+      var r = rgb[0] / 255, g = rgb[1] / 255, b = rgb[2] / 255;
+      var max = Math.max(r, g, b), min = Math.min(r, g, b);
+      var lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      if (lum < 0.45) return '#FFFFFF';
+      var d = max - min;
+      var l = (max + min) / 2;
+      if (d < 0.04) return '#1E293B';
+      var s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      var h = 0;
+      if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+      else if (max === g) h = ((b - r) / d + 2) / 6;
+      else h = ((r - g) / d + 4) / 6;
+      var targetS = Math.min(0.88, Math.max(0.55, s * 1.15));
+      var targetL = 0.26;
+      var hue2rgb = function (p, q, t) {
+        if (t < 0) t += 1;
+        if (t > 1) t -= 1;
+        if (t < 1 / 6) return p + (q - p) * 6 * t;
+        if (t < 1 / 2) return q;
+        if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+        return p;
+      };
+      var q = targetL < 0.5 ? targetL * (1 + targetS) : targetL + targetS - targetL * targetS;
+      var p = 2 * targetL - q;
+      return rgbTupleToHex(hue2rgb(p, q, h + 1 / 3) * 255, hue2rgb(p, q, h) * 255, hue2rgb(p, q, h - 1 / 3) * 255);
+    }
+
     function hasCustomColumnTextColor(col) {
       if (!col || !col.style || !col.style.color) return false;
-      var cNorm = String(col.style.color).trim().toUpperCase();
+      var cNorm = normalizeHexColor(col.style.color) || String(col.style.color).trim().toUpperCase();
       if (!cNorm) return false;
       if (col.style.customColor === true) return true;
       if (col.type === 'amount') return cNorm !== '#E65100' && cNorm !== '#1E293B' && cNorm !== '#0F172A';
-      if (col.type === 'formula' || col.type === 'sumif') return cNorm !== '#6D28D9' && cNorm !== '#1E293B' && cNorm !== '#0F172A';
+      if (col.type === 'formula' || col.type === 'sumif') return cNorm !== '#6D28D9';
       if (col.type === 'number') return cNorm !== '#0D47A1' && cNorm !== '#1E293B' && cNorm !== '#0F172A';
       return cNorm !== '#1E293B' && cNorm !== '#0F172A';
     }
@@ -26222,6 +26290,11 @@
     function resolveEffectiveColumnTextColor(col, isCustNameCell) {
       if (hasCustomColumnTextColor(col)) {
         return String(col.style.color).trim();
+      }
+      var colBgNorm = (col && col.style && col.style.bgColor) ? normalizeHexColor(col.style.bgColor) : '';
+      if (colBgNorm && colBgNorm !== '#FFFFFF') {
+        var matchedForBg = getSimilarMatchingTextColorForBg(colBgNorm);
+        if (matchedForBg) return matchedForBg;
       }
       if (isCustNameCell) return '#065F46';
       return getDefaultColumnTextColor(col ? col.type : 'text');
@@ -26286,12 +26359,13 @@
         var uMarkDotHtml = uMarkObj ? '<span class="cell-user-mark-dot" style="background:' + esc(uMarkAccent) + ';" title="' + esc(uMarkTipText) + '"></span>' : '';
         var uMarkShadowCss = (uMarkObj && !isEd) ? ('box-shadow:inset 3px 0 0 ' + uMarkAccent + ',inset 0 0 0 1px rgba(15,23,42,0.12);') : '';
         var resolvedCellBg = '';
+        var colBgNormRow = normalizeHexColor(st.bgColor);
         if (!isEd) {
           if (cellFill) resolvedCellBg = cellFill;
           else if (uMarkObj) resolvedCellBg = uMarkBg;
           else if (rowFill) resolvedCellBg = rowFill;
           else if (isSel) resolvedCellBg = '#DBEAFE';
-          else if (st.bgColor && st.bgColor !== '#FFFFFF') resolvedCellBg = st.bgColor;
+          else if (colBgNormRow && colBgNormRow !== '#FFFFFF') resolvedCellBg = colBgNormRow;
           else if (cIdx === 0) resolvedCellBg = (idx % 2 === 1 ? '#FAFBFC' : '#FFFFFF');
         }
         var bg = (resolvedCellBg ? 'background:' + resolvedCellBg + ';' : '') + uMarkShadowCss;
@@ -26332,9 +26406,12 @@
           var custColMatch = custColMatchPre;
           var cleanCustCell = (typeof normalizeCustomerLabel === 'function') ? normalizeCustomerLabel(dispCellTxt) : String(dispCellTxt || '').trim();
           var isCustNameCell = Boolean(custColMatch && custColMatch.id === col.id && cleanCustCell !== '');
-          var effectiveCellColor = (isCellFrmVal && !hasCustomColumnTextColor(col) && !isCustNameCell && !isAmt && !isNum && !isFrm)
-            ? '#6D28D9'
-            : resolveEffectiveColumnTextColor(col, isCustNameCell);
+          var matchedCellBgTxt = cellFill ? getSimilarMatchingTextColorForBg(cellFill) : '';
+          var effectiveCellColor = matchedCellBgTxt
+            ? matchedCellBgTxt
+            : ((isCellFrmVal && !hasCustomColumnTextColor(col) && !(colBgNormRow && colBgNormRow !== '#FFFFFF') && !isCustNameCell && !isAmt && !isNum && !isFrm)
+              ? '#6D28D9'
+              : resolveEffectiveColumnTextColor(col, isCustNameCell));
           var canStmtInCell = !preCtx || preCtx.canStmtShow !== false;
           var isPayCellTarget = Boolean(
             rowDet &&
@@ -27012,9 +27089,16 @@
         var minW = isFitDesktop
           ? Math.max(baseFitW, Math.round(baseFitW * Math.min(1.45, mult)))
           : Math.round(135 * mult);
-        html += '<th data-edit-col="' + esc(col.id) + '" style="min-width:' + minW + 'px;" title="Tap to Edit Column Properties">' +
+        var thSt = col.style || {};
+        var thBgNorm = normalizeHexColor(thSt.headerBgColor);
+        var hasCustomHdrBg = Boolean(thBgNorm && thBgNorm !== '#FFFFFF');
+        var thFs = (thSt.headerFontSize && Number(thSt.headerFontSize) >= 10) ? Math.min(28, Number(thSt.headerFontSize)) : 0;
+        var thTxtColor = normalizeHexColor(thSt.headerColor) || (hasCustomHdrBg ? (getSimilarMatchingTextColorForBg(thBgNorm) || getAutoReadableTextColorForBg(thBgNorm)) : '');
+        var thInlineStyle = 'min-width:' + minW + 'px;' + (hasCustomHdrBg ? ('background:' + thBgNorm + ';') : '');
+        var thLblStyle = (thFs ? ('font-size:' + thFs + 'px;') : '') + (thTxtColor ? ('color:' + thTxtColor + ';') : '');
+        html += '<th data-edit-col="' + esc(col.id) + '"' + (hasCustomHdrBg ? ' class="has-custom-hdr-bg"' : '') + ' style="' + thInlineStyle + '" title="Tap to Edit Column Properties">' +
           '<div class="th-col-inner">' +
-            '<span class="th-col-lbl">' + (col.name === '' ? '&nbsp;' : esc(col.name)) + '</span>' +
+            '<span class="th-col-lbl"' + (thLblStyle ? (' style="' + thLblStyle + '"') : '') + '>' + (col.name === '' ? '&nbsp;' : esc(col.name)) + '</span>' +
           '</div></th>';
       });
       var addColMinW = isFitDesktop ? 92 : 124;
@@ -27160,16 +27244,17 @@
         if (col.type === 'amount' || col.type === 'number' || isFormulaCol(col)) {
           var sumVal = colSums[col.id] || 0;
           var formattedSum = formatNumericValue(sumVal, col);
-          var badgeCol = hasCustomColumnTextColor(col)
-            ? String(col.style.color).trim()
-            : (col.type === 'amount' ? '#E65100' : isFormulaCol(col) ? '#6D28D9' : '#0D47A1');
           var colSt = col.style || {};
+          var badgeCol = resolveEffectiveColumnTextColor(col, false);
+          var footBgNorm = normalizeHexColor(colSt.bgColor);
+          var footBgStyle = (footBgNorm && footBgNorm !== '#FFFFFF') ? ('background:' + footBgNorm + ';') : '';
           var colFs = (colSt.fontSize && Number(colSt.fontSize) >= 10) ? Math.min(32, Number(colSt.fontSize)) : 13;
           var sumFs = (col.sumFontSize && Number(col.sumFontSize) >= 12) ? Math.min(34, Number(col.sumFontSize)) : Math.max(17, colFs + 4);
           var tag = 'Σ ' + esc(col.name);
-          html += '<td' + footFrozenCls + ' style="text-align:right;">' +
-            '<div style="font-size:10.5px;text-transform:uppercase;color:#1E3A8A;font-weight:800;letter-spacing:0.03em;">' + tag + '</div>' +
-            '<div class="mono table-sum-val" data-sum-val-col="' + esc(col.id) + '" style="font-size:' + sumFs + 'px;color:' + badgeCol + ';">' + esc(formattedSum) + '</div>' +
+          var footLblColor = (footBgNorm && footBgNorm !== '#FFFFFF') ? badgeCol : '#1E3A8A';
+          html += '<td' + footFrozenCls + ' style="text-align:right;' + footBgStyle + '">' +
+            '<div style="font-size:10.5px;text-transform:uppercase;color:' + esc(footLblColor) + ';font-weight:800;letter-spacing:0.03em;">' + tag + '</div>' +
+            '<div class="mono table-sum-val" data-sum-val-col="' + esc(col.id) + '" style="font-size:' + sumFs + 'px;color:' + esc(badgeCol) + ';">' + esc(formattedSum) + '</div>' +
           '</td>';
         } else if (!labelPlaced) {
           labelPlaced = true;
@@ -27442,7 +27527,7 @@
             '</div>' +
           '</div>';
         } else if (state.toolbarSubMode === 'cell_color' && canEditTbl) {
-          var ftbCcSwatches = ['#FFF9C4', '#DCEDC8', '#BBDEFB', '#FFCDD2', '#F3E5F5', '#F5F5F5'];
+          var ftbCcSwatches = COLUMN_FILL_SWATCHES;
           var ftbCcFocusRow = focusMeta ? focusMeta.row : null;
           var ftbCcFocusCol = focusMeta ? focusMeta.col : null;
           var ftbCcFocusRIdx = focusMeta ? focusMeta.rIdx : 0;
@@ -27544,7 +27629,7 @@
             : (state.cellClipboard ? String(state.cellClipboard.display || state.cellClipboard.value || '').slice(0, 12) : '');
           var cmTargetRow = bot.rows[cmRowIdx];
           var cmRowFill = cmTargetRow && cmTargetRow._fillColor ? String(cmTargetRow._fillColor).trim().toUpperCase() : '';
-          var cmRowFillSwatches = ['#FFF9C4', '#DCEDC8', '#BBDEFB', '#FFCDD2', '#F3E5F5', '#F5F5F5'];
+          var cmRowFillSwatches = COLUMN_FILL_SWATCHES;
           var cmCheckedRows = (cmTargetRow && state.selectedRowIds && state.selectedRowIds[cmTargetRow.id])
             ? bot.rows.filter(function (r) { return !!state.selectedRowIds[r.id]; })
             : [];
@@ -28623,6 +28708,9 @@
             if (!tdElC) return;
             var fallbackRowBg = (tc.row._fillColor && /^#[0-9A-Fa-f]{3,8}$/.test(String(tc.row._fillColor).trim())) ? String(tc.row._fillColor).trim() : '';
             tdElC.style.background = cleanHex || fallbackRowBg || '';
+            var matchedPreviewTxt = cleanHex ? getSimilarMatchingTextColorForBg(cleanHex) : '';
+            var txtSpanC = tdElC.querySelector('span:not(.cell-user-mark-dot):not(.cell-comment-mark)');
+            if (txtSpanC && matchedPreviewTxt) txtSpanC.style.color = matchedPreviewTxt;
           });
           return;
         }
@@ -37556,6 +37644,9 @@
         '</div>';
       }
 
+      var hdrFontSizeVal = (st.headerFontSize && Number(st.headerFontSize) >= 10) ? Math.min(26, Number(st.headerFontSize)) : 12.5;
+      var hdrBgVal = normalizeHexColor(st.headerBgColor) || '#FFFFFF';
+      var hdrColorVal = normalizeHexColor(st.headerColor) || (hdrBgVal !== '#FFFFFF' ? (getSimilarMatchingTextColorForBg(hdrBgVal) || getAutoReadableTextColorForBg(hdrBgVal)) : '#111827');
       var colorPresets = [
         { c: '', lbl: 'Default' },
         { c: '#0F172A', lbl: 'Black' },
@@ -37566,7 +37657,38 @@
         { c: '#6D28D9', lbl: 'Purple' },
         { c: '#BE185D', lbl: 'Pink' }
       ];
-      html += '<div><div style="display:flex;justify-content:space-between;margin-bottom:6px;"><label class="field-label" style="margin:0;">Text / Number Size &amp; Styles Toolbar</label>' +
+      html += '<div><div style="display:flex;justify-content:space-between;margin-bottom:6px;"><label class="field-label" style="margin:0;">Header Name Size &amp; Fill Color</label>' +
+          '<button type="button" id="st-hdr-clear" style="font-size:11.5px;color:#64748B;font-weight:600;">Reset Header</button></div>' +
+          '<div style="background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;padding:10px 12px;margin-bottom:10px;display:flex;flex-direction:column;gap:8px;">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+              '<span style="font-size:11.5px;font-weight:700;color:#1E293B;">Column Header Name Size</span>' +
+              '<span id="st-hdr-size-lbl" class="mono" style="font-size:12px;font-weight:800;color:#0D47A1;">' + hdrFontSizeVal + 'px</span>' +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:8px;">' +
+              '<button type="button" id="st-hdr-size-minus" class="btn btn-outline" style="width:32px;height:32px;padding:0;border-radius:999px;">' + icon('minus', 14) + '</button>' +
+              '<input id="st-hdr-size-slider" type="range" min="10" max="26" step="0.5" value="' + hdrFontSizeVal + '" class="green-slider" />' +
+              '<button type="button" id="st-hdr-size-plus" class="btn btn-outline" style="width:32px;height:32px;padding:0;border-radius:999px;">' + icon('plus', 14) + '</button>' +
+            '</div>' +
+            '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+              [11, 12.5, 14, 16, 18, 20].map(function (hsz) {
+                return '<button type="button" data-hdr-fsize="' + hsz + '" class="btn ' + (Math.abs(hdrFontSizeVal - hsz) < 0.2 ? 'btn-primary' : 'btn-outline') + '" style="padding:3px 9px;font-size:11px;">' + hsz + 'px</button>';
+              }).join('') +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:4px;border-top:1px dashed #CBD5E1;">' +
+              '<label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;font-weight:700;">Header Fill <input type="color" id="st-hdr-bg" value="' + esc(hdrBgVal) + '" /></label>' +
+              '<label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;font-weight:700;">Header Text <input type="color" id="st-hdr-color" value="' + esc(hdrColorVal) + '" /></label>' +
+              '<button type="button" id="st-hdr-match-text" class="btn btn-outline" style="padding:3px 8px;font-size:10.5px;background:#fff;">Match Text</button>' +
+            '</div>' +
+            '<div class="cm-row-fill-swatches" style="gap:5px;">' +
+              COLUMN_FILL_SWATCHES.map(function (hex) {
+                return '<button type="button" class="cm-row-fill-swatch' + (hdrBgVal === hex ? ' is-active' : '') + '" data-hdr-bg-swatch="' + hex + '" style="background:' + hex + ';width:22px;height:22px;" title="Header Fill ' + hex + '"></button>';
+              }).join('') +
+            '</div>' +
+            '<div style="padding:6px 10px;border:1px dashed #CBD5E1;border-radius:8px;background:#FFFFFF;text-align:center;">' +
+              '<span id="st-hdr-preview-badge" style="display:inline-block;padding:6px 14px;border-radius:6px;background:' + esc(hdrBgVal) + ';color:' + esc(hdrColorVal) + ';font-size:' + hdrFontSizeVal + 'px;font-weight:700;border:1px solid #E2E8F0;">' + esc(d.name || 'Column Header') + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div style="display:flex;justify-content:space-between;margin-bottom:6px;"><label class="field-label" style="margin:0;">Text / Number Size &amp; Styles Toolbar</label>' +
           '<button type="button" id="st-reset" style="font-size:11.5px;color:#64748B;font-weight:600;">Reset</button></div>' +
           '<div style="background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;padding:10px 12px;margin-bottom:8px;display:flex;flex-direction:column;gap:8px;">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;">' +
@@ -37593,6 +37715,14 @@
               '<button type="button" data-align="right" class="btn ' + (st.align === 'right' ? 'btn-primary' : 'btn-outline') + '" style="padding:5px 9px;">R</button>' +
               '<label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;margin-left:6px;font-weight:700;">Text <input type="color" id="st-color" value="' + esc(effectivePreviewColor) + '" /><span id="st-color-hex" class="mono" style="font-size:10px;color:#475569;">' + esc(effectivePreviewColor) + '</span></label>' +
               '<label style="font-size:11px;display:inline-flex;align-items:center;gap:4px;font-weight:700;">Fill <input type="color" id="st-bg" value="' + esc(effectivePreviewBg) + '" /></label>' +
+              '<button type="button" id="st-match-text" class="btn btn-outline" style="padding:3px 7px;font-size:10px;background:#fff;" title="Auto-match text color to column fill color">Match</button>' +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' +
+              '<span style="font-size:10.5px;font-weight:700;color:#475569;">Fill Colors:</span>' +
+              COLUMN_FILL_SWATCHES.map(function (hex) {
+                var isCurBgSw = normalizeHexColor(effectivePreviewBg) === hex;
+                return '<button type="button" class="cm-row-fill-swatch' + (isCurBgSw ? ' is-active' : '') + '" data-col-bg-swatch="' + hex + '" style="background:' + hex + ';width:20px;height:20px;" title="Column Fill ' + hex + ' (auto-matches text color)"></button>';
+              }).join('') +
             '</div>' +
             '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' +
               '<span style="font-size:10.5px;font-weight:700;color:#475569;">Text Colors:</span>' +
@@ -38078,9 +38208,81 @@
       document.getElementById('st-bold').onclick = function () { st.bold = !st.bold; renderColumnModal(m); };
       document.getElementById('st-italic').onclick = function () { st.italic = !st.italic; renderColumnModal(m); };
       document.querySelectorAll('[data-align]').forEach(function (b) { b.onclick = function () { st.align = b.getAttribute('data-align'); renderColumnModal(m); }; });
+      var applyLiveHeaderPreview = function () {
+        var hFs = (st.headerFontSize && Number(st.headerFontSize) >= 10) ? Math.min(26, Number(st.headerFontSize)) : 12.5;
+        var hBg = normalizeHexColor(st.headerBgColor) || '#FFFFFF';
+        var hCol = normalizeHexColor(st.headerColor) || (hBg !== '#FFFFFF' ? (getSimilarMatchingTextColorForBg(hBg) || getAutoReadableTextColorForBg(hBg)) : '#111827');
+        var hBadge = document.getElementById('st-hdr-preview-badge');
+        if (hBadge) {
+          hBadge.style.fontSize = hFs + 'px';
+          hBadge.style.background = hBg;
+          hBadge.style.color = hCol;
+          hBadge.textContent = d.name || 'Column Header';
+        }
+        var hSizeLbl = document.getElementById('st-hdr-size-lbl');
+        if (hSizeLbl) hSizeLbl.textContent = hFs + 'px';
+        var hBgInp = document.getElementById('st-hdr-bg');
+        if (hBgInp && hBgInp.value.toUpperCase() !== hBg) hBgInp.value = hBg;
+        var hColInp = document.getElementById('st-hdr-color');
+        if (hColInp && hColInp.value.toUpperCase() !== hCol) hColInp.value = hCol;
+        document.querySelectorAll('[data-hdr-bg-swatch]').forEach(function (sb) {
+          var sv = sb.getAttribute('data-hdr-bg-swatch') || '';
+          sb.classList.toggle('is-active', sv.toUpperCase() === hBg);
+        });
+      };
+      var hdrSizeMinus = document.getElementById('st-hdr-size-minus');
+      if (hdrSizeMinus) hdrSizeMinus.onclick = function () { st.headerFontSize = Math.max(10, Math.round(((st.headerFontSize || hdrFontSizeVal) - 0.5) * 10) / 10); renderColumnModal(m); };
+      var hdrSizePlus = document.getElementById('st-hdr-size-plus');
+      if (hdrSizePlus) hdrSizePlus.onclick = function () { st.headerFontSize = Math.min(26, Math.round(((st.headerFontSize || hdrFontSizeVal) + 0.5) * 10) / 10); renderColumnModal(m); };
+      var hdrSizeSlider = document.getElementById('st-hdr-size-slider');
+      if (hdrSizeSlider) hdrSizeSlider.oninput = function (e) { st.headerFontSize = parseFloat(e.target.value) || 12.5; applyLiveHeaderPreview(); };
+      document.querySelectorAll('[data-hdr-fsize]').forEach(function (b) {
+        b.onclick = function () { st.headerFontSize = parseFloat(b.getAttribute('data-hdr-fsize')) || 12.5; renderColumnModal(m); };
+      });
+      var hdrBgEl = document.getElementById('st-hdr-bg');
+      if (hdrBgEl) {
+        var onPickHdrBg = function (e) {
+          var nb = normalizeHexColor(e.target.value) || '#FFFFFF';
+          st.headerBgColor = nb;
+          var matchedH = nb !== '#FFFFFF' ? (getSimilarMatchingTextColorForBg(nb) || getAutoReadableTextColorForBg(nb)) : '#111827';
+          st.headerColor = matchedH;
+          applyLiveHeaderPreview();
+        };
+        hdrBgEl.oninput = onPickHdrBg;
+        hdrBgEl.onchange = onPickHdrBg;
+      }
+      document.querySelectorAll('[data-hdr-bg-swatch]').forEach(function (sb) {
+        sb.onclick = function () {
+          var nb = normalizeHexColor(sb.getAttribute('data-hdr-bg-swatch')) || '#FFFFFF';
+          st.headerBgColor = nb;
+          st.headerColor = nb !== '#FFFFFF' ? (getSimilarMatchingTextColorForBg(nb) || getAutoReadableTextColorForBg(nb)) : '#111827';
+          applyLiveHeaderPreview();
+        };
+      });
+      var hdrColorEl = document.getElementById('st-hdr-color');
+      if (hdrColorEl) {
+        var onPickHdrColor = function (e) {
+          st.headerColor = normalizeHexColor(e.target.value) || '#111827';
+          applyLiveHeaderPreview();
+        };
+        hdrColorEl.oninput = onPickHdrColor;
+        hdrColorEl.onchange = onPickHdrColor;
+      }
+      var hdrMatchBtn = document.getElementById('st-hdr-match-text');
+      if (hdrMatchBtn) hdrMatchBtn.onclick = function () {
+        var curHBg = normalizeHexColor(st.headerBgColor) || '#FFFFFF';
+        st.headerColor = curHBg !== '#FFFFFF' ? (getSimilarMatchingTextColorForBg(curHBg) || getAutoReadableTextColorForBg(curHBg)) : '#111827';
+        applyLiveHeaderPreview();
+      };
+      var hdrClearBtn = document.getElementById('st-hdr-clear');
+      if (hdrClearBtn) hdrClearBtn.onclick = function () {
+        delete st.headerFontSize; delete st.headerBgColor; delete st.headerColor;
+        renderColumnModal(m);
+      };
+
       var applyLiveColumnPreviewColors = function () {
         var effCol = resolveEffectiveColumnTextColor(d, false);
-        var effBg = st.bgColor || '#FFFFFF';
+        var effBg = normalizeHexColor(st.bgColor) || '#FFFFFF';
         var prevBadge = document.getElementById('st-preview-badge');
         if (prevBadge) {
           prevBadge.style.color = effCol;
@@ -38094,6 +38296,14 @@
         if (stColInpNow && stColInpNow.value.toUpperCase() !== effCol.toUpperCase()) {
           stColInpNow.value = effCol;
         }
+        var stBgInpNow = document.getElementById('st-bg');
+        if (stBgInpNow && stBgInpNow.value.toUpperCase() !== effBg.toUpperCase()) {
+          stBgInpNow.value = effBg;
+        }
+        document.querySelectorAll('[data-col-bg-swatch]').forEach(function (sb) {
+          var sv = sb.getAttribute('data-col-bg-swatch') || '';
+          sb.classList.toggle('is-active', sv.toUpperCase() === effBg);
+        });
         document.querySelectorAll('.st-color-preset').forEach(function (pb) {
           var pv = pb.getAttribute('data-col-preset') || '';
           var activeP = !pv ? !hasCustomColumnTextColor(d) : (hasCustomColumnTextColor(d) && effCol.toUpperCase() === pv.toUpperCase());
@@ -38112,15 +38322,34 @@
         stColorEl.oninput = onPickTextColor;
         stColorEl.onchange = onPickTextColor;
       }
+      var applyColBgWithSimilarText = function (rawHex) {
+        var nb = normalizeHexColor(rawHex) || '#FFFFFF';
+        st.bgColor = nb;
+        if (nb === '#FFFFFF') {
+          delete st.customColor;
+          st.color = getDefaultColumnTextColor(d.type);
+        } else {
+          var matchedC = getSimilarMatchingTextColorForBg(nb);
+          if (matchedC) {
+            st.color = matchedC;
+            st.customColor = true;
+          }
+        }
+        applyLiveColumnPreviewColors();
+      };
       var stBgEl = document.getElementById('st-bg');
       if (stBgEl) {
-        var onPickBgColor = function (e) {
-          st.bgColor = e.target.value;
-          applyLiveColumnPreviewColors();
-        };
+        var onPickBgColor = function (e) { applyColBgWithSimilarText(e.target.value); };
         stBgEl.oninput = onPickBgColor;
         stBgEl.onchange = onPickBgColor;
       }
+      document.querySelectorAll('[data-col-bg-swatch]').forEach(function (sb) {
+        sb.onclick = function () { applyColBgWithSimilarText(sb.getAttribute('data-col-bg-swatch')); };
+      });
+      var stMatchTextBtn = document.getElementById('st-match-text');
+      if (stMatchTextBtn) stMatchTextBtn.onclick = function () {
+        applyColBgWithSimilarText(st.bgColor || '#FFFFFF');
+      };
       document.querySelectorAll('.st-color-preset').forEach(function (pb) {
         pb.onclick = function () {
           var pv = pb.getAttribute('data-col-preset') || '';
@@ -38138,6 +38367,7 @@
         st.bold = d.type === 'amount' || isFormulaCol(d); st.italic = false; st.fontSize = 13; delete d.sumFontSize;
         st.align = (d.type === 'amount' || d.type === 'number' || isFormulaCol(d)) ? 'right' : 'left';
         delete st.customColor;
+        delete st.headerFontSize; delete st.headerBgColor; delete st.headerColor;
         st.color = getDefaultColumnTextColor(d.type); st.bgColor = '#FFFFFF';
         renderColumnModal(m);
       };
@@ -38175,7 +38405,17 @@
           }
         }
         var liveBgEl = document.getElementById('st-bg');
-        if (liveBgEl && liveBgEl.value) st.bgColor = liveBgEl.value;
+        if (liveBgEl && liveBgEl.value) st.bgColor = normalizeHexColor(liveBgEl.value) || liveBgEl.value;
+        var liveHdrBgEl = document.getElementById('st-hdr-bg');
+        if (liveHdrBgEl && liveHdrBgEl.value && normalizeHexColor(liveHdrBgEl.value) !== '#FFFFFF') {
+          st.headerBgColor = normalizeHexColor(liveHdrBgEl.value);
+        }
+        var liveHdrColEl = document.getElementById('st-hdr-color');
+        if (liveHdrColEl && liveHdrColEl.value && st.headerBgColor) {
+          st.headerColor = normalizeHexColor(liveHdrColEl.value);
+        } else if (liveHdrColEl && liveHdrColEl.value && normalizeHexColor(liveHdrColEl.value) !== '#111827') {
+          st.headerColor = normalizeHexColor(liveHdrColEl.value);
+        }
         if (isFormulaCol(d)) {
           var fBoxNow = document.getElementById('col-formula-expr');
           if (fBoxNow) d.formulaExpr = fBoxNow.value;
