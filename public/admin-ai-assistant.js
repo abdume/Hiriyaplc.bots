@@ -387,7 +387,7 @@
       panelEl.appendChild(sHdr);
       var sBody = el('div', { className: 'tb-ai-gate' });
       sBody.appendChild(el('div', { className: 'tb-ai-gate-desc' }, 'GitHub Pages (abdume.github.io) only serves static files and cannot run the secure server-side AI endpoint without exposing API keys. Open the hosted TableBot app to use Admin AI safely.'));
-      var hostUrl = 'https://ais-pre-kwg7lh25npjdudyksorlo7-674137162718.europe-west2.run.app';
+      var hostUrl = 'https://ais-dev-kwg7lh25npjdudyksorlo7-674137162718.europe-west2.run.app';
       var uBox = el('div', { style: 'background:#F1F5F9;border:1px solid #CBD5E1;border-radius:10px;padding:9px 11px;font-size:11.5px;word-break:break-all;font-weight:700;color:#0F172A;' }, hostUrl);
       sBody.appendChild(uBox);
       var rowBtn = el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;' });
