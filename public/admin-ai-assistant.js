@@ -373,6 +373,40 @@
       document.body.appendChild(backdropEl);
     }
 
+    var isStaticGithub = /(^|\.)github\.io$/i.test(String((window.location && window.location.hostname) || ''));
+    if (isStaticGithub) {
+      while (panelEl.firstChild) panelEl.removeChild(panelEl.firstChild);
+      var sHdr = el('div', { className: 'tb-ai-hdr' });
+      var sTw = el('div');
+      sTw.appendChild(el('div', { className: 'tb-ai-title' }, 'Admin AI Needs Hosted Server'));
+      sTw.appendChild(el('div', { className: 'tb-ai-sub' }, 'GitHub Pages is static-only'));
+      sHdr.appendChild(sTw);
+      var sClose = el('button', { type: 'button', className: 'tb-ai-icon-btn' }, 'Close');
+      sClose.onclick = safeClose;
+      sHdr.appendChild(sClose);
+      panelEl.appendChild(sHdr);
+      var sBody = el('div', { className: 'tb-ai-gate' });
+      sBody.appendChild(el('div', { className: 'tb-ai-gate-desc' }, 'GitHub Pages (abdume.github.io) only serves static files and cannot run the secure server-side AI endpoint without exposing API keys. Open the hosted TableBot app to use Admin AI safely.'));
+      var hostUrl = 'https://ais-pre-kwg7lh25npjdudyksorlo7-674137162718.europe-west2.run.app';
+      var uBox = el('div', { style: 'background:#F1F5F9;border:1px solid #CBD5E1;border-radius:10px;padding:9px 11px;font-size:11.5px;word-break:break-all;font-weight:700;color:#0F172A;' }, hostUrl);
+      sBody.appendChild(uBox);
+      var rowBtn = el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;' });
+      var linkA = el('a', { href: hostUrl, target: '_blank', rel: 'noopener noreferrer', style: 'background:#1D4ED8;color:#FFFFFF;text-decoration:none;border-radius:10px;padding:10px 14px;font-size:12.5px;font-weight:800;display:inline-block;' }, 'Open Hosted TableBot');
+      rowBtn.appendChild(linkA);
+      var cpBtn = el('button', { type: 'button', className: 'tb-ai-chip', style: 'padding:10px 14px;font-size:12.5px;' }, 'Copy Link');
+      cpBtn.onclick = function () {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(hostUrl).then(function () { cpBtn.textContent = 'Copied!'; }).catch(function () {});
+          }
+        } catch (eCp) {}
+      };
+      rowBtn.appendChild(cpBtn);
+      sBody.appendChild(rowBtn);
+      panelEl.appendChild(sBody);
+      return;
+    }
+
     if (hasValidMemToken()) {
       renderChatView();
       return;
