@@ -109,9 +109,9 @@
     panelEl.appendChild(hdr);
 
     var gate = el('div', { className: 'tb-ai-gate' });
-    var isEnvPass = memAuthMode === 'admin_passcode';
-    var descTxt = isEnvPass
-      ? 'This server has a dedicated ADMIN_PASSCODE set in Settings > Secrets (it overrides your TableBot Cyber PIN). Enter that Admin Passcode to open the isolated read-only AI Assistant.'
+    var hasPasscodeOption = memAuthMode === 'cyber_pin_or_passcode';
+    var descTxt = hasPasscodeOption
+      ? 'Enter your TableBot Cyber Security PIN (or ADMIN_PASSCODE from Settings > Secrets) to open the isolated read-only Admin AI Assistant.'
       : 'Verify your TableBot Cyber Security PIN to open the isolated read-only AI Assistant. It never modifies Supabase tables, customer records, formulas, settings, or existing authentication.';
     gate.appendChild(el('div', { className: 'tb-ai-gate-desc' }, descTxt));
 
@@ -119,8 +119,8 @@
       gate.appendChild(el('div', { className: 'tb-ai-err' }, errorMsg));
     }
 
-    var lblText = isEnvPass
-      ? 'Admin Passcode (Settings > Secrets)'
+    var lblText = hasPasscodeOption
+      ? 'TableBot Cyber Security PIN (or Admin Passcode)'
       : 'TableBot Cyber Security PIN';
     gate.appendChild(el('label', { className: 'tb-ai-gate-lbl', for: 'tb-ai-pin-inp' }, lblText));
 
@@ -128,7 +128,7 @@
       id: 'tb-ai-pin-inp',
       type: 'password',
       className: 'tb-ai-gate-inp',
-      placeholder: isEnvPass ? 'Enter ADMIN_PASSCODE' : 'Enter Cyber Security PIN',
+      placeholder: 'Enter Cyber Security PIN',
       autocomplete: 'off',
     });
     gate.appendChild(inp);
@@ -137,7 +137,7 @@
     var doUnlock = function () {
       var code = String(inp.value || '').trim();
       if (!code) {
-        renderLockedView(isEnvPass ? 'Please enter your Admin Passcode.' : 'Please enter your Cyber Security PIN.');
+        renderLockedView('Please enter your Cyber Security PIN.');
         return;
       }
       unlockBtn.disabled = true;

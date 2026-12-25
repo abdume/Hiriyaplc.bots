@@ -319,7 +319,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
       ok: true,
       authorized: Boolean(sess),
       aiConfigured: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
-      authMode: hasEnvPasscode ? 'admin_passcode' : 'workspace_cyber_pin',
+      authMode: hasEnvPasscode ? 'cyber_pin_or_passcode' : 'workspace_cyber_pin',
       accessMode: 'read-only',
       model: MODEL_ID,
       expiresAt: sess ? sess.expiresAt : null,
@@ -347,12 +347,14 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
 
     const envPasscode = String(process.env.ADMIN_PASSCODE || '').trim();
     const secSnap = deps.getReadOnlySecuritySnapshot();
-    const expected = envPasscode || String(secSnap.cyberSecurityCode || '').trim();
-    if (!expected || !safeEqualStrings(rawPasscode, expected)) {
+    const cyberPin = String(secSnap.cyberSecurityCode || '').trim();
+    const matchesEnv = Boolean(envPasscode && safeEqualStrings(rawPasscode, envPasscode));
+    const matchesCyber = Boolean(cyberPin && safeEqualStrings(rawPasscode, cyberPin));
+    if (!matchesEnv && !matchesCyber) {
       recordAuthFailure(ip);
       const errTxt = envPasscode
-        ? 'Invalid Admin Passcode. Check or update ADMIN_PASSCODE in Settings > Secrets (it overrides your TableBot Cyber PIN).'
-        : 'Invalid Cyber Security PIN.';
+        ? 'Incorrect Cyber Security PIN. Enter your TableBot Cyber Security PIN (or ADMIN_PASSCODE from Settings > Secrets).'
+        : 'Incorrect Cyber Security PIN.';
       res.status(401).json({ ok: false, error: errTxt });
       return;
     }
@@ -367,7 +369,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
       createdAt: now,
       expiresAt: now + SESSION_TTL_MS,
       ip,
-      label: envPasscode ? 'Admin Passcode Session' : 'Cyber Admin Session',
+      label: matchesEnv ? 'Admin Passcode Session' : 'Cyber Admin Session',
     });
 
     res.status(200).json({
