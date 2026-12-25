@@ -37,6 +37,7 @@ import {
   type OAuthAccountProfile,
   type OAuthSessionEntry,
 } from './server/oauthHelpers.ts';
+import { registerAdminAiRoutes } from './server/adminAi.ts';
 
 interface TtsCacheEntry {
   audioBase64: string;
@@ -4829,6 +4830,52 @@ async function startServer(): Promise<void> {
       const message = err instanceof Error ? err.message : 'Could not download OneDrive file';
       res.status(400).json({ ok: false, error: message });
     }
+  });
+
+  registerAdminAiRoutes(app, {
+    isAllowedOrigin: (req: Request) => {
+      const originHdr = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      if (!originHdr) return true;
+      if (isAllowedRequestOrigin(originHdr)) return true;
+      try {
+        const hostHdr = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+        return Boolean(hostHdr && new URL(originHdr).host.toLowerCase() === hostHdr.toLowerCase());
+      } catch {
+        return false;
+      }
+    },
+    getReadOnlySecuritySnapshot: () => ({
+      adminEmail: currentSecurityState.adminEmail || '',
+      cyberSecurityCode: currentSecurityState.cyberSecurityCode || '',
+      cyberSecurityManager: currentSecurityState.cyberSecurityManager || 'Abdulfeta',
+      revokedCount: Object.keys(currentSecurityState.revokedUsers || {}).length,
+      userRulesCount: Array.isArray(currentSecurityState.userAccessRules) ? currentSecurityState.userAccessRules.length : 0,
+      folderLocksCount: Object.keys(currentSecurityState.folderLocks || {}).length,
+      hasTelegramTokenConfigured: Boolean(
+        currentSecurityState.notifyConfig?.telegramBotToken || process.env.TELEGRAM_BOT_TOKEN,
+      ),
+    }),
+    getReadOnlyActivitySnapshot: () => {
+      const nowMs = Date.now();
+      const users = Array.isArray(activityStore.users) ? activityStore.users : [];
+      const logs = Array.isArray(activityStore.logs) ? activityStore.logs : [];
+      return {
+        totalTrackedUsers: users.length,
+        blockedUsersCount: users.filter((u) => Boolean(u && u.blocked)).length,
+        activeLast15mCount: users.filter((u) => {
+          const t = u && u.lastSeen ? Date.parse(u.lastSeen) || 0 : 0;
+          return t > 0 && nowMs - t <= 15 * 60 * 1000;
+        }).length,
+        recentLogsCount: logs.length,
+        recentLogsSummary: logs.slice(0, 20).map((lg) => ({
+          timestamp: String(lg.timestamp || ''),
+          action: String(lg.action || ''),
+          platform: String(lg.platform || lg.source || ''),
+          botName: String(lg.botName || ''),
+          summary: String(lg.summary || ''),
+        })),
+      };
+    },
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {

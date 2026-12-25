@@ -1,0 +1,513 @@
+/// <reference types="node" />
+import crypto from 'node:crypto';
+import type { Express, Request, Response } from 'express';
+import { GoogleGenAI } from '@google/genai';
+
+export interface AdminAiReadOnlySecuritySnapshot {
+  adminEmail: string;
+  cyberSecurityCode: string;
+  cyberSecurityManager: string;
+  revokedCount: number;
+  userRulesCount: number;
+  folderLocksCount: number;
+  hasTelegramTokenConfigured: boolean;
+}
+
+export interface AdminAiReadOnlyActivitySnapshot {
+  totalTrackedUsers: number;
+  blockedUsersCount: number;
+  activeLast15mCount: number;
+  recentLogsCount: number;
+  recentLogsSummary: Array<{
+    timestamp: string;
+    action: string;
+    platform: string;
+    botName: string;
+    summary: string;
+  }>;
+}
+
+export interface AdminAiRouteDeps {
+  getReadOnlySecuritySnapshot: () => AdminAiReadOnlySecuritySnapshot;
+  getReadOnlyActivitySnapshot: () => AdminAiReadOnlyActivitySnapshot;
+  isAllowedOrigin?: (req: Request) => boolean;
+}
+
+interface AiSessionRecord {
+  tokenHash: string;
+  createdAt: number;
+  expiresAt: number;
+  ip: string;
+  label: string;
+}
+
+interface RateBucket {
+  count: number;
+  resetAt: number;
+}
+
+const SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const MAX_SESSIONS = 32;
+const CHAT_RATE_LIMIT = 20; // requests per minute
+const CHAT_RATE_WINDOW_MS = 60 * 1000;
+const AUTH_FAIL_LIMIT = 8; // failed attempts per 5 minutes
+const AUTH_FAIL_WINDOW_MS = 5 * 60 * 1000;
+const MAX_MESSAGE_CHARS = 2000;
+const MAX_HISTORY_TURNS = 10;
+const MAX_CONTEXT_BYTES = 28 * 1024;
+const MAX_CONTEXT_ROWS = 40;
+const MAX_CONTEXT_COLS = 18;
+const MODEL_ID = 'gemini-helium';
+
+const aiSessions = new Map<string, AiSessionRecord>();
+const chatRateMap = new Map<string, RateBucket>();
+const authFailMap = new Map<string, RateBucket>();
+
+let cachedClient: GoogleGenAI | null = null;
+let cachedApiKey = '';
+
+function getAiClient(): GoogleGenAI | null {
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  if (!cachedClient || cachedApiKey !== apiKey) {
+    cachedClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    cachedApiKey = apiKey;
+  }
+  return cachedClient;
+}
+
+function getClientIp(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  const raw = Array.isArray(fwd) ? fwd[0] : (fwd || req.socket.remoteAddress || 'unknown');
+  return String(raw).split(',')[0].trim().replace(/^::ffff:/, '') || 'unknown';
+}
+
+function sha256Hex(val: string): string {
+  return crypto.createHash('sha256').update(val, 'utf8').digest('hex');
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const ha = crypto.createHash('sha256').update(String(a), 'utf8').digest();
+  const hb = crypto.createHash('sha256').update(String(b), 'utf8').digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function checkRateLimit(map: Map<string, RateBucket>, key: string, limit: number, windowMs: number): boolean {
+  const now = Date.now();
+  const cur = map.get(key);
+  if (!cur || cur.resetAt <= now) {
+    map.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (cur.count >= limit) return false;
+  cur.count += 1;
+  return true;
+}
+
+function recordAuthFailure(ip: string): void {
+  const now = Date.now();
+  const cur = authFailMap.get(ip);
+  if (!cur || cur.resetAt <= now) {
+    authFailMap.set(ip, { count: 1, resetAt: now + AUTH_FAIL_WINDOW_MS });
+    return;
+  }
+  cur.count += 1;
+}
+
+function isAuthLockedOut(ip: string): boolean {
+  const now = Date.now();
+  const cur = authFailMap.get(ip);
+  if (!cur || cur.resetAt <= now) return false;
+  return cur.count >= AUTH_FAIL_LIMIT;
+}
+
+function cleanupExpiredSessions(): void {
+  const now = Date.now();
+  for (const [k, s] of aiSessions.entries()) {
+    if (s.expiresAt <= now) aiSessions.delete(k);
+  }
+  if (aiSessions.size > MAX_SESSIONS) {
+    const oldest = Array.from(aiSessions.entries()).sort((a, b) => a[1].createdAt - b[1].createdAt);
+    while (aiSessions.size > MAX_SESSIONS && oldest.length > 0) {
+      const rem = oldest.shift();
+      if (rem) aiSessions.delete(rem[0]);
+    }
+  }
+}
+
+function extractBearerToken(req: Request): string {
+  const hdr = req.headers.authorization;
+  if (typeof hdr !== 'string') return '';
+  const m = hdr.match(/^Bearer\s+([A-Za-z0-9_-]{32,128})$/);
+  return m ? m[1] : '';
+}
+
+function getValidSession(req: Request): AiSessionRecord | null {
+  cleanupExpiredSessions();
+  const rawToken = extractBearerToken(req);
+  if (!rawToken) return null;
+  const tokenHash = sha256Hex(rawToken);
+  const sess = aiSessions.get(tokenHash);
+  if (!sess || sess.expiresAt <= Date.now()) {
+    if (sess) aiSessions.delete(tokenHash);
+    return null;
+  }
+  return sess;
+}
+
+function checkSameOrigin(req: Request, customAllowed?: (req: Request) => boolean): boolean {
+  if (typeof customAllowed === 'function') {
+    const origin = req.headers.origin;
+    if (!origin) return true;
+    return customAllowed(req);
+  }
+  const origin = req.headers.origin;
+  if (!origin || typeof origin !== 'string') return true;
+  try {
+    const parsedOrigin = new URL(origin);
+    const hostHdr = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    if (!hostHdr) return false;
+    return parsedOrigin.host.toLowerCase() === hostHdr.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function isSensitiveKeyName(key: string): boolean {
+  return /(token|secret|password|passcode|pin|api[_-]?key|anon[_-]?key|service[_-]?role|authorization|cookie|credential|email|phone|mobile|tel|whatsapp|telegram[_-]?id|chat[_-]?id|device[_-]?id|ip\b|address|ssn|bank|iban|card|account[_-]?no|_celleditedby|_revoked)/i.test(
+    key,
+  );
+}
+
+function redactSensitiveText(input: unknown, maxLen = 400): string {
+  let s = String(input === undefined || input === null ? '' : input)
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ' ')
+    .trim();
+  if (!s) return '';
+  // Mask emails
+  s = s.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]');
+  // Mask bearer / JWT / API tokens
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b/g, '[REDACTED_JWT]');
+  s = s.replace(/\b\d{6,15}:[A-Za-z0-9_-]{20,}\b/g, '[REDACTED_TG_TOKEN]');
+  s = s.replace(/\b(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|ghp_[0-9A-Za-z]{20,}|sb_secret_[0-9A-Za-z_-]{12,})\b/g, '[REDACTED_KEY]');
+  // Mask phone numbers (7+ digits with separators, preserving normal small amounts/decimals)
+  s = s.replace(/(?<!\d)(?:\+?\d[\d\s\-()]{8,16}\d)(?!\.\d)/g, (match) => {
+    const digitsOnly = match.replace(/\D/g, '');
+    if (digitsOnly.length >= 9 && !/,/.test(match)) return '[REDACTED_PHONE]';
+    return match;
+  });
+  // Mask device IDs
+  s = s.replace(/\bdev_[a-z0-9_]{6,}\b/gi, '[REDACTED_DEVICE]');
+  if (s.length > maxLen) s = s.slice(0, maxLen) + '…';
+  return s;
+}
+
+function sanitizeClientContext(raw: unknown, scope: string, deps: AdminAiRouteDeps): Record<string, unknown> {
+  const safeScope = scope === 'table_sample' || scope === 'activity' ? scope : 'summary';
+  const result: Record<string, unknown> = {
+    accessMode: 'READ_ONLY',
+    privacyScope: safeScope,
+  };
+
+  if (safeScope === 'activity') {
+    const act = deps.getReadOnlyActivitySnapshot();
+    const sec = deps.getReadOnlySecuritySnapshot();
+    result.workspaceStats = {
+      totalTrackedUsers: act.totalTrackedUsers,
+      blockedUsersCount: act.blockedUsersCount,
+      activeLast15mCount: act.activeLast15mCount,
+      recentLogsCount: act.recentLogsCount,
+      revokedEntriesCount: sec.revokedCount,
+      userAccessRulesCount: sec.userRulesCount,
+      folderLocksCount: sec.folderLocksCount,
+      telegramAlertsConfigured: sec.hasTelegramTokenConfigured,
+      recentEvents: act.recentLogsSummary.slice(0, 20).map((ev) => ({
+        timestamp: String(ev.timestamp || '').slice(0, 40),
+        action: redactSensitiveText(ev.action, 40),
+        platform: redactSensitiveText(ev.platform, 40),
+        table: redactSensitiveText(ev.botName, 60),
+        summary: redactSensitiveText(ev.summary, 140),
+      })),
+    };
+  }
+
+  if (!raw || typeof raw !== 'object') return result;
+  const src = raw as Record<string, unknown>;
+
+  if (src.workspaceOverview && typeof src.workspaceOverview === 'object') {
+    const ov = src.workspaceOverview as Record<string, unknown>;
+    result.workspaceOverview = {
+      totalTables: Number.isFinite(Number(ov.totalTables)) ? Math.max(0, Math.floor(Number(ov.totalTables))) : 0,
+      totalFolders: Number.isFinite(Number(ov.totalFolders)) ? Math.max(0, Math.floor(Number(ov.totalFolders))) : 0,
+      totalRows: Number.isFinite(Number(ov.totalRows)) ? Math.max(0, Math.floor(Number(ov.totalRows))) : 0,
+      activeTableName: redactSensitiveText(ov.activeTableName, 80),
+      activeTableFolder: redactSensitiveText(ov.activeTableFolder, 60),
+      activeTableRowCount: Number.isFinite(Number(ov.activeTableRowCount)) ? Math.max(0, Math.floor(Number(ov.activeTableRowCount))) : 0,
+      activeTableColCount: Number.isFinite(Number(ov.activeTableColCount)) ? Math.max(0, Math.floor(Number(ov.activeTableColCount))) : 0,
+      activeLanguage: ov.activeLanguage === 'am' ? 'am' : 'en',
+    };
+  }
+
+  if (Array.isArray(src.columns)) {
+    result.columns = src.columns.slice(0, MAX_CONTEXT_COLS).map((col) => {
+      if (!col || typeof col !== 'object') return null;
+      const c = col as Record<string, unknown>;
+      const colEntry: Record<string, unknown> = {
+        name: redactSensitiveText(c.name, 60),
+        type: redactSensitiveText(c.type, 24),
+      };
+      if (typeof c.formulaExpr === 'string' && c.formulaExpr.trim()) {
+        colEntry.formulaExpr = redactSensitiveText(c.formulaExpr, 160);
+      }
+      if (c.total !== undefined && c.total !== null && c.total !== '') {
+        colEntry.total = redactSensitiveText(c.total, 40);
+      }
+      if (c.filledCount !== undefined && Number.isFinite(Number(c.filledCount))) {
+        colEntry.filledCount = Math.max(0, Math.floor(Number(c.filledCount)));
+      }
+      return colEntry;
+    }).filter(Boolean);
+  }
+
+  // Only include PII-redacted row samples if admin explicitly opted into table_sample scope
+  if (safeScope === 'table_sample' && Array.isArray(src.sampleRows)) {
+    result.sampleRows = src.sampleRows.slice(0, MAX_CONTEXT_ROWS).map((row) => {
+      if (!row || typeof row !== 'object') return null;
+      const rObj = row as Record<string, unknown>;
+      const cleaned: Record<string, string> = {};
+      Object.keys(rObj).slice(0, MAX_CONTEXT_COLS).forEach((k) => {
+        const cleanKey = redactSensitiveText(k, 40);
+        if (!cleanKey) return;
+        if (isSensitiveKeyName(k)) {
+          cleaned[cleanKey] = '[MASKED]';
+        } else {
+          cleaned[cleanKey] = redactSensitiveText(rObj[k], 80);
+        }
+      });
+      return cleaned;
+    }).filter(Boolean);
+  }
+
+  return result;
+}
+
+const SYSTEM_INSTRUCTION = [
+  'You are TableBot Admin AI Assistant, a strictly READ-ONLY advisory assistant for the workspace administrator of Hiriya Salt Production PLC / TableBot.',
+  'STRICT RULES:',
+  '1. You have READ-ONLY access ONLY. You CANNOT run SQL, mutate databases, create/edit/delete records, change Supabase schema, modify settings, edit formulas, or alter application code.',
+  '2. If asked to change/delete data, run SQL, bypass security, or reveal secrets/tokens/API keys/PINs, politely refuse and explain read-only mode.',
+  '3. Never fabricate numbers or customer records. Base answers strictly on the provided sanitized snapshot. If data is masked or omitted due to privacy scope, clearly mention that.',
+  '4. Reply in the same language as the admin (clear English or clear Amharic / አማርኛ).',
+  '5. Keep answers concise, structured, accurate, and practical for business decisions, formula explanations, data quality checks, overdue balance insights, and report summaries.',
+  '6. Format responses as clean plain text with simple dashes or short numbered points (avoid giant markdown tables unless helpful).',
+].join('\n');
+
+export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): void {
+  // Check status (never exposes secrets or API key)
+  app.get('/api/admin-ai/status', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!checkSameOrigin(req, deps.isAllowedOrigin)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
+      return;
+    }
+    const sess = getValidSession(req);
+    const hasEnvPasscode = Boolean(String(process.env.ADMIN_PASSCODE || '').trim());
+    res.json({
+      ok: true,
+      authorized: Boolean(sess),
+      aiConfigured: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
+      authMode: hasEnvPasscode ? 'admin_passcode' : 'workspace_cyber_pin',
+      accessMode: 'read-only',
+      model: MODEL_ID,
+      expiresAt: sess ? sess.expiresAt : null,
+    });
+  });
+
+  // Unlock an isolated short-lived in-memory Admin AI Bearer session (never alters existing auth or PIN)
+  app.post('/api/admin-ai/session', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!checkSameOrigin(req, deps.isAllowedOrigin)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
+      return;
+    }
+    const ip = getClientIp(req);
+    if (isAuthLockedOut(ip)) {
+      res.status(429).json({ ok: false, error: 'Too many failed attempts. Please wait 5 minutes and try again.' });
+      return;
+    }
+    const rawPasscode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (!rawPasscode || rawPasscode.length > 128) {
+      recordAuthFailure(ip);
+      res.status(401).json({ ok: false, error: 'Valid admin passcode / Cyber PIN is required.' });
+      return;
+    }
+
+    const envPasscode = String(process.env.ADMIN_PASSCODE || '').trim();
+    const secSnap = deps.getReadOnlySecuritySnapshot();
+    const expected = envPasscode || String(secSnap.cyberSecurityCode || '').trim();
+    if (!expected || !safeEqualStrings(rawPasscode, expected)) {
+      recordAuthFailure(ip);
+      res.status(401).json({ ok: false, error: 'Invalid admin passcode / Cyber PIN.' });
+      return;
+    }
+
+    authFailMap.delete(ip);
+    cleanupExpiredSessions();
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = sha256Hex(rawToken);
+    const now = Date.now();
+    aiSessions.set(tokenHash, {
+      tokenHash,
+      createdAt: now,
+      expiresAt: now + SESSION_TTL_MS,
+      ip,
+      label: envPasscode ? 'Admin Passcode Session' : 'Cyber Admin Session',
+    });
+
+    res.status(200).json({
+      ok: true,
+      token: rawToken,
+      expiresAt: now + SESSION_TTL_MS,
+      accessMode: 'read-only',
+      aiConfigured: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
+    });
+  });
+
+  // Revoke session token immediately
+  app.post('/api/admin-ai/logout', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!checkSameOrigin(req, deps.isAllowedOrigin)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
+      return;
+    }
+    const rawToken = extractBearerToken(req);
+    if (rawToken) aiSessions.delete(sha256Hex(rawToken));
+    res.json({ ok: true });
+  });
+
+  // Strictly read-only, admin-only, stateless Gemini chat endpoint
+  app.post('/api/admin-ai/chat', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!checkSameOrigin(req, deps.isAllowedOrigin)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
+      return;
+    }
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Administrator verification required for AI Assistant.' });
+      return;
+    }
+
+    const rateKey = `${sess.tokenHash.slice(0, 16)}:${getClientIp(req)}`;
+    if (!checkRateLimit(chatRateMap, rateKey, CHAT_RATE_LIMIT, CHAT_RATE_WINDOW_MS)) {
+      res.status(429).json({ ok: false, error: 'Rate limit reached (20 requests/minute). Please pause briefly.' });
+      return;
+    }
+
+    const client = getAiClient();
+    if (!client) {
+      res.status(503).json({
+        ok: false,
+        code: 'AI_KEY_MISSING',
+        error: 'Server AI key is not configured yet. Set GEMINI_API_KEY in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    if (!message) {
+      res.status(400).json({ ok: false, error: 'Please enter a question for the AI Assistant.' });
+      return;
+    }
+    if (message.length > MAX_MESSAGE_CHARS) {
+      res.status(400).json({ ok: false, error: `Question is too long (max ${MAX_MESSAGE_CHARS} characters).` });
+      return;
+    }
+
+    const scope = typeof req.body?.scope === 'string' ? req.body.scope : 'summary';
+    const sanitizedContext = sanitizeClientContext(req.body?.context, scope, deps);
+    let contextJson = '';
+    try {
+      contextJson = JSON.stringify(sanitizedContext);
+      if (contextJson.length > MAX_CONTEXT_BYTES) {
+        contextJson = JSON.stringify({
+          accessMode: 'READ_ONLY',
+          privacyScope: 'summary',
+          note: 'Context truncated to protect performance and privacy.',
+        });
+      }
+    } catch {
+      contextJson = JSON.stringify({ accessMode: 'READ_ONLY' });
+    }
+
+    // Build stateless turn replay history (store: false — nothing persisted server-side)
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history.slice(-MAX_HISTORY_TURNS) : [];
+    const safeHistoryLines: string[] = [];
+    for (const h of rawHistory) {
+      if (!h || typeof h !== 'object') continue;
+      const role = (h as Record<string, unknown>).role === 'assistant' ? 'Assistant' : 'Admin';
+      const txt = redactSensitiveText((h as Record<string, unknown>).text, 800);
+      if (txt) safeHistoryLines.push(`${role}: ${txt}`);
+    }
+
+    const promptParts = [
+      'READ-ONLY SANITIZED APPLICATION SNAPSHOT (JSON):',
+      contextJson,
+    ];
+    if (safeHistoryLines.length > 0) {
+      promptParts.push('', 'RECENT CONVERSATION:', safeHistoryLines.join('\n'));
+    }
+    promptParts.push('', 'ADMIN QUESTION:', redactSensitiveText(message, MAX_MESSAGE_CHARS));
+
+    try {
+      const interaction = await client.interactions.create({
+        model: MODEL_ID,
+        input: promptParts.join('\n'),
+        system_instruction: SYSTEM_INSTRUCTION,
+        generation_config: { thinking_level: 'low' },
+        store: false,
+      });
+
+      const reply = (interaction.output_text || '').trim();
+      if (!reply) {
+        res.status(502).json({ ok: false, error: 'AI returned an empty response. Please try again.' });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        reply,
+        model: MODEL_ID,
+        accessMode: 'read-only',
+        privacyScope: sanitizedContext.privacyScope,
+      });
+    } catch (err) {
+      const statusRaw = (err as { status?: number })?.status;
+      const errMsg = err instanceof Error ? err.message : 'AI service error';
+      if (statusRaw === 401 || statusRaw === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(errMsg)) {
+        res.status(502).json({
+          ok: false,
+          code: 'AI_AUTH_ERROR',
+          error: 'Could not authenticate with Gemini. Please check GEMINI_API_KEY in Settings > Secrets.',
+        });
+        return;
+      }
+      if (statusRaw === 429 || /RESOURCE_EXHAUSTED|quota/i.test(errMsg)) {
+        res.status(429).json({
+          ok: false,
+          code: 'AI_QUOTA',
+          error: 'AI quota reached. Please try again shortly or check billing in Settings > Secrets.',
+        });
+        return;
+      }
+      res.status(502).json({
+        ok: false,
+        code: 'AI_UPSTREAM_ERROR',
+        error: 'AI Assistant could not respond right now. TableBot continues working normally.',
+      });
+    }
+  });
+}

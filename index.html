@@ -57125,6 +57125,152 @@
         }));
       }, 650);
     }
+
+    // Isolated Admin-Only Read-Only AI Assistant Lazy Entry Point (Zero startup overhead)
+    try {
+      (function initIsolatedAdminAiEntry() {
+        var aiLoading = false;
+        var isAdminReady = function () {
+          try {
+            return Boolean(
+              typeof isFullWorkspaceAdmin === 'function' && isFullWorkspaceAdmin() &&
+              typeof isAccessUnlocked === 'function' && isAccessUnlocked() &&
+              !(typeof isCurrentUserRevoked === 'function' && isCurrentUserRevoked())
+            );
+          } catch (eChk) {
+            return false;
+          }
+        };
+        var buildReadOnlyAiSnapshot = function (scope) {
+          var bots = (Array.isArray(state.bots) ? state.bots : []).filter(function (b) {
+            return b && !(typeof isBotTombstoned === 'function' && isBotTombstoned(b));
+          });
+          var totalRowsAll = 0;
+          var activeBot = null;
+          for (var i = 0; i < bots.length; i++) {
+            totalRowsAll += Array.isArray(bots[i].rows) ? bots[i].rows.length : 0;
+            if (state.activeBotId && bots[i].id === state.activeBotId) activeBot = bots[i];
+          }
+          var folderCount = 0;
+          try {
+            folderCount = (typeof getAllFolders === 'function' ? getAllFolders() : []).length;
+          } catch (eF) { folderCount = 0; }
+          var out = {
+            workspaceOverview: {
+              totalTables: bots.length,
+              totalFolders: folderCount,
+              totalRows: totalRowsAll,
+              activeTableName: activeBot ? String(activeBot.name || '') : '',
+              activeTableFolder: activeBot ? String(activeBot.folder || '') : '',
+              activeTableRowCount: (activeBot && Array.isArray(activeBot.rows)) ? activeBot.rows.length : 0,
+              activeTableColCount: (activeBot && Array.isArray(activeBot.columns)) ? activeBot.columns.length : 0,
+              activeLanguage: state.lang === 'am' ? 'am' : 'en'
+            },
+            columns: []
+          };
+          if (activeBot && Array.isArray(activeBot.columns)) {
+            var aRows = Array.isArray(activeBot.rows) ? activeBot.rows : [];
+            out.columns = activeBot.columns.slice(0, 18).map(function (c) {
+              var isNum = c.type === 'amount' || c.type === 'number' || (typeof isFormulaCol === 'function' && isFormulaCol(c));
+              var filled = 0;
+              var sum = 0;
+              for (var ri = 0; ri < aRows.length; ri++) {
+                var rawV = aRows[ri] ? aRows[ri][c.id] : '';
+                if (rawV !== undefined && rawV !== null && String(rawV).trim() !== '') filled++;
+                if (isNum) {
+                  var n = parseFloat(String(rawV || '').replace(/[^0-9.\-]/g, ''));
+                  if (isFinite(n)) sum += n;
+                }
+              }
+              return {
+                name: String(c.name || ''),
+                type: String(c.type || 'text'),
+                formulaExpr: (typeof c.formulaExpr === 'string' && c.formulaExpr) ? c.formulaExpr : undefined,
+                filledCount: filled,
+                total: isNum ? (Math.round(sum * 100) / 100) : undefined
+              };
+            });
+            if (scope === 'table_sample') {
+              out.sampleRows = aRows.slice(0, 40).map(function (r) {
+                var rowObj = {};
+                activeBot.columns.slice(0, 18).forEach(function (c) {
+                  var nm = String(c.name || c.id || 'col');
+                  var v = '';
+                  try {
+                    v = (typeof formatCell === 'function') ? formatCell(r[c.id], c, r, activeBot) : r[c.id];
+                  } catch (eFc) {
+                    v = r[c.id];
+                  }
+                  rowObj[nm] = v === undefined || v === null ? '' : String(v).slice(0, 80);
+                });
+                return rowObj;
+              });
+            }
+          }
+          return out;
+        };
+        var openLazyAi = function () {
+          if (!isAdminReady()) return;
+          if (window.__TB_ADMIN_AI__ && typeof window.__TB_ADMIN_AI__.open === 'function') {
+            window.__TB_ADMIN_AI__.open(buildReadOnlyAiSnapshot, isAdminReady);
+            return;
+          }
+          if (aiLoading) return;
+          aiLoading = true;
+          var btn = document.getElementById('tb-admin-ai-fab');
+          if (btn) btn.textContent = '…';
+          var sc = document.createElement('script');
+          sc.src = './admin-ai-assistant.js';
+          sc.async = true;
+          sc.onload = function () {
+            aiLoading = false;
+            if (btn) btn.textContent = 'AI';
+            try {
+              if (isAdminReady() && window.__TB_ADMIN_AI__ && typeof window.__TB_ADMIN_AI__.open === 'function') {
+                window.__TB_ADMIN_AI__.open(buildReadOnlyAiSnapshot, isAdminReady);
+              }
+            } catch (eOpen) {}
+          };
+          sc.onerror = function () {
+            aiLoading = false;
+            if (btn) btn.textContent = 'AI';
+            try {
+              if (typeof showToast === 'function') showToast('Admin AI module unavailable right now.');
+            } catch (eT) {}
+          };
+          document.body.appendChild(sc);
+        };
+        var syncAiFab = function () {
+          try {
+            var allowed = isAdminReady();
+            var existing = document.getElementById('tb-admin-ai-fab');
+            if (!allowed) {
+              if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+              if (window.__TB_ADMIN_AI__ && typeof window.__TB_ADMIN_AI__.lock === 'function') {
+                window.__TB_ADMIN_AI__.lock();
+              }
+              return;
+            }
+            if (!existing && document.body) {
+              var fab = document.createElement('button');
+              fab.id = 'tb-admin-ai-fab';
+              fab.type = 'button';
+              fab.textContent = 'AI';
+              fab.title = 'Admin AI Assistant (Read-Only)';
+              fab.setAttribute('aria-label', 'Open Admin AI Assistant');
+              fab.setAttribute('style', 'position:fixed;right:14px;bottom:76px;z-index:9400;width:44px;height:44px;border-radius:14px;background:#0F172A;color:#A7F3D0;border:1.5px solid #34D399;font-family:Inter,sans-serif;font-size:12px;font-weight:800;box-shadow:0 8px 22px rgba(15,23,42,0.28);cursor:pointer;display:flex;align-items:center;justify-content:center;');
+              fab.onclick = function (ev) {
+                try { ev.stopPropagation(); } catch (eS) {}
+                openLazyAi();
+              };
+              document.body.appendChild(fab);
+            }
+          } catch (eSync) {}
+        };
+        setTimeout(syncAiFab, 900);
+        setInterval(syncAiFab, 3500);
+      })();
+    } catch (eAiInit) {}
   })();
   </script>
 </body>
