@@ -350,7 +350,10 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
     const expected = envPasscode || String(secSnap.cyberSecurityCode || '').trim();
     if (!expected || !safeEqualStrings(rawPasscode, expected)) {
       recordAuthFailure(ip);
-      res.status(401).json({ ok: false, error: 'Invalid admin passcode / Cyber PIN.' });
+      const errTxt = envPasscode
+        ? 'Invalid Admin Passcode. Check or update ADMIN_PASSCODE in Settings > Secrets (it overrides your TableBot Cyber PIN).'
+        : 'Invalid Cyber Security PIN.';
+      res.status(401).json({ ok: false, error: errTxt });
       return;
     }
 

@@ -109,28 +109,26 @@
     panelEl.appendChild(hdr);
 
     var gate = el('div', { className: 'tb-ai-gate' });
-    gate.appendChild(
-      el(
-        'div',
-        { className: 'tb-ai-gate-desc' },
-        'Verify administrator access to open the isolated read-only AI Assistant. It never modifies Supabase tables, customer records, formulas, settings, or existing authentication.',
-      ),
-    );
+    var isEnvPass = memAuthMode === 'admin_passcode';
+    var descTxt = isEnvPass
+      ? 'This server has a dedicated ADMIN_PASSCODE set in Settings > Secrets (it overrides your TableBot Cyber PIN). Enter that Admin Passcode to open the isolated read-only AI Assistant.'
+      : 'Verify your TableBot Cyber Security PIN to open the isolated read-only AI Assistant. It never modifies Supabase tables, customer records, formulas, settings, or existing authentication.';
+    gate.appendChild(el('div', { className: 'tb-ai-gate-desc' }, descTxt));
 
     if (errorMsg) {
       gate.appendChild(el('div', { className: 'tb-ai-err' }, errorMsg));
     }
 
-    var lblText = memAuthMode === 'admin_passcode'
-      ? 'Admin Passcode (from server settings)'
-      : 'Admin Cyber PIN';
+    var lblText = isEnvPass
+      ? 'Admin Passcode (Settings > Secrets)'
+      : 'TableBot Cyber Security PIN';
     gate.appendChild(el('label', { className: 'tb-ai-gate-lbl', for: 'tb-ai-pin-inp' }, lblText));
 
     var inp = el('input', {
       id: 'tb-ai-pin-inp',
       type: 'password',
       className: 'tb-ai-gate-inp',
-      placeholder: 'Enter admin passcode / PIN',
+      placeholder: isEnvPass ? 'Enter ADMIN_PASSCODE' : 'Enter Cyber Security PIN',
       autocomplete: 'off',
     });
     gate.appendChild(inp);
@@ -139,7 +137,7 @@
     var doUnlock = function () {
       var code = String(inp.value || '').trim();
       if (!code) {
-        renderLockedView('Please enter the admin passcode or Cyber PIN.');
+        renderLockedView(isEnvPass ? 'Please enter your Admin Passcode.' : 'Please enter your Cyber Security PIN.');
         return;
       }
       unlockBtn.disabled = true;
@@ -416,9 +414,14 @@
       .then(function (r) { return r.json(); })
       .then(function (st) {
         if (st && st.ok) {
+          var prevMode = memAuthMode;
           memAuthMode = st.authMode || 'workspace_cyber_pin';
           memAiConfigured = st.aiConfigured !== false;
-          if (!hasValidMemToken() && panelEl) renderLockedView();
+          var curInp = document.getElementById('tb-ai-pin-inp');
+          var hasTyped = Boolean(curInp && curInp.value);
+          if (!hasValidMemToken() && panelEl && !hasTyped && prevMode !== memAuthMode) {
+            renderLockedView();
+          }
         }
       })
       .catch(function () {});
