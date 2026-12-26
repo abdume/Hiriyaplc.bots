@@ -8833,25 +8833,34 @@
       return '...' + tk.slice(-6);
     }
 
+    function sanitizeTelegramBotTokenClient(rawTok) {
+      var tk = String(rawTok === undefined || rawTok === null ? '' : rawTok).trim();
+      if (!tk) return '';
+      tk = tk.replace(/^['"]+|['"]+$/g, '').trim();
+      tk = tk.replace(/^bot(?=\d{5,15}:)/i, '');
+      return /^\d{5,15}:[A-Za-z0-9_-]{20,}$/.test(tk) ? tk : '';
+    }
+
     function getEffectiveClientTelegramToken(explicitDraftToken) {
-      var draft = String(explicitDraftToken || '').trim();
+      var draft = sanitizeTelegramBotTokenClient(explicitDraftToken);
       if (draft) return draft;
       try {
-        var saved = String(localStorage.getItem(STORAGE_LOCAL_TG_NOTIFY_TOKEN) || '').trim();
+        var saved = sanitizeTelegramBotTokenClient(localStorage.getItem(STORAGE_LOCAL_TG_NOTIFY_TOKEN) || '');
         if (saved) return saved;
       } catch (e) {}
-      var connectedBot = (state.bots || []).find(function (b) { return b && b.telegramToken && String(b.telegramToken).trim(); });
-      return connectedBot ? String(connectedBot.telegramToken).trim() : '';
+      var connectedBot = (state.bots || []).find(function (b) { return b && b.telegramToken && sanitizeTelegramBotTokenClient(b.telegramToken); });
+      return connectedBot ? sanitizeTelegramBotTokenClient(connectedBot.telegramToken) : '';
     }
 
     function setLocalClientTelegramToken(rawTok) {
-      var tk = String(rawTok || '').trim();
-      if (!tk) return;
+      var tk = sanitizeTelegramBotTokenClient(rawTok);
+      if (!tk) return false;
       try { localStorage.setItem(STORAGE_LOCAL_TG_NOTIFY_TOKEN, tk); } catch (e) {}
       var cfg = getNotifyConfig();
       cfg.hasTelegramBotToken = true;
       cfg.telegramBotTokenMasked = maskClientTelegramToken(tk);
       saveAdminState();
+      return true;
     }
 
     function saveNotificationsLocal() {
@@ -9343,60 +9352,84 @@
     }
 
     async function resolveTelegramChatIdDirect(botToken, recipientTarget) {
-      var cleanTok = String(botToken || '').trim();
-      if (!cleanTok || cleanTok.indexOf(':') === -1) {
-        return { ok: false, foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: 'Enter or link a valid Telegram Bot Token first.' };
+      var cleanTok = sanitizeTelegramBotTokenClient(botToken);
+      if (!cleanTok) {
+        return { ok: false, foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: 'Enter a valid Telegram Bot Token from @BotFather (e.g. 123456789:AAH...).' };
       }
-      var cleanTarget = normalizeNotifyHandle(recipientTarget || getNotifyConfig().recipientTarget || 'abe6599');
+      var rawTarget = String(recipientTarget || getNotifyConfig().recipientTarget || 'abe6599').trim();
+      var directNumeric = /^-?\d+$/.test(rawTarget) ? rawTarget : '';
+      var cleanTarget = normalizeNotifyHandle(rawTarget);
       var botUsername = '';
       try {
         var meRes = await fetch('https://api.telegram.org/bot' + encodeURIComponent(cleanTok) + '/getMe');
-        var meJson = await meRes.json();
+        var meText = await meRes.text();
+        var meJson = {};
+        try { meJson = JSON.parse(meText); } catch (eMJ) { meJson = {}; }
         if (!meJson || !meJson.ok) {
-          return { ok: false, foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: (meJson && meJson.description) || 'Telegram getMe failed' };
+          return { ok: false, foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: (meJson && meJson.description) || ('Telegram getMe failed (HTTP ' + meRes.status + ')') };
         }
         botUsername = meJson.result && meJson.result.username ? ('@' + meJson.result.username) : '';
       } catch (eMe) {
         return { ok: false, foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: (eMe && eMe.message) || 'Telegram network error' };
       }
+      if (directNumeric) {
+        return { ok: true, foundChatId: directNumeric, botUsername: botUsername, checkedUpdatesCount: 0 };
+      }
       try {
         var updRes = await fetch('https://api.telegram.org/bot' + encodeURIComponent(cleanTok) + '/getUpdates?limit=100');
-        var updJson = await updRes.json();
+        var updText = await updRes.text();
+        var updJson = {};
+        try { updJson = JSON.parse(updText); } catch (eUJ) { updJson = {}; }
         if (!updJson || !updJson.ok || !Array.isArray(updJson.result)) {
           var knownErrFallback = resolveKnownChatIdForRecipientClient(recipientTarget);
           if (knownErrFallback) {
             return { ok: true, foundChatId: knownErrFallback, botUsername: botUsername, checkedUpdatesCount: 0, fromKnownChats: true };
           }
-          return { ok: false, foundChatId: '', botUsername: botUsername, checkedUpdatesCount: 0, error: (updJson && updJson.description) || 'Telegram getUpdates failed' };
+          var desc = String((updJson && updJson.description) || ('Telegram getUpdates failed (HTTP ' + updRes.status + ')'));
+          var isWebhook = (updJson && updJson.error_code === 409) || /webhook/i.test(desc);
+          return {
+            ok: false,
+            foundChatId: '',
+            botUsername: botUsername,
+            checkedUpdatesCount: 0,
+            error: isWebhook
+              ? ('A Telegram webhook is active on ' + (botUsername || 'this bot') + ', so Auto-Find cannot read getUpdates. Paste the numeric Chat ID manually (find it via @userinfobot), or remove the webhook first.')
+              : desc
+          };
         }
         var foundChatId = '';
+        var addedKnown = false;
         if (!Array.isArray(state.adminConfig.telegramKnownChats)) state.adminConfig.telegramKnownChats = [];
         for (var i = updJson.result.length - 1; i >= 0; i--) {
           var u = updJson.result[i];
-          var msg = (u && (u.message || u.edited_message)) || null;
-          if (!msg) continue;
-          var from = msg.from || {};
-          var chat = msg.chat || {};
+          var msg = (u && (u.message || u.edited_message || u.channel_post || u.edited_channel_post || u.my_chat_member || u.chat_member)) || null;
+          var cbq = u && u.callback_query;
+          var from = (cbq && cbq.from) || (msg && msg.from) || {};
+          var chat = (cbq && cbq.message && cbq.message.chat) || (msg && msg.chat) || {};
+          if (!msg && !cbq) continue;
           var cId = chat.id !== undefined ? String(chat.id) : (from.id !== undefined ? String(from.id) : '');
           var uName = normalizeNotifyHandle(from.username || chat.username);
-          var fName = normalizeNotifyHandle(from.first_name);
-          var fullName = normalizeNotifyHandle((from.first_name || '') + ' ' + (from.last_name || ''));
+          var chatTitle = normalizeNotifyHandle(chat.title);
+          var fName = normalizeNotifyHandle(from.first_name || chat.first_name);
+          var fullName = normalizeNotifyHandle((from.first_name || chat.first_name || '') + ' ' + (from.last_name || chat.last_name || ''));
           if (cId) {
             var exists = state.adminConfig.telegramKnownChats.some(function (k) { return k && String(k.chatId) === cId; });
             if (!exists) {
               state.adminConfig.telegramKnownChats.unshift({
                 chatId: cId,
-                label: uName ? ('@' + uName + ' (' + cId + ')') : cId,
+                label: uName ? ('@' + uName + ' (' + cId + ')') : (chat.title ? (chat.title + ' (' + cId + ')') : cId),
                 updatedAt: new Date().toISOString()
               });
               state.adminConfig.telegramKnownChats = state.adminConfig.telegramKnownChats.slice(0, 20);
+              addedKnown = true;
             }
           }
-          if (cleanTarget && (uName === cleanTarget || fName === cleanTarget || fullName === cleanTarget || normalizeNotifyHandle(cId) === cleanTarget)) {
+          if (cleanTarget && (uName === cleanTarget || fName === cleanTarget || fullName === cleanTarget || (chatTitle && chatTitle === cleanTarget) || normalizeNotifyHandle(cId) === cleanTarget)) {
             foundChatId = cId;
             break;
           }
         }
+        if (addedKnown) saveAdminState();
         if (!foundChatId) {
           var knownFallback = resolveKnownChatIdForRecipientClient(recipientTarget);
           if (knownFallback) foundChatId = knownFallback;
@@ -9478,24 +9511,37 @@
       };
     }
 
-    async function deliverNotificationToTelegramDirect(notif, explicitToken) {
+    async function deliverNotificationToTelegramDirect(notif, explicitToken, opts) {
       var cfg = getNotifyConfig();
-      if (!cfg.enabled || cfg.telegramEnabled === false) return { sent: false };
+      var opt = opts && typeof opts === 'object' ? opts : {};
+      var effEnabled = opt.forceSend ? true : (cfg.enabled !== false);
+      var effTgEnabled = typeof opt.telegramEnabled === 'boolean' ? opt.telegramEnabled : (cfg.telegramEnabled !== false);
+      if (!effEnabled || !effTgEnabled) {
+        return {
+          sent: false,
+          error: !effEnabled ? 'Master alerts are paused. Enable them in Method Setup.' : 'Send Telegram Alert is turned off in Method Setup.'
+        };
+      }
       var tok = getEffectiveClientTelegramToken(explicitToken);
-      if (!tok) return { sent: false, error: 'Telegram Bot Token not set yet (optional)' };
+      if (!tok) {
+        return { sent: false, error: 'Telegram Bot Token not set yet. Open Method Setup & Telegram, paste your @BotFather Bot Token, and save.' };
+      }
       enrichNotificationSenderIdentityClient(notif);
-      var target = cfg.recipientTarget || (notif && notif.recipient) || 'abe6599';
-      var chatId = resolveKnownChatIdForRecipientClient(target);
+      var target = String(opt.recipientTarget || cfg.recipientTarget || (notif && notif.recipient) || 'abe6599').trim() || 'abe6599';
+      var explicitChat = opt.recipientChatId && /^-?\d+$/.test(String(opt.recipientChatId).trim()) ? String(opt.recipientChatId).trim() : '';
+      var chatId = explicitChat || resolveKnownChatIdForRecipientClient(target);
       if (!chatId) {
         var resolved = await resolveTelegramChatIdDirect(tok, target);
         if (resolved && resolved.foundChatId) {
           chatId = resolved.foundChatId;
           cfg.recipientChatId = chatId;
           saveAdminState();
+        } else if (resolved && resolved.error) {
+          return { sent: false, error: resolved.error };
         }
       }
       if (!chatId) {
-        return { sent: false, error: 'Chat ID for ' + target + ' not resolved yet (ask @' + String(target).replace(/^@/, '') + ' to send /start to your bot)' };
+        return { sent: false, error: 'Chat ID for ' + target + ' not resolved yet (ask @' + String(target).replace(/^@/, '') + ' to send /start to your bot, then click Auto-Find).' };
       }
       var actionLabels = {
         APP_OPEN: '📱 APP OPENED',
@@ -9543,9 +9589,20 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chat_id: chatId, text: lines.join('\n') })
         });
-        var data = await res.json();
+        var rawTxt = await res.text();
+        var data = {};
+        try { data = JSON.parse(rawTxt); } catch (eJ) { data = {}; }
         if (!data || !data.ok) {
-          sendErr = (data && data.description) || 'Telegram sendMessage failed';
+          var descMsg = String((data && data.description) || ('Telegram sendMessage failed (HTTP ' + res.status + ')'));
+          if ((data && data.error_code === 401) || /unauthorized/i.test(descMsg)) {
+            sendErr = 'Invalid Telegram Bot Token (401 Unauthorized). Copy the full token again from @BotFather.';
+          } else if ((data && data.error_code === 403) || /blocked|initiated|can't send/i.test(descMsg)) {
+            sendErr = 'Telegram blocked delivery (' + descMsg + '). Open your bot in Telegram and press /start as @' + String(target).replace(/^@/, '') + '.';
+          } else if (/chat not found/i.test(descMsg)) {
+            sendErr = 'Chat ID ' + chatId + ' was not found for this bot. Ask @' + String(target).replace(/^@/, '') + ' to open the bot and press /start first.';
+          } else {
+            sendErr = descMsg;
+          }
         } else {
           sent = true;
         }
@@ -9555,7 +9612,8 @@
 
       var pdfSent = false;
       var pdfError = '';
-      var shouldSendPdf = (cfg.sendPdfOnDataChange !== false) &&
+      var effSendPdf = typeof opt.sendPdfOnDataChange === 'boolean' ? opt.sendPdfOnDataChange : (cfg.sendPdfOnDataChange !== false);
+      var shouldSendPdf = effSendPdf &&
         (act === 'ADD' || act === 'EDIT' || act === 'DELETE' || (act === 'TEST' && Boolean(cr)));
       if (sent && shouldSendPdf && typeof FormData === 'function' && typeof Blob === 'function') {
         try {
@@ -9569,17 +9627,19 @@
             method: 'POST',
             body: form
           });
-          var docJson = await docRes.json();
+          var docText = await docRes.text();
+          var docJson = {};
+          try { docJson = JSON.parse(docText); } catch (eDJ) { docJson = {}; }
           if (docJson && docJson.ok) {
             pdfSent = true;
           } else {
-            pdfError = (docJson && docJson.description) || 'Telegram sendDocument failed';
+            pdfError = (docJson && docJson.description) || ('Telegram sendDocument failed (HTTP ' + docRes.status + ')');
           }
         } catch (ePdf) {
           pdfError = (ePdf && ePdf.message) || 'PDF sendDocument error';
         }
       }
-      return { sent: sent, error: sendErr || undefined, pdfSent: pdfSent, pdfError: pdfError || undefined };
+      return { sent: sent, error: sendErr || undefined, pdfSent: pdfSent, pdfError: pdfError || undefined, usedChatId: chatId };
     }
 
     var _recentClientAppOpenNotify = {};
@@ -9669,8 +9729,16 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(patch || {})
         });
-        if (!res || !res.ok) return null;
-        var data = await res.json();
+        var rawTxt = res ? await res.text() : '';
+        var data = {};
+        try { data = rawTxt ? JSON.parse(rawTxt) : {}; } catch (eJ) { data = {}; }
+        if (!res || !res.ok) {
+          return {
+            ok: false,
+            status: res ? res.status : 0,
+            error: (data && data.error) || ('Failed to save settings (HTTP ' + (res ? res.status : 0) + ')')
+          };
+        }
         if (data && data.ok && data.notifyConfig) {
           state.adminConfig.notifyConfig = Object.assign({}, DEFAULT_ADMIN_CFG.notifyConfig, state.adminConfig.notifyConfig || {}, sanitizeNotifyConfigForSync(data.notifyConfig));
           saveAdminState();
@@ -19202,7 +19270,191 @@
       return sym + numStr;
     }
 
+    function isSafeImageSrcUrl(src) {
+      var s = String(src || '').trim();
+      if (!s) return false;
+      if (/^data:image\/(jpeg|jpg|png|gif|webp|bmp);base64,/i.test(s)) return true;
+      if (/^https?:\/\//i.test(s)) return true;
+      return false;
+    }
+
+    function parseImageCellValue(val) {
+      if (val === undefined || val === null || val === '') return null;
+      var obj = null;
+      if (typeof val === 'object' && val.__tbImg === 1) {
+        obj = val;
+      } else if (typeof val === 'string') {
+        var trimmed = val.trim();
+        if (trimmed.indexOf('{"__tbImg":1') === 0 || (trimmed.charAt(0) === '{' && trimmed.indexOf('"__tbImg"') !== -1)) {
+          try {
+            var parsed = JSON.parse(trimmed);
+            if (parsed && parsed.__tbImg === 1) obj = parsed;
+          } catch (eImgP) { obj = null; }
+        }
+      }
+      if (!obj || !isSafeImageSrcUrl(obj.dataUrl)) return null;
+      return {
+        __tbImg: 1,
+        dataUrl: String(obj.dataUrl),
+        name: String(obj.name || 'image.jpg').slice(0, 120),
+        size: Number(obj.size) || 0,
+        width: Number(obj.width) || 0,
+        height: Number(obj.height) || 0,
+        uploadedAt: obj.uploadedAt ? String(obj.uploadedAt) : '',
+        uploadedBy: obj.uploadedBy ? String(obj.uploadedBy).slice(0, 80) : ''
+      };
+    }
+
+    function buildImageCellValue(meta) {
+      meta = meta || {};
+      return JSON.stringify({
+        __tbImg: 1,
+        dataUrl: String(meta.dataUrl || ''),
+        name: String(meta.name || 'image.jpg').slice(0, 120),
+        size: Number(meta.size) || 0,
+        width: Number(meta.width) || 0,
+        height: Number(meta.height) || 0,
+        uploadedAt: meta.uploadedAt || new Date().toISOString(),
+        uploadedBy: String(meta.uploadedBy || (typeof getCurrentActor === 'function' ? getCurrentActor() : '') || '').slice(0, 80)
+      });
+    }
+
+    function formatImageBytes(bytes) {
+      var n = Number(bytes) || 0;
+      if (n <= 0) return '';
+      if (n < 1024) return n + ' B';
+      if (n < 1024 * 1024) return Math.round(n / 1024) + ' KB';
+      return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    function formatImageUploadTimeShort(isoStr) {
+      if (!isoStr) return '';
+      var d = new Date(isoStr);
+      if (isNaN(d.getTime())) return String(isoStr);
+      try {
+        return d.toLocaleString('en-US', {
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true
+        });
+      } catch (eFmt) {
+        return typeof formatRealDateTime === 'function' ? formatRealDateTime(isoStr) : d.toISOString();
+      }
+    }
+
+    function estimateDataUrlBytes(dataUrl) {
+      var s = String(dataUrl || '');
+      var idx = s.indexOf(',');
+      if (idx === -1) return 0;
+      var b64 = s.slice(idx + 1);
+      return Math.round((b64.length * 3) / 4);
+    }
+
+    function compressImageFileToDataUrl(file, maxDim, quality) {
+      return new Promise(function (resolve, reject) {
+        if (!file) { reject(new Error('No image selected.')); return; }
+        var mime = String(file.type || '');
+        if (mime && mime.indexOf('image/') !== 0) {
+          reject(new Error('Please choose an image file (JPG, PNG, WebP, or GIF).'));
+          return;
+        }
+        if (typeof FileReader !== 'function') {
+          reject(new Error('Your browser does not support image reading.'));
+          return;
+        }
+        var maxEdge = Number(maxDim) > 100 ? Number(maxDim) : 1024;
+        var q = Number(quality) > 0.2 && Number(quality) <= 1 ? Number(quality) : 0.78;
+        var reader = new FileReader();
+        reader.onerror = function () { reject(new Error('Could not read the selected image file.')); };
+        reader.onload = function () {
+          var rawUrl = String(reader.result || '');
+          if (!/^data:image\//i.test(rawUrl)) {
+            reject(new Error('Selected file is not a valid image.'));
+            return;
+          }
+          var finishRaw = function (w, h) {
+            var bytes = estimateDataUrlBytes(rawUrl) || Number(file.size) || 0;
+            if (bytes > 2400000) {
+              reject(new Error('Image is too large even after loading. Please pick a smaller photo (under 2 MB).'));
+              return;
+            }
+            resolve({
+              dataUrl: rawUrl,
+              name: file.name || 'image.jpg',
+              size: bytes,
+              width: w || 0,
+              height: h || 0
+            });
+          };
+          if (typeof Image !== 'function' || typeof document === 'undefined' || !document.createElement) {
+            finishRaw(0, 0);
+            return;
+          }
+          var img = new Image();
+          img.onerror = function () { finishRaw(0, 0); };
+          img.onload = function () {
+            try {
+              var ow = img.naturalWidth || img.width || 0;
+              var oh = img.naturalHeight || img.height || 0;
+              if (!ow || !oh) { finishRaw(0, 0); return; }
+              var scale = 1;
+              if (ow > maxEdge || oh > maxEdge) {
+                scale = Math.min(maxEdge / ow, maxEdge / oh);
+              }
+              var tw = Math.max(1, Math.round(ow * scale));
+              var th = Math.max(1, Math.round(oh * scale));
+              var cv = document.createElement('canvas');
+              cv.width = tw;
+              cv.height = th;
+              var ctx = cv.getContext('2d');
+              if (!ctx) { finishRaw(ow, oh); return; }
+              ctx.fillStyle = '#FFFFFF';
+              ctx.fillRect(0, 0, tw, th);
+              ctx.drawImage(img, 0, 0, tw, th);
+              var outUrl = cv.toDataURL('image/jpeg', q);
+              var outBytes = estimateDataUrlBytes(outUrl);
+              if (outBytes > 420000 && tw > 720) {
+                var s2 = 720 / Math.max(tw, th);
+                var cv2 = document.createElement('canvas');
+                cv2.width = Math.max(1, Math.round(tw * s2));
+                cv2.height = Math.max(1, Math.round(th * s2));
+                var ctx2 = cv2.getContext('2d');
+                if (ctx2) {
+                  ctx2.fillStyle = '#FFFFFF';
+                  ctx2.fillRect(0, 0, cv2.width, cv2.height);
+                  ctx2.drawImage(img, 0, 0, cv2.width, cv2.height);
+                  outUrl = cv2.toDataURL('image/jpeg', 0.68);
+                  tw = cv2.width;
+                  th = cv2.height;
+                  outBytes = estimateDataUrlBytes(outUrl);
+                }
+              }
+              resolve({
+                dataUrl: outUrl,
+                name: file.name || 'image.jpg',
+                size: outBytes,
+                width: tw,
+                height: th
+              });
+            } catch (eComp) {
+              finishRaw(img.naturalWidth || 0, img.naturalHeight || 0);
+            }
+          };
+          img.src = rawUrl;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
     function formatCell(val, col, row, bot) {
+      var imgMeta = parseImageCellValue(val);
+      if (imgMeta) {
+        var tLbl = imgMeta.uploadedAt ? formatImageUploadTimeShort(imgMeta.uploadedAt) : '';
+        return tLbl ? ('[Image · ' + tLbl + ']') : ('[Image: ' + imgMeta.name + ']');
+      }
       if (isFormulaCol(col) || (row && bot && isCellFormulaValue(val))) {
         if (row && bot) {
           var ftxt = evalFormulaTextResult(row, col, bot, 0);
@@ -26524,6 +26776,40 @@
             '<input type="checkbox" class="chk-cell" data-row-id="' + esc(row.id) + '" data-col-id="' + esc(col.id) + '" ' + (val ? 'checked' : '') + ((preCtx && preCtx.canEditRow === false) ? ' disabled' : '') + ' />' +
             handleHtml +
           '</td>';
+        } else if (col.type === 'image') {
+          var cellImg = parseImageCellValue(val);
+          var thumbSz = Number(col.imageThumbSize) >= 40 ? Math.min(110, Number(col.imageThumbSize)) : 54;
+          var showImgTime = col.showUploadTime !== false;
+          var showImgName = col.showImageName === true;
+          var imgTimeTxt = (cellImg && cellImg.uploadedAt) ? formatImageUploadTimeShort(cellImg.uploadedAt) : '';
+          var imgSizeTxt = (cellImg && cellImg.size) ? formatImageBytes(cellImg.size) : '';
+          var imgTip = cellImg
+            ? ('Image: ' + cellImg.name + (imgTimeTxt ? (' · Uploaded: ' + imgTimeTxt) : '') + (imgSizeTxt ? (' · ' + imgSizeTxt) : '') + (uMarkTipText ? (' | ' + uMarkTipText) : ''))
+            : ('Tap to upload or take a photo' + (uMarkTipText ? (' | ' + uMarkTipText) : ''));
+          var imgCellHtml = '';
+          if (cellImg) {
+            imgCellHtml = '<div style="display:flex;align-items:center;gap:8px;min-width:120px;padding:2px 0;">' +
+              '<img src="' + esc(cellImg.dataUrl) + '" alt="' + esc(cellImg.name) + '" style="width:' + thumbSz + 'px;height:' + thumbSz + 'px;object-fit:cover;border-radius:8px;border:1px solid #CBD5E1;box-shadow:0 1px 3px rgba(15,23,42,0.12);flex-shrink:0;background:#F8FAFC;" />' +
+              '<div style="display:flex;flex-direction:column;gap:2px;min-width:0;text-align:left;">' +
+                (showImgName ? '<span style="font-size:11px;font-weight:700;color:#0F172A;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:150px;">' + esc(cellImg.name) + '</span>' : '') +
+                (showImgTime && imgTimeTxt
+                  ? '<span class="mono" style="font-size:10px;font-weight:700;color:#065F46;background:#ECFDF5;border:1px solid #A7F3D0;padding:1px 6px;border-radius:5px;white-space:nowrap;width:fit-content;">' + esc(imgTimeTxt) + '</span>'
+                  : '<span style="font-size:10.5px;font-weight:700;color:#1D4ED8;">View Image</span>') +
+                (imgSizeTxt ? '<span style="font-size:9.5px;color:#64748B;">' + esc(imgSizeTxt) + '</span>' : '') +
+              '</div>' +
+            '</div>';
+          } else {
+            imgCellHtml = '<div style="display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:6px 10px;border:1px dashed #93C5FD;border-radius:8px;background:#EFF6FF;color:#1D4ED8;font-size:11px;font-weight:700;white-space:nowrap;">' +
+              icon('upload', 13) + '<span>Upload Image</span>' +
+            '</div>';
+          }
+          rowHtml += '<td class="cell-clickable cell-menu-target cell-selectable' + frozenFirstCls + cellSelClass + '" data-row-id="' + esc(row.id) + '" data-col-id="' + esc(col.id) + '" data-r-idx="' + idx + '" data-c-idx="' + cIdx + '" title="' + esc(imgTip) + '" style="cursor:pointer;text-align:center;' + bg + '">' +
+            uMarkDotHtml +
+            commentMarkHtml +
+            imgCellHtml +
+            commentBadgeHtml +
+            handleHtml +
+          '</td>';
         } else if (isEd) {
           var isDateCol = isEffectiveDateCol(col);
           var inpVal = isDateCol ? toPickerInputValue(val, col) : (val !== undefined && val !== null ? val : '');
@@ -26765,6 +27051,13 @@
       for (var ci = 0; ci < cols.length; ci++) {
         var c = cols[ci];
         var rawV = row ? row[c.id] : '';
+        var imgSearchMeta = parseImageCellValue(rawV);
+        if (imgSearchMeta) {
+          combinedParts.push('image photo');
+          if (imgSearchMeta.name) combinedParts.push(String(imgSearchMeta.name).toLowerCase());
+          if (imgSearchMeta.uploadedAt) combinedParts.push(formatImageUploadTimeShort(imgSearchMeta.uploadedAt).toLowerCase());
+          continue;
+        }
         if (rawV !== undefined && rawV !== null && rawV !== '') {
           var rawStr = String(rawV).toLowerCase();
           combinedParts.push(rawStr);
@@ -29305,9 +29598,15 @@
       // Uses global parseCellValueForCol(rawVal, col) defined above renderTableView
 
       var openCellEditor = function (rid, cid, tdEl) {
+        var colObjPre = bot.columns.find(function (c) { return c.id === cid; });
+        var rowObjPre = bot.rows.find(function (r) { return r && r.id === rid; });
+        if (colObjPre && rowObjPre && colObjPre.type === 'image') {
+          openModal('image_cell', { bot: bot, rowId: rid, colId: cid });
+          return;
+        }
         if (!guardWriteAction('Edit Cell', 'editRow', bot)) return;
-        var colObj = bot.columns.find(function (c) { return c.id === cid; });
-        var rowObj = bot.rows.find(function (r) { return r && r.id === rid; });
+        var colObj = colObjPre;
+        var rowObj = rowObjPre;
         if (!colObj || !rowObj || colObj.type === 'checkbox') return;
         var isEffDate = isEffectiveDateCol(colObj);
         state.selectedRange = null;
@@ -29443,13 +29742,25 @@
           '</div>';
         }
 
+        var sheetImgPreview = parseImageCellValue(rawV);
+        var sheetValBlockHtml = sheetImgPreview
+          ? ('<div class="tb-sheet-val" id="tb-sheet-val" style="display:flex;align-items:center;gap:10px;text-align:left;">' +
+              '<img src="' + esc(sheetImgPreview.dataUrl) + '" alt="' + esc(sheetImgPreview.name) + '" style="width:58px;height:58px;object-fit:cover;border-radius:10px;border:1px solid #CBD5E1;flex-shrink:0;" />' +
+              '<div style="min-width:0;display:flex;flex-direction:column;gap:3px;">' +
+                '<div style="font-size:12.5px;font-weight:800;color:#0F172A;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(sheetImgPreview.name) + '</div>' +
+                '<div class="mono" style="font-size:11px;font-weight:700;color:#065F46;">Uploaded: ' + esc(formatImageUploadTimeShort(sheetImgPreview.uploadedAt) || 'Recorded') + '</div>' +
+                (sheetImgPreview.size ? '<div style="font-size:10.5px;color:#64748B;">' + esc(formatImageBytes(sheetImgPreview.size)) + (sheetImgPreview.uploadedBy ? (' · by ' + esc(sheetImgPreview.uploadedBy)) : '') + '</div>' : '') +
+              '</div>' +
+            '</div>')
+          : ('<div class="tb-sheet-val" id="tb-sheet-val">' + esc(previewTxt) + '</div>');
+
         sheetCard.innerHTML =
-          '<div class="tb-sheet-val" id="tb-sheet-val">' + esc(previewTxt) + '</div>' +
+          sheetValBlockHtml +
           refCardHtml +
           custStmtCardHtml +
           payHistCardHtml +
           '<div class="tb-sheet-grid">' +
-            (canEditSheet ? '<button type="button" id="tb-sheet-edit" class="tb-sheet-tile is-primary">' + icon('edit', 20) + '<span>Edit</span></button>' : '') +
+            (canEditSheet || colObj.type === 'image' ? '<button type="button" id="tb-sheet-edit" class="tb-sheet-tile is-primary">' + icon(colObj.type === 'image' ? 'upload' : 'edit', 20) + '<span>' + (colObj.type === 'image' ? (sheetImgPreview ? 'View / Replace' : 'Upload') : 'Edit') + '</span></button>' : '') +
             '<button type="button" id="tb-sheet-copy" class="tb-sheet-tile">' + icon('copy', 20) + '<span>Copy</span></button>' +
             (canInsSheet ? '<button type="button" id="tb-sheet-paste" class="tb-sheet-tile">' + icon('clipboard', 20) + '<span>Paste</span></button>' : '') +
           '</div>' +
@@ -31970,6 +32281,10 @@
           window._tbLastCellTap = { botId: bot.id, rowId: rid, colId: cid, time: nowTap };
           var clickedRowObj = visibleRows.find(function (r) { return r.id === rid; });
           var clickedColObj = bot.columns.find(function (c) { return c.id === cid; });
+          if (clickedColObj && clickedColObj.type === 'image') {
+            openModal('image_cell', { bot: bot, rowId: rid, colId: cid });
+            return;
+          }
           var clickedRawVal = (clickedRowObj && clickedColObj) ? clickedRowObj[clickedColObj.id] : '';
           var hasSavedCellVal = clickedRawVal !== undefined && clickedRawVal !== null && String(clickedRawVal).trim() !== '';
           if ((clickedColObj && !isEffectiveDateCol(clickedColObj) && hasSavedCellVal) || !hasUserPermission('editRow', bot)) {
@@ -34223,6 +34538,7 @@
       else if (m.type === 'folder_settings') renderFolderSettingsModal(m);
       else if (m.type === 'rename_item') renderRenameItemModal(m);
       else if (m.type === 'image_preview') renderImagePreviewModal(m);
+      else if (m.type === 'image_cell') renderImageCellModal(m);
       else if (m.type === 'access_code') renderAccessCodeModal(m);
       else if (m.type === 'cyber_control') renderCyberControlModal(m);
       else if (m.type === 'folder_lock') renderFolderLockModal(m);
@@ -36412,6 +36728,182 @@
       document.getElementById('img-prev-close').onclick = closeModal;
     }
 
+    function renderImageCellModal(m) {
+      var bot = m.bot || getActiveBot();
+      if (!bot || !canUserAccessBot(bot)) { closeModal(); return; }
+      var col = (bot.columns || []).find(function (c) { return c && c.id === m.colId; });
+      var row = (bot.rows || []).find(function (r) { return r && r.id === m.rowId; });
+      if (!col || !row) { closeModal(); return; }
+      var rowIdx = (bot.rows || []).indexOf(row);
+      var canEditImg = hasUserPermission('editRow', bot);
+      var imgMeta = parseImageCellValue(row[col.id]);
+      var uploadedAtText = (imgMeta && imgMeta.uploadedAt) ? formatImageUploadTimeShort(imgMeta.uploadedAt) : '';
+      var uploadedAgoText = (imgMeta && imgMeta.uploadedAt && typeof timeAgo === 'function') ? timeAgo(imgMeta.uploadedAt) : '';
+      var sizeText = (imgMeta && imgMeta.size) ? formatImageBytes(imgMeta.size) : '';
+      var dimText = (imgMeta && imgMeta.width && imgMeta.height) ? (imgMeta.width + ' × ' + imgMeta.height + ' px') : '';
+
+      var statusHtml = m.statusMsg
+        ? ('<div style="padding:9px 12px;border-radius:10px;font-size:12px;font-weight:700;' +
+            (m.statusType === 'error'
+              ? 'background:#FEF2F2;border:1px solid #FCA5A5;color:#B91C1C;'
+              : m.statusType === 'loading'
+                ? 'background:#EFF6FF;border:1px solid #93C5FD;color:#1D4ED8;'
+                : 'background:#ECFDF5;border:1px solid #A7F3D0;color:#065F46;') + '">' + esc(m.statusMsg) + '</div>')
+        : '';
+
+      var previewSectionHtml = imgMeta
+        ? ('<div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:10px;align-items:center;">' +
+            '<img id="icm-preview-img" src="' + esc(imgMeta.dataUrl) + '" alt="' + esc(imgMeta.name) + '" title="Tap to view full size" style="max-width:100%;max-height:48vh;border-radius:10px;border:1px solid #CBD5E1;box-shadow:0 4px 16px rgba(15,23,42,0.12);cursor:zoom-in;background:#fff;" />' +
+            '<div style="width:100%;background:#ECFDF5;border:1px solid #A7F3D0;border-radius:10px;padding:9px 12px;display:flex;flex-direction:column;gap:3px;text-align:left;">' +
+              '<div style="font-size:11px;font-weight:800;text-transform:uppercase;color:#047857;">Uploaded Time &amp; File Details</div>' +
+              '<div class="mono" style="font-size:13px;font-weight:800;color:#064E3B;">' + esc(uploadedAtText || 'Saved') + (uploadedAgoText ? (' <span style="font-weight:600;color:#047857;font-size:11.5px;">(' + esc(uploadedAgoText) + ')</span>') : '') + '</div>' +
+              '<div style="font-size:11.5px;color:#334155;">' +
+                '<strong>File:</strong> ' + esc(imgMeta.name) +
+                (sizeText ? (' &middot; <strong>Size:</strong> ' + esc(sizeText)) : '') +
+                (dimText ? (' &middot; ' + esc(dimText)) : '') +
+              '</div>' +
+              (imgMeta.uploadedBy ? '<div style="font-size:11px;color:#475569;"><strong>Uploaded by:</strong> ' + esc(imgMeta.uploadedBy) + '</div>' : '') +
+            '</div>' +
+          '</div>')
+        : ('<div style="background:#EFF6FF;border:2px dashed #93C5FD;border-radius:14px;padding:28px 16px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:8px;">' +
+            '<div style="width:52px;height:52px;border-radius:999px;background:#DBEAFE;color:#1D4ED8;display:flex;align-items:center;justify-content:center;">' + icon('upload', 24) + '</div>' +
+            '<div style="font-size:14px;font-weight:800;color:#0F172A;">No Image Uploaded Yet</div>' +
+            '<div style="font-size:12px;color:#475569;max-width:340px;">Take a photo with your camera or pick an image from your gallery. Upload date &amp; time will appear clearly inside the table cell.</div>' +
+          '</div>');
+
+      var uploadControlsHtml = canEditImg
+        ? ('<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">' +
+            '<button type="button" id="icm-pick-gallery" class="btn btn-primary" style="padding:10px 12px;font-size:12.5px;">' + icon('upload', 15) + '<span>' + (imgMeta ? 'Replace (Gallery)' : 'Upload Photo') + '</span></button>' +
+            '<button type="button" id="icm-pick-camera" class="btn btn-dark-blue" style="padding:10px 12px;font-size:12.5px;">' + icon('plus', 15) + '<span>Take Photo</span></button>' +
+          '</div>' +
+          '<input id="icm-file-gallery" type="file" accept="image/*" style="display:none;" />' +
+          '<input id="icm-file-camera" type="file" accept="image/*" capture="environment" style="display:none;" />')
+        : '';
+
+      var secondaryBtnsHtml = imgMeta
+        ? ('<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+            '<button type="button" id="icm-full-view" class="btn btn-outline" style="flex:1;font-size:12px;">Full Preview</button>' +
+            '<button type="button" id="icm-download" class="btn btn-outline" style="flex:1;font-size:12px;">Download</button>' +
+            (canEditImg
+              ? (m.confirmRemove
+                  ? '<button type="button" id="icm-remove-confirm" class="btn btn-red" style="flex:1;font-size:12px;">Confirm Remove</button>'
+                  : '<button type="button" id="icm-remove-ask" class="btn btn-outline" style="flex:1;font-size:12px;color:#DC2626;border-color:#FCA5A5;">Remove</button>')
+              : '') +
+          '</div>')
+        : '';
+
+      var html = '<div class="modal-backdrop" id="m-bg"><div class="modal-card" style="max-width:540px;" id="m-card">' +
+        '<header class="modal-header">' +
+          '<div><h2 style="font-size:16px;font-weight:800;">' + esc(col.name || 'Image') + ' &middot; Row #' + (rowIdx >= 0 ? rowIdx + 1 : '?') + '</h2>' +
+          '<div style="font-size:11px;color:#BFDBFE;">' + esc(bot.name) + ' &middot; Image Upload &amp; Timestamp</div></div>' +
+          '<button class="icon-btn" id="icm-close">' + icon('close', 18) + '</button>' +
+        '</header>' +
+        '<div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">' +
+          statusHtml +
+          previewSectionHtml +
+          uploadControlsHtml +
+          secondaryBtnsHtml +
+        '</div></div></div>';
+
+      document.getElementById('modal-root').innerHTML = html;
+      document.getElementById('m-bg').onclick = closeModal;
+      document.getElementById('m-card').onclick = function (e) { e.stopPropagation(); };
+      document.getElementById('icm-close').onclick = closeModal;
+
+      var handlePickedFile = async function (file) {
+        if (!file) return;
+        if (!guardWriteAction('Upload Image', 'editRow', bot)) return;
+        m.statusType = 'loading';
+        m.statusMsg = 'Compressing and uploading image...';
+        m.confirmRemove = false;
+        renderImageCellModal(m);
+        try {
+          var compressed = await compressImageFileToDataUrl(file, 1024, 0.78);
+          var nowIso = new Date().toISOString();
+          var actorName = (typeof getCurrentActor === 'function' ? getCurrentActor() : '') || 'User';
+          var encoded = buildImageCellValue({
+            dataUrl: compressed.dataUrl,
+            name: compressed.name,
+            size: compressed.size,
+            width: compressed.width,
+            height: compressed.height,
+            uploadedAt: nowIso,
+            uploadedBy: actorName
+          });
+          row[col.id] = encoded;
+          if (typeof stampCellEditTimestamp === 'function') stampCellEditTimestamp(row, col.id, nowIso);
+          bot.updatedAt = nowIso;
+          var shortT = formatImageUploadTimeShort(nowIso);
+          updateBot(bot, 'EDIT', 'Uploaded image "' + compressed.name + '" in ' + col.name + ' (Row #' + (rowIdx >= 0 ? rowIdx + 1 : '?') + ') at ' + shortT, { permission: 'editRow' });
+          m.statusType = 'success';
+          m.statusMsg = 'Image uploaded & saved at ' + shortT + ' (' + formatImageBytes(compressed.size) + ')!';
+          renderApp();
+          renderImageCellModal(m);
+          showToast('Image uploaded at ' + shortT);
+        } catch (err) {
+          m.statusType = 'error';
+          m.statusMsg = (err && err.message) ? err.message : 'Failed to upload image.';
+          renderImageCellModal(m);
+        }
+      };
+
+      var pickGalBtn = document.getElementById('icm-pick-gallery');
+      var fileGalInp = document.getElementById('icm-file-gallery');
+      if (pickGalBtn && fileGalInp) {
+        pickGalBtn.onclick = function () { fileGalInp.value = ''; fileGalInp.click(); };
+        fileGalInp.onchange = function (e) { handlePickedFile(e.target.files && e.target.files[0]); };
+      }
+      var pickCamBtn = document.getElementById('icm-pick-camera');
+      var fileCamInp = document.getElementById('icm-file-camera');
+      if (pickCamBtn && fileCamInp) {
+        pickCamBtn.onclick = function () { fileCamInp.value = ''; fileCamInp.click(); };
+        fileCamInp.onchange = function (e) { handlePickedFile(e.target.files && e.target.files[0]); };
+      }
+      var fullPreviewOpen = function () {
+        if (!imgMeta) return;
+        openModal('image_preview', {
+          src: imgMeta.dataUrl,
+          title: (col.name || 'Image') + ' · Row #' + (rowIdx >= 0 ? rowIdx + 1 : '?') + (uploadedAtText ? (' (' + uploadedAtText + ')') : '')
+        });
+      };
+      var prevImgEl = document.getElementById('icm-preview-img');
+      if (prevImgEl) prevImgEl.onclick = fullPreviewOpen;
+      var fullBtn = document.getElementById('icm-full-view');
+      if (fullBtn) fullBtn.onclick = fullPreviewOpen;
+      var dlBtn = document.getElementById('icm-download');
+      if (dlBtn && imgMeta) {
+        dlBtn.onclick = function () {
+          try {
+            var a = document.createElement('a');
+            a.href = imgMeta.dataUrl;
+            a.download = imgMeta.name || 'tablebot-image.jpg';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+          } catch (eDl) {
+            showToast('Could not download image.');
+          }
+        };
+      }
+      var remAsk = document.getElementById('icm-remove-ask');
+      if (remAsk) remAsk.onclick = function () { m.confirmRemove = true; renderImageCellModal(m); };
+      var remConf = document.getElementById('icm-remove-confirm');
+      if (remConf) remConf.onclick = function () {
+        if (!guardWriteAction('Remove Image', 'editRow', bot)) return;
+        var nowIsoR = new Date().toISOString();
+        var oldName = imgMeta ? imgMeta.name : 'image';
+        row[col.id] = '';
+        if (typeof stampCellEditTimestamp === 'function') stampCellEditTimestamp(row, col.id, nowIsoR);
+        bot.updatedAt = nowIsoR;
+        updateBot(bot, 'EDIT', 'Removed image "' + oldName + '" from ' + col.name + ' (Row #' + (rowIdx >= 0 ? rowIdx + 1 : '?') + ')', { permission: 'editRow' });
+        m.confirmRemove = false;
+        m.statusType = 'success';
+        m.statusMsg = 'Image removed from this cell.';
+        renderApp();
+        renderImageCellModal(m);
+      };
+    }
+
     function renderAddFolderModal(m) {
       var folders = getAllFolders();
       var msgHtml = m.statusMsg
@@ -37601,6 +38093,29 @@
         '</div>';
       }
 
+      if (d.type === 'image') {
+        var imgThumbVal = Number(d.imageThumbSize) >= 40 ? Number(d.imageThumbSize) : 54;
+        var imgShowTimeOn = d.showUploadTime !== false;
+        var imgShowNameOn = d.showImageName === true;
+        html += '<div style="background:#ECFDF5;border:1px solid #A7F3D0;border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:10px;">' +
+          '<div style="font-size:11px;font-weight:800;text-transform:uppercase;color:#065F46;">Image Upload &amp; Timestamp Settings</div>' +
+          '<div><span style="font-size:11px;color:#047857;display:block;margin-bottom:5px;">Thumbnail Preview Size in Table</span>' +
+            '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">' +
+              '<button type="button" data-img-sz="44" class="btn ' + (imgThumbVal === 44 ? 'btn-green' : 'btn-outline') + '" style="padding:7px 8px;font-size:11.5px;">Compact (44px)</button>' +
+              '<button type="button" data-img-sz="54" class="btn ' + (imgThumbVal === 54 ? 'btn-green' : 'btn-outline') + '" style="padding:7px 8px;font-size:11.5px;">Medium (54px)</button>' +
+              '<button type="button" data-img-sz="80" class="btn ' + (imgThumbVal === 80 ? 'btn-green' : 'btn-outline') + '" style="padding:7px 8px;font-size:11.5px;">Large (80px)</button>' +
+            '</div>' +
+          '</div>' +
+          '<label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;cursor:pointer;color:#064E3B;">' +
+            '<input type="checkbox" id="col-img-show-time" ' + (imgShowTimeOn ? 'checked' : '') + ' /> Show upload date &amp; time clearly next to each image' +
+          '</label>' +
+          '<label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;cursor:pointer;color:#064E3B;">' +
+            '<input type="checkbox" id="col-img-show-name" ' + (imgShowNameOn ? 'checked' : '') + ' /> Show file name above the upload timestamp' +
+          '</label>' +
+          '<div style="font-size:11px;color:#047857;">Tap any cell in this column to take a photo with your camera or upload from your gallery. Images are auto-compressed for fast sync and show a clear upload date &amp; time stamp.</div>' +
+        '</div>';
+      }
+
       if (isFormulaCol(d)) {
         var colChips = bot.columns.filter(function (c) { return c.id !== origCol.id; }).map(function (c) {
           return '<button type="button" class="btn btn-outline col-fchip" data-cname="' + esc(c.name) + '" style="padding:3px 8px;font-size:10.5px;">+ ' + esc(c.name) + '</button>';
@@ -38006,6 +38521,12 @@
           else if (isFormulaCol(d)) { st.bold = true; if (!st.customColor) st.color = '#6D28D9'; st.align = 'right'; if (d.decimals === undefined) d.decimals = 2; }
           else if (d.type === 'number') { if (!st.customColor) st.color = '#0D47A1'; st.align = 'right'; }
           else if (d.type === 'date') { d.autoInsertDate = false; if (!st.customColor) st.color = '#1E293B'; }
+          else if (d.type === 'image') {
+            if (!d.imageThumbSize) d.imageThumbSize = 54;
+            if (d.showUploadTime === undefined) d.showUploadTime = true;
+            st.align = 'center';
+            if (!st.customColor) st.color = '#065F46';
+          }
           else { if (!st.customColor) st.color = '#1E293B'; }
           renderColumnModal(m);
         };
@@ -38532,6 +39053,13 @@
       document.querySelectorAll('[data-dfmt]').forEach(function (b) {
         b.onclick = function () { d.dateFormat = b.getAttribute('data-dfmt'); renderColumnModal(m); };
       });
+      document.querySelectorAll('[data-img-sz]').forEach(function (b) {
+        b.onclick = function () { d.imageThumbSize = parseInt(b.getAttribute('data-img-sz'), 10) || 54; renderColumnModal(m); };
+      });
+      var imgTimeChk = document.getElementById('col-img-show-time');
+      if (imgTimeChk) imgTimeChk.onchange = function (e) { d.showUploadTime = e.target.checked; };
+      var imgNameChk = document.getElementById('col-img-show-name');
+      if (imgNameChk) imgNameChk.onchange = function (e) { d.showImageName = e.target.checked; };
       document.getElementById('col-inc-graph').onchange = function (e) { d.includeInGraph = e.target.checked; };
       document.getElementById('col-open-pivot').onclick = function () { openModal('pivot', { bot: bot, colId: origCol.id }); };
       var colSaveBtn = document.getElementById('col-save');
@@ -45002,26 +45530,31 @@
         return true;
       });
       var browserPerm = (typeof window.Notification === 'function') ? window.Notification.permission : 'unsupported';
-      var serverMode = hasBackendApiServer();
-      var localClientTok = !serverMode ? getEffectiveClientTelegramToken() : '';
+      var localClientTok = getEffectiveClientTelegramToken();
       var hasBotTok = Boolean(cfg.hasTelegramBotToken || localClientTok);
       var tokMasked = cfg.telegramBotTokenMasked || (localClientTok ? maskClientTelegramToken(localClientTok) : '');
       var tgReady = Boolean(hasBotTok && cfg.recipientChatId);
-      var firstBotToken = (state.bots || []).find(function (b) { return b && b.telegramToken; });
+      var firstBotToken = (state.bots || []).find(function (b) { return b && b.telegramToken && sanitizeTelegramBotTokenClient(b.telegramToken); });
       var tgSentItems = list.filter(function (n) { return n && n.telegramSent; });
       var lastTgItem = tgSentItems[0] || null;
+      var latestItem = list[0] || null;
+      var lastFailedTgErr = (latestItem && !latestItem.telegramSent && latestItem.telegramError) ? String(latestItem.telegramError) : '';
       var tgDeliverySummary = '';
-      if (tgReady && cfg.telegramEnabled !== false) {
-        tgDeliverySummary = '<div style="font-size:11px;color:#065F46;background:#DCFCE7;padding:5px 8px;border-radius:7px;margin-top:2px;">' +
-          '<strong>Telegram Delivery: READY (Instant)</strong> &mdash; @' + esc(String(target).replace(/^@/, '')) + ' receives Telegram messages' + (cfg.sendPdfOnDataChange !== false ? ' <strong>+ PDF Change Reports</strong>' : '') + ' immediately on App Open, Table Open, Add, Edit &amp; Delete' +
-          (tgSentItems.length > 0 ? (' &middot; Sent: <strong>' + tgSentItems.length + '</strong> (Last: ' + esc(formatRealDateTime(lastTgItem.telegramSentAt || lastTgItem.timestamp)) + ')') : '') +
-        '</div>';
+      if (cfg.enabled === false) {
+        tgDeliverySummary = '<div style="font-size:11px;color:#475569;background:#E2E8F0;padding:5px 8px;border-radius:7px;margin-top:2px;">Master Alerts are currently paused. Enable <strong>Master Alerts Enabled</strong> in Method Setup.</div>';
       } else if (cfg.telegramEnabled === false) {
         tgDeliverySummary = '<div style="font-size:11px;color:#475569;background:#E2E8F0;padding:5px 8px;border-radius:7px;margin-top:2px;">Telegram Delivery is currently paused. Enable <strong>Send Telegram Alert</strong> in Method Setup.</div>';
       } else if (!hasBotTok) {
         tgDeliverySummary = '<div style="font-size:11px;color:#92400E;background:#FEF3C7;padding:5px 8px;border-radius:7px;margin-top:2px;"><strong>Telegram Setup Needed (Step 1 of 2):</strong> Open <strong>Method Setup &amp; Telegram</strong> below, paste your @BotFather Bot Token, then ask @' + esc(String(target).replace(/^@/, '')) + ' to send <code>/start</code> to the bot.</div>';
+      } else if (!cfg.recipientChatId) {
+        tgDeliverySummary = '<div style="font-size:11px;color:#92400E;background:#FEF3C7;padding:5px 8px;border-radius:7px;margin-top:2px;"><strong>Telegram Setup Needed (Step 2 of 2):</strong> Ask <strong>@' + esc(String(target).replace(/^@/, '')) + '</strong> to send <code>/start</code> to your Telegram bot once, then click <strong>Auto-Find @' + esc(String(target).replace(/^@/, '')) + ' Chat ID</strong> (or paste the numeric Chat ID) in Method Setup.</div>';
+      } else if (lastFailedTgErr) {
+        tgDeliverySummary = '<div style="font-size:11px;color:#991B1B;background:#FEE2E2;border:1px solid #FCA5A5;padding:6px 8px;border-radius:7px;margin-top:2px;"><strong>Last Telegram Delivery Failed:</strong> ' + esc(lastFailedTgErr) + '</div>';
       } else {
-        tgDeliverySummary = '<div style="font-size:11px;color:#92400E;background:#FEF3C7;padding:5px 8px;border-radius:7px;margin-top:2px;"><strong>Telegram Setup Needed (Step 2 of 2):</strong> Ask <strong>@' + esc(String(target).replace(/^@/, '')) + '</strong> to send <code>/start</code> to your Telegram bot once, then click <strong>Auto-Find @' + esc(String(target).replace(/^@/, '')) + ' Chat ID</strong> in Method Setup.</div>';
+        tgDeliverySummary = '<div style="font-size:11px;color:#065F46;background:#DCFCE7;padding:5px 8px;border-radius:7px;margin-top:2px;">' +
+          '<strong>Telegram Delivery: READY (Instant)</strong> &mdash; @' + esc(String(target).replace(/^@/, '')) + ' receives Telegram messages' + (cfg.sendPdfOnDataChange !== false ? ' <strong>+ PDF Change Reports</strong>' : '') + ' immediately on App Open, Table Open, Add, Edit &amp; Delete' +
+          (tgSentItems.length > 0 ? (' &middot; Sent: <strong>' + tgSentItems.length + '</strong> (Last: ' + esc(formatRealDateTime(lastTgItem.telegramSentAt || lastTgItem.timestamp)) + ')') : '') +
+        '</div>';
       }
 
       var statusBanner = m.statusMsg
@@ -45188,10 +45721,11 @@
                 '<input id="ntf-tg-chatid" class="form-input mono" value="' + esc(cfg.recipientChatId || '') + '" placeholder="Numeric Chat ID (optional)" /></div>' +
             '</div>' +
             '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
-              (firstBotToken && !hasBotTok ? '<button type="button" id="ntf-use-bot-tok" class="btn btn-outline" style="font-size:11.5px;">Use Connected Table Bot Token</button>' : '') +
+              (firstBotToken && !cfg.hasTelegramBotToken ? '<button type="button" id="ntf-use-bot-tok" class="btn btn-outline" style="font-size:11.5px;">Use Connected Table Bot Token</button>' : '') +
               '<button type="button" id="ntf-resolve-tg" class="btn btn-dark-blue" style="font-size:11.5px;">Auto-Find @' + esc(String(target).replace(/^@/, '')) + ' Chat ID</button>' +
               '<button type="button" id="ntf-save-cfg" class="btn btn-green" style="flex:1;font-size:12px;">Save Notification Method</button>' +
             '</div>' +
+            '<div style="font-size:10.5px;color:#475569;">Tip: Turn OFF <strong>Only Other Users (Skip Own)</strong> if you want Telegram alerts for your own edits while testing. If Auto-Find reports a webhook conflict, paste the numeric Chat ID directly (find it via <code>@userinfobot</code>).</div>' +
           '</div>';
       }
 
@@ -45254,14 +45788,32 @@
             { changeType: 'EDITED', rowLabel: 'Sample Customer', field: 'Date', before: '-', after: todayIso }
           ]
         };
+        var draftTokEl = document.getElementById('ntf-tg-token');
+        var rawDraftTok = draftTokEl ? (draftTokEl.value || '').trim() : '';
+        if (rawDraftTok && !sanitizeTelegramBotTokenClient(rawDraftTok)) {
+          testBtn.disabled = false;
+          m.statusType = 'error';
+          m.statusMsg = 'Invalid Telegram Bot Token format. Copy the full token from @BotFather (e.g. 123456789:AAH...).';
+          renderNotificationsModal(m);
+          return;
+        }
+        var draftTok = rawDraftTok ? sanitizeTelegramBotTokenClient(rawDraftTok) : '';
+        var draftChatEl = document.getElementById('ntf-tg-chatid');
+        var draftChat = draftChatEl ? (draftChatEl.value || '').trim() : '';
+        var draftTargetEl = document.getElementById('ntf-target');
+        var draftTarget = (draftTargetEl && (draftTargetEl.value || '').trim()) ? (draftTargetEl.value || '').trim() : target;
+        var draftTgEnEl = document.getElementById('ntf-tg-en');
+        var draftTgEn = draftTgEnEl ? Boolean(draftTgEnEl.checked) : (cfg.telegramEnabled !== false);
+        var draftPdfEnEl = document.getElementById('ntf-pdf-en');
+        var draftPdfEn = draftPdfEnEl ? Boolean(draftPdfEnEl.checked) : (cfg.sendPdfOnDataChange !== false);
+        var hasDraftChanges = Boolean(draftTok || (draftChatEl && draftChat !== String(cfg.recipientChatId || '').trim()) || (draftTargetEl && draftTarget !== target));
+
         if (!hasBackendApiServer()) {
           try {
-            var draftTokEl = document.getElementById('ntf-tg-token');
-            var draftTok = draftTokEl ? (draftTokEl.value || '').trim() : '';
             if (draftTok) setLocalClientTelegramToken(draftTok);
-            var draftChatEl = document.getElementById('ntf-tg-chatid');
-            if (draftChatEl && (draftChatEl.value || '').trim()) {
-              getNotifyConfig().recipientChatId = (draftChatEl.value || '').trim();
+            if (draftChatEl) {
+              getNotifyConfig().recipientChatId = draftChat;
+              getNotifyConfig().recipientTarget = draftTarget;
               saveAdminState();
             }
             var testNotif = maybeCreateClientNotification({
@@ -45275,14 +45827,20 @@
               telegramUsername: idInfo.telegramUsername,
               telegramFullName: idInfo.telegramFullName,
               botName: 'Notification Method Test',
-              summary: 'Test alert + PDF to ' + target + ' (' + formatRealDateTime(new Date().toISOString()) + ')',
+              summary: 'Test alert + PDF to ' + draftTarget + ' (' + formatRealDateTime(new Date().toISOString()) + ')',
               changeReport: sampleReport,
               forceTest: true,
               deferTelegram: true
             });
             var tgTestRes = { sent: false };
             if (testNotif) {
-              tgTestRes = await deliverNotificationToTelegramDirect(testNotif, draftTok);
+              tgTestRes = await deliverNotificationToTelegramDirect(testNotif, draftTok, {
+                recipientTarget: draftTarget,
+                recipientChatId: draftChat,
+                telegramEnabled: draftTgEn,
+                sendPdfOnDataChange: draftPdfEn,
+                forceSend: true
+              });
               testNotif.telegramSent = Boolean(tgTestRes && tgTestRes.sent);
               if (tgTestRes && tgTestRes.sent) {
                 testNotif.telegramSentAt = new Date().toISOString();
@@ -45301,12 +45859,12 @@
               broadcastNotificationsLocalSync();
               pushNotificationsToSupabase();
             }
-            m.statusType = 'success';
+            m.statusType = (tgTestRes && tgTestRes.sent) ? 'success' : 'error';
             m.statusMsg = (tgTestRes && tgTestRes.sent)
-              ? ('Test alert sent to ' + target + ' (In-App + Telegram' + (tgTestRes.pdfSent ? ' + PDF' : '') + ' delivered!)')
-              : ('Test alert delivered to ' + target + ' in-app inbox!' + (tgTestRes && tgTestRes.error ? (' · Telegram: ' + tgTestRes.error) : ''));
+              ? ('Test alert sent to ' + draftTarget + ' (In-App + Telegram' + (tgTestRes.pdfSent ? ' + PDF' : (tgTestRes.pdfError ? ' · PDF failed: ' + tgTestRes.pdfError : '')) + ' delivered!)')
+              : ('In-App saved, but Telegram NOT delivered: ' + ((tgTestRes && tgTestRes.error) || 'Check Bot Token and Chat ID.'));
           } catch (eClientTest) {
-            m.statusType = 'error'; m.statusMsg = 'Could not send local test alert.';
+            m.statusType = 'error'; m.statusMsg = 'Could not send local test alert: ' + ((eClientTest && eClientTest.message) || 'Unknown error');
           }
           renderNotificationsModal(m);
           return;
@@ -45322,16 +45880,21 @@
               telegramId: idInfo.telegramId,
               telegramUsername: idInfo.telegramUsername,
               telegramFullName: idInfo.telegramFullName,
-              changeReport: sampleReport
+              changeReport: sampleReport,
+              telegramBotToken: draftTok || undefined,
+              recipientChatId: draftChat || undefined,
+              recipientTarget: draftTarget,
+              telegramEnabled: draftTgEn,
+              sendPdfOnDataChange: draftPdfEn
             })
           });
           var d = await r.json();
           if (d && d.ok) {
             if (d.notification) handleIncomingUserNotification(d.notification);
-            m.statusType = 'success';
+            m.statusType = d.telegramSent ? 'success' : 'error';
             m.statusMsg = d.telegramSent
-              ? ('Test alert sent to ' + target + ' (In-App + Telegram' + (d.pdfSent ? ' + PDF' : '') + ' delivered!)')
-              : ('Test alert sent to ' + target + ' in-app inbox' + (d.telegramError ? (' · Telegram: ' + d.telegramError) : '.'));
+              ? ('Test alert sent to ' + draftTarget + ' (In-App + Telegram' + (d.pdfSent ? ' + PDF' : (d.pdfError ? ' · PDF failed: ' + d.pdfError : '')) + ' delivered!)' + (hasDraftChanges ? ' Click "Save Notification Method" to keep these settings.' : ''))
+              : ('In-App saved, but Telegram NOT delivered: ' + (d.telegramError || 'Check Bot Token and Chat ID.'));
           } else {
             m.statusType = 'error'; m.statusMsg = (d && d.error) || 'Failed to send test alert.';
           }
@@ -45422,22 +45985,30 @@
         if (resolveTgBtn) resolveTgBtn.onclick = async function () {
           resolveTgBtn.disabled = true;
           var tkVal = (document.getElementById('ntf-tg-token').value || '').trim();
+          var chatVal = (document.getElementById('ntf-tg-chatid').value || '').trim();
+          if (tkVal && !sanitizeTelegramBotTokenClient(tkVal)) {
+            m.statusType = 'error';
+            m.statusMsg = 'Invalid Telegram Bot Token format. Copy the full token from @BotFather (e.g. 123456789:AAH...).';
+            renderNotificationsModal(m);
+            return;
+          }
           var tgtVal = (document.getElementById('ntf-target').value || '').trim() || target;
           if (!hasBackendApiServer()) {
             try {
               var effTok = getEffectiveClientTelegramToken(tkVal);
               if (tkVal) setLocalClientTelegramToken(tkVal);
-              var resDirect = await resolveTelegramChatIdDirect(effTok, tgtVal);
+              var resDirect = await resolveTelegramChatIdDirect(effTok, /^-?\d+$/.test(chatVal) ? chatVal : tgtVal);
               if (resDirect && resDirect.ok) {
                 var cCfg = getNotifyConfig();
                 cCfg.recipientTarget = tgtVal;
                 if (resDirect.foundChatId) cCfg.recipientChatId = resDirect.foundChatId;
                 saveAdminState();
                 pushSharedSecurityState('notify_tg_resolve');
+                var botNameClean = String(resDirect.botUsername || 'bot').replace(/^@+/, '');
                 m.statusType = resDirect.foundChatId ? 'success' : 'error';
                 m.statusMsg = resDirect.foundChatId
-                  ? ('Found Telegram Chat ID ' + resDirect.foundChatId + ' for ' + tgtVal + ' via ' + (resDirect.botUsername || 'bot') + '!')
-                  : ('Bot ' + (resDirect.botUsername || 'bot') + ' checked ' + (resDirect.checkedUpdatesCount || 0) + ' updates, but @' + String(tgtVal).replace(/^@/, '') + ' has not messaged the bot yet. Ask ' + tgtVal + ' to send /start to ' + (resDirect.botUsername || 'your bot') + ' then retry.');
+                  ? ('Found Telegram Chat ID ' + resDirect.foundChatId + ' for ' + tgtVal + ' via @' + botNameClean + '!')
+                  : ('Bot @' + botNameClean + ' checked ' + (resDirect.checkedUpdatesCount || 0) + ' updates, but @' + String(tgtVal).replace(/^@/, '') + ' has not messaged the bot yet. Ask ' + tgtVal + ' to send /start to @' + botNameClean + ' then retry.');
               } else {
                 m.statusType = 'error'; m.statusMsg = (resDirect && resDirect.error) || 'Failed to resolve Telegram Chat ID.';
               }
@@ -45451,7 +46022,7 @@
             var res = await fetch('/api/notifications/resolve-telegram', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ telegramBotToken: tkVal, recipientTarget: tgtVal })
+              body: JSON.stringify({ telegramBotToken: tkVal, recipientTarget: tgtVal, recipientChatId: chatVal })
             });
             var data = await res.json();
             if (data && data.ok) {
@@ -45459,10 +46030,11 @@
                 state.adminConfig.notifyConfig = Object.assign({}, DEFAULT_ADMIN_CFG.notifyConfig, state.adminConfig.notifyConfig || {}, sanitizeNotifyConfigForSync(data.notifyConfig));
                 saveAdminState();
               }
+              var srvBotClean = String(data.botUsername || 'bot').replace(/^@+/, '');
               m.statusType = data.foundChatId ? 'success' : 'error';
               m.statusMsg = data.foundChatId
-                ? ('Found Telegram Chat ID ' + data.foundChatId + ' for ' + tgtVal + ' via @' + (data.botUsername || 'bot') + '!')
-                : ('Bot @' + (data.botUsername || 'bot') + ' checked ' + (data.checkedUpdatesCount || 0) + ' updates, but @' + String(tgtVal).replace(/^@/, '') + ' has not messaged the bot yet. Ask ' + tgtVal + ' to send /start to @' + (data.botUsername || 'bot') + ' then retry.');
+                ? ('Found Telegram Chat ID ' + data.foundChatId + ' for ' + tgtVal + ' via @' + srvBotClean + '!')
+                : ('Bot @' + srvBotClean + ' checked ' + (data.checkedUpdatesCount || 0) + ' updates, but @' + String(tgtVal).replace(/^@/, '') + ' has not messaged the bot yet. Ask ' + tgtVal + ' to send /start to @' + srvBotClean + ' then retry.');
             } else {
               m.statusType = 'error'; m.statusMsg = (data && data.error) || 'Failed to resolve Telegram Chat ID.';
             }
@@ -45474,6 +46046,14 @@
         var saveCfgBtn = document.getElementById('ntf-save-cfg');
         if (saveCfgBtn) saveCfgBtn.onclick = async function () {
           var nextTarget = (document.getElementById('ntf-target').value || '').trim() || 'abe6599';
+          var rawTk = (document.getElementById('ntf-tg-token').value || '').trim();
+          if (rawTk && !sanitizeTelegramBotTokenClient(rawTk)) {
+            m.statusType = 'error';
+            m.statusMsg = 'Invalid Telegram Bot Token format. Copy the full token from @BotFather (e.g. 123456789:AAH...).';
+            renderNotificationsModal(m);
+            return;
+          }
+          var cleanTk = rawTk ? sanitizeTelegramBotTokenClient(rawTk) : '';
           setDeviceNotifyReceiverMode(document.getElementById('ntf-dev-mode').value);
           var pdfEnEl = document.getElementById('ntf-pdf-en');
           var patch = {
@@ -45492,12 +46072,17 @@
             telegramEnabled: Boolean(document.getElementById('ntf-tg-en').checked),
             sendPdfOnDataChange: pdfEnEl ? Boolean(pdfEnEl.checked) : true
           };
-          var rawTk = (document.getElementById('ntf-tg-token').value || '').trim();
-          if (rawTk) {
-            patch.telegramBotToken = rawTk;
-            if (!hasBackendApiServer()) setLocalClientTelegramToken(rawTk);
+          if (cleanTk) {
+            patch.telegramBotToken = cleanTk;
+            setLocalClientTelegramToken(cleanTk);
           }
           var savedRes = await syncNotifyConfigToServer(patch);
+          if (savedRes && savedRes.ok === false) {
+            m.statusType = 'error';
+            m.statusMsg = savedRes.error || 'Could not save notification settings on the server.';
+            renderNotificationsModal(m);
+            return;
+          }
           if (!savedRes) {
             var curCfg = getNotifyConfig();
             if (curCfg.hasTelegramBotToken) {
@@ -45510,8 +46095,17 @@
             pushSharedSecurityState('notify_config');
           }
           updateNotifyBellBadgesDom();
+          var finalCfg = getNotifyConfig();
+          var hasTokNow = Boolean(finalCfg.hasTelegramBotToken || getEffectiveClientTelegramToken());
           m.statusType = 'success';
-          m.statusMsg = 'Saved notification settings for ' + nextTarget + '!';
+          m.statusMsg = 'Saved notification settings for ' + nextTarget + '!' +
+            (finalCfg.telegramEnabled === false
+              ? ' (Telegram alerts paused.)'
+              : !hasTokNow
+                ? ' Next: paste your @BotFather Bot Token.'
+                : !finalCfg.recipientChatId
+                  ? ' Next: ask @' + nextTarget.replace(/^@/, '') + ' to send /start to your bot, then click Auto-Find.'
+                  : ' Telegram delivery is READY!');
           renderApp();
           renderNotificationsModal(m);
         };

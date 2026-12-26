@@ -1302,61 +1302,100 @@ async function resolveTelegramChatIdViaUpdates(botToken: string, recipientTarget
   error?: string;
 }> {
   const cleanTok = sanitizeTelegramBotToken(botToken);
-  if (!cleanTok) return { foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: 'Invalid Telegram Bot Token' };
-  const cleanTarget = normalizeHandleKey(recipientTarget);
+  if (!cleanTok) return { foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: 'Invalid Telegram Bot Token format. Expected digits:letters from @BotFather.' };
+  const rawTarget = String(recipientTarget || '').trim();
+  const directNumeric = /^-?\d+$/.test(rawTarget) ? rawTarget : '';
+  const cleanTarget = normalizeHandleKey(rawTarget);
   let botUsername = '';
   try {
     const meRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(cleanTok)}/getMe`);
-    const meJson = (await meRes.json()) as { ok?: boolean; result?: { username?: string }; description?: string };
+    const meText = await meRes.text();
+    let meJson: { ok?: boolean; result?: { username?: string }; description?: string } = {};
+    try { meJson = JSON.parse(meText); } catch { meJson = {}; }
     if (!meJson.ok) {
-      return { foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: meJson.description || 'Telegram getMe failed' };
+      return { foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: meJson.description || `Telegram getMe failed (HTTP ${meRes.status})` };
     }
     botUsername = meJson.result?.username ? `@${meJson.result.username}` : '';
   } catch (err) {
-    return { foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: err instanceof Error ? err.message : 'Network error' };
+    return { foundChatId: '', botUsername: '', checkedUpdatesCount: 0, error: err instanceof Error ? err.message : 'Network error contacting Telegram' };
+  }
+
+  if (directNumeric) {
+    return { foundChatId: directNumeric, botUsername, checkedUpdatesCount: 0 };
   }
 
   try {
     const updRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(cleanTok)}/getUpdates?limit=100`);
-    const updJson = (await updRes.json()) as {
+    const updText = await updRes.text();
+    let updJson: {
       ok?: boolean;
+      error_code?: number;
       description?: string;
       result?: Array<{
-        message?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; chat?: { id?: number; username?: string; title?: string } };
-        edited_message?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; chat?: { id?: number; username?: string } };
+        message?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; chat?: { id?: number; username?: string; title?: string; first_name?: string; last_name?: string } };
+        edited_message?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; chat?: { id?: number; username?: string; title?: string; first_name?: string; last_name?: string } };
+        channel_post?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; chat?: { id?: number; username?: string; title?: string; first_name?: string; last_name?: string } };
+        edited_channel_post?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; chat?: { id?: number; username?: string; title?: string; first_name?: string; last_name?: string } };
+        callback_query?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; message?: { chat?: { id?: number; username?: string; title?: string; first_name?: string; last_name?: string } } };
+        my_chat_member?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; chat?: { id?: number; username?: string; title?: string; first_name?: string; last_name?: string } };
+        chat_member?: { from?: { id?: number; username?: string; first_name?: string; last_name?: string }; chat?: { id?: number; username?: string; title?: string; first_name?: string; last_name?: string } };
       }>;
-    };
+    } = {};
+    try { updJson = JSON.parse(updText); } catch { updJson = {}; }
     if (!updJson.ok || !Array.isArray(updJson.result)) {
-      return { foundChatId: '', botUsername, checkedUpdatesCount: 0, error: updJson.description || 'Telegram getUpdates failed' };
+      const desc = String(updJson.description || `Telegram getUpdates failed (HTTP ${updRes.status})`);
+      const isWebhook = updJson.error_code === 409 || /webhook/i.test(desc);
+      return {
+        foundChatId: '',
+        botUsername,
+        checkedUpdatesCount: 0,
+        error: isWebhook
+          ? `A Telegram webhook is active on ${botUsername || 'this bot'}, so Auto-Find cannot read getUpdates. Paste the numeric Telegram Chat ID manually (find it via @userinfobot), or remove the webhook first.`
+          : desc,
+      };
     }
     let foundChatId = '';
+    let addedKnown = false;
     for (let i = updJson.result.length - 1; i >= 0; i--) {
       const u = updJson.result[i];
-      const msg = u.message || u.edited_message;
-      if (!msg) continue;
-      const from = msg.from || {};
-      const chat = msg.chat || {};
+      const msg = u.message || u.edited_message || u.channel_post || u.edited_channel_post || u.my_chat_member || u.chat_member;
+      const from = (u.callback_query && u.callback_query.from) || (msg && msg.from) || {};
+      const chat = (u.callback_query && u.callback_query.message && u.callback_query.message.chat) || (msg && msg.chat) || {};
       const cId = chat.id !== undefined ? String(chat.id) : (from.id !== undefined ? String(from.id) : '');
       const uName = normalizeHandleKey(from.username || chat.username);
-      const fName = normalizeHandleKey(from.first_name);
-      const fullName = normalizeHandleKey(`${from.first_name || ''} ${from.last_name || ''}`);
+      const chatTitle = normalizeHandleKey(chat.title);
+      const fName = normalizeHandleKey(from.first_name || chat.first_name);
+      const fullName = normalizeHandleKey(`${from.first_name || chat.first_name || ''} ${from.last_name || chat.last_name || ''}`);
       if (cId) {
         const exists = (currentSecurityState.telegramKnownChats || []).some((k) => String(k.chatId) === cId);
         if (!exists) {
           currentSecurityState.telegramKnownChats = [
-            { chatId: cId, label: uName ? `@${uName} (${cId})` : cId, updatedAt: new Date().toISOString() },
+            {
+              chatId: cId,
+              label: uName ? `@${uName} (${cId})` : (chat.title ? `${chat.title} (${cId})` : cId),
+              updatedAt: new Date().toISOString(),
+            },
             ...(currentSecurityState.telegramKnownChats || []),
           ].slice(0, 20);
+          addedKnown = true;
         }
       }
-      if (cleanTarget && (uName === cleanTarget || fName === cleanTarget || fullName === cleanTarget || normalizeHandleKey(cId) === cleanTarget)) {
+      if (
+        cleanTarget &&
+        (uName === cleanTarget ||
+          fName === cleanTarget ||
+          fullName === cleanTarget ||
+          (chatTitle && chatTitle === cleanTarget) ||
+          normalizeHandleKey(cId) === cleanTarget)
+      ) {
         foundChatId = cId;
         break;
       }
     }
+    if (addedKnown) saveSecurityStateToDisk(currentSecurityState);
     return { foundChatId, botUsername, checkedUpdatesCount: updJson.result.length };
   } catch (err) {
-    return { foundChatId: '', botUsername, checkedUpdatesCount: 0, error: err instanceof Error ? err.message : 'Network error' };
+    return { foundChatId: '', botUsername, checkedUpdatesCount: 0, error: err instanceof Error ? err.message : 'Network error contacting Telegram' };
   }
 }
 
@@ -1583,25 +1622,54 @@ function buildChangeNotificationPdfBuffer(notif: UserNotificationRecord): Buffer
 
 async function deliverNotificationToTelegram(
   notif: UserNotificationRecord,
-): Promise<{ sent: boolean; error?: string; pdfSent?: boolean; pdfError?: string }> {
+  overrides?: {
+    telegramBotToken?: string;
+    recipientChatId?: string;
+    recipientTarget?: string;
+    telegramEnabled?: boolean;
+    sendPdfOnDataChange?: boolean;
+    forceSend?: boolean;
+  },
+): Promise<{ sent: boolean; error?: string; pdfSent?: boolean; pdfError?: string; usedChatId?: string }> {
   const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
-  if (!cfg.enabled || !cfg.telegramEnabled) return { sent: false };
-  const tok = sanitizeTelegramBotToken(cfg.telegramBotToken);
-  if (!tok) return { sent: false };
+  const effEnabled = overrides?.forceSend ? true : cfg.enabled;
+  const effTgEnabled = typeof overrides?.telegramEnabled === 'boolean' ? overrides.telegramEnabled : cfg.telegramEnabled;
+  if (!effEnabled || !effTgEnabled) {
+    return {
+      sent: false,
+      error: !effEnabled ? 'Master alerts are paused. Enable them in Method Setup.' : 'Send Telegram Alert is turned off in Method Setup.',
+    };
+  }
+  const overrideTok = overrides?.telegramBotToken !== undefined ? sanitizeTelegramBotToken(overrides.telegramBotToken) : '';
+  const tok = overrideTok || sanitizeTelegramBotToken(cfg.telegramBotToken);
+  if (!tok) {
+    return {
+      sent: false,
+      error: 'Telegram Bot Token is not set yet. Open Method Setup & Telegram, paste your @BotFather Bot Token, and click Save.',
+    };
+  }
 
   enrichNotificationSenderIdentity(notif);
 
-  let chatId = resolveKnownChatIdForRecipient(cfg.recipientTarget || notif.recipient);
+  const target = (overrides?.recipientTarget && overrides.recipientTarget.trim()) || cfg.recipientTarget || notif.recipient || 'abe6599';
+  const explicitChatId = overrides?.recipientChatId && /^-?\d+$/.test(overrides.recipientChatId.trim())
+    ? overrides.recipientChatId.trim()
+    : '';
+  let chatId = explicitChatId || resolveKnownChatIdForRecipient(target);
   if (!chatId) {
-    const resolved = await resolveTelegramChatIdViaUpdates(tok, cfg.recipientTarget || notif.recipient);
+    const resolved = await resolveTelegramChatIdViaUpdates(tok, target);
     if (resolved.foundChatId) {
       chatId = resolved.foundChatId;
-      currentSecurityState.notifyConfig = { ...cfg, recipientChatId: chatId };
-      saveSecurityStateToDisk(currentSecurityState);
+      if (!overrides?.telegramBotToken && (!overrides?.recipientTarget || normalizeHandleKey(target) === normalizeHandleKey(cfg.recipientTarget))) {
+        currentSecurityState.notifyConfig = { ...cfg, recipientChatId: chatId };
+        saveSecurityStateToDisk(currentSecurityState);
+      }
+    } else if (resolved.error) {
+      return { sent: false, error: resolved.error };
     }
   }
   if (!chatId) {
-    return { sent: false, error: `Chat ID for ${cfg.recipientTarget} not linked yet (send /start to bot)` };
+    return { sent: false, error: `Chat ID for ${target} not found yet. Ask @${String(target).replace(/^@/, '')} to send /start to your bot, then click Auto-Find.` };
   }
 
   const actionLabels: Record<string, string> = {
@@ -1634,7 +1702,7 @@ async function deliverNotificationToTelegram(
   }
 
   const lines = [
-    `${titleLine} → @${String(notif.recipient || cfg.recipientTarget || 'abe6599').replace(/^@/, '')}`,
+    `${titleLine} → @${String(notif.recipient || target || 'abe6599').replace(/^@/, '')}`,
     `User Name: ${notif.actor}`,
     notif.telegramFullName ? `TG Full Name: ${notif.telegramFullName}` : '',
     tgUn ? `TG Username: ${tgUn}` : '',
@@ -1657,9 +1725,20 @@ async function deliverNotificationToTelegram(
         text: lines.join('\n'),
       }),
     });
-    const data = (await res.json()) as { ok?: boolean; description?: string };
+    const rawTxt = await res.text();
+    let data: { ok?: boolean; error_code?: number; description?: string } = {};
+    try { data = JSON.parse(rawTxt); } catch { data = {}; }
     if (!data.ok) {
-      sendErr = data.description || 'Telegram sendMessage failed';
+      const desc = String(data.description || `Telegram sendMessage failed (HTTP ${res.status})`);
+      if (data.error_code === 401 || /unauthorized/i.test(desc)) {
+        sendErr = 'Invalid Telegram Bot Token (401 Unauthorized). Copy the full token again from @BotFather.';
+      } else if (data.error_code === 403 || /blocked|initiated|can't send/i.test(desc)) {
+        sendErr = `Telegram blocked delivery (${desc}). Open your bot in Telegram and press /start as @${String(target).replace(/^@/, '')}.`;
+      } else if (/chat not found/i.test(desc)) {
+        sendErr = `Chat ID ${chatId} was not found for this bot. Ask @${String(target).replace(/^@/, '')} to open the bot and press /start first.`;
+      } else {
+        sendErr = desc;
+      }
     } else {
       sent = true;
     }
@@ -1669,8 +1748,9 @@ async function deliverNotificationToTelegram(
 
   let pdfSent = false;
   let pdfError = '';
+  const effSendPdf = typeof overrides?.sendPdfOnDataChange === 'boolean' ? overrides.sendPdfOnDataChange : Boolean(cfg.sendPdfOnDataChange);
   const shouldSendPdf =
-    Boolean(cfg.sendPdfOnDataChange) &&
+    effSendPdf &&
     (act === 'ADD' || act === 'EDIT' || act === 'DELETE' || (act === 'TEST' && Boolean(cr)));
 
   if (shouldSendPdf && sent) {
@@ -1688,11 +1768,13 @@ async function deliverNotificationToTelegram(
         method: 'POST',
         body: form,
       });
-      const docJson = (await docRes.json()) as { ok?: boolean; description?: string };
+      const docText = await docRes.text();
+      let docJson: { ok?: boolean; description?: string } = {};
+      try { docJson = JSON.parse(docText); } catch { docJson = {}; }
       if (docJson.ok) {
         pdfSent = true;
       } else {
-        pdfError = docJson.description || 'Telegram sendDocument failed';
+        pdfError = docJson.description || `Telegram sendDocument failed (HTTP ${docRes.status})`;
       }
     } catch (errPdf) {
       pdfError = errPdf instanceof Error ? errPdf.message : 'PDF sendDocument error';
@@ -1704,6 +1786,7 @@ async function deliverNotificationToTelegram(
     error: sendErr || undefined,
     pdfSent,
     pdfError: pdfError || undefined,
+    usedChatId: chatId,
   };
 }
 
@@ -2926,6 +3009,17 @@ async function startServer(): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const prevCfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
+    if (typeof body.telegramBotToken === 'string' && body.telegramBotToken.trim() !== '') {
+      const checkedTok = sanitizeTelegramBotToken(body.telegramBotToken);
+      if (!checkedTok) {
+        res.status(400).json({
+          ok: false,
+          error: 'Invalid Telegram Bot Token format. Copy the full token from @BotFather (e.g. 123456789:AAH...).',
+        });
+        return;
+      }
+      body.telegramBotToken = checkedTok;
+    }
     const nextCfg = normalizeNotifyConfig(
       {
         ...body,
@@ -2983,7 +3077,12 @@ async function startServer(): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
-    const tokenInput = typeof body.telegramBotToken === 'string' ? sanitizeTelegramBotToken(body.telegramBotToken) : '';
+    const rawTokInput = typeof body.telegramBotToken === 'string' ? body.telegramBotToken.trim() : '';
+    if (rawTokInput && !sanitizeTelegramBotToken(rawTokInput)) {
+      res.status(400).json({ ok: false, error: 'Invalid Telegram Bot Token format. Copy the full token from @BotFather.' });
+      return;
+    }
+    const tokenInput = rawTokInput ? sanitizeTelegramBotToken(rawTokInput) : '';
     const activeToken = tokenInput || cfg.telegramBotToken || '';
     const target = typeof body.recipientTarget === 'string' && body.recipientTarget.trim()
       ? body.recipientTarget.trim()
@@ -2992,11 +3091,14 @@ async function startServer(): Promise<void> {
       res.status(400).json({ ok: false, error: 'Please connect or enter a valid Telegram Bot Token first.' });
       return;
     }
-    const result = await resolveTelegramChatIdViaUpdates(activeToken, target);
+    const manualChatId = typeof body.recipientChatId === 'string' && /^-?\d+$/.test(body.recipientChatId.trim())
+      ? body.recipientChatId.trim()
+      : '';
+    const result = await resolveTelegramChatIdViaUpdates(activeToken, manualChatId || target);
     const knownFallbackId = !result.foundChatId ? resolveKnownChatIdForRecipient(target) : '';
-    const resolvedChatId = result.foundChatId || knownFallbackId || '';
+    const resolvedChatId = result.foundChatId || manualChatId || knownFallbackId || '';
     if (result.error && !resolvedChatId) {
-      res.status(400).json({ ok: false, error: result.error, botUsername: result.botUsername });
+      res.status(400).json({ ok: false, error: result.error, botUsername: result.botUsername, knownChats: currentSecurityState.telegramKnownChats });
       return;
     }
     currentSecurityState.notifyConfig = normalizeNotifyConfig(
@@ -3025,6 +3127,18 @@ async function startServer(): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const cfg = normalizeNotifyConfig(currentSecurityState.notifyConfig);
+    const rawDraftTok = typeof body.telegramBotToken === 'string' ? body.telegramBotToken.trim() : '';
+    if (rawDraftTok && !sanitizeTelegramBotToken(rawDraftTok)) {
+      res.status(400).json({ ok: false, error: 'Invalid Telegram Bot Token format. Copy the full token from @BotFather.' });
+      return;
+    }
+    const draftTok = rawDraftTok ? sanitizeTelegramBotToken(rawDraftTok) : '';
+    const draftChatId = typeof body.recipientChatId === 'string' ? body.recipientChatId.trim() : '';
+    const draftTarget = typeof body.recipientTarget === 'string' && body.recipientTarget.trim()
+      ? body.recipientTarget.trim()
+      : cfg.recipientTarget || 'abe6599';
+    const draftTgEnabled = typeof body.telegramEnabled === 'boolean' ? body.telegramEnabled : cfg.telegramEnabled;
+    const draftSendPdf = typeof body.sendPdfOnDataChange === 'boolean' ? body.sendPdfOnDataChange : cfg.sendPdfOnDataChange;
     const actor = String(body.actor || 'Test Worker').trim();
     const nowIso = new Date().toISOString();
     const todayStr = nowIso.slice(0, 10);
@@ -3045,7 +3159,7 @@ async function startServer(): Promise<void> {
     const notif: UserNotificationRecord = enrichNotificationSenderIdentity({
       id: `ntf_test_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       timestamp: nowIso,
-      recipient: cfg.recipientTarget || 'abe6599',
+      recipient: draftTarget,
       action: 'TEST',
       actor,
       source: 'Test',
@@ -3057,7 +3171,7 @@ async function startServer(): Promise<void> {
       telegramFullName: String(body.telegramFullName || ''),
       botId: '',
       botName: 'Workspace',
-      summary: `Test notification + PDF delivered to ${cfg.recipientTarget || 'abe6599'}`,
+      summary: `Test notification + PDF delivered to ${draftTarget}`,
       changeReport: sampleChangeReport,
       read: false,
       telegramSent: false,
@@ -3068,15 +3182,28 @@ async function startServer(): Promise<void> {
     activityStore.updatedAt = nowIso;
     saveActivityStoreToDisk(activityStore);
     broadcastUserNotification(notif);
-    const tgRes = await deliverNotificationToTelegram(notif);
+    const tgRes = await deliverNotificationToTelegram(notif, {
+      telegramBotToken: draftTok || undefined,
+      recipientChatId: draftChatId || undefined,
+      recipientTarget: draftTarget,
+      telegramEnabled: draftTgEnabled,
+      sendPdfOnDataChange: draftSendPdf,
+      forceSend: true,
+    });
     notif.telegramSent = tgRes.sent;
-    if (tgRes.sent) notif.telegramSentAt = new Date().toISOString();
-    if (tgRes.error) notif.telegramError = tgRes.error;
+    if (tgRes.sent) {
+      notif.telegramSentAt = new Date().toISOString();
+      delete notif.telegramError;
+    } else if (tgRes.error) {
+      notif.telegramError = tgRes.error;
+    }
     if (tgRes.pdfSent) {
       notif.pdfSent = true;
       notif.pdfSentAt = new Date().toISOString();
+      delete notif.pdfError;
+    } else if (tgRes.pdfError) {
+      notif.pdfError = tgRes.pdfError;
     }
-    if (tgRes.pdfError) notif.pdfError = tgRes.pdfError;
     saveActivityStoreToDisk(activityStore);
     broadcastActivityUpdate(activityStore);
     res.json({
@@ -3086,6 +3213,7 @@ async function startServer(): Promise<void> {
       telegramError: tgRes.error || '',
       pdfSent: Boolean(tgRes.pdfSent),
       pdfError: tgRes.pdfError || '',
+      usedChatId: tgRes.usedChatId || '',
       unreadCount: (activityStore.notifications || []).filter((n) => !n.read).length,
     });
   });
