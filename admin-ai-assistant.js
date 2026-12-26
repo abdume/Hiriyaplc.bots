@@ -155,14 +155,19 @@
       chipCheckQ: 'Suggest read-only data quality checks I should review on this table.',
       chipAct: 'Activity Summary',
       chipActQ: 'Summarize recent workspace user activity and security counts.',
-      pinDescBoth: 'Enter your TableBot Cyber Security PIN (or ADMIN_PASSCODE) to open the AI Assistant.',
-      pinDescCyber: 'Verify your TableBot Cyber Security PIN to open the AI Assistant. Data remains read-only.',
-      pinLblBoth: 'Cyber Security PIN (or Admin Passcode)',
-      pinLblCyber: 'TableBot Cyber Security PIN',
+      pinDescBoth: 'Sign in to TableBot to open AI chat automatically, or enter your Admin PIN / Passcode below.',
+      pinDescCyber: 'Sign in to TableBot to open AI chat automatically, or enter your TableBot Cyber Security PIN below.',
+      pinLblBoth: 'Admin PIN / Passcode (optional for admins)',
+      pinLblCyber: 'Cyber Security PIN (for admin access)',
       pinPlaceholder: 'Enter Cyber Security PIN',
       pinRequired: 'Please enter your Cyber Security PIN.',
-      verifyBtn: 'Verify & Open AI',
+      verifyBtn: 'Verify & Open',
       verifyingBtn: 'Verifying…',
+      connectingTitle: 'Connecting to AI Assistant…',
+      connectingDesc: 'Verifying your TableBot session securely with the backend.',
+      backendUnreachable: 'Backend unreachable',
+      adminUnlockReportsBtn: 'Verify Admin PIN for Reports',
+      adminReportLockedDesc: 'Daily App Health Reports contain server logs and security metrics protected for administrators only. Regular AI chat, history, search, bookmarks, and voice remain available without Admin PIN.',
       sessionExpired: 'Session expired. Please verify your PIN again.',
       netErr: 'Could not reach the TableBot AI backend right now. TableBot continues working normally.',
       histEmpty: 'No saved conversations yet. Start a chat and it will appear here automatically.',
@@ -290,14 +295,19 @@
       chipCheckQ: 'በዚህ ሰንጠረዥ ላይ መፈተሽ ያለብኝን የመረጃ ጥራት ፍተሻዎች ጠቁመኝ።',
       chipAct: 'የእንቅስቃሴ ማጠቃለያ',
       chipActQ: 'የቅርብ ጊዜ የተጠቃሚ እንቅስቃሴ እና የደህንነት ቆጠራዎችን አጠቃልልኝ።',
-      pinDescBoth: 'ኤአይ ረዳቱን ለመክፈት የቴብልቦት Cyber Security PIN (ወይም ADMIN_PASSCODE) ያስገቡ።',
-      pinDescCyber: 'ኤአይ ረዳቱን ለመክፈት የቴብልቦት Cyber Security PIN ያረጋግጡ። መረጃ ንባብ ብቻ ነው።',
-      pinLblBoth: 'Cyber Security PIN (ወይም Admin Passcode)',
-      pinLblCyber: 'የቴብልቦት Cyber Security PIN',
+      pinDescBoth: 'በራስ-ሰር ለመክፈት ወደ ቴብልቦት ይግቡ፣ ወይም አስተዳዳሪ ከሆኑ Admin PIN / Passcode ያስገቡ።',
+      pinDescCyber: 'በራስ-ሰር ለመክፈት ወደ ቴብልቦት ይግቡ፣ ወይም አስተዳዳሪ ከሆኑ Cyber Security PIN ያስገቡ።',
+      pinLblBoth: 'Admin PIN / Passcode (ለአስተዳዳሪዎች)',
+      pinLblCyber: 'Cyber Security PIN (ለአስተዳዳሪ መዳረሻ)',
       pinPlaceholder: 'Cyber Security PIN ያስገቡ',
       pinRequired: 'እባክዎ Cyber Security PIN ያስገቡ።',
       verifyBtn: 'አረጋግጥ እና ክፈት',
       verifyingBtn: 'በማረጋገጥ ላይ…',
+      connectingTitle: 'ከኤአይ ረዳት ጋር በመገናኘት ላይ…',
+      connectingDesc: 'የቴብልቦት መለያዎን ከሰርቨሩ ጋር በደህንነት በማረጋገጥ ላይ ነው።',
+      backendUnreachable: 'ሰርቨሩ አልተገኘም',
+      adminUnlockReportsBtn: 'ለሪፖርቶች Admin PIN አረጋግጥ',
+      adminReportLockedDesc: 'ዕለታዊ የመተግበሪያ ጤና ሪፖርቶች ለአስተዳዳሪዎች ብቻ የተጠበቁ ናቸው። መደበኛ የኤአይ ውይይት፣ ታሪክ፣ ፍለጋ፣ የተቀመጡ መልሶች እና ድምፅ ያለ Admin PIN ይሰራሉ።',
       sessionExpired: 'ጊዜው አልፏል። እባክዎ PIN እንደገና ያረጋግጡ።',
       netErr: 'ከኤአይ ሰርቨር ጋር መገናኘት አልተቻለም። ቴብልቦት በመደበኛ ሁኔታ ይሰራል።',
       histEmpty: 'ገና የተቀመጠ ውይይት የለም። አዲስ ውይይት ሲጀምሩ እዚህ ይታያል።',
@@ -1184,7 +1194,47 @@
     }
   }
 
-  // ---- Render Locked PIN Gate (White-only) ----
+  function renderConnectingView(errText) {
+    if (!panelEl) return;
+    while (panelEl.firstChild) panelEl.removeChild(panelEl.firstChild);
+
+    var hdr = el('div', { className: 'tb-ai-hdr' });
+    var titleWrap = el('div', { className: 'tb-ai-title-wrap' });
+    titleWrap.appendChild(el('div', { className: 'tb-ai-title' }, t('appTitle')));
+    titleWrap.appendChild(el('div', { className: 'tb-ai-sub' }, t('appSub')));
+    hdr.appendChild(titleWrap);
+    var closeBtn = el('button', { type: 'button', className: 'tb-ai-icon-btn', 'aria-label': t('close') });
+    closeBtn.appendChild(svgIcon('close', 16));
+    closeBtn.appendChild(el('span', null, t('close')));
+    closeBtn.onclick = safeClose;
+    hdr.appendChild(closeBtn);
+    panelEl.appendChild(hdr);
+
+    var gate = el('div', { className: 'tb-ai-gate' });
+    if (errText) {
+      gate.appendChild(el('div', { className: 'tb-ai-card-title' }, t('backendUnreachable')));
+      gate.appendChild(el('div', { className: 'tb-ai-err' }, errText));
+      var baseShown = getApiBase();
+      if (baseShown) {
+        gate.appendChild(el('div', { style: 'font-size:11.5px;color:#64748B;word-break:break-all;' }, baseShown));
+      }
+      var btnRow = el('div', { className: 'tb-ai-btn-row' });
+      var rBtn = el('button', { type: 'button', className: 'tb-ai-send' }, t('retry'));
+      rBtn.onclick = function () { open(getSnapshotFn, checkAdminFn, getMetaFn); };
+      btnRow.appendChild(rBtn);
+      var pinFallback = el('button', { type: 'button', className: 'tb-ai-sec-btn' }, t('adminUnlockReportsBtn'));
+      pinFallback.onclick = function () { renderLockedView(); };
+      btnRow.appendChild(pinFallback);
+      gate.appendChild(btnRow);
+    } else {
+      gate.appendChild(el('div', { className: 'tb-ai-card-title' }, t('connectingTitle')));
+      gate.appendChild(el('div', { className: 'tb-ai-gate-desc' }, t('connectingDesc')));
+    }
+    gate.appendChild(el('div', { style: 'font-size:11.5px;color:#64748B;margin-top:4px;' }, t('tableBotSafe')));
+    panelEl.appendChild(gate);
+  }
+
+  // ---- Render Locked PIN Gate (Optional Admin Elevation / Fallback only) ----
   function renderLockedView(errorMsg) {
     if (!panelEl) return;
     while (panelEl.firstChild) panelEl.removeChild(panelEl.firstChild);
@@ -1496,8 +1546,12 @@
     var scopes = [
       { value: 'summary', label: t('scopeSummary') },
       { value: 'table_sample', label: t('scopeSample') },
-      { value: 'activity', label: t('scopeActivity') },
     ];
+    if (memIsAdmin) {
+      scopes.push({ value: 'activity', label: t('scopeActivity') });
+    } else if (memScope === 'activity') {
+      memScope = 'summary';
+    }
     for (var si = 0; si < scopes.length; si++) {
       var opt = el('option', { value: scopes[si].value, selected: scopes[si].value === memScope }, scopes[si].label);
       scopeSel.appendChild(opt);
@@ -1568,8 +1622,10 @@
       { label: t('chipSum'), text: t('chipSumQ') },
       { label: t('chipForm'), text: t('chipFormQ') },
       { label: t('chipCheck'), text: t('chipCheckQ') },
-      { label: t('chipAct'), text: t('chipActQ'), scope: 'activity' },
     ];
+    if (memIsAdmin) {
+      quickPrompts.push({ label: t('chipAct'), text: t('chipActQ'), scope: 'activity' });
+    }
     for (var qi = 0; qi < quickPrompts.length; qi++) {
       (function (qp) {
         var b = el('button', { type: 'button', className: 'tb-ai-chip' }, qp.label);
@@ -1899,6 +1955,18 @@
       devCard.appendChild(el('div', { className: 'tb-ai-card-preview' }, memClientErrors[0].message));
     }
     view.appendChild(devCard);
+
+    if (!memIsAdmin) {
+      var lockCard = el('div', { className: 'tb-ai-card' });
+      lockCard.appendChild(el('div', { className: 'tb-ai-card-title' }, t('repAdminOnly')));
+      lockCard.appendChild(el('div', { className: 'tb-ai-card-preview' }, t('adminReportLockedDesc')));
+      var elevBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn', style: 'align-self:flex-start;margin-top:4px;' }, t('adminUnlockReportsBtn'));
+      elevBtn.onclick = function () { renderLockedView(); };
+      lockCard.appendChild(elevBtn);
+      view.appendChild(lockCard);
+      mainAreaEl.appendChild(view);
+      return;
+    }
 
     if (memReportLoading) {
       view.appendChild(el('div', { className: 'tb-ai-empty' }, t('repLoading')));
@@ -2313,23 +2381,84 @@
       loadPreferences();
       return;
     }
-    renderLockedView();
-    fetchApi('/api/admin-ai/status', { cache: 'no-store' })
-      .then(parseJsonResponse)
-      .then(function (res) {
-        var st = res && res.data;
-        if (st && st.ok) {
-          var prevMode = memAuthMode;
-          memAuthMode = st.authMode || 'workspace_cyber_pin';
-          memAiConfigured = st.aiConfigured !== false;
-          var curInp = document.getElementById('tb-ai-pin-inp');
-          var hasTyped = Boolean(curInp && curInp.value);
-          if (!hasValidMemToken() && panelEl && !hasTyped && prevMode !== memAuthMode) {
-            renderLockedView();
-          }
-        }
+
+    // Automatically authenticate using existing TableBot Supabase session (NO Admin PIN needed for regular AI chat!)
+    renderConnectingView('');
+    var meta = getClientMeta();
+    var trySupabaseSession = function () {
+      if (!meta || typeof meta.getSupabaseAuth !== 'function') {
+        return Promise.resolve(null);
+      }
+      return meta.getSupabaseAuth().catch(function () { return null; });
+    };
+
+    trySupabaseSession().then(function (sbAuth) {
+      if (!sbAuth || !sbAuth.accessToken || !sbAuth.supabaseUrl || !sbAuth.supabaseAnonKey) {
+        renderLockedView();
+        fetchApi('/api/admin-ai/status', { cache: 'no-store' })
+          .then(parseJsonResponse)
+          .then(function (res) {
+            if (!res.ok && res.status >= 400) {
+              renderConnectingView('AI backend returned HTTP ' + res.status + '. Please confirm the TableBot backend is published and running.');
+              return;
+            }
+            var st = res && res.data;
+            if (st && st.ok) {
+              var prevMode = memAuthMode;
+              memAuthMode = st.authMode || 'workspace_cyber_pin';
+              memAiConfigured = st.aiConfigured !== false;
+              var curInp = document.getElementById('tb-ai-pin-inp');
+              var hasTyped = Boolean(curInp && curInp.value);
+              if (!hasValidMemToken() && panelEl && !hasTyped && prevMode !== memAuthMode) {
+                renderLockedView();
+              }
+            }
+          })
+          .catch(function () {
+            renderConnectingView(t('netErr'));
+          });
+        return;
+      }
+
+      fetchApi('/api/admin-ai/user-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(sbAuth),
       })
-      .catch(function () {});
+        .then(parseJsonResponse)
+        .then(function (res) {
+          if (res.status === 404 || res.status === 502 || res.status === 503) {
+            renderConnectingView('AI backend returned HTTP ' + res.status + '. Please confirm the TableBot backend is published and running.');
+            return;
+          }
+          if (!res.data || !res.data.ok || !res.data.token) {
+            renderLockedView((res.data && res.data.error) || t('netErr'));
+            return;
+          }
+          memToken = res.data.token;
+          memExpiresAt = Number(res.data.expiresAt) || (Date.now() + 3600000);
+          memIsAdmin = Boolean(res.data.isAdmin);
+          memOwnerLabel = res.data.ownerLabel || '';
+          memAiConfigured = res.data.aiConfigured !== false;
+          if (res.data.preferences) {
+            var p = res.data.preferences;
+            memPrefs.language = p.language === 'am' ? 'am' : 'en';
+            memPrefs.voiceInputEnabled = p.voiceInputEnabled !== false;
+            memPrefs.voiceOutputEnabled = Boolean(p.voiceOutputEnabled);
+            memPrefs.voiceLang = p.voiceLang === 'en' ? 'en' : 'am';
+            memPrefs.voiceRate = Number(p.voiceRate) || 1;
+            saveCachedLang(memPrefs.language);
+          }
+          memMenuOpen = isDesktopLayout();
+          memView = 'chat';
+          renderAppShell();
+          loadConversations('', function () { if (memView === 'history') renderMainArea(); });
+          loadBookmarks('', function () { if (memView === 'chat' || memView === 'saved') renderMainArea(); });
+        })
+        .catch(function () {
+          renderConnectingView(t('netErr'));
+        });
+    });
   }
 
   window.__TB_ADMIN_AI__ = {

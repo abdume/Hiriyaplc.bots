@@ -5018,6 +5018,17 @@ async function startServer(): Promise<void> {
     },
     synthesizeAmharicTts: (rawText: string) =>
       synthesizeTtsAudio(rawText, 'Kore', 'Warm, clear Ethiopian Amharic voice'),
+    isUserRevoked: (email: string) => {
+      const em = String(email || '').trim().toLowerCase();
+      if (!em) return false;
+      const rev = currentSecurityState.revokedUsers || {};
+      if (Object.keys(rev).some((k) => k.trim().toLowerCase() === em)) return true;
+      const users = Array.isArray(activityStore.users) ? activityStore.users : [];
+      return users.some((u) => {
+        if (!u || !u.blocked) return false;
+        return String(u.actor || '').trim().toLowerCase() === em || String(u.label || '').trim().toLowerCase() === em;
+      });
+    },
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {

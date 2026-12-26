@@ -57759,6 +57759,15 @@
             return false;
           }
         };
+        var isAiUserReady = function () {
+          try {
+            if (typeof isCurrentUserRevoked === 'function' && isCurrentUserRevoked()) return false;
+            var hasSbUser = Boolean(state.authSession && (state.authSession.id || state.authSession.email));
+            return hasSbUser || isAdminReady();
+          } catch (eChk2) {
+            return false;
+          }
+        };
         var buildReadOnlyAiSnapshot = function (scope) {
           var bots = (Array.isArray(state.bots) ? state.bots : []).filter(function (b) {
             return b && !(typeof isBotTombstoned === 'function' && isBotTombstoned(b));
@@ -57893,19 +57902,45 @@
               isOnline: typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
               syncStatus: String(state.syncStatus || 'local'),
               totalTables: bots.length,
-              totalRows: totalRowsAll
+              totalRows: totalRowsAll,
+              getSupabaseAuth: function () {
+                return new Promise(function (resolve) {
+                  try {
+                    var cfg = state.supabaseConfig;
+                    var client = (typeof getSbClient === 'function') ? getSbClient() : state.sbClient;
+                    if (!(cfg && cfg.url && cfg.anonKey && client && client.auth && client.auth.getSession)) {
+                      resolve(null);
+                      return;
+                    }
+                    client.auth.getSession().then(function (out) {
+                      var sess = out && out.data && out.data.session;
+                      if (sess && sess.access_token) {
+                        resolve({
+                          supabaseUrl: String(cfg.url || '').trim(),
+                          supabaseAnonKey: String(cfg.anonKey || '').trim(),
+                          accessToken: String(sess.access_token || '').trim()
+                        });
+                      } else {
+                        resolve(null);
+                      }
+                    }).catch(function () { resolve(null); });
+                  } catch (eSb) {
+                    resolve(null);
+                  }
+                });
+              }
             };
           } catch (eMeta) {
             return { userEmail: '', isOnline: true, syncStatus: 'local', totalTables: 0, totalRows: 0 };
           }
         };
         var openLazyAi = function () {
-          if (!isAdminReady()) return;
+          if (!isAiUserReady()) return;
           if (isGithubPagesHost() && !window.__TB_ADMIN_AI_BACKEND_URL__) {
             window.__TB_ADMIN_AI_BACKEND_URL__ = AI_BACKEND_BASE;
           }
           if (window.__TB_ADMIN_AI__ && typeof window.__TB_ADMIN_AI__.open === 'function') {
-            window.__TB_ADMIN_AI__.open(buildReadOnlyAiSnapshot, isAdminReady, getReadOnlyAiMeta);
+            window.__TB_ADMIN_AI__.open(buildReadOnlyAiSnapshot, isAiUserReady, getReadOnlyAiMeta);
             return;
           }
           if (aiLoading) return;
@@ -57920,8 +57955,8 @@
               aiLoading = false;
               if (btn) btn.textContent = 'AI';
               try {
-                if (isAdminReady() && window.__TB_ADMIN_AI__ && typeof window.__TB_ADMIN_AI__.open === 'function') {
-                  window.__TB_ADMIN_AI__.open(buildReadOnlyAiSnapshot, isAdminReady, getReadOnlyAiMeta);
+                if (isAiUserReady() && window.__TB_ADMIN_AI__ && typeof window.__TB_ADMIN_AI__.open === 'function') {
+                  window.__TB_ADMIN_AI__.open(buildReadOnlyAiSnapshot, isAiUserReady, getReadOnlyAiMeta);
                 } else {
                   showAiUnavailableNotice();
                 }
@@ -57942,7 +57977,7 @@
         };
         var syncAiFab = function () {
           try {
-            var allowed = isAdminReady();
+            var allowed = isAiUserReady();
             var existing = document.getElementById('tb-admin-ai-fab');
             if (!allowed) {
               if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
@@ -57956,8 +57991,8 @@
               fab.id = 'tb-admin-ai-fab';
               fab.type = 'button';
               fab.textContent = 'AI';
-              fab.title = 'Admin AI Assistant (Read-Only)';
-              fab.setAttribute('aria-label', 'Open Admin AI Assistant');
+              fab.title = 'TableBot AI Assistant (Read-Only)';
+              fab.setAttribute('aria-label', 'Open AI Assistant');
               fab.setAttribute('style', 'position:fixed;right:14px;bottom:calc(76px + env(safe-area-inset-bottom, 0px));z-index:9400;width:44px;height:44px;border-radius:14px;background:#0F172A;color:#A7F3D0;border:1.5px solid #34D399;font-family:Inter,sans-serif;font-size:12px;font-weight:800;box-shadow:0 8px 22px rgba(15,23,42,0.28);cursor:pointer;display:flex;align-items:center;justify-content:center;');
               fab.onclick = function (ev) {
                 try { ev.stopPropagation(); } catch (eS) {}

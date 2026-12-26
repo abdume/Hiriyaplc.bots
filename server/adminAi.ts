@@ -45,6 +45,7 @@ export interface AdminAiRouteDeps {
     | { ok: true; audioBase64: string; mimeType: string; cached?: boolean }
     | { ok: false; status: number; code?: string; error: string }
   >;
+  isUserRevoked?: (email: string) => boolean;
   isAllowedOrigin?: (req: Request) => boolean;
 }
 
@@ -554,14 +555,34 @@ function redactSensitiveText(input: unknown, maxLen = 400): string {
   return s;
 }
 
-function sanitizeClientContext(raw: unknown, scope: string, deps: AdminAiRouteDeps): Record<string, unknown> {
-  const safeScope = scope === 'table_sample' || scope === 'activity' ? scope : 'summary';
+function parseTrustedSupabaseOrigin(rawUrl: unknown): string {
+  const s = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!s || s.length > 180) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'https:') return '';
+    if (u.username || u.password || u.port) return '';
+    if (!/^[a-z0-9][a-z0-9-]{1,62}\.supabase\.co$/i.test(u.hostname)) return '';
+    return u.origin;
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeClientContext(
+  raw: unknown,
+  scope: string,
+  deps: AdminAiRouteDeps,
+  isAdmin: boolean,
+): Record<string, unknown> {
+  const requestedScope = scope === 'table_sample' || scope === 'activity' ? scope : 'summary';
+  const safeScope = requestedScope === 'activity' && !isAdmin ? 'summary' : requestedScope;
   const result: Record<string, unknown> = {
     accessMode: 'READ_ONLY',
     privacyScope: safeScope,
   };
 
-  if (safeScope === 'activity') {
+  if (safeScope === 'activity' && isAdmin) {
     const act = deps.getReadOnlyActivitySnapshot();
     const sec = deps.getReadOnlySecuritySnapshot();
     result.workspaceStats = {
@@ -738,6 +759,98 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
       accessMode: 'read-only',
       isAdmin: true,
       ownerLabel: owner.ownerLabel,
+      aiConfigured: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
+      preferences: bucket.preferences,
+    });
+  });
+
+  // Authenticate ordinary TableBot users using their EXISTING verified Supabase session (NO Cyber PIN required for chat)
+  app.post('/api/admin-ai/user-session', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!applyAdminAiCors(req, res, deps)) return;
+
+    const ip = getClientIp(req);
+    if (!checkRateLimit(authFailMap, `sb:${ip}`, 20, 60 * 1000)) {
+      res.status(429).json({ ok: false, error: 'Too many authentication requests. Please wait briefly.' });
+      return;
+    }
+
+    const sbOrigin = parseTrustedSupabaseOrigin(req.body?.supabaseUrl);
+    const anonKey = typeof req.body?.supabaseAnonKey === 'string' ? req.body.supabaseAnonKey.trim() : '';
+    const accessToken = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
+
+    if (!sbOrigin || !anonKey || anonKey.length > 1024 || !accessToken || accessToken.length > 4096) {
+      res.status(401).json({ ok: false, error: 'Please sign in to TableBot first to use AI Assistant.' });
+      return;
+    }
+
+    let sbUser: { id?: string; email?: string } | null = null;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      try {
+        const resp = await fetch(`${sbOrigin}/auth/v1/user`, {
+          method: 'GET',
+          headers: {
+            apikey: anonKey,
+            Authorization: `Bearer ${accessToken}`,
+          },
+          signal: controller.signal,
+        });
+        if (!resp.ok) {
+          res.status(401).json({ ok: false, error: 'Your TableBot session could not be verified. Please sign in again.' });
+          return;
+        }
+        const parsed = (await resp.json()) as { id?: unknown; email?: unknown };
+        const uid = typeof parsed?.id === 'string' ? parsed.id.trim() : '';
+        const email = typeof parsed?.email === 'string' ? parsed.email.trim().toLowerCase() : '';
+        if (!uid && !email) {
+          res.status(401).json({ ok: false, error: 'Verified user identity missing from session.' });
+          return;
+        }
+        sbUser = { id: uid, email };
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      res.status(502).json({ ok: false, error: 'Could not reach Supabase Auth to verify your session.' });
+      return;
+    }
+
+    const verifiedEmail = sbUser.email || '';
+    if (verifiedEmail && typeof deps.isUserRevoked === 'function' && deps.isUserRevoked(verifiedEmail)) {
+      res.status(403).json({ ok: false, error: 'Your account access has been revoked by the administrator.' });
+      return;
+    }
+
+    const secSnap = deps.getReadOnlySecuritySnapshot();
+    const adminEmailNorm = String(secSnap.adminEmail || '').trim().toLowerCase();
+    const isVerifiedAdmin = Boolean(verifiedEmail && adminEmailNorm && verifiedEmail === adminEmailNorm);
+    const owner = normalizeOwnerId(verifiedEmail || `sb:${sbUser.id}`);
+
+    cleanupExpiredSessions();
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = sha256Hex(rawToken);
+    const now = Date.now();
+    aiSessions.set(tokenHash, {
+      tokenHash,
+      ownerId: owner.ownerId,
+      ownerLabel: verifiedEmail || 'TableBot User',
+      isAdmin: isVerifiedAdmin,
+      createdAt: now,
+      expiresAt: now + SESSION_TTL_MS,
+      ip,
+      label: isVerifiedAdmin ? 'Verified Admin Session' : 'Verified User Session',
+    });
+
+    const bucket = getOwnerBucket(owner.ownerId);
+    res.status(200).json({
+      ok: true,
+      token: rawToken,
+      expiresAt: now + SESSION_TTL_MS,
+      accessMode: 'read-only',
+      isAdmin: isVerifiedAdmin,
+      ownerLabel: verifiedEmail || 'TableBot User',
       aiConfigured: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
       preferences: bucket.preferences,
     });
@@ -1098,7 +1211,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
     if (!applyAdminAiCors(req, res, deps)) return;
     const sess = getValidSession(req);
     if (!sess) {
-      res.status(401).json({ ok: false, error: 'Administrator verification required for AI Assistant.' });
+      res.status(401).json({ ok: false, error: 'Please sign in to TableBot to use AI Assistant.' });
       return;
     }
 
@@ -1129,7 +1242,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
     }
 
     const scope = typeof req.body?.scope === 'string' ? req.body.scope : 'summary';
-    const sanitizedContext = sanitizeClientContext(req.body?.context, scope, deps);
+    const sanitizedContext = sanitizeClientContext(req.body?.context, scope, deps, sess.isAdmin);
     let contextJson = '';
     try {
       contextJson = JSON.stringify(sanitizedContext);
