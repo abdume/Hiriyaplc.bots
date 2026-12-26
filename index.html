@@ -10766,6 +10766,21 @@
         if (val === undefined || val === null) continue;
         if (typeof val === 'string' && val.trim().charAt(0) === '=') {
           row[c.id] = val.trim().slice(0, 1500);
+        } else if (c.type === 'image' || (typeof val === 'string' && val.indexOf('"__tbImg"') !== -1)) {
+          if (typeof val === 'string' && val.trim() === '') {
+            row[c.id] = '';
+          } else if (typeof parseImageCellValue === 'function') {
+            var validImgSave = parseImageCellValue(val);
+            if (validImgSave) {
+              row[c.id] = typeof val === 'string' ? val.trim() : JSON.stringify(validImgSave);
+            } else if (c.type === 'image') {
+              row[c.id] = '';
+            } else {
+              row[c.id] = isLossless ? sanitizeUserTextPreserveSpaces(val, 4000) : sanitizeUserText(val, 2000);
+            }
+          } else if (typeof val === 'string' && val.length <= 3200000) {
+            row[c.id] = val.trim();
+          }
         } else if (c.type === 'number' || c.type === 'amount') {
           if (isLossless && typeof val === 'string') {
             var trimL = val.trim();
@@ -36729,8 +36744,11 @@
     }
 
     function renderImageCellModal(m) {
-      var bot = m.bot || getActiveBot();
+      var targetBotId = (m.bot && m.bot.id) || m.botId || state.activeBotId;
+      var bot = (targetBotId && (state.bots || []).find(function (b) { return b && b.id === targetBotId; })) || m.bot || getActiveBot();
       if (!bot || !canUserAccessBot(bot)) { closeModal(); return; }
+      m.bot = bot;
+      m.botId = bot.id;
       var col = (bot.columns || []).find(function (c) { return c && c.id === m.colId; });
       var row = (bot.rows || []).find(function (r) { return r && r.id === m.rowId; });
       if (!col || !row) { closeModal(); return; }
@@ -36834,12 +36852,18 @@
           if (typeof stampCellEditTimestamp === 'function') stampCellEditTimestamp(row, col.id, nowIso);
           bot.updatedAt = nowIso;
           var shortT = formatImageUploadTimeShort(nowIso);
-          updateBot(bot, 'EDIT', 'Uploaded image "' + compressed.name + '" in ' + col.name + ' (Row #' + (rowIdx >= 0 ? rowIdx + 1 : '?') + ') at ' + shortT, { permission: 'editRow' });
+          var savedOk = updateBot(bot, 'EDIT', 'Uploaded image "' + compressed.name + '" in ' + col.name + ' (Row #' + (rowIdx >= 0 ? rowIdx + 1 : '?') + ') at ' + shortT, { permission: 'editRow', editedRow: row });
+          if (!savedOk || !parseImageCellValue(row[col.id])) {
+            m.statusType = 'error';
+            m.statusMsg = 'Could not save image into this cell. Please try again.';
+            renderImageCellModal(m);
+            return;
+          }
           m.statusType = 'success';
-          m.statusMsg = 'Image uploaded & saved at ' + shortT + ' (' + formatImageBytes(compressed.size) + ')!';
+          m.statusMsg = 'Image uploaded & inserted at ' + shortT + ' (' + formatImageBytes(compressed.size) + ')!';
           renderApp();
           renderImageCellModal(m);
-          showToast('Image uploaded at ' + shortT);
+          showToast('Image inserted at ' + shortT);
         } catch (err) {
           m.statusType = 'error';
           m.statusMsg = (err && err.message) ? err.message : 'Failed to upload image.';
