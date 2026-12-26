@@ -445,8 +445,19 @@ function resolveAppPort(): number {
     if (Number.isFinite(parsed) && parsed > 0) return parsed;
   }
   const envPort = Number(process.env.PORT);
-  if (Number.isFinite(envPort) && envPort > 0 && envPort <= 65535) return envPort;
-  return 3000;
+  const nginxPort = Number(process.env.NGINX_PORT);
+  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT);
+  const fallbackPort =
+    Number.isFinite(defaultAppPort) && defaultAppPort > 0 && defaultAppPort <= 65535
+      ? defaultAppPort
+      : 3000;
+  if (Number.isFinite(envPort) && envPort > 0 && envPort <= 65535) {
+    if (Number.isFinite(nginxPort) && nginxPort > 0 && nginxPort === envPort) {
+      return fallbackPort;
+    }
+    return envPort;
+  }
+  return fallbackPort;
 }
 const PORT = resolveAppPort();
 
