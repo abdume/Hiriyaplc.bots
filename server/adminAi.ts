@@ -1,5 +1,7 @@
 /// <reference types="node" />
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Express, Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 
@@ -27,18 +29,80 @@ export interface AdminAiReadOnlyActivitySnapshot {
   }>;
 }
 
+export interface AdminAiHealthLogEntry {
+  timestamp: string;
+  action: string;
+  platform: string;
+  botName: string;
+  summary: string;
+}
+
 export interface AdminAiRouteDeps {
   getReadOnlySecuritySnapshot: () => AdminAiReadOnlySecuritySnapshot;
   getReadOnlyActivitySnapshot: () => AdminAiReadOnlyActivitySnapshot;
+  getReadOnlyHealthLogs?: () => AdminAiHealthLogEntry[];
+  synthesizeAmharicTts?: (rawText: string) => Promise<
+    | { ok: true; audioBase64: string; mimeType: string; cached?: boolean }
+    | { ok: false; status: number; code?: string; error: string }
+  >;
   isAllowedOrigin?: (req: Request) => boolean;
 }
 
 interface AiSessionRecord {
   tokenHash: string;
+  ownerId: string;
+  ownerLabel: string;
+  isAdmin: boolean;
   createdAt: number;
   expiresAt: number;
   ip: string;
   label: string;
+}
+
+interface AiStoredMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+}
+
+interface AiStoredConversation {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  language: 'en' | 'am';
+  messages: AiStoredMessage[];
+}
+
+interface AiStoredBookmark {
+  id: string;
+  conversationId: string;
+  conversationTitle: string;
+  messageId: string;
+  question: string;
+  answer: string;
+  createdAt: string;
+}
+
+interface AiStoredPreferences {
+  language: 'en' | 'am';
+  voiceInputEnabled: boolean;
+  voiceOutputEnabled: boolean;
+  voiceLang: 'en' | 'am';
+  voiceRate: number;
+}
+
+interface AiOwnerBucket {
+  conversations: AiStoredConversation[];
+  bookmarks: AiStoredBookmark[];
+  preferences: AiStoredPreferences;
+  updatedAt: string;
+}
+
+interface AiPersistStore {
+  version: 1;
+  owners: Record<string, AiOwnerBucket>;
 }
 
 interface RateBucket {
@@ -58,10 +122,262 @@ const MAX_CONTEXT_BYTES = 28 * 1024;
 const MAX_CONTEXT_ROWS = 40;
 const MAX_CONTEXT_COLS = 18;
 const MODEL_ID = 'gemini-helium';
+const AI_STORE_FILE = path.resolve(process.cwd(), '.tablebot-ai-store.json');
+const MAX_CONVERSATIONS_PER_OWNER = 120;
+const MAX_MESSAGES_PER_CONVERSATION = 100;
+const MAX_BOOKMARKS_PER_OWNER = 200;
 
 const aiSessions = new Map<string, AiSessionRecord>();
 const chatRateMap = new Map<string, RateBucket>();
 const authFailMap = new Map<string, RateBucket>();
+
+function defaultPreferences(): AiStoredPreferences {
+  return {
+    language: 'en',
+    voiceInputEnabled: true,
+    voiceOutputEnabled: false,
+    voiceLang: 'am',
+    voiceRate: 1,
+  };
+}
+
+function emptyOwnerBucket(): AiOwnerBucket {
+  return {
+    conversations: [],
+    bookmarks: [],
+    preferences: defaultPreferences(),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function loadAiStore(): AiPersistStore {
+  try {
+    if (!fs.existsSync(AI_STORE_FILE)) return { version: 1, owners: {} };
+    const raw = fs.readFileSync(AI_STORE_FILE, 'utf8');
+    if (!raw.trim()) return { version: 1, owners: {} };
+    const parsed = JSON.parse(raw) as Partial<AiPersistStore>;
+    if (parsed && typeof parsed === 'object' && parsed.owners && typeof parsed.owners === 'object') {
+      return { version: 1, owners: parsed.owners as Record<string, AiOwnerBucket> };
+    }
+  } catch {
+    // Corrupted or unreadable isolated store resets cleanly without affecting TableBot
+  }
+  return { version: 1, owners: {} };
+}
+
+let aiStore: AiPersistStore = loadAiStore();
+
+function saveAiStore(): void {
+  try {
+    const tmpFile = `${AI_STORE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(aiStore), { mode: 0o600, encoding: 'utf8' });
+    fs.renameSync(tmpFile, AI_STORE_FILE);
+  } catch {
+    // Ignore transient disk write error so TableBot is never impacted
+  }
+}
+
+function getOwnerBucket(ownerId: string): AiOwnerBucket {
+  let bucket = aiStore.owners[ownerId];
+  if (!bucket || typeof bucket !== 'object') {
+    bucket = emptyOwnerBucket();
+    aiStore.owners[ownerId] = bucket;
+  }
+  if (!Array.isArray(bucket.conversations)) bucket.conversations = [];
+  if (!Array.isArray(bucket.bookmarks)) bucket.bookmarks = [];
+  if (!bucket.preferences || typeof bucket.preferences !== 'object') {
+    bucket.preferences = defaultPreferences();
+  }
+  return bucket;
+}
+
+function normalizeOwnerId(rawIdentity: string): { ownerId: string; ownerLabel: string } {
+  const cleaned = String(rawIdentity || '').trim().toLowerCase().slice(0, 160);
+  const effective = cleaned || 'workspace-admin';
+  const ownerId = sha256Hex(`tb-ai-owner:${effective}`).slice(0, 24);
+  return { ownerId, ownerLabel: effective };
+}
+
+function makeShortId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+function deriveConversationTitle(text: string): string {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return 'New Conversation';
+  return clean.length > 56 ? `${clean.slice(0, 56)}…` : clean;
+}
+
+function sanitizeStoredText(val: unknown, maxLen: number): string {
+  return String(val === undefined || val === null ? '' : val)
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function sanitizeSafeId(val: unknown): string {
+  const s = String(val || '').trim();
+  return /^[A-Za-z0-9_-]{4,64}$/.test(s) ? s : '';
+}
+
+function sanitizePreferences(raw: unknown, current: AiStoredPreferences): AiStoredPreferences {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const language: 'en' | 'am' = src.language === 'am' ? 'am' : (src.language === 'en' ? 'en' : current.language);
+  const voiceLang: 'en' | 'am' = src.voiceLang === 'am' ? 'am' : (src.voiceLang === 'en' ? 'en' : current.voiceLang);
+  const rateRaw = Number(src.voiceRate);
+  const voiceRate = Number.isFinite(rateRaw) ? Math.min(1.5, Math.max(0.75, Math.round(rateRaw * 20) / 20)) : current.voiceRate;
+  return {
+    language,
+    voiceLang,
+    voiceRate,
+    voiceInputEnabled: typeof src.voiceInputEnabled === 'boolean' ? src.voiceInputEnabled : current.voiceInputEnabled,
+    voiceOutputEnabled: typeof src.voiceOutputEnabled === 'boolean' ? src.voiceOutputEnabled : current.voiceOutputEnabled,
+  };
+}
+
+function buildDailyHealthReport(deps: AdminAiRouteDeps, periodDays = 7) {
+  const sec = deps.getReadOnlySecuritySnapshot();
+  const act = deps.getReadOnlyActivitySnapshot();
+  const logs = typeof deps.getReadOnlyHealthLogs === 'function'
+    ? deps.getReadOnlyHealthLogs()
+    : act.recentLogsSummary;
+
+  const errRe = /(error|fail|failed|exception|crash|timeout|reject|denied|blocked|401|403|404|500|502|503|unable|cannot|invalid)/i;
+  const saveRe = /(save|upload|export|write|backup|persist|storage|quota|truncate|image|csv|excel|pdf)/i;
+  const syncRe = /(sync|supabase|offline|reconnect|network|fetch|cloud|conflict|push|pull|connection)/i;
+
+  const dayMap = new Map<string, {
+    date: string;
+    totalEvents: number;
+    errorCount: number;
+    saveIssueCount: number;
+    syncIssueCount: number;
+    syncSuccessCount: number;
+    highlights: Array<{ timestamp: string; action: string; botName: string; summary: string; severity: 'error' | 'warn' | 'info' }>;
+  }>();
+
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const ensureDay = (dateKey: string) => {
+    let d = dayMap.get(dateKey);
+    if (!d) {
+      d = {
+        date: dateKey,
+        totalEvents: 0,
+        errorCount: 0,
+        saveIssueCount: 0,
+        syncIssueCount: 0,
+        syncSuccessCount: 0,
+        highlights: [],
+      };
+      dayMap.set(dateKey, d);
+    }
+    return d;
+  };
+  ensureDay(todayKey);
+
+  const cutoffMs = Date.now() - periodDays * 24 * 60 * 60 * 1000;
+  for (const lg of logs.slice(0, 400)) {
+    const tsMs = lg.timestamp ? Date.parse(lg.timestamp) : NaN;
+    if (Number.isFinite(tsMs) && tsMs < cutoffMs) continue;
+    const dateKey = Number.isFinite(tsMs) ? new Date(tsMs).toISOString().slice(0, 10) : todayKey;
+    const day = ensureDay(dateKey);
+    day.totalEvents += 1;
+
+    const hay = `${lg.action || ''} ${lg.summary || ''} ${lg.botName || ''}`;
+    const isErr = errRe.test(hay);
+    const isSave = saveRe.test(hay);
+    const isSync = syncRe.test(hay);
+
+    if (isErr) day.errorCount += 1;
+    if (isErr && isSave) day.saveIssueCount += 1;
+    if (isSync) {
+      if (isErr) day.syncIssueCount += 1;
+      else day.syncSuccessCount += 1;
+    }
+
+    if ((isErr || isSync) && day.highlights.length < 10) {
+      day.highlights.push({
+        timestamp: String(lg.timestamp || '').slice(0, 40),
+        action: redactSensitiveText(lg.action, 40),
+        botName: redactSensitiveText(lg.botName, 60),
+        summary: redactSensitiveText(lg.summary, 160),
+        severity: isErr ? 'error' : (isSync ? 'info' : 'warn'),
+      });
+    }
+  }
+
+  const days = Array.from(dayMap.values())
+    .sort((a, b) => (a.date < b.date ? 1 : -1))
+    .slice(0, periodDays);
+
+  const today = ensureDay(todayKey);
+  const totalErrors = days.reduce((s, d) => s + d.errorCount, 0);
+  const totalSaveIssues = days.reduce((s, d) => s + d.saveIssueCount, 0);
+  const totalSyncIssues = days.reduce((s, d) => s + d.syncIssueCount, 0);
+
+  const recommendationsEn: string[] = [];
+  const recommendationsAm: string[] = [];
+
+  if (totalErrors > 0) {
+    recommendationsEn.push(`Review ${totalErrors} error/warning event(s) logged over the last ${periodDays} day(s) in Activity below.`);
+    recommendationsAm.push(`ባለፉት ${periodDays} ቀናት ውስጥ የተመዘገቡ ${totalErrors} ስህተት/ማስጠንቀቂያ ክስተቶችን ከታች ይመልከቱ።`);
+  } else {
+    recommendationsEn.push('No server-recorded application errors detected in the selected window.');
+    recommendationsAm.push('በተመረጠው ጊዜ ውስጥ በሰርቨር ላይ የተመዘገበ የመተግበሪያ ስህተት የለም።');
+  }
+  if (totalSaveIssues > 0) {
+    recommendationsEn.push(`Check ${totalSaveIssues} save/upload-related warning(s) and verify local storage space on mobile devices.`);
+    recommendationsAm.push(`${totalSaveIssues} ከማስቀመጥ/መጫን ጋር የተያያዙ ማስጠንቀቂያዎችን እና የስልክ ማከማቻ ቦታን ያረጋግጡ።`);
+  }
+  if (totalSyncIssues > 0) {
+    recommendationsEn.push(`Investigate ${totalSyncIssues} synchronization issue(s) — verify internet stability and Supabase sign-in.`);
+    recommendationsAm.push(`${totalSyncIssues} የማመሳሰል (Sync) ችግሮችን ይመርምሩ — ኢንተርኔት እና የSupabase መግቢያን ያረጋግጡ።`);
+  }
+  if (!sec.hasTelegramTokenConfigured) {
+    recommendationsEn.push('Telegram alert bot token is not configured — configure it if you want real-time admin alerts.');
+    recommendationsAm.push('የTelegram ማንቂያ ቶከን አልተዘጋጀም — የቀጥታ ማንቂያ ከፈለጉ ያዋቅሩት።');
+  }
+  if (act.blockedUsersCount > 0 || sec.revokedCount > 0) {
+    recommendationsEn.push(`${act.blockedUsersCount} blocked user(s) and ${sec.revokedCount} revoked entry/entries are currently enforced.`);
+    recommendationsAm.push(`${act.blockedUsersCount} የታገዱ ተጠቃሚዎች እና ${sec.revokedCount} የተሰረዙ መዳረሻዎች በስራ ላይ ናቸው።`);
+  }
+  if (!String(process.env.GEMINI_API_KEY || '').trim()) {
+    recommendationsEn.push('GEMINI_API_KEY is missing on the server — set it in Settings > Secrets to enable AI replies.');
+    recommendationsAm.push('በሰርቨር ላይ GEMINI_API_KEY አልተዘጋጀም — AI መልስ እንዲሰጥ ያዘጋጁት።');
+  }
+
+  return {
+    generatedAt: new Date().toISOString(),
+    periodDays,
+    status: totalErrors === 0 ? 'healthy' : (totalErrors >= 5 ? 'attention' : 'warning'),
+    todaySummary: {
+      date: today.date,
+      totalEvents: today.totalEvents,
+      errorCount: today.errorCount,
+      saveIssueCount: today.saveIssueCount,
+      syncIssueCount: today.syncIssueCount,
+      syncSuccessCount: today.syncSuccessCount,
+    },
+    totals: {
+      errorCount: totalErrors,
+      saveIssueCount: totalSaveIssues,
+      syncIssueCount: totalSyncIssues,
+      activeLast15mCount: act.activeLast15mCount,
+      totalTrackedUsers: act.totalTrackedUsers,
+      blockedUsersCount: act.blockedUsersCount,
+      revokedCount: sec.revokedCount,
+      userRulesCount: sec.userRulesCount,
+      folderLocksCount: sec.folderLocksCount,
+      telegramAlertsConfigured: sec.hasTelegramTokenConfigured,
+      aiConfigured: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
+    },
+    recommendations: {
+      en: recommendationsEn,
+      am: recommendationsAm,
+    },
+    days,
+  };
+}
 
 let cachedClient: GoogleGenAI | null = null;
 let cachedApiKey = '';
@@ -202,7 +518,7 @@ function applyAdminAiCors(req: Request, res: Response, deps: AdminAiRouteDeps): 
   }
   if (check.corsOrigin) {
     res.setHeader('Access-Control-Allow-Origin', check.corsOrigin);
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     res.setHeader('Access-Control-Max-Age', '600');
   }
@@ -393,6 +709,11 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
       return;
     }
 
+    const rawIdentity = typeof req.body?.userEmail === 'string' && req.body.userEmail.trim()
+      ? req.body.userEmail.trim()
+      : (secSnap.adminEmail || 'workspace-admin');
+    const owner = normalizeOwnerId(rawIdentity);
+
     authFailMap.delete(ip);
     cleanupExpiredSessions();
     const rawToken = crypto.randomBytes(32).toString('base64url');
@@ -400,18 +721,25 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
     const now = Date.now();
     aiSessions.set(tokenHash, {
       tokenHash,
+      ownerId: owner.ownerId,
+      ownerLabel: owner.ownerLabel,
+      isAdmin: true,
       createdAt: now,
       expiresAt: now + SESSION_TTL_MS,
       ip,
       label: matchesEnv ? 'Admin Passcode Session' : 'Cyber Admin Session',
     });
 
+    const bucket = getOwnerBucket(owner.ownerId);
     res.status(200).json({
       ok: true,
       token: rawToken,
       expiresAt: now + SESSION_TTL_MS,
       accessMode: 'read-only',
+      isAdmin: true,
+      ownerLabel: owner.ownerLabel,
       aiConfigured: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
+      preferences: bucket.preferences,
     });
   });
 
@@ -422,6 +750,346 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
     const rawToken = extractBearerToken(req);
     if (rawToken) aiSessions.delete(sha256Hex(rawToken));
     res.json({ ok: true });
+  });
+
+  // List & search authenticated user's own conversations (Amharic & English)
+  app.get('/api/admin-ai/conversations', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const q = sanitizeStoredText(req.query?.q, 160).toLowerCase();
+    const bucket = getOwnerBucket(sess.ownerId);
+    const list = bucket.conversations
+      .slice()
+      .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
+      .map((conv) => {
+        if (!q) {
+          const lastMsg = conv.messages.length > 0 ? conv.messages[conv.messages.length - 1] : null;
+          return {
+            id: conv.id,
+            title: conv.title,
+            createdAt: conv.createdAt,
+            updatedAt: conv.updatedAt,
+            language: conv.language,
+            messageCount: conv.messages.length,
+            preview: lastMsg ? sanitizeStoredText(lastMsg.text, 110) : '',
+            matchSnippet: '',
+          };
+        }
+        const titleMatch = conv.title.toLowerCase().includes(q);
+        const msgMatch = conv.messages.find((m) => String(m.text || '').toLowerCase().includes(q));
+        if (!titleMatch && !msgMatch) return null;
+        return {
+          id: conv.id,
+          title: conv.title,
+          createdAt: conv.createdAt,
+          updatedAt: conv.updatedAt,
+          language: conv.language,
+          messageCount: conv.messages.length,
+          preview: msgMatch ? sanitizeStoredText(msgMatch.text, 140) : sanitizeStoredText(conv.title, 110),
+          matchSnippet: msgMatch ? sanitizeStoredText(msgMatch.text, 160) : conv.title,
+          matchRole: msgMatch ? msgMatch.role : 'title',
+        };
+      })
+      .filter(Boolean);
+    res.json({ ok: true, conversations: list });
+  });
+
+  // Load a single conversation belonging strictly to the authenticated owner
+  app.get('/api/admin-ai/conversations/:id', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const id = sanitizeSafeId(req.params.id);
+    if (!id) {
+      res.status(400).json({ ok: false, error: 'Invalid conversation id.' });
+      return;
+    }
+    const bucket = getOwnerBucket(sess.ownerId);
+    const conv = bucket.conversations.find((c) => c.id === id);
+    if (!conv) {
+      res.status(404).json({ ok: false, error: 'Conversation not found.' });
+      return;
+    }
+    res.json({ ok: true, conversation: conv });
+  });
+
+  // Create or save a conversation belonging strictly to the authenticated owner
+  app.post('/api/admin-ai/conversations', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const bucket = getOwnerBucket(sess.ownerId);
+    const nowIso = new Date().toISOString();
+    const rawId = sanitizeSafeId(req.body?.id);
+    const rawLang: 'en' | 'am' = req.body?.language === 'am' ? 'am' : 'en';
+    const rawMsgs = Array.isArray(req.body?.messages) ? req.body.messages.slice(-MAX_MESSAGES_PER_CONVERSATION) : [];
+    const safeMsgs: AiStoredMessage[] = rawMsgs
+      .map((m: unknown) => {
+        if (!m || typeof m !== 'object') return null;
+        const mo = m as Record<string, unknown>;
+        const role: 'user' | 'assistant' = mo.role === 'assistant' ? 'assistant' : 'user';
+        const text = sanitizeStoredText(mo.text, 6000);
+        if (!text) return null;
+        return {
+          id: sanitizeSafeId(mo.id) || makeShortId('msg'),
+          role,
+          text,
+          timestamp: typeof mo.timestamp === 'string' && mo.timestamp.trim() ? mo.timestamp.trim().slice(0, 40) : nowIso,
+        };
+      })
+      .filter(Boolean) as AiStoredMessage[];
+
+    const firstUser = safeMsgs.find((m) => m.role === 'user');
+    const title = sanitizeStoredText(req.body?.title, 80) || deriveConversationTitle(firstUser ? firstUser.text : 'New Conversation');
+
+    let conv = rawId ? bucket.conversations.find((c) => c.id === rawId) : undefined;
+    if (conv) {
+      conv.title = title;
+      conv.language = rawLang;
+      conv.messages = safeMsgs;
+      conv.updatedAt = nowIso;
+    } else {
+      conv = {
+        id: rawId || makeShortId('conv'),
+        title,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        language: rawLang,
+        messages: safeMsgs,
+      };
+      bucket.conversations.unshift(conv);
+      if (bucket.conversations.length > MAX_CONVERSATIONS_PER_OWNER) {
+        bucket.conversations = bucket.conversations.slice(0, MAX_CONVERSATIONS_PER_OWNER);
+      }
+    }
+    bucket.updatedAt = nowIso;
+    saveAiStore();
+    res.json({ ok: true, conversation: conv });
+  });
+
+  // Delete a single conversation belonging strictly to the authenticated owner
+  app.delete('/api/admin-ai/conversations/:id', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const id = sanitizeSafeId(req.params.id);
+    if (!id) {
+      res.status(400).json({ ok: false, error: 'Invalid conversation id.' });
+      return;
+    }
+    const bucket = getOwnerBucket(sess.ownerId);
+    const before = bucket.conversations.length;
+    bucket.conversations = bucket.conversations.filter((c) => c.id !== id);
+    if (bucket.conversations.length === before) {
+      res.status(404).json({ ok: false, error: 'Conversation not found.' });
+      return;
+    }
+    bucket.updatedAt = new Date().toISOString();
+    saveAiStore();
+    res.json({ ok: true, deletedId: id });
+  });
+
+  // Delete ALL conversations belonging strictly to the authenticated owner
+  app.delete('/api/admin-ai/conversations', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const bucket = getOwnerBucket(sess.ownerId);
+    const deletedCount = bucket.conversations.length;
+    bucket.conversations = [];
+    let deletedBookmarksCount = 0;
+    if (String(req.query?.clearBookmarks || '') === '1') {
+      deletedBookmarksCount = bucket.bookmarks.length;
+      bucket.bookmarks = [];
+    }
+    bucket.updatedAt = new Date().toISOString();
+    saveAiStore();
+    res.json({ ok: true, deletedCount, deletedBookmarksCount });
+  });
+
+  // Bookmarked answers (list + search, create, delete) scoped strictly to owner
+  app.get('/api/admin-ai/bookmarks', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const q = sanitizeStoredText(req.query?.q, 160).toLowerCase();
+    const bucket = getOwnerBucket(sess.ownerId);
+    const list = bucket.bookmarks
+      .slice()
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .filter((bm) => {
+        if (!q) return true;
+        return (
+          bm.answer.toLowerCase().includes(q) ||
+          bm.question.toLowerCase().includes(q) ||
+          bm.conversationTitle.toLowerCase().includes(q)
+        );
+      });
+    res.json({ ok: true, bookmarks: list });
+  });
+
+  app.post('/api/admin-ai/bookmarks', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const answer = sanitizeStoredText(req.body?.answer, 6000);
+    if (!answer) {
+      res.status(400).json({ ok: false, error: 'Answer text is required.' });
+      return;
+    }
+    const bucket = getOwnerBucket(sess.ownerId);
+    const messageId = sanitizeSafeId(req.body?.messageId) || makeShortId('msg');
+    const existing = bucket.bookmarks.find((b) => b.messageId === messageId || (b.answer === answer && b.conversationId === sanitizeSafeId(req.body?.conversationId)));
+    if (existing) {
+      res.json({ ok: true, bookmark: existing, duplicate: true });
+      return;
+    }
+    const bm: AiStoredBookmark = {
+      id: makeShortId('bm'),
+      conversationId: sanitizeSafeId(req.body?.conversationId),
+      conversationTitle: sanitizeStoredText(req.body?.conversationTitle, 80) || 'Conversation',
+      messageId,
+      question: sanitizeStoredText(req.body?.question, 1000),
+      answer,
+      createdAt: new Date().toISOString(),
+    };
+    bucket.bookmarks.unshift(bm);
+    if (bucket.bookmarks.length > MAX_BOOKMARKS_PER_OWNER) {
+      bucket.bookmarks = bucket.bookmarks.slice(0, MAX_BOOKMARKS_PER_OWNER);
+    }
+    bucket.updatedAt = bm.createdAt;
+    saveAiStore();
+    res.status(201).json({ ok: true, bookmark: bm });
+  });
+
+  app.delete('/api/admin-ai/bookmarks/:id', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const id = sanitizeSafeId(req.params.id);
+    if (!id) {
+      res.status(400).json({ ok: false, error: 'Invalid bookmark id.' });
+      return;
+    }
+    const bucket = getOwnerBucket(sess.ownerId);
+    const before = bucket.bookmarks.length;
+    bucket.bookmarks = bucket.bookmarks.filter((b) => b.id !== id && b.messageId !== id);
+    if (bucket.bookmarks.length === before) {
+      res.status(404).json({ ok: false, error: 'Bookmark not found.' });
+      return;
+    }
+    bucket.updatedAt = new Date().toISOString();
+    saveAiStore();
+    res.json({ ok: true, deletedId: id });
+  });
+
+  // Per-user persisted AI preferences (language + voice settings)
+  app.get('/api/admin-ai/preferences', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const bucket = getOwnerBucket(sess.ownerId);
+    res.json({ ok: true, preferences: bucket.preferences });
+  });
+
+  app.post('/api/admin-ai/preferences', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const bucket = getOwnerBucket(sess.ownerId);
+    bucket.preferences = sanitizePreferences(req.body, bucket.preferences);
+    bucket.updatedAt = new Date().toISOString();
+    saveAiStore();
+    res.json({ ok: true, preferences: bucket.preferences });
+  });
+
+  // Administrator-only Daily App Health Reports
+  app.get('/api/admin-ai/daily-reports', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Administrator verification required.' });
+      return;
+    }
+    if (!sess.isAdmin) {
+      res.status(403).json({ ok: false, error: 'Daily App Health Reports are restricted to administrators.' });
+      return;
+    }
+    const daysRaw = parseInt(String(req.query?.days || '7'), 10);
+    const periodDays = Number.isFinite(daysRaw) ? Math.min(30, Math.max(1, daysRaw)) : 7;
+    res.json({ ok: true, report: buildDailyHealthReport(deps, periodDays) });
+  });
+
+  // Authenticated TTS endpoint for Ethiopian Amharic voice playback (works on GitHub Pages with strict CORS)
+  app.post('/api/admin-ai/tts', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    if (typeof deps.synthesizeAmharicTts !== 'function') {
+      res.status(503).json({ ok: false, code: 'TTS_UNAVAILABLE', error: 'Server voice synthesis is unavailable; using device voice.' });
+      return;
+    }
+    const text = sanitizeStoredText(req.body?.text, 480);
+    if (!text) {
+      res.status(400).json({ ok: false, error: 'Text is required.' });
+      return;
+    }
+    try {
+      const result = await deps.synthesizeAmharicTts(text);
+      if (!result.ok) {
+        res.status(result.status || 502).json({ ok: false, code: result.code || 'TTS_ERROR', error: result.error });
+        return;
+      }
+      res.json({ ok: true, audioBase64: result.audioBase64, mimeType: result.mimeType, cached: Boolean(result.cached) });
+    } catch {
+      res.status(502).json({ ok: false, code: 'TTS_ERROR', error: 'Could not synthesize voice right now.' });
+    }
   });
 
   // Strictly read-only, admin-only, stateless Gemini chat endpoint
@@ -510,12 +1178,56 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
         return;
       }
 
+      // Auto-persist turn inside the authenticated owner's conversation history
+      const nowIso = new Date().toISOString();
+      const bucket = getOwnerBucket(sess.ownerId);
+      const reqConvId = sanitizeSafeId(req.body?.conversationId);
+      const reqLang: 'en' | 'am' = req.body?.language === 'am' ? 'am' : (/[\u1200-\u137F]/.test(message) ? 'am' : 'en');
+      const userMsgId = makeShortId('msg');
+      const assistantMsgId = makeShortId('msg');
+      let conv = reqConvId ? bucket.conversations.find((c) => c.id === reqConvId) : undefined;
+      if (!conv) {
+        conv = {
+          id: reqConvId || makeShortId('conv'),
+          title: deriveConversationTitle(message),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          language: reqLang,
+          messages: [],
+        };
+        bucket.conversations.unshift(conv);
+        if (bucket.conversations.length > MAX_CONVERSATIONS_PER_OWNER) {
+          bucket.conversations = bucket.conversations.slice(0, MAX_CONVERSATIONS_PER_OWNER);
+        }
+      }
+      conv.messages.push(
+        { id: userMsgId, role: 'user', text: message, timestamp: nowIso },
+        { id: assistantMsgId, role: 'assistant', text: reply, timestamp: nowIso },
+      );
+      if (conv.messages.length > MAX_MESSAGES_PER_CONVERSATION) {
+        conv.messages = conv.messages.slice(-MAX_MESSAGES_PER_CONVERSATION);
+      }
+      conv.updatedAt = nowIso;
+      conv.language = reqLang;
+      bucket.updatedAt = nowIso;
+      saveAiStore();
+
       res.status(200).json({
         ok: true,
         reply,
         model: MODEL_ID,
         accessMode: 'read-only',
         privacyScope: sanitizedContext.privacyScope,
+        conversation: {
+          id: conv.id,
+          title: conv.title,
+          createdAt: conv.createdAt,
+          updatedAt: conv.updatedAt,
+          language: conv.language,
+          messageCount: conv.messages.length,
+        },
+        userMessageId: userMsgId,
+        assistantMessageId: assistantMsgId,
       });
     } catch (err) {
       const statusRaw = (err as { status?: number })?.status;

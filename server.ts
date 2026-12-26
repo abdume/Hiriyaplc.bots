@@ -5006,6 +5006,18 @@ async function startServer(): Promise<void> {
         })),
       };
     },
+    getReadOnlyHealthLogs: () => {
+      const logs = Array.isArray(activityStore.logs) ? activityStore.logs : [];
+      return logs.slice(0, 400).map((lg) => ({
+        timestamp: String(lg.timestamp || ''),
+        action: String(lg.action || ''),
+        platform: String(lg.platform || lg.source || ''),
+        botName: String(lg.botName || ''),
+        summary: String(lg.summary || ''),
+      }));
+    },
+    synthesizeAmharicTts: (rawText: string) =>
+      synthesizeTtsAudio(rawText, 'Kore', 'Warm, clear Ethiopian Amharic voice'),
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {

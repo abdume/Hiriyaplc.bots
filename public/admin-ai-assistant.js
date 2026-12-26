@@ -3,18 +3,381 @@
 
   if (window.__TB_ADMIN_AI__) return;
 
+  var DEFAULT_BACKEND_ORIGIN = 'https://ais-pre-kwg7lh25npjdudyksorlo7-674137162718.europe-west2.run.app';
+  var LANG_STORAGE_KEY = 'tb_ai_ui_lang';
+
   var memToken = '';
   var memExpiresAt = 0;
-  var memHistory = [];
-  var memScope = 'summary';
+  var memIsAdmin = true;
+  var memOwnerLabel = '';
   var memAuthMode = 'workspace_cyber_pin';
   var memAiConfigured = true;
+
+  var memConversationId = '';
+  var memConversationTitle = '';
+  var memHistory = [];
+  var memConversations = [];
+  var memBookmarks = [];
+  var memBookmarkMsgIds = {};
+  var memSearchQuery = '';
+  var memSearchResults = null;
+  var memBookmarkSearch = '';
+  var memDailyReport = null;
+  var memReportDays = 7;
+  var memReportLoading = false;
+  var memReportError = '';
+
+  var memScope = 'summary';
   var memSending = false;
+  var memView = 'chat'; // chat | history | search | saved | reports | voice | language
+  var memMenuOpen = false;
+  var memConfirmState = null; // { kind: 'single' | 'all' | 'bookmark', id, title, clearBookmarks }
+
+  var memPrefs = {
+    language: loadCachedLang(),
+    voiceInputEnabled: true,
+    voiceOutputEnabled: false,
+    voiceLang: 'am',
+    voiceRate: 1,
+  };
+
+  var memVoiceRecording = false;
+  var memRecognition = null;
+  var memAudioEl = null;
+  var memSpeakingMsgId = '';
+  var memSpeechPaused = false;
+  var memClientErrors = [];
+
   var panelEl = null;
   var backdropEl = null;
+  var drawerEl = null;
+  var drawerShadeEl = null;
+  var mainAreaEl = null;
   var getSnapshotFn = null;
   var checkAdminFn = null;
-  var DEFAULT_BACKEND_ORIGIN = 'https://ais-pre-kwg7lh25npjdudyksorlo7-674137162718.europe-west2.run.app';
+  var getMetaFn = null;
+  var searchTimer = null;
+  var bookmarkSearchTimer = null;
+
+  // Lightweight passive error capture (in-memory only, never modifies TableBot)
+  try {
+    window.addEventListener('error', function (ev) {
+      try {
+        memClientErrors.unshift({
+          timestamp: new Date().toISOString(),
+          message: String((ev && ev.message) || 'Runtime error').slice(0, 180),
+          source: String((ev && ev.filename) || '').split('/').pop().slice(0, 60),
+        });
+        if (memClientErrors.length > 25) memClientErrors.pop();
+      } catch (eCap) {}
+    });
+    window.addEventListener('unhandledrejection', function (ev) {
+      try {
+        var r = ev && ev.reason;
+        var msg = r ? (r.message || String(r)) : 'Unhandled promise rejection';
+        memClientErrors.unshift({
+          timestamp: new Date().toISOString(),
+          message: String(msg).slice(0, 180),
+          source: 'promise',
+        });
+        if (memClientErrors.length > 25) memClientErrors.pop();
+      } catch (eCap2) {}
+    });
+  } catch (eLst) {}
+
+  function loadCachedLang() {
+    try {
+      var saved = window.localStorage && window.localStorage.getItem(LANG_STORAGE_KEY);
+      if (saved === 'am' || saved === 'en') return saved;
+    } catch (e) {}
+    return 'en';
+  }
+
+  function saveCachedLang(lang) {
+    try {
+      if (window.localStorage) window.localStorage.setItem(LANG_STORAGE_KEY, lang === 'am' ? 'am' : 'en');
+    } catch (e) {}
+  }
+
+  var STRINGS = {
+    en: {
+      appTitle: 'TableBot AI Assistant',
+      appSub: 'Read-only · Private & Secure',
+      lockedTitle: 'AI Assistant',
+      lockedSub: 'Administrator Verification',
+      menuOpen: 'Open menu',
+      menuClose: 'Close menu',
+      menuTitle: 'Menu',
+      lock: 'Lock',
+      close: 'Close',
+      cancel: 'Cancel',
+      confirm: 'Confirm',
+      retry: 'Retry',
+      copy: 'Copy',
+      copied: 'Copied',
+      save: 'Save',
+      saved: 'Saved',
+      remove: 'Remove',
+      listen: 'Listen',
+      stop: 'Stop',
+      pause: 'Pause',
+      resume: 'Resume',
+      openChat: 'Open Chat',
+      deleteBtn: 'Delete',
+      deleteAllBtn: 'Delete All History',
+      mNewChat: 'New Chat',
+      mHistory: 'Chat History',
+      mSearch: 'Search Conversations',
+      mSaved: 'Saved Answers',
+      mReports: 'Daily Reports',
+      mVoice: 'Voice Settings',
+      mLanguage: 'Language',
+      mDeleteChat: 'Delete Chat',
+      mDeleteAll: 'Delete All History',
+      roLabel: 'Read-Only Mode',
+      scopeSummary: 'Summary Only (Safest)',
+      scopeSample: 'Active Table Sample (Masked)',
+      scopeActivity: 'Activity & Security Counts',
+      emptyChat: 'Ask a question in English or አማርኛ. Conversations are saved privately to your account and never modify TableBot records.',
+      aiMissing: 'Server AI key is not configured yet. Add GEMINI_API_KEY in Settings > Secrets to enable replies.',
+      thinking: 'Analyzing read-only snapshot…',
+      askPlaceholder: 'Ask AI Assistant (English or አማርኛ)…',
+      askBtn: 'Send',
+      sendingBtn: '…',
+      micStart: 'Voice input',
+      micStop: 'Stop listening',
+      micUnsupported: 'Voice input is not supported on this browser.',
+      chipSum: 'Summarize Table',
+      chipSumQ: 'Summarize the active table structure, row count, columns, and key totals.',
+      chipForm: 'Explain Formulas',
+      chipFormQ: 'Explain what each formula column in the active table calculates.',
+      chipCheck: 'Data Checks',
+      chipCheckQ: 'Suggest read-only data quality checks I should review on this table.',
+      chipAct: 'Activity Summary',
+      chipActQ: 'Summarize recent workspace user activity and security counts.',
+      pinDescBoth: 'Enter your TableBot Cyber Security PIN (or ADMIN_PASSCODE) to open the AI Assistant.',
+      pinDescCyber: 'Verify your TableBot Cyber Security PIN to open the AI Assistant. Data remains read-only.',
+      pinLblBoth: 'Cyber Security PIN (or Admin Passcode)',
+      pinLblCyber: 'TableBot Cyber Security PIN',
+      pinPlaceholder: 'Enter Cyber Security PIN',
+      pinRequired: 'Please enter your Cyber Security PIN.',
+      verifyBtn: 'Verify & Open AI',
+      verifyingBtn: 'Verifying…',
+      sessionExpired: 'Session expired. Please verify your PIN again.',
+      netErr: 'Could not reach the TableBot AI backend right now. TableBot continues working normally.',
+      histEmpty: 'No saved conversations yet. Start a chat and it will appear here automatically.',
+      histLoading: 'Loading saved conversations…',
+      histMsgs: 'messages',
+      histActive: 'Active',
+      searchPlaceholder: 'Search questions & answers (English / አማርኛ)…',
+      searchHint: 'Type any word in English or Amharic to search across all your saved conversations.',
+      searchEmpty: 'No matching conversations found.',
+      searchRoleUser: 'Question',
+      searchRoleAi: 'Answer',
+      searchRoleTitle: 'Title',
+      savedEmpty: 'No bookmarked answers yet. Tap "Save" below any AI reply to bookmark it here.',
+      savedSearchPh: 'Search saved answers…',
+      savedLoading: 'Loading saved answers…',
+      repTitle: 'Daily App Health Reports',
+      repAdminOnly: 'Administrator-only protected report',
+      repLoading: 'Loading health report…',
+      repHealthy: 'Healthy',
+      repWarning: 'Needs Review',
+      repAttention: 'Action Needed',
+      repTodayErrors: 'Errors Today',
+      repSaveIssues: 'Save Issues',
+      repSyncIssues: 'Sync Issues',
+      repActiveUsers: 'Active (15m)',
+      repDeviceStatus: 'Current Device & Sync Status',
+      repOnline: 'Online',
+      repOffline: 'Offline',
+      repSyncState: 'Sync Status',
+      repTables: 'Tables / Rows',
+      repClientErrs: 'Session Errors',
+      repRecs: 'Recommendations',
+      repDailyLog: 'Daily Timeline',
+      repNoEvents: 'No warnings or sync events logged on this day.',
+      repAnalyzeBtn: 'Ask AI to Analyze Report',
+      repRefresh: 'Refresh',
+      repPeriod1: 'Today',
+      repPeriod7: '7 Days',
+      repPeriod30: '30 Days',
+      voiceTitle: 'Voice Settings',
+      voiceInputLbl: 'Voice Input (Microphone)',
+      voiceInputDesc: 'Speak questions in English or Amharic using the microphone button.',
+      voiceOutputLbl: 'Spoken Responses',
+      voiceOutputDesc: 'Automatically read new AI replies aloud.',
+      voiceLangLbl: 'Voice Language',
+      voiceRateLbl: 'Playback Speed',
+      voiceTestBtn: 'Test Voice',
+      voiceTestAm: 'ሰላም፣ የቴብልቦት ኤአይ ረዳት ዝግጁ ነው።',
+      voiceTestEn: 'Hello, TableBot AI Assistant voice playback is ready.',
+      voiceSaved: 'Voice settings saved.',
+      langTitle: 'Display Language',
+      langDesc: 'Choose your preferred language for the AI Assistant menu and controls. Your choice is saved across devices.',
+      langEnName: 'English',
+      langEnSub: 'Display menu and controls in English',
+      langAmName: 'አማርኛ (Amharic)',
+      langAmSub: 'ምናሌውን እና መቆጣጠሪያዎችን በአማርኛ አሳይ',
+      langSaved: 'Language preference saved.',
+      delSingleTitle: 'Delete This Conversation?',
+      delSingleDesc: 'This conversation will be permanently removed from your AI history. Bookmarked answers stay saved unless you remove them separately.',
+      delAllTitle: 'Delete All Chat History?',
+      delAllDesc: 'All saved conversations in your account will be permanently deleted. This cannot be undone.',
+      delAllInclBm: 'Also delete all saved bookmarks',
+      delNoActive: 'This chat has not been saved yet. Open a saved conversation or send a message first.',
+      delDone: 'Deleted successfully.',
+      newChatSaved: 'Previous chat saved. Ready for a new conversation.',
+      on: 'On',
+      off: 'Off',
+      activeBadge: 'Selected',
+      noBookmarkMatch: 'No saved answers match your search.',
+      tableBotSafe: 'TableBot database, sync & records remain untouched.',
+      daysLabel: 'day(s)',
+    },
+    am: {
+      appTitle: 'የቴብልቦት ኤአይ ረዳት',
+      appSub: 'ንባብ ብቻ · የግል እና ደህንነቱ የተጠበቀ',
+      lockedTitle: 'ኤአይ ረዳት',
+      lockedSub: 'የአስተዳዳሪ ማረጋገጫ',
+      menuOpen: 'ምናሌ ክፈት',
+      menuClose: 'ምናሌ ዝጋ',
+      menuTitle: 'ምናሌ',
+      lock: 'ቆልፍ',
+      close: 'ዝጋ',
+      cancel: 'ሰርዝ',
+      confirm: 'አረጋግጥ',
+      retry: 'እንደገና ሞክር',
+      copy: 'ቅዳ',
+      copied: 'ተቀድቷል',
+      save: 'አስቀምጥ',
+      saved: 'ተቀምጧል',
+      remove: 'አስወግድ',
+      listen: 'አዳምጥ',
+      stop: 'አቁም',
+      pause: 'ለአፍታ አቁም',
+      resume: 'ቀጥል',
+      openChat: 'ውይይት ክፈት',
+      deleteBtn: 'ሰርዝ',
+      deleteAllBtn: 'ሁሉንም ታሪክ ሰርዝ',
+      mNewChat: 'አዲስ ውይይት',
+      mHistory: 'የውይይት ታሪክ',
+      mSearch: 'ውይይቶችን ፈልግ',
+      mSaved: 'የተቀመጡ መልሶች',
+      mReports: 'ዕለታዊ ሪፖርቶች',
+      mVoice: 'የድምፅ ቅንብሮች',
+      mLanguage: 'ቋንቋ',
+      mDeleteChat: 'ውይይት ሰርዝ',
+      mDeleteAll: 'ሁሉንም ታሪክ ሰርዝ',
+      roLabel: 'ንባብ ብቻ',
+      scopeSummary: 'ማጠቃለያ ብቻ (ደህንነቱ የተጠበቀ)',
+      scopeSample: 'የሰንጠረዥ ናሙና (የተደበቀ PII)',
+      scopeActivity: 'የእንቅስቃሴ እና ደህንነት ቆጠራ',
+      emptyChat: 'በአማርኛ ወይም በእንግሊዝኛ ይጠይቁ። ውይይቶች በግል ይቀመጣሉ፣ የቴብልቦት መረጃ ግን አይቀየርም።',
+      aiMissing: 'GEMINI_API_KEY በሰርቨር ላይ አልተዘጋጀም። መልስ ለማግኘት በSettings > Secrets ያክሉት።',
+      thinking: 'መረጃውን በመተንተን ላይ…',
+      askPlaceholder: 'ጥያቄዎን በአማርኛ ወይም በእንግሊዝኛ ይጻፉ…',
+      askBtn: 'ላክ',
+      sendingBtn: '…',
+      micStart: 'በድምፅ ጠይቅ',
+      micStop: 'ማዳመጥ አቁም',
+      micUnsupported: 'ይህ ብራውዘር የድምፅ ግቤትን አይደግፍም።',
+      chipSum: 'ሰንጠረዥ አጠቃል',
+      chipSumQ: 'የተከፈተውን ሰንጠረዥ መዋቅር፣ የረድፍ ብዛት፣ አምዶች እና ዋና ድምሮች አጠቃልልኝ።',
+      chipForm: 'ቀመሮችን አብራራ',
+      chipFormQ: 'በተከፈተው ሰንጠረዥ ውስጥ ያሉ የቀመር አምዶች ምን እንደሚያሰሉ አብራራልኝ።',
+      chipCheck: 'የመረጃ ፍተሻ',
+      chipCheckQ: 'በዚህ ሰንጠረዥ ላይ መፈተሽ ያለብኝን የመረጃ ጥራት ፍተሻዎች ጠቁመኝ።',
+      chipAct: 'የእንቅስቃሴ ማጠቃለያ',
+      chipActQ: 'የቅርብ ጊዜ የተጠቃሚ እንቅስቃሴ እና የደህንነት ቆጠራዎችን አጠቃልልኝ።',
+      pinDescBoth: 'ኤአይ ረዳቱን ለመክፈት የቴብልቦት Cyber Security PIN (ወይም ADMIN_PASSCODE) ያስገቡ።',
+      pinDescCyber: 'ኤአይ ረዳቱን ለመክፈት የቴብልቦት Cyber Security PIN ያረጋግጡ። መረጃ ንባብ ብቻ ነው።',
+      pinLblBoth: 'Cyber Security PIN (ወይም Admin Passcode)',
+      pinLblCyber: 'የቴብልቦት Cyber Security PIN',
+      pinPlaceholder: 'Cyber Security PIN ያስገቡ',
+      pinRequired: 'እባክዎ Cyber Security PIN ያስገቡ።',
+      verifyBtn: 'አረጋግጥ እና ክፈት',
+      verifyingBtn: 'በማረጋገጥ ላይ…',
+      sessionExpired: 'ጊዜው አልፏል። እባክዎ PIN እንደገና ያረጋግጡ።',
+      netErr: 'ከኤአይ ሰርቨር ጋር መገናኘት አልተቻለም። ቴብልቦት በመደበኛ ሁኔታ ይሰራል።',
+      histEmpty: 'ገና የተቀመጠ ውይይት የለም። አዲስ ውይይት ሲጀምሩ እዚህ ይታያል።',
+      histLoading: 'የተቀመጡ ውይይቶችን በመጫን ላይ…',
+      histMsgs: 'መልዕክቶች',
+      histActive: 'የአሁኑ',
+      searchPlaceholder: 'ጥያቄዎችን እና መልሶችን ፈልግ (አማርኛ / English)…',
+      searchHint: 'በተቀመጡ ውይይቶች ውስጥ ለመፈለግ ማንኛውንም ቃል በአማርኛ ወይም በእንግሊዝኛ ይጻፉ።',
+      searchEmpty: 'ተዛማጅ ውይይት አልተገኘም።',
+      searchRoleUser: 'ጥያቄ',
+      searchRoleAi: 'መልስ',
+      searchRoleTitle: 'ርዕስ',
+      savedEmpty: 'ገና የተቀመጠ መልስ የለም። አስፈላጊ AI መልስ ስር "አስቀምጥ" የሚለውን ይጫኑ።',
+      savedSearchPh: 'የተቀመጡ መልሶችን ፈልግ…',
+      savedLoading: 'የተቀመጡ መልሶችን በመጫን ላይ…',
+      repTitle: 'ዕለታዊ የመተግበሪያ ጤና ሪፖርቶች',
+      repAdminOnly: 'ለአስተዳዳሪዎች ብቻ የተጠበቀ ሪፖርት',
+      repLoading: 'የጤና ሪፖርት በመጫን ላይ…',
+      repHealthy: 'ጤናማ',
+      repWarning: 'ትኩረት ይፈልጋል',
+      repAttention: 'እርምጃ ያስፈልጋል',
+      repTodayErrors: 'የዛሬ ስህተቶች',
+      repSaveIssues: 'የማስቀመጥ ችግሮች',
+      repSyncIssues: 'የማመሳሰል ችግሮች',
+      repActiveUsers: 'ንቁ (15 ደቂቃ)',
+      repDeviceStatus: 'የአሁኑ መሳሪያ እና Sync ሁኔታ',
+      repOnline: 'መስመር ላይ',
+      repOffline: 'ከመስመር ውጭ',
+      repSyncState: 'የSync ሁኔታ',
+      repTables: 'ሰንጠረዦች / ረድፎች',
+      repClientErrs: 'የክፍለ ጊዜ ስህተቶች',
+      repRecs: 'ምክሮች',
+      repDailyLog: 'ዕለታዊ መዝገብ',
+      repNoEvents: 'በዚህ ቀን የተመዘገበ ማስጠንቀቂያ ወይም የSync ችግር የለም።',
+      repAnalyzeBtn: 'ኤአይ ሪፖርቱን እንዲተነትን ጠይቅ',
+      repRefresh: 'አድስ',
+      repPeriod1: 'ዛሬ',
+      repPeriod7: '7 ቀናት',
+      repPeriod30: '30 ቀናት',
+      voiceTitle: 'የድምፅ ቅንብሮች',
+      voiceInputLbl: 'የድምፅ ግቤት (ማይክሮፎን)',
+      voiceInputDesc: 'በማይክሮፎን በአማርኛ ወይም በእንግሊዝኛ ይጠይቁ።',
+      voiceOutputLbl: 'የድምፅ መልሶች',
+      voiceOutputDesc: 'አዲስ የAI መልሶችን በድምፅ በራስ-ሰር ያንብብ።',
+      voiceLangLbl: 'የድምፅ ቋንቋ',
+      voiceRateLbl: 'የማንበብ ፍጥነት',
+      voiceTestBtn: 'ድምፅ ሞክር',
+      voiceTestAm: 'ሰላም፣ የቴብልቦት ኤአይ ረዳት ዝግጁ ነው።',
+      voiceTestEn: 'Hello, TableBot AI Assistant voice playback is ready.',
+      voiceSaved: 'የድምፅ ቅንብሮች ተቀምጠዋል።',
+      langTitle: 'የማሳያ ቋንቋ',
+      langDesc: 'የኤአይ ረዳት ምናሌ እና መቆጣጠሪያዎች ቋንቋ ይምረጡ። ምርጫዎ በሁሉም መሳሪያዎች ይቀመጣል።',
+      langEnName: 'English',
+      langEnSub: 'Display menu and controls in English',
+      langAmName: 'አማርኛ (Amharic)',
+      langAmSub: 'ምናሌውን እና መቆጣጠሪያዎችን በአማርኛ አሳይ',
+      langSaved: 'የቋንቋ ምርጫ ተቀምጧል።',
+      delSingleTitle: 'ይህ ውይይት ይሰረዝ?',
+      delSingleDesc: 'ይህ ውይይት ከታሪክዎ እስከመጨረሻው ይሰረዛል። የተቀመጡ (Bookmark) መልሶች ግን እንደተጠበቁ ይቆያሉ።',
+      delAllTitle: 'ሁሉም የውይይት ታሪክ ይሰረዝ?',
+      delAllDesc: 'በመለያዎ ውስጥ ያሉ ሁሉም የተቀመጡ ውይይቶች እስከመጨረሻው ይሰረዛሉ። መመለስ አይቻልም።',
+      delAllInclBm: 'የተቀመጡ መልሶችንም (Bookmarks) ሰርዝ',
+      delNoActive: 'ይህ ውይይት ገና አልተቀመጠም። በመጀመሪያ መልዕክት ይላኩ ወይም የተቀመጠ ውይይት ይክፈቱ።',
+      delDone: 'በተሳካ ሁኔታ ተሰርዟል።',
+      newChatSaved: 'ያለፈው ውይይት ተቀምጧል። ለአዲስ ውይይት ዝግጁ ነው።',
+      on: 'በርቷል',
+      off: 'ጠፍቷል',
+      activeBadge: 'ተመርጧል',
+      noBookmarkMatch: 'ከፍለጋዎ ጋር የሚዛመድ የተቀመጠ መልስ የለም።',
+      tableBotSafe: 'የቴብልቦት ዳታቤዝ፣ Sync እና መረጃዎች አልተነኩም።',
+      daysLabel: 'ቀን',
+    },
+  };
+
+  function t(key) {
+    var lang = memPrefs.language === 'am' ? 'am' : 'en';
+    var pack = STRINGS[lang] || STRINGS.en;
+    if (pack[key] !== undefined) return pack[key];
+    return STRINGS.en[key] !== undefined ? STRINGS.en[key] : key;
+  }
 
   function isGithubPagesHost() {
     try {
@@ -31,9 +394,7 @@
       if (typeof override === 'string' && /^https?:\/\//i.test(override.trim())) {
         return override.trim().replace(/\/+$/, '');
       }
-      if (isGithubPagesHost()) {
-        return DEFAULT_BACKEND_ORIGIN;
-      }
+      if (isGithubPagesHost()) return DEFAULT_BACKEND_ORIGIN;
     } catch (e) {}
     return '';
   }
@@ -52,6 +413,13 @@
     return fetch(base + path, reqOpts);
   }
 
+  function authHeaders(withJson) {
+    var h = {};
+    if (withJson) h['Content-Type'] = 'application/json';
+    if (memToken) h.Authorization = 'Bearer ' + memToken;
+    return h;
+  }
+
   function parseJsonResponse(r) {
     return r.text().then(function (txt) {
       try {
@@ -66,6 +434,15 @@
     });
   }
 
+  function handleUnauthorized(status, msg) {
+    if (status === 401) {
+      clearMemSession(false);
+      renderLockedView(msg || t('sessionExpired'));
+      return true;
+    }
+    return false;
+  }
+
   function el(tag, attrs, text) {
     var node = document.createElement(tag);
     if (attrs) {
@@ -74,6 +451,9 @@
         var k = keys[i];
         if (k === 'className') node.className = attrs[k];
         else if (k === 'style') node.setAttribute('style', attrs[k]);
+        else if (k === 'checked') node.checked = Boolean(attrs[k]);
+        else if (k === 'disabled') node.disabled = Boolean(attrs[k]);
+        else if (k === 'selected') node.selected = Boolean(attrs[k]);
         else node.setAttribute(k, attrs[k]);
       }
     }
@@ -81,38 +461,250 @@
     return node;
   }
 
+  // Neutral gray inline SVG icons (zero innerHTML)
+  function svgIcon(name, size) {
+    var s = size || 18;
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', String(s));
+    svg.setAttribute('height', String(s));
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.85');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+
+    var add = function (tag, attrs) {
+      var p = document.createElementNS(ns, tag);
+      var ks = Object.keys(attrs);
+      for (var i = 0; i < ks.length; i++) p.setAttribute(ks[i], attrs[ks[i]]);
+      svg.appendChild(p);
+    };
+
+    if (name === 'menu') {
+      add('line', { x1: '4', y1: '7', x2: '20', y2: '7' });
+      add('line', { x1: '4', y1: '12', x2: '20', y2: '12' });
+      add('line', { x1: '4', y1: '17', x2: '20', y2: '17' });
+    } else if (name === 'plus') {
+      add('line', { x1: '12', y1: '5', x2: '12', y2: '19' });
+      add('line', { x1: '5', y1: '12', x2: '19', y2: '12' });
+    } else if (name === 'history') {
+      add('path', { d: 'M3 12a9 9 0 1 0 3-6.7L3 8' });
+      add('path', { d: 'M3 3v5h5' });
+      add('path', { d: 'M12 7v5l3 2' });
+    } else if (name === 'search') {
+      add('circle', { cx: '11', cy: '11', r: '7' });
+      add('line', { x1: '20', y1: '20', x2: '16.2', y2: '16.2' });
+    } else if (name === 'bookmark') {
+      add('path', { d: 'M6 4h12a1 1 0 0 1 1 1v15l-7-4-7 4V5a1 1 0 0 1 1-1z' });
+    } else if (name === 'bookmarkFilled') {
+      svg.setAttribute('fill', 'currentColor');
+      add('path', { d: 'M6 4h12a1 1 0 0 1 1 1v15l-7-4-7 4V5a1 1 0 0 1 1-1z' });
+    } else if (name === 'report') {
+      add('path', { d: 'M3 3v18h18' });
+      add('path', { d: 'M7 15l4-4 3 3 5-6' });
+    } else if (name === 'voice') {
+      add('rect', { x: '9', y: '3', width: '6', height: '11', rx: '3' });
+      add('path', { d: 'M5 11a7 7 0 0 0 14 0' });
+      add('line', { x1: '12', y1: '18', x2: '12', y2: '21' });
+      add('line', { x1: '9', y1: '21', x2: '15', y2: '21' });
+    } else if (name === 'globe') {
+      add('circle', { cx: '12', cy: '12', r: '9' });
+      add('path', { d: 'M3 12h18' });
+      add('path', { d: 'M12 3a14 14 0 0 1 0 18' });
+      add('path', { d: 'M12 3a14 14 0 0 0 0 18' });
+    } else if (name === 'trash') {
+      add('path', { d: 'M4 7h16' });
+      add('path', { d: 'M9 7V4h6v3' });
+      add('path', { d: 'M6 7l1 13h10l1-13' });
+      add('line', { x1: '10', y1: '11', x2: '10', y2: '17' });
+      add('line', { x1: '14', y1: '11', x2: '14', y2: '17' });
+    } else if (name === 'close') {
+      add('line', { x1: '6', y1: '6', x2: '18', y2: '18' });
+      add('line', { x1: '18', y1: '6', x2: '6', y2: '18' });
+    } else if (name === 'lock') {
+      add('rect', { x: '5', y: '11', width: '14', height: '10', rx: '2' });
+      add('path', { d: 'M8 11V7a4 4 0 0 1 8 0v4' });
+    } else if (name === 'speaker') {
+      add('polygon', { points: '11 5 6 9 2 9 2 15 6 15 11 19 11 5' });
+      add('path', { d: 'M15.5 8.5a5 5 0 0 1 0 7' });
+      add('path', { d: 'M19 5a9 9 0 0 1 0 14' });
+    } else if (name === 'stop') {
+      add('rect', { x: '6', y: '6', width: '12', height: '12', rx: '2' });
+    } else if (name === 'copy') {
+      add('rect', { x: '9', y: '9', width: '11', height: '11', rx: '2' });
+      add('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' });
+    } else if (name === 'check') {
+      add('polyline', { points: '20 6 9 17 4 12' });
+    } else if (name === 'refresh') {
+      add('path', { d: 'M21 12a9 9 0 1 1-3-6.7L21 8' });
+      add('path', { d: 'M21 3v5h-5' });
+    } else if (name === 'send') {
+      add('line', { x1: '22', y1: '2', x2: '11', y2: '13' });
+      add('polygon', { points: '22 2 15 22 11 13 2 9 22 2' });
+    } else if (name === 'chat') {
+      add('path', { d: 'M21 12a8 8 0 0 1-8 8H5l-2 2v-6a8 8 0 1 1 18-4z' });
+    }
+    return svg;
+  }
+
+  function fmtDateTime(iso) {
+    if (!iso) return '';
+    try {
+      var d = new Date(iso);
+      if (isNaN(d.getTime())) return String(iso).slice(0, 16);
+      var loc = memPrefs.language === 'am' ? 'am-ET' : 'en-US';
+      return d.toLocaleString(loc, {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch (e) {
+      return String(iso).slice(0, 16);
+    }
+  }
+
+  function isDesktopLayout() {
+    try {
+      return window.innerWidth >= 760;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function injectStylesOnce() {
-    if (document.getElementById('tb-admin-ai-style')) return;
+    var old = document.getElementById('tb-admin-ai-style');
+    if (old && old.parentNode) old.parentNode.removeChild(old);
     var css = [
-      '#tb-ai-backdrop{position:fixed;inset:0;background:rgba(15,23,42,0.48);z-index:99980;display:flex;align-items:center;justify-content:center;padding:max(10px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left));}',
-      '#tb-ai-panel{width:100%;max-width:560px;max-height:90vh;max-height:90dvh;background:#FFFFFF;border-radius:16px;box-shadow:0 24px 60px rgba(15,23,42,0.32);display:flex;flex-direction:column;overflow:hidden;border:1px solid #CBD5E1;font-family:Inter,"Noto Sans Ethiopic",Arial,sans-serif;color:#0F172A;}',
-      '.tb-ai-hdr{background:#0F172A;color:#FFFFFF;padding:13px 15px;display:flex;align-items:center;justify-content:space-between;gap:10px;}',
-      '.tb-ai-title{font-size:15px;font-weight:800;letter-spacing:-0.01em;}',
-      '.tb-ai-sub{font-size:11px;color:#A7F3D0;font-weight:600;margin-top:2px;}',
-      '.tb-ai-hdr-btns{display:flex;align-items:center;gap:6px;flex-shrink:0;}',
-      '.tb-ai-icon-btn{background:rgba(255,255,255,0.14);color:#FFFFFF;border:none;border-radius:8px;padding:7px 10px;font-size:11.5px;font-weight:700;cursor:pointer;min-height:34px;}',
-      '.tb-ai-icon-btn:hover{background:rgba(255,255,255,0.24);}',
-      '.tb-ai-ro-bar{background:#ECFDF5;border-bottom:1px solid #A7F3D0;color:#065F46;padding:8px 14px;font-size:11.5px;font-weight:700;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
-      '.tb-ai-scope-sel{font-size:12px;font-weight:700;color:#0F172A;background:#FFFFFF;border:1px solid #6EE7B7;border-radius:7px;padding:4px 7px;min-height:32px;max-width:100%;}',
-      '.tb-ai-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px;display:flex;flex-direction:column;gap:10px;background:#F8FAFC;min-height:180px;}',
-      '.tb-ai-msg{max-width:92%;padding:10px 12px;border-radius:12px;font-size:13.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word;}',
-      '.tb-ai-msg-user{align-self:flex-end;background:#1E3A8A;color:#FFFFFF;font-weight:500;}',
-      '.tb-ai-msg-ai{align-self:flex-start;background:#FFFFFF;color:#0F172A;border:1px solid #CBD5E1;font-weight:500;}',
-      '.tb-ai-msg-sys{align-self:center;background:#FFFBEB;color:#92400E;border:1px solid #FDE68A;font-size:12px;font-weight:600;text-align:center;max-width:96%;}',
-      '.tb-ai-err{align-self:stretch;background:#FEF2F2;color:#991B1B;border:1px solid #FECACA;border-radius:10px;padding:9px 11px;font-size:12px;font-weight:600;word-break:break-word;}',
-      '.tb-ai-chips{padding:8px 12px 0;display:flex;gap:6px;flex-wrap:wrap;background:#FFFFFF;border-top:1px solid #E2E8F0;}',
-      '.tb-ai-chip{background:#EFF6FF;color:#1E40AF;border:1px solid #BFDBFE;border-radius:8px;padding:6px 10px;font-size:11.5px;font-weight:700;cursor:pointer;min-height:32px;}',
-      '.tb-ai-chip:hover{background:#DBEAFE;}',
-      '.tb-ai-foot{padding:10px 12px;background:#FFFFFF;display:flex;gap:8px;align-items:flex-end;}',
-      '.tb-ai-input{flex:1;border:1.5px solid #CBD5E1;border-radius:10px;padding:9px 11px;font-size:15px;font-family:inherit;resize:none;min-height:42px;max-height:110px;color:#0F172A;background:#FFFFFF;}',
-      '.tb-ai-input:focus{outline:none;border-color:#1D4ED8;}',
-      '.tb-ai-send{background:#1D4ED8;color:#FFFFFF;border:none;border-radius:10px;padding:10px 15px;font-size:13px;font-weight:800;cursor:pointer;white-space:nowrap;min-height:42px;}',
-      '.tb-ai-send:disabled{opacity:0.55;cursor:not-allowed;}',
-      '.tb-ai-gate{padding:20px 16px;display:flex;flex-direction:column;gap:12px;background:#FFFFFF;overflow-y:auto;}',
+      '#tb-ai-backdrop{position:fixed;inset:0;background:rgba(15,23,42,0.34);z-index:99980;display:flex;align-items:center;justify-content:center;padding:max(8px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right)) max(8px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left));backdrop-filter:blur(2px);}',
+      '#tb-ai-panel{position:relative;width:100%;max-width:940px;height:min(88vh,740px);height:min(88dvh,740px);background:#FFFFFF;border-radius:16px;box-shadow:0 24px 60px rgba(15,23,42,0.18),0 2px 8px rgba(15,23,42,0.06);display:flex;flex-direction:column;overflow:hidden;border:1px solid #E2E8F0;font-family:Inter,"Noto Sans Ethiopic",Arial,sans-serif;color:#0F172A;}',
+      '#tb-ai-panel *{box-sizing:border-box;}',
+
+      // Header - clean white-only
+      '.tb-ai-hdr{background:#FFFFFF;color:#0F172A;border-bottom:1px solid #E2E8F0;padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-shrink:0;z-index:5;}',
+      '.tb-ai-hdr-left{display:flex;align-items:center;gap:10px;min-width:0;}',
+      '.tb-ai-title-wrap{min-width:0;}',
+      '.tb-ai-title{font-size:15px;font-weight:700;letter-spacing:-0.015em;color:#0F172A;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+      '.tb-ai-sub{font-size:11px;color:#64748B;font-weight:500;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+      '.tb-ai-hdr-btns{display:flex;align-items:center;gap:4px;flex-shrink:0;}',
+      '.tb-ai-icon-btn{background:#FFFFFF;color:#475569;border:1px solid #E2E8F0;border-radius:9px;padding:6px 10px;font-size:12px;font-weight:600;cursor:pointer;min-height:36px;display:inline-flex;align-items:center;justify-content:center;gap:5px;transition:background .15s ease,color .15s ease,border-color .15s ease;}',
+      '.tb-ai-icon-btn:hover{background:#F8FAFC;color:#0F172A;border-color:#CBD5E1;}',
+      '.tb-ai-icon-btn.tb-sq{width:38px;padding:0;}',
+
+      // Shell: Sidebar / Drawer + Main
+      '.tb-ai-shell{position:relative;flex:1;display:flex;min-height:0;overflow:hidden;background:#FFFFFF;}',
+      '.tb-ai-drawer-shade{position:absolute;inset:0;background:rgba(15,23,42,0.28);opacity:0;pointer-events:none;transition:opacity .22s ease;z-index:20;}',
+      '.tb-ai-drawer-shade.open{opacity:1;pointer-events:auto;}',
+      '.tb-ai-drawer{position:absolute;top:0;left:0;bottom:0;width:268px;max-width:84%;background:#FFFFFF;border-right:1px solid #E2E8F0;transform:translateX(-100%);transition:transform .24s cubic-bezier(0.22,1,0.36,1);z-index:25;display:flex;flex-direction:column;overflow-y:auto;-webkit-overflow-scrolling:touch;box-shadow:6px 0 24px rgba(15,23,42,0.08);}',
+      '.tb-ai-drawer.open{transform:translateX(0);}',
+      '@media(min-width:760px){.tb-ai-drawer-shade{display:none;}.tb-ai-drawer{position:relative;transform:none;width:0;border-right:none;box-shadow:none;overflow:hidden;transition:width .22s cubic-bezier(0.22,1,0.36,1);flex-shrink:0;}.tb-ai-drawer.open{width:248px;border-right:1px solid #E2E8F0;overflow-y:auto;}}',
+      '.tb-ai-drawer-hdr{padding:12px 14px 8px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #F1F5F9;flex-shrink:0;}',
+      '.tb-ai-drawer-lbl{font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#64748B;}',
+      '.tb-ai-nav{padding:8px;display:flex;flex-direction:column;gap:2px;flex:1;}',
+      '.tb-ai-nav-item{width:100%;display:flex;align-items:center;gap:11px;padding:10px 11px;border-radius:10px;border:none;background:#FFFFFF;color:#334155;font-size:13.5px;font-weight:500;text-align:left;cursor:pointer;min-height:42px;transition:background .14s ease,color .14s ease;white-space:nowrap;}',
+      '.tb-ai-nav-item svg{color:#64748B;flex-shrink:0;transition:color .14s ease;}',
+      '.tb-ai-nav-item:hover{background:#F8FAFC;color:#0F172A;}',
+      '.tb-ai-nav-item:hover svg{color:#334155;}',
+      '.tb-ai-nav-item.active{background:#F1F5F9;color:#0F172A;font-weight:700;}',
+      '.tb-ai-nav-item.active svg{color:#0F172A;}',
+      '.tb-ai-nav-item.danger{color:#475569;}',
+      '.tb-ai-nav-item.danger:hover{background:#FEF2F2;color:#991B1B;}',
+      '.tb-ai-nav-item.danger:hover svg{color:#991B1B;}',
+      '.tb-ai-nav-sep{height:1px;background:#F1F5F9;margin:6px 6px;}',
+      '.tb-ai-nav-foot{padding:10px 14px;border-top:1px solid #F1F5F9;font-size:11px;color:#64748B;line-height:1.4;}',
+
+      '.tb-ai-main{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden;background:#FFFFFF;}',
+
+      // Sub-bar
+      '.tb-ai-ro-bar{background:#FFFFFF;border-bottom:1px solid #F1F5F9;color:#475569;padding:7px 14px;font-size:11.5px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;flex-shrink:0;}',
+      '.tb-ai-ro-tag{display:inline-flex;align-items:center;gap:6px;color:#334155;}',
+      '.tb-ai-ro-dot{width:7px;height:7px;border-radius:99px;background:#64748B;display:inline-block;}',
+      '.tb-ai-scope-sel{font-size:12px;font-weight:600;color:#0F172A;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:8px;padding:4px 8px;min-height:32px;max-width:100%;}',
+
+      // Toast notice inside main panel
+      '.tb-ai-toast{margin:8px 14px 0;padding:8px 12px;border-radius:9px;background:#F8FAFC;border:1px solid #E2E8F0;color:#1E293B;font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-shrink:0;}',
+      '.tb-ai-err{margin:4px 0;background:#FEF2F2;color:#991B1B;border:1px solid #FECACA;border-radius:10px;padding:10px 12px;font-size:12.5px;font-weight:600;word-break:break-word;}',
+
+      // Chat messages
+      '.tb-ai-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:16px 14px;display:flex;flex-direction:column;gap:12px;background:#FFFFFF;}',
+      '.tb-ai-msg-wrap{display:flex;flex-direction:column;gap:4px;max-width:92%;}',
+      '.tb-ai-msg-wrap.user{align-self:flex-end;align-items:flex-end;}',
+      '.tb-ai-msg-wrap.assistant{align-self:flex-start;align-items:flex-start;}',
+      '.tb-ai-msg{padding:11px 14px;border-radius:14px;font-size:14px;line-height:1.55;white-space:pre-wrap;word-break:break-word;}',
+      '.tb-ai-msg-user{background:#F1F5F9;color:#0F172A;border:1px solid #E2E8F0;font-weight:500;border-bottom-right-radius:4px;}',
+      '.tb-ai-msg-ai{background:#FFFFFF;color:#0F172A;border:1px solid #E2E8F0;font-weight:400;border-bottom-left-radius:4px;box-shadow:0 1px 2px rgba(15,23,42,0.03);}',
+      '.tb-ai-msg-sys{align-self:center;background:#F8FAFC;color:#475569;border:1px solid #E2E8F0;font-size:12.5px;font-weight:500;text-align:center;max-width:92%;padding:12px 14px;border-radius:12px;}',
+      '.tb-ai-msg-meta{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:0 2px;}',
+      '.tb-ai-msg-time{font-size:10.5px;color:#94A3B8;margin-right:4px;}',
+      '.tb-ai-mini-btn{background:#FFFFFF;color:#64748B;border:1px solid #E2E8F0;border-radius:7px;padding:3px 7px;font-size:11px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:4px;min-height:26px;}',
+      '.tb-ai-mini-btn:hover{background:#F8FAFC;color:#0F172A;border-color:#CBD5E1;}',
+      '.tb-ai-mini-btn.active{background:#F1F5F9;color:#0F172A;border-color:#94A3B8;}',
+
+      // Chips & composer
+      '.tb-ai-chips{padding:8px 14px 2px;display:flex;gap:6px;flex-wrap:wrap;background:#FFFFFF;border-top:1px solid #F1F5F9;flex-shrink:0;}',
+      '.tb-ai-chip{background:#FFFFFF;color:#334155;border:1px solid #E2E8F0;border-radius:9px;padding:6px 10px;font-size:12px;font-weight:600;cursor:pointer;min-height:32px;transition:background .14s ease;}',
+      '.tb-ai-chip:hover{background:#F1F5F9;color:#0F172A;}',
+      '.tb-ai-foot{padding:10px 12px max(10px,env(safe-area-inset-bottom));background:#FFFFFF;display:flex;gap:8px;align-items:flex-end;flex-shrink:0;}',
+      '.tb-ai-input{flex:1;border:1px solid #CBD5E1;border-radius:12px;padding:10px 12px;font-size:15px;font-family:inherit;resize:none;min-height:44px;max-height:112px;color:#0F172A;background:#FFFFFF;line-height:1.4;}',
+      '.tb-ai-input:focus{outline:none;border-color:#475569;box-shadow:0 0 0 2px rgba(71,85,105,0.12);}',
+      '.tb-ai-send{background:#0F172A;color:#FFFFFF;border:none;border-radius:12px;padding:10px 15px;font-size:13px;font-weight:700;cursor:pointer;white-space:nowrap;min-height:44px;display:inline-flex;align-items:center;justify-content:center;gap:6px;}',
+      '.tb-ai-send:hover{background:#1E293B;}',
+      '.tb-ai-send:disabled{opacity:0.45;cursor:not-allowed;}',
+      '.tb-ai-mic{background:#FFFFFF;color:#475569;border:1px solid #CBD5E1;border-radius:12px;width:44px;height:44px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;}',
+      '.tb-ai-mic:hover{background:#F8FAFC;color:#0F172A;}',
+      '.tb-ai-mic.recording{background:#FEF2F2;color:#991B1B;border-color:#FCA5A5;}',
+
+      // Secondary views (History, Search, Saved, Reports, Voice, Language)
+      '.tb-ai-view{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:16px 14px;display:flex;flex-direction:column;gap:12px;background:#FFFFFF;}',
+      '.tb-ai-view-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid #F1F5F9;}',
+      '.tb-ai-view-title{font-size:15.5px;font-weight:700;color:#0F172A;}',
+      '.tb-ai-view-sub{font-size:12px;color:#64748B;margin-top:2px;}',
+      '.tb-ai-search-box{width:100%;border:1px solid #CBD5E1;border-radius:10px;padding:10px 12px;font-size:15px;color:#0F172A;background:#FFFFFF;}',
+      '.tb-ai-search-box:focus{outline:none;border-color:#475569;}',
+      '.tb-ai-card{background:#FFFFFF;border:1px solid #E2E8F0;border-radius:12px;padding:12px 13px;display:flex;flex-direction:column;gap:6px;transition:border-color .14s ease,background .14s ease;}',
+      '.tb-ai-card:hover{border-color:#CBD5E1;background:#FAFAFA;}',
+      '.tb-ai-card.active{border-color:#64748B;background:#F8FAFC;}',
+      '.tb-ai-card-row{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;}',
+      '.tb-ai-card-title{font-size:13.5px;font-weight:700;color:#0F172A;word-break:break-word;}',
+      '.tb-ai-card-preview{font-size:12.5px;color:#475569;line-height:1.45;word-break:break-word;}',
+      '.tb-ai-card-meta{font-size:11px;color:#64748B;display:flex;align-items:center;gap:8px;flex-wrap:wrap;}',
+      '.tb-ai-badge{font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:6px;background:#F1F5F9;color:#334155;border:1px solid #E2E8F0;}',
+      '.tb-ai-kpi-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}',
+      '@media(min-width:600px){.tb-ai-kpi-grid{grid-template-columns:repeat(4,minmax(0,1fr));}}',
+      '.tb-ai-kpi{background:#FFFFFF;border:1px solid #E2E8F0;border-radius:11px;padding:11px 12px;}',
+      '.tb-ai-kpi-lbl{font-size:11px;font-weight:600;color:#64748B;}',
+      '.tb-ai-kpi-val{font-size:20px;font-weight:800;color:#0F172A;margin-top:3px;}',
+      '.tb-ai-toggle-row{display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid #E2E8F0;border-radius:12px;padding:12px 13px;background:#FFFFFF;}',
+      '.tb-ai-toggle-btn{min-width:62px;min-height:34px;border-radius:9px;border:1px solid #CBD5E1;background:#FFFFFF;color:#475569;font-size:12px;font-weight:700;cursor:pointer;padding:0 12px;}',
+      '.tb-ai-toggle-btn.on{background:#0F172A;color:#FFFFFF;border-color:#0F172A;}',
+      '.tb-ai-opt-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}',
+      '.tb-ai-opt-card{border:1px solid #E2E8F0;border-radius:12px;padding:13px;background:#FFFFFF;color:#0F172A;text-align:left;cursor:pointer;display:flex;flex-direction:column;gap:4px;}',
+      '.tb-ai-opt-card.active{border:2px solid #0F172A;background:#F8FAFC;}',
+      '.tb-ai-btn-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}',
+      '.tb-ai-sec-btn{background:#FFFFFF;color:#0F172A;border:1px solid #CBD5E1;border-radius:9px;padding:7px 12px;font-size:12.5px;font-weight:600;cursor:pointer;min-height:36px;display:inline-flex;align-items:center;gap:6px;}',
+      '.tb-ai-sec-btn:hover{background:#F1F5F9;}',
+      '.tb-ai-sec-btn.danger{color:#991B1B;border-color:#FECACA;}',
+      '.tb-ai-sec-btn.danger:hover{background:#FEF2F2;}',
+      '.tb-ai-empty{padding:28px 16px;text-align:center;color:#64748B;font-size:13px;line-height:1.5;border:1px dashed #E2E8F0;border-radius:12px;background:#FFFFFF;}',
+      '.tb-ai-range{width:100%;accent-color:#0F172A;}',
+
+      // Locked gate
+      '.tb-ai-gate{padding:24px 20px;display:flex;flex-direction:column;gap:12px;background:#FFFFFF;overflow-y:auto;max-width:460px;width:100%;margin:auto;}',
       '.tb-ai-gate-lbl{font-size:12.5px;font-weight:700;color:#1E293B;}',
-      '.tb-ai-gate-desc{font-size:12.5px;color:#475569;line-height:1.45;}',
-      '.tb-ai-gate-inp{width:100%;box-sizing:border-box;border:1.5px solid #CBD5E1;border-radius:10px;padding:11px 12px;font-size:16px;color:#0F172A;background:#FFFFFF;}',
-      '.tb-ai-gate-inp:focus{outline:none;border-color:#1D4ED8;}',
+      '.tb-ai-gate-desc{font-size:13px;color:#475569;line-height:1.5;}',
+      '.tb-ai-gate-inp{width:100%;border:1px solid #CBD5E1;border-radius:10px;padding:11px 12px;font-size:16px;color:#0F172A;background:#FFFFFF;}',
+      '.tb-ai-gate-inp:focus{outline:none;border-color:#475569;}',
+
+      // Confirmation modal inside panel
+      '.tb-ai-confirm-ov{position:absolute;inset:0;background:rgba(15,23,42,0.32);z-index:40;display:flex;align-items:center;justify-content:center;padding:14px;}',
+      '.tb-ai-confirm-card{width:100%;max-width:380px;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:14px;padding:18px;box-shadow:0 20px 44px rgba(15,23,42,0.18);display:flex;flex-direction:column;gap:12px;}',
+      '.tb-ai-confirm-title{font-size:15px;font-weight:700;color:#0F172A;}',
+      '.tb-ai-confirm-desc{font-size:13px;color:#475569;line-height:1.45;}',
+      '.tb-ai-chk-row{display:flex;align-items:center;gap:8px;font-size:12.5px;color:#334155;cursor:pointer;}',
     ].join('\n');
     var styleEl = document.createElement('style');
     styleEl.id = 'tb-admin-ai-style';
@@ -124,11 +716,46 @@
     return Boolean(memToken && memExpiresAt > Date.now() + 10000);
   }
 
+  function stopSpeaking() {
+    memSpeakingMsgId = '';
+    memSpeechPaused = false;
+    try {
+      if (memAudioEl) {
+        memAudioEl.pause();
+        memAudioEl.currentTime = 0;
+        memAudioEl = null;
+      }
+    } catch (eA) {}
+    try {
+      if (window.speechSynthesis) window.speechSynthesis.cancel();
+    } catch (eS) {}
+  }
+
+  function stopRecording() {
+    memVoiceRecording = false;
+    try {
+      if (memRecognition) {
+        memRecognition.stop();
+        memRecognition = null;
+      }
+    } catch (eR) {}
+  }
+
   function clearMemSession(notifyServer) {
     var oldTok = memToken;
     memToken = '';
     memExpiresAt = 0;
+    memConversationId = '';
+    memConversationTitle = '';
     memHistory = [];
+    memConversations = [];
+    memBookmarks = [];
+    memBookmarkMsgIds = {};
+    memDailyReport = null;
+    memSearchResults = null;
+    memConfirmState = null;
+    stopSpeaking();
+    stopRecording();
     if (notifyServer && oldTok) {
       try {
         fetchApi('/api/admin-ai/logout', {
@@ -140,63 +767,471 @@
   }
 
   function safeClose() {
+    stopSpeaking();
+    stopRecording();
     if (backdropEl && backdropEl.parentNode) backdropEl.parentNode.removeChild(backdropEl);
     backdropEl = null;
     panelEl = null;
+    drawerEl = null;
+    drawerShadeEl = null;
+    mainAreaEl = null;
   }
 
+  function getClientMeta() {
+    try {
+      if (typeof getMetaFn === 'function') return getMetaFn() || {};
+    } catch (e) {}
+    return {
+      userEmail: '',
+      isOnline: navigator.onLine !== false,
+      syncStatus: 'local',
+      totalTables: 0,
+      totalRows: 0,
+      lastSyncText: '',
+    };
+  }
+
+  // ---- Server Sync Helpers (Real Data Only) ----
+  function syncBookmarkMap() {
+    var map = {};
+    for (var i = 0; i < memBookmarks.length; i++) {
+      var b = memBookmarks[i];
+      if (b && b.messageId) map[b.messageId] = b.id;
+    }
+    memBookmarkMsgIds = map;
+  }
+
+  function loadConversations(query, onDone) {
+    if (!hasValidMemToken()) return;
+    var url = '/api/admin-ai/conversations' + (query ? '?q=' + encodeURIComponent(query) : '');
+    fetchApi(url, { headers: authHeaders(false), cache: 'no-store' })
+      .then(parseJsonResponse)
+      .then(function (res) {
+        if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+        if (res.data && res.data.ok && Array.isArray(res.data.conversations)) {
+          if (query) memSearchResults = res.data.conversations;
+          else memConversations = res.data.conversations;
+        }
+        if (onDone) onDone(res);
+      })
+      .catch(function () {
+        if (onDone) onDone({ ok: false });
+      });
+  }
+
+  function loadBookmarks(query, onDone) {
+    if (!hasValidMemToken()) return;
+    var url = '/api/admin-ai/bookmarks' + (query ? '?q=' + encodeURIComponent(query) : '');
+    fetchApi(url, { headers: authHeaders(false), cache: 'no-store' })
+      .then(parseJsonResponse)
+      .then(function (res) {
+        if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+        if (res.data && res.data.ok && Array.isArray(res.data.bookmarks)) {
+          if (!query) {
+            memBookmarks = res.data.bookmarks;
+            syncBookmarkMap();
+          }
+          if (onDone) onDone(res.data.bookmarks);
+          return;
+        }
+        if (onDone) onDone([]);
+      })
+      .catch(function () {
+        if (onDone) onDone(null);
+      });
+  }
+
+  function loadPreferences(onDone) {
+    if (!hasValidMemToken()) return;
+    fetchApi('/api/admin-ai/preferences', { headers: authHeaders(false), cache: 'no-store' })
+      .then(parseJsonResponse)
+      .then(function (res) {
+        if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+        if (res.data && res.data.ok && res.data.preferences) {
+          var p = res.data.preferences;
+          memPrefs.language = p.language === 'am' ? 'am' : 'en';
+          memPrefs.voiceInputEnabled = p.voiceInputEnabled !== false;
+          memPrefs.voiceOutputEnabled = Boolean(p.voiceOutputEnabled);
+          memPrefs.voiceLang = p.voiceLang === 'en' ? 'en' : 'am';
+          memPrefs.voiceRate = Number(p.voiceRate) || 1;
+          saveCachedLang(memPrefs.language);
+        }
+        if (onDone) onDone();
+      })
+      .catch(function () {
+        if (onDone) onDone();
+      });
+  }
+
+  function savePreferences(patch, toastTxt) {
+    var keys = Object.keys(patch || {});
+    for (var i = 0; i < keys.length; i++) memPrefs[keys[i]] = patch[keys[i]];
+    if (patch.language) saveCachedLang(patch.language);
+    if (!hasValidMemToken()) {
+      renderAppShell(toastTxt);
+      return;
+    }
+    fetchApi('/api/admin-ai/preferences', {
+      method: 'POST',
+      headers: authHeaders(true),
+      body: JSON.stringify(memPrefs),
+    })
+      .then(parseJsonResponse)
+      .then(function (res) {
+        if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+        renderAppShell(toastTxt || '');
+      })
+      .catch(function () {
+        renderAppShell(t('netErr'));
+      });
+  }
+
+  function saveCurrentConversationIfNeeded(onDone) {
+    if (!hasValidMemToken() || memHistory.length === 0) {
+      if (onDone) onDone();
+      return;
+    }
+    fetchApi('/api/admin-ai/conversations', {
+      method: 'POST',
+      headers: authHeaders(true),
+      body: JSON.stringify({
+        id: memConversationId || undefined,
+        title: memConversationTitle || undefined,
+        language: memPrefs.language,
+        messages: memHistory,
+      }),
+    })
+      .then(parseJsonResponse)
+      .then(function (res) {
+        if (res.data && res.data.ok && res.data.conversation) {
+          memConversationId = res.data.conversation.id;
+          memConversationTitle = res.data.conversation.title;
+        }
+        if (onDone) onDone();
+      })
+      .catch(function () {
+        if (onDone) onDone();
+      });
+  }
+
+  function openConversationById(id) {
+    if (!hasValidMemToken() || !id) return;
+    stopSpeaking();
+    fetchApi('/api/admin-ai/conversations/' + encodeURIComponent(id), {
+      headers: authHeaders(false),
+      cache: 'no-store',
+    })
+      .then(parseJsonResponse)
+      .then(function (res) {
+        if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+        if (!res.data || !res.data.ok || !res.data.conversation) {
+          renderAppShell((res.data && res.data.error) || 'Could not open conversation.');
+          return;
+        }
+        var c = res.data.conversation;
+        memConversationId = c.id;
+        memConversationTitle = c.title || '';
+        memHistory = Array.isArray(c.messages) ? c.messages.slice() : [];
+        memView = 'chat';
+        if (!isDesktopLayout()) memMenuOpen = false;
+        renderAppShell();
+      })
+      .catch(function () {
+        renderAppShell(t('netErr'));
+      });
+  }
+
+  function loadDailyReports(days, onDone) {
+    if (!hasValidMemToken()) return;
+    memReportLoading = true;
+    memReportError = '';
+    memReportDays = days || memReportDays || 7;
+    renderMainArea();
+    fetchApi('/api/admin-ai/daily-reports?days=' + encodeURIComponent(String(memReportDays)), {
+      headers: authHeaders(false),
+      cache: 'no-store',
+    })
+      .then(parseJsonResponse)
+      .then(function (res) {
+        memReportLoading = false;
+        if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+        if (!res.data || !res.data.ok || !res.data.report) {
+          memReportError = (res.data && res.data.error) || 'Could not load report.';
+        } else {
+          memDailyReport = res.data.report;
+        }
+        renderMainArea();
+        if (onDone) onDone();
+      })
+      .catch(function () {
+        memReportLoading = false;
+        memReportError = t('netErr');
+        renderMainArea();
+      });
+  }
+
+  function toggleBookmarkForMessage(idx) {
+    var msg = memHistory[idx];
+    if (!msg || msg.role !== 'assistant') return;
+    var existingBmId = memBookmarkMsgIds[msg.id];
+    if (existingBmId) {
+      fetchApi('/api/admin-ai/bookmarks/' + encodeURIComponent(existingBmId), {
+        method: 'DELETE',
+        headers: authHeaders(false),
+      })
+        .then(parseJsonResponse)
+        .then(function (res) {
+          if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+          memBookmarks = memBookmarks.filter(function (b) { return b.id !== existingBmId && b.messageId !== msg.id; });
+          syncBookmarkMap();
+          renderMainArea();
+        })
+        .catch(function () {});
+      return;
+    }
+    var prevQ = '';
+    for (var i = idx - 1; i >= 0; i--) {
+      if (memHistory[i] && memHistory[i].role === 'user') {
+        prevQ = memHistory[i].text;
+        break;
+      }
+    }
+    fetchApi('/api/admin-ai/bookmarks', {
+      method: 'POST',
+      headers: authHeaders(true),
+      body: JSON.stringify({
+        conversationId: memConversationId || '',
+        conversationTitle: memConversationTitle || (prevQ ? prevQ.slice(0, 48) : 'Conversation'),
+        messageId: msg.id,
+        question: prevQ,
+        answer: msg.text,
+      }),
+    })
+      .then(parseJsonResponse)
+      .then(function (res) {
+        if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+        if (res.data && res.data.ok && res.data.bookmark) {
+          if (!res.data.duplicate) memBookmarks.unshift(res.data.bookmark);
+          syncBookmarkMap();
+          renderMainArea();
+        }
+      })
+      .catch(function () {});
+  }
+
+  // ---- Voice Helpers (Backend Amharic TTS + Device Fallback + SpeechRecognition) ----
+  function speakWithDeviceFallback(text, lang, msgId) {
+    try {
+      if (!window.speechSynthesis) {
+        stopSpeaking();
+        renderMainArea();
+        return;
+      }
+      window.speechSynthesis.cancel();
+      var u = new SpeechSynthesisUtterance(String(text || '').slice(0, 1200));
+      u.lang = lang === 'am' ? 'am-ET' : 'en-US';
+      u.rate = Number(memPrefs.voiceRate) || 1;
+      u.onend = function () {
+        if (memSpeakingMsgId === msgId) {
+          memSpeakingMsgId = '';
+          memSpeechPaused = false;
+          renderMainArea();
+        }
+      };
+      u.onerror = function () {
+        if (memSpeakingMsgId === msgId) {
+          memSpeakingMsgId = '';
+          memSpeechPaused = false;
+          renderMainArea();
+        }
+      };
+      window.speechSynthesis.speak(u);
+    } catch (e) {
+      stopSpeaking();
+      renderMainArea();
+    }
+  }
+
+  function speakText(text, msgId) {
+    if (!text) return;
+    if (memSpeakingMsgId === msgId && memSpeakingMsgId) {
+      stopSpeaking();
+      renderMainArea();
+      return;
+    }
+    stopSpeaking();
+    memSpeakingMsgId = msgId || 'preview';
+    memSpeechPaused = false;
+    renderMainArea();
+
+    var useAm = memPrefs.voiceLang === 'am' || /[\u1200-\u137F]/.test(String(text));
+    if (useAm && hasValidMemToken()) {
+      fetchApi('/api/admin-ai/tts', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({ text: String(text).slice(0, 480) }),
+      })
+        .then(parseJsonResponse)
+        .then(function (res) {
+          if (memSpeakingMsgId !== (msgId || 'preview')) return;
+          if (res.data && res.data.ok && res.data.audioBase64) {
+            try {
+              var audio = new Audio('data:' + (res.data.mimeType || 'audio/wav') + ';base64,' + res.data.audioBase64);
+              audio.playbackRate = Number(memPrefs.voiceRate) || 1;
+              memAudioEl = audio;
+              audio.onended = function () {
+                if (memAudioEl === audio) {
+                  memSpeakingMsgId = '';
+                  memSpeechPaused = false;
+                  memAudioEl = null;
+                  renderMainArea();
+                }
+              };
+              audio.onerror = function () {
+                speakWithDeviceFallback(text, 'am', msgId || 'preview');
+              };
+              audio.play().catch(function () {
+                speakWithDeviceFallback(text, 'am', msgId || 'preview');
+              });
+              return;
+            } catch (ePlay) {}
+          }
+          speakWithDeviceFallback(text, 'am', msgId || 'preview');
+        })
+        .catch(function () {
+          if (memSpeakingMsgId === (msgId || 'preview')) {
+            speakWithDeviceFallback(text, 'am', msgId || 'preview');
+          }
+        });
+      return;
+    }
+    speakWithDeviceFallback(text, useAm ? 'am' : 'en', msgId || 'preview');
+  }
+
+  function togglePauseResumeSpeech() {
+    if (memAudioEl) {
+      if (memAudioEl.paused) {
+        memAudioEl.play().catch(function () {});
+        memSpeechPaused = false;
+      } else {
+        memAudioEl.pause();
+        memSpeechPaused = true;
+      }
+      renderMainArea();
+      return;
+    }
+    try {
+      if (window.speechSynthesis) {
+        if (window.speechSynthesis.paused) {
+          window.speechSynthesis.resume();
+          memSpeechPaused = false;
+        } else {
+          window.speechSynthesis.pause();
+          memSpeechPaused = true;
+        }
+        renderMainArea();
+      }
+    } catch (e) {}
+  }
+
+  function toggleVoiceInput(textareaEl) {
+    if (!memPrefs.voiceInputEnabled) return;
+    if (memVoiceRecording) {
+      stopRecording();
+      renderMainArea();
+      return;
+    }
+    var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      renderAppShell(t('micUnsupported'));
+      return;
+    }
+    try {
+      var rec = new SR();
+      rec.lang = memPrefs.voiceLang === 'am' ? 'am-ET' : 'en-US';
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      memRecognition = rec;
+      memVoiceRecording = true;
+      renderMainArea();
+      rec.onresult = function (ev) {
+        try {
+          var tr = ev.results && ev.results[0] && ev.results[0][0] ? ev.results[0][0].transcript : '';
+          if (tr) {
+            var target = document.getElementById('tb-ai-composer') || textareaEl;
+            if (target) {
+              target.value = (target.value ? target.value + ' ' : '') + tr;
+              target.focus();
+            }
+          }
+        } catch (eR) {}
+      };
+      rec.onerror = function () {
+        memVoiceRecording = false;
+        memRecognition = null;
+        renderMainArea();
+      };
+      rec.onend = function () {
+        memVoiceRecording = false;
+        memRecognition = null;
+        renderMainArea();
+      };
+      rec.start();
+    } catch (eStart) {
+      memVoiceRecording = false;
+      memRecognition = null;
+      renderMainArea();
+    }
+  }
+
+  // ---- Render Locked PIN Gate (White-only) ----
   function renderLockedView(errorMsg) {
     if (!panelEl) return;
     while (panelEl.firstChild) panelEl.removeChild(panelEl.firstChild);
 
     var hdr = el('div', { className: 'tb-ai-hdr' });
-    var titleWrap = el('div');
-    titleWrap.appendChild(el('div', { className: 'tb-ai-title' }, 'Admin AI Assistant'));
-    titleWrap.appendChild(el('div', { className: 'tb-ai-sub' }, 'Isolated Read-Only Add-On'));
+    var titleWrap = el('div', { className: 'tb-ai-title-wrap' });
+    titleWrap.appendChild(el('div', { className: 'tb-ai-title' }, t('lockedTitle')));
+    titleWrap.appendChild(el('div', { className: 'tb-ai-sub' }, t('lockedSub')));
     hdr.appendChild(titleWrap);
-    var closeBtn = el('button', { type: 'button', className: 'tb-ai-icon-btn' }, 'Close');
+    var closeBtn = el('button', { type: 'button', className: 'tb-ai-icon-btn', 'aria-label': t('close') });
+    closeBtn.appendChild(svgIcon('close', 16));
+    closeBtn.appendChild(el('span', null, t('close')));
     closeBtn.onclick = safeClose;
     hdr.appendChild(closeBtn);
     panelEl.appendChild(hdr);
 
     var gate = el('div', { className: 'tb-ai-gate' });
     var hasPasscodeOption = memAuthMode === 'cyber_pin_or_passcode';
-    var descTxt = hasPasscodeOption
-      ? 'Enter your TableBot Cyber Security PIN (or ADMIN_PASSCODE from Settings > Secrets) to open the isolated read-only Admin AI Assistant.'
-      : 'Verify your TableBot Cyber Security PIN to open the isolated read-only AI Assistant. It never modifies Supabase tables, customer records, formulas, settings, or existing authentication.';
-    gate.appendChild(el('div', { className: 'tb-ai-gate-desc' }, descTxt));
+    gate.appendChild(el('div', { className: 'tb-ai-gate-desc' }, hasPasscodeOption ? t('pinDescBoth') : t('pinDescCyber')));
 
-    if (errorMsg) {
-      gate.appendChild(el('div', { className: 'tb-ai-err' }, errorMsg));
-    }
+    if (errorMsg) gate.appendChild(el('div', { className: 'tb-ai-err' }, errorMsg));
 
-    var lblText = hasPasscodeOption
-      ? 'TableBot Cyber Security PIN (or Admin Passcode)'
-      : 'TableBot Cyber Security PIN';
-    gate.appendChild(el('label', { className: 'tb-ai-gate-lbl', for: 'tb-ai-pin-inp' }, lblText));
+    gate.appendChild(el('label', { className: 'tb-ai-gate-lbl', for: 'tb-ai-pin-inp' }, hasPasscodeOption ? t('pinLblBoth') : t('pinLblCyber')));
 
     var inp = el('input', {
       id: 'tb-ai-pin-inp',
       type: 'password',
       className: 'tb-ai-gate-inp',
-      placeholder: 'Enter Cyber Security PIN',
+      placeholder: t('pinPlaceholder'),
       autocomplete: 'off',
     });
     gate.appendChild(inp);
 
-    var unlockBtn = el('button', { type: 'button', className: 'tb-ai-send' }, 'Verify & Open Read-Only AI');
+    var unlockBtn = el('button', { type: 'button', className: 'tb-ai-send' }, t('verifyBtn'));
     var doUnlock = function () {
       var code = String(inp.value || '').trim();
       if (!code) {
-        renderLockedView('Please enter your Cyber Security PIN.');
+        renderLockedView(t('pinRequired'));
         return;
       }
       unlockBtn.disabled = true;
-      unlockBtn.textContent = 'Verifying…';
+      unlockBtn.textContent = t('verifyingBtn');
+      var meta = getClientMeta();
       fetchApi('/api/admin-ai/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: code }),
+        body: JSON.stringify({ passcode: code, userEmail: meta.userEmail || '' }),
       })
         .then(parseJsonResponse)
         .then(function (res) {
@@ -206,14 +1241,26 @@
           }
           memToken = res.data.token;
           memExpiresAt = Number(res.data.expiresAt) || (Date.now() + 3600000);
+          memIsAdmin = res.data.isAdmin !== false;
+          memOwnerLabel = res.data.ownerLabel || '';
           memAiConfigured = res.data.aiConfigured !== false;
-          renderChatView();
+          if (res.data.preferences) {
+            var p = res.data.preferences;
+            memPrefs.language = p.language === 'am' ? 'am' : 'en';
+            memPrefs.voiceInputEnabled = p.voiceInputEnabled !== false;
+            memPrefs.voiceOutputEnabled = Boolean(p.voiceOutputEnabled);
+            memPrefs.voiceLang = p.voiceLang === 'en' ? 'en' : 'am';
+            memPrefs.voiceRate = Number(p.voiceRate) || 1;
+            saveCachedLang(memPrefs.language);
+          }
+          memMenuOpen = isDesktopLayout();
+          memView = 'chat';
+          renderAppShell();
+          loadConversations('', function () { if (memView === 'history') renderMainArea(); });
+          loadBookmarks('', function () { if (memView === 'chat' || memView === 'saved') renderMainArea(); });
         })
         .catch(function () {
-          var netMsg = getApiBase()
-            ? 'Could not reach the TableBot AI backend server right now. Check your connection or confirm the hosted backend is published. TableBot continues working normally.'
-            : 'Could not reach the backend AI endpoint. TableBot continues working normally.';
-          renderLockedView(netMsg);
+          renderLockedView(t('netErr'));
         });
     };
     unlockBtn.onclick = doUnlock;
@@ -224,110 +1271,341 @@
       }
     };
     gate.appendChild(unlockBtn);
+    gate.appendChild(el('div', { style: 'font-size:11.5px;color:#64748B;margin-top:4px;' }, t('tableBotSafe')));
     panelEl.appendChild(gate);
-    setTimeout(function () { try { inp.focus(); } catch (e) {} }, 30);
+    setTimeout(function () { try { inp.focus(); } catch (e) {} }, 40);
   }
 
-  function renderChatView(errorMsg) {
+  // ---- Menu Selection & Drawer Control ----
+  function toggleMenu(forceState) {
+    memMenuOpen = typeof forceState === 'boolean' ? forceState : !memMenuOpen;
+    if (drawerEl) {
+      drawerEl.className = 'tb-ai-drawer' + (memMenuOpen ? ' open' : '');
+    }
+    if (drawerShadeEl) {
+      drawerShadeEl.className = 'tb-ai-drawer-shade' + (memMenuOpen && !isDesktopLayout() ? ' open' : '');
+    }
+  }
+
+  function selectMenuItem(id) {
+    if (!isDesktopLayout()) toggleMenu(false);
+
+    if (id === 'new') {
+      stopSpeaking();
+      saveCurrentConversationIfNeeded(function () {
+        var hadMsgs = memHistory.length > 0;
+        memConversationId = '';
+        memConversationTitle = '';
+        memHistory = [];
+        memView = 'chat';
+        renderAppShell(hadMsgs ? t('newChatSaved') : '');
+        loadConversations('');
+      });
+      return;
+    }
+    if (id === 'history') {
+      memView = 'history';
+      renderAppShell();
+      loadConversations('', function () { if (memView === 'history') renderMainArea(); });
+      return;
+    }
+    if (id === 'search') {
+      memView = 'search';
+      renderAppShell();
+      return;
+    }
+    if (id === 'saved') {
+      memView = 'saved';
+      renderAppShell();
+      loadBookmarks(memBookmarkSearch, function () { if (memView === 'saved') renderMainArea(); });
+      return;
+    }
+    if (id === 'reports') {
+      memView = 'reports';
+      renderAppShell();
+      loadDailyReports(memReportDays);
+      return;
+    }
+    if (id === 'voice') {
+      memView = 'voice';
+      renderAppShell();
+      return;
+    }
+    if (id === 'language') {
+      memView = 'language';
+      renderAppShell();
+      return;
+    }
+    if (id === 'delete_chat') {
+      if (!memConversationId && memHistory.length === 0) {
+        renderAppShell(t('delNoActive'));
+        return;
+      }
+      memConfirmState = {
+        kind: 'single',
+        id: memConversationId,
+        title: memConversationTitle || '',
+      };
+      renderConfirmModal();
+      return;
+    }
+    if (id === 'delete_all') {
+      memConfirmState = { kind: 'all', clearBookmarks: false };
+      renderConfirmModal();
+    }
+  }
+
+  function buildDrawerContent() {
+    if (!drawerEl) return;
+    while (drawerEl.firstChild) drawerEl.removeChild(drawerEl.firstChild);
+
+    var dHdr = el('div', { className: 'tb-ai-drawer-hdr' });
+    dHdr.appendChild(el('div', { className: 'tb-ai-drawer-lbl' }, t('menuTitle')));
+    var dClose = el('button', { type: 'button', className: 'tb-ai-icon-btn tb-sq', 'aria-label': t('menuClose'), style: 'width:32px;min-height:32px;' });
+    dClose.appendChild(svgIcon('close', 16));
+    dClose.onclick = function () { toggleMenu(false); };
+    dHdr.appendChild(dClose);
+    drawerEl.appendChild(dHdr);
+
+    var nav = el('nav', { className: 'tb-ai-nav', 'aria-label': 'AI Assistant Menu' });
+    var items = [
+      { id: 'new', icon: 'plus', label: t('mNewChat'), active: false },
+      { id: 'history', icon: 'history', label: t('mHistory'), active: memView === 'history' },
+      { id: 'search', icon: 'search', label: t('mSearch'), active: memView === 'search' },
+      { id: 'saved', icon: 'bookmark', label: t('mSaved'), active: memView === 'saved' },
+      { id: 'sep1', sep: true },
+      { id: 'reports', icon: 'report', label: t('mReports'), active: memView === 'reports' },
+      { id: 'voice', icon: 'voice', label: t('mVoice'), active: memView === 'voice' },
+      { id: 'language', icon: 'globe', label: t('mLanguage'), active: memView === 'language' },
+      { id: 'sep2', sep: true },
+      { id: 'delete_chat', icon: 'trash', label: t('mDeleteChat'), danger: true },
+      { id: 'delete_all', icon: 'trash', label: t('mDeleteAll'), danger: true },
+    ];
+
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (it.sep) {
+        nav.appendChild(el('div', { className: 'tb-ai-nav-sep' }));
+        continue;
+      }
+      (function (item) {
+        var cls = 'tb-ai-nav-item' + (item.active ? ' active' : '') + (item.danger ? ' danger' : '');
+        var btn = el('button', { type: 'button', className: cls });
+        btn.appendChild(svgIcon(item.icon, 18));
+        btn.appendChild(el('span', null, item.label));
+        btn.onclick = function () { selectMenuItem(item.id); };
+        nav.appendChild(btn);
+      })(it);
+    }
+
+    drawerEl.appendChild(nav);
+    var foot = el('div', { className: 'tb-ai-nav-foot' });
+    foot.appendChild(el('div', { style: 'font-weight:600;color:#334155;' }, memOwnerLabel || 'Admin'));
+    foot.appendChild(el('div', null, t('tableBotSafe')));
+    drawerEl.appendChild(foot);
+  }
+
+  // ---- Main Shell ----
+  function renderAppShell(toastMsg) {
     if (!panelEl) return;
     while (panelEl.firstChild) panelEl.removeChild(panelEl.firstChild);
 
+    // Header
     var hdr = el('div', { className: 'tb-ai-hdr' });
-    var titleWrap = el('div');
-    titleWrap.appendChild(el('div', { className: 'tb-ai-title' }, 'Admin AI Assistant'));
-    titleWrap.appendChild(el('div', { className: 'tb-ai-sub' }, 'Read-Only · Stateless · PII-Masked'));
-    hdr.appendChild(titleWrap);
+    var hLeft = el('div', { className: 'tb-ai-hdr-left' });
+    var menuBtn = el('button', { type: 'button', className: 'tb-ai-icon-btn tb-sq', 'aria-label': t('menuOpen') });
+    menuBtn.appendChild(svgIcon('menu', 20));
+    menuBtn.onclick = function () { toggleMenu(); };
+    hLeft.appendChild(menuBtn);
 
-    var hdrBtns = el('div', { className: 'tb-ai-hdr-btns' });
-    var clrBtn = el('button', { type: 'button', className: 'tb-ai-icon-btn' }, 'Clear');
-    clrBtn.onclick = function () { memHistory = []; renderChatView(); };
-    var lockBtn = el('button', { type: 'button', className: 'tb-ai-icon-btn' }, 'Lock');
+    var titleWrap = el('div', { className: 'tb-ai-title-wrap' });
+    titleWrap.appendChild(el('div', { className: 'tb-ai-title' }, t('appTitle')));
+    titleWrap.appendChild(el('div', { className: 'tb-ai-sub' }, memConversationTitle && memView === 'chat' ? memConversationTitle : t('appSub')));
+    hLeft.appendChild(titleWrap);
+    hdr.appendChild(hLeft);
+
+    var hBtns = el('div', { className: 'tb-ai-hdr-btns' });
+    if (memView !== 'chat') {
+      var backChat = el('button', { type: 'button', className: 'tb-ai-icon-btn' });
+      backChat.appendChild(svgIcon('chat', 15));
+      backChat.appendChild(el('span', null, 'Chat'));
+      backChat.onclick = function () { memView = 'chat'; renderAppShell(); };
+      hBtns.appendChild(backChat);
+    }
+    var lockBtn = el('button', { type: 'button', className: 'tb-ai-icon-btn tb-sq', title: t('lock'), 'aria-label': t('lock') });
+    lockBtn.appendChild(svgIcon('lock', 16));
     lockBtn.onclick = function () { clearMemSession(true); renderLockedView(); };
-    var closeBtn = el('button', { type: 'button', className: 'tb-ai-icon-btn' }, 'Close');
+    hBtns.appendChild(lockBtn);
+    var closeBtn = el('button', { type: 'button', className: 'tb-ai-icon-btn tb-sq', title: t('close'), 'aria-label': t('close') });
+    closeBtn.appendChild(svgIcon('close', 18));
     closeBtn.onclick = safeClose;
-    hdrBtns.appendChild(clrBtn);
-    hdrBtns.appendChild(lockBtn);
-    hdrBtns.appendChild(closeBtn);
-    hdr.appendChild(hdrBtns);
+    hBtns.appendChild(closeBtn);
+    hdr.appendChild(hBtns);
     panelEl.appendChild(hdr);
 
+    // Shell container
+    var shell = el('div', { className: 'tb-ai-shell' });
+    drawerShadeEl = el('div', { className: 'tb-ai-drawer-shade' + (memMenuOpen && !isDesktopLayout() ? ' open' : '') });
+    drawerShadeEl.onclick = function () { toggleMenu(false); };
+    shell.appendChild(drawerShadeEl);
+
+    drawerEl = el('aside', { className: 'tb-ai-drawer' + (memMenuOpen ? ' open' : '') });
+    buildDrawerContent();
+    shell.appendChild(drawerEl);
+
+    mainAreaEl = el('div', { className: 'tb-ai-main' });
+    shell.appendChild(mainAreaEl);
+    panelEl.appendChild(shell);
+
+    renderMainArea(toastMsg);
+    if (memConfirmState) renderConfirmModal();
+  }
+
+  function renderMainArea(toastMsg) {
+    if (!mainAreaEl) return;
+    while (mainAreaEl.firstChild) mainAreaEl.removeChild(mainAreaEl.firstChild);
+
+    if (toastMsg) {
+      var toast = el('div', { className: 'tb-ai-toast' });
+      toast.appendChild(el('span', null, toastMsg));
+      var tClose = el('button', { type: 'button', className: 'tb-ai-mini-btn', style: 'border:none;padding:2px;' });
+      tClose.appendChild(svgIcon('close', 13));
+      tClose.onclick = function () { if (toast.parentNode) toast.parentNode.removeChild(toast); };
+      toast.appendChild(tClose);
+      mainAreaEl.appendChild(toast);
+    }
+
+    if (memView === 'history') renderHistoryView();
+    else if (memView === 'search') renderSearchView();
+    else if (memView === 'saved') renderSavedAnswersView();
+    else if (memView === 'reports') renderDailyReportsView();
+    else if (memView === 'voice') renderVoiceSettingsView();
+    else if (memView === 'language') renderLanguageView();
+    else renderChatView();
+  }
+
+  // ---- View 1: Chat ----
+  function renderChatView() {
     var roBar = el('div', { className: 'tb-ai-ro-bar' });
-    roBar.appendChild(el('span', null, 'Read-Only Mode · No DB Writes'));
+    var roTag = el('span', { className: 'tb-ai-ro-tag' });
+    roTag.appendChild(el('span', { className: 'tb-ai-ro-dot' }));
+    roTag.appendChild(el('span', null, t('roLabel')));
+    roBar.appendChild(roTag);
+
     var scopeSel = el('select', { className: 'tb-ai-scope-sel', 'aria-label': 'Data privacy scope' });
     var scopes = [
-      { value: 'summary', label: 'Summary Only (Safest)' },
-      { value: 'table_sample', label: 'Active Table Sample (PII Masked)' },
-      { value: 'activity', label: 'Activity & Security Counts' },
+      { value: 'summary', label: t('scopeSummary') },
+      { value: 'table_sample', label: t('scopeSample') },
+      { value: 'activity', label: t('scopeActivity') },
     ];
     for (var si = 0; si < scopes.length; si++) {
-      var opt = el('option', { value: scopes[si].value }, scopes[si].label);
-      if (scopes[si].value === memScope) opt.selected = true;
+      var opt = el('option', { value: scopes[si].value, selected: scopes[si].value === memScope }, scopes[si].label);
       scopeSel.appendChild(opt);
     }
     scopeSel.onchange = function () { memScope = scopeSel.value || 'summary'; };
     roBar.appendChild(scopeSel);
-    panelEl.appendChild(roBar);
+    mainAreaEl.appendChild(roBar);
 
     var body = el('div', { className: 'tb-ai-body' });
     if (!memAiConfigured) {
-      body.appendChild(
-        el(
-          'div',
-          { className: 'tb-ai-msg tb-ai-msg-sys' },
-          'Server AI is not configured yet. Add the server AI secret in Settings > Secrets to enable responses.',
-        ),
-      );
+      body.appendChild(el('div', { className: 'tb-ai-msg-sys' }, t('aiMissing')));
     } else if (memHistory.length === 0) {
-      body.appendChild(
-        el(
-          'div',
-          { className: 'tb-ai-msg tb-ai-msg-sys' },
-          'Ask a question in English or አማርኛ. Data stays read-only, sensitive fields are masked, and nothing is saved on the AI server.',
-        ),
-      );
+      body.appendChild(el('div', { className: 'tb-ai-msg-sys' }, t('emptyChat')));
     }
 
     for (var i = 0; i < memHistory.length; i++) {
-      var item = memHistory[i];
-      var cls = item.role === 'user' ? 'tb-ai-msg tb-ai-msg-user' : 'tb-ai-msg tb-ai-msg-ai';
-      body.appendChild(el('div', { className: cls }, item.text));
+      (function (idx) {
+        var item = memHistory[idx];
+        var wrap = el('div', { className: 'tb-ai-msg-wrap ' + item.role });
+        var bubble = el('div', { className: 'tb-ai-msg ' + (item.role === 'user' ? 'tb-ai-msg-user' : 'tb-ai-msg-ai') }, item.text);
+        wrap.appendChild(bubble);
+
+        var metaBar = el('div', { className: 'tb-ai-msg-meta' });
+        if (item.timestamp) metaBar.appendChild(el('span', { className: 'tb-ai-msg-time' }, fmtDateTime(item.timestamp)));
+
+        if (item.role === 'assistant') {
+          var isSaved = Boolean(memBookmarkMsgIds[item.id]);
+          var bmBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn' + (isSaved ? ' active' : '') });
+          bmBtn.appendChild(svgIcon(isSaved ? 'bookmarkFilled' : 'bookmark', 12));
+          bmBtn.appendChild(el('span', null, isSaved ? t('saved') : t('save')));
+          bmBtn.onclick = function () { toggleBookmarkForMessage(idx); };
+          metaBar.appendChild(bmBtn);
+
+          var isSpk = memSpeakingMsgId === item.id;
+          var spkBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn' + (isSpk ? ' active' : '') });
+          spkBtn.appendChild(svgIcon(isSpk ? 'stop' : 'speaker', 12));
+          spkBtn.appendChild(el('span', null, isSpk ? t('stop') : t('listen')));
+          spkBtn.onclick = function () { speakText(item.text, item.id); };
+          metaBar.appendChild(spkBtn);
+
+          var cpBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn' });
+          cpBtn.appendChild(svgIcon('copy', 12));
+          cpBtn.appendChild(el('span', null, t('copy')));
+          cpBtn.onclick = function () {
+            try {
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(item.text).then(function () {
+                  cpBtn.lastChild.textContent = t('copied');
+                  setTimeout(function () { if (cpBtn.lastChild) cpBtn.lastChild.textContent = t('copy'); }, 1400);
+                }).catch(function () {});
+              }
+            } catch (eCp) {}
+          };
+          metaBar.appendChild(cpBtn);
+        }
+        wrap.appendChild(metaBar);
+        body.appendChild(wrap);
+      })(i);
     }
 
     if (memSending) {
-      body.appendChild(el('div', { className: 'tb-ai-msg tb-ai-msg-sys' }, 'Analyzing read-only snapshot…'));
+      body.appendChild(el('div', { className: 'tb-ai-msg-sys' }, t('thinking')));
     }
-    if (errorMsg) {
-      body.appendChild(el('div', { className: 'tb-ai-err' }, errorMsg));
-    }
-    panelEl.appendChild(body);
+    mainAreaEl.appendChild(body);
 
     var chips = el('div', { className: 'tb-ai-chips' });
     var quickPrompts = [
-      { label: 'Summarize Table', text: 'Summarize the active table structure, row count, columns, and key totals.' },
-      { label: 'Explain Formulas', text: 'Explain what each formula column in the active table calculates.' },
-      { label: 'Data Checks', text: 'Suggest read-only data quality checks I should review on this table.' },
-      { label: 'Activity Summary', text: 'Summarize recent workspace user activity and security counts.' },
+      { label: t('chipSum'), text: t('chipSumQ') },
+      { label: t('chipForm'), text: t('chipFormQ') },
+      { label: t('chipCheck'), text: t('chipCheckQ') },
+      { label: t('chipAct'), text: t('chipActQ'), scope: 'activity' },
     ];
     for (var qi = 0; qi < quickPrompts.length; qi++) {
       (function (qp) {
         var b = el('button', { type: 'button', className: 'tb-ai-chip' }, qp.label);
         b.onclick = function () {
-          if (qp.label === 'Activity Summary') memScope = 'activity';
+          if (qp.scope) memScope = qp.scope;
           sendPrompt(qp.text);
         };
         chips.appendChild(b);
       })(quickPrompts[qi]);
     }
-    panelEl.appendChild(chips);
+    mainAreaEl.appendChild(chips);
 
     var foot = el('div', { className: 'tb-ai-foot' });
     var inp = el('textarea', {
+      id: 'tb-ai-composer',
       className: 'tb-ai-input',
-      placeholder: 'Ask Admin AI (English or አማርኛ)…',
+      placeholder: t('askPlaceholder'),
       rows: '1',
     });
-    var sendBtn = el('button', { type: 'button', className: 'tb-ai-send' }, memSending ? 'Sending…' : 'Ask AI');
-    sendBtn.disabled = memSending;
+    foot.appendChild(inp);
+
+    if (memPrefs.voiceInputEnabled) {
+      var micBtn = el('button', {
+        type: 'button',
+        className: 'tb-ai-mic' + (memVoiceRecording ? ' recording' : ''),
+        title: memVoiceRecording ? t('micStop') : t('micStart'),
+        'aria-label': memVoiceRecording ? t('micStop') : t('micStart'),
+      });
+      micBtn.appendChild(svgIcon('voice', 18));
+      micBtn.onclick = function () { toggleVoiceInput(inp); };
+      foot.appendChild(micBtn);
+    }
+
+    var sendBtn = el('button', { type: 'button', className: 'tb-ai-send', disabled: memSending });
+    sendBtn.appendChild(svgIcon('send', 15));
+    sendBtn.appendChild(el('span', null, memSending ? t('sendingBtn') : t('askBtn')));
     var triggerSend = function () {
       var q = String(inp.value || '').trim();
       if (!q || memSending) return;
@@ -341,13 +1619,600 @@
         triggerSend();
       }
     };
-    foot.appendChild(inp);
     foot.appendChild(sendBtn);
-    panelEl.appendChild(foot);
+    mainAreaEl.appendChild(foot);
 
-    body.scrollTop = body.scrollHeight;
+    setTimeout(function () { body.scrollTop = body.scrollHeight; }, 10);
   }
 
+  // ---- View 2: Chat History ----
+  function renderHistoryView() {
+    var view = el('div', { className: 'tb-ai-view' });
+    var hdr = el('div', { className: 'tb-ai-view-hdr' });
+    var hw = el('div');
+    hw.appendChild(el('div', { className: 'tb-ai-view-title' }, t('mHistory')));
+    hw.appendChild(el('div', { className: 'tb-ai-view-sub' }, String(memConversations.length) + ' · ' + (memOwnerLabel || 'Admin')));
+    hdr.appendChild(hw);
+
+    var hAct = el('div', { className: 'tb-ai-btn-row' });
+    var refBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn' });
+    refBtn.appendChild(svgIcon('refresh', 14));
+    refBtn.onclick = function () { loadConversations('', function () { renderMainArea(); }); };
+    hAct.appendChild(refBtn);
+    if (memConversations.length > 0) {
+      var delAllBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn danger' });
+      delAllBtn.appendChild(svgIcon('trash', 14));
+      delAllBtn.appendChild(el('span', null, t('deleteAllBtn')));
+      delAllBtn.onclick = function () {
+        memConfirmState = { kind: 'all', clearBookmarks: false };
+        renderConfirmModal();
+      };
+      hAct.appendChild(delAllBtn);
+    }
+    hdr.appendChild(hAct);
+    view.appendChild(hdr);
+
+    if (memConversations.length === 0) {
+      view.appendChild(el('div', { className: 'tb-ai-empty' }, t('histEmpty')));
+      mainAreaEl.appendChild(view);
+      return;
+    }
+
+    for (var i = 0; i < memConversations.length; i++) {
+      (function (c) {
+        var isActive = c.id === memConversationId;
+        var card = el('div', { className: 'tb-ai-card' + (isActive ? ' active' : '') });
+        var row = el('div', { className: 'tb-ai-card-row' });
+        var titleBtn = el('div', { style: 'cursor:pointer;flex:1;min-width:0;' });
+        titleBtn.appendChild(el('div', { className: 'tb-ai-card-title' }, c.title || 'Conversation'));
+        if (c.preview) titleBtn.appendChild(el('div', { className: 'tb-ai-card-preview' }, c.preview));
+        titleBtn.onclick = function () { openConversationById(c.id); };
+        row.appendChild(titleBtn);
+
+        var delBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn', title: t('deleteBtn'), 'aria-label': t('deleteBtn') });
+        delBtn.appendChild(svgIcon('trash', 13));
+        delBtn.onclick = function (ev) {
+          ev.stopPropagation();
+          memConfirmState = { kind: 'single', id: c.id, title: c.title };
+          renderConfirmModal();
+        };
+        row.appendChild(delBtn);
+        card.appendChild(row);
+
+        var meta = el('div', { className: 'tb-ai-card-meta' });
+        meta.appendChild(el('span', null, fmtDateTime(c.updatedAt || c.createdAt)));
+        meta.appendChild(el('span', { className: 'tb-ai-badge' }, String(c.messageCount || 0) + ' ' + t('histMsgs')));
+        if (isActive) meta.appendChild(el('span', { className: 'tb-ai-badge' }, t('histActive')));
+        card.appendChild(meta);
+
+        var btnRow = el('div', { className: 'tb-ai-btn-row' });
+        var openBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn' }, t('openChat'));
+        openBtn.onclick = function () { openConversationById(c.id); };
+        btnRow.appendChild(openBtn);
+        card.appendChild(btnRow);
+
+        view.appendChild(card);
+      })(memConversations[i]);
+    }
+
+    mainAreaEl.appendChild(view);
+  }
+
+  // ---- View 3: Search Conversations (Amharic & English) ----
+  function renderSearchView() {
+    var view = el('div', { className: 'tb-ai-view' });
+    var hdr = el('div', { className: 'tb-ai-view-hdr' });
+    hdr.appendChild(el('div', { className: 'tb-ai-view-title' }, t('mSearch')));
+    view.appendChild(hdr);
+
+    var sInp = el('input', {
+      type: 'search',
+      className: 'tb-ai-search-box',
+      placeholder: t('searchPlaceholder'),
+      value: memSearchQuery,
+    });
+    sInp.oninput = function () {
+      memSearchQuery = sInp.value;
+      if (searchTimer) clearTimeout(searchTimer);
+      var q = String(memSearchQuery || '').trim();
+      if (!q) {
+        memSearchResults = null;
+        renderSearchResultsContainer(resultsBox);
+        return;
+      }
+      searchTimer = setTimeout(function () {
+        loadConversations(q, function () {
+          renderSearchResultsContainer(resultsBox);
+        });
+      }, 220);
+    };
+    view.appendChild(sInp);
+
+    var resultsBox = el('div', { style: 'display:flex;flex-direction:column;gap:10px;' });
+    renderSearchResultsContainer(resultsBox);
+    view.appendChild(resultsBox);
+    mainAreaEl.appendChild(view);
+    setTimeout(function () { try { sInp.focus(); } catch (e) {} }, 30);
+  }
+
+  function renderSearchResultsContainer(box) {
+    if (!box) return;
+    while (box.firstChild) box.removeChild(box.firstChild);
+    var q = String(memSearchQuery || '').trim();
+    if (!q) {
+      box.appendChild(el('div', { className: 'tb-ai-empty' }, t('searchHint')));
+      return;
+    }
+    var list = memSearchResults || [];
+    if (list.length === 0) {
+      box.appendChild(el('div', { className: 'tb-ai-empty' }, t('searchEmpty')));
+      return;
+    }
+    for (var i = 0; i < list.length; i++) {
+      (function (c) {
+        var card = el('div', { className: 'tb-ai-card', style: 'cursor:pointer;' });
+        card.onclick = function () { openConversationById(c.id); };
+        card.appendChild(el('div', { className: 'tb-ai-card-title' }, c.title));
+        if (c.matchSnippet) card.appendChild(el('div', { className: 'tb-ai-card-preview' }, c.matchSnippet));
+        var meta = el('div', { className: 'tb-ai-card-meta' });
+        var roleLbl = c.matchRole === 'user' ? t('searchRoleUser') : (c.matchRole === 'assistant' ? t('searchRoleAi') : t('searchRoleTitle'));
+        meta.appendChild(el('span', { className: 'tb-ai-badge' }, roleLbl));
+        meta.appendChild(el('span', null, fmtDateTime(c.updatedAt)));
+        card.appendChild(meta);
+        box.appendChild(card);
+      })(list[i]);
+    }
+  }
+
+  // ---- View 4: Saved Answers (Bookmarks) ----
+  function renderSavedAnswersView() {
+    var view = el('div', { className: 'tb-ai-view' });
+    var hdr = el('div', { className: 'tb-ai-view-hdr' });
+    var hw = el('div');
+    hw.appendChild(el('div', { className: 'tb-ai-view-title' }, t('mSaved')));
+    hw.appendChild(el('div', { className: 'tb-ai-view-sub' }, String(memBookmarks.length)));
+    hdr.appendChild(hw);
+    view.appendChild(hdr);
+
+    var sInp = el('input', {
+      type: 'search',
+      className: 'tb-ai-search-box',
+      placeholder: t('savedSearchPh'),
+      value: memBookmarkSearch,
+    });
+    var listBox = el('div', { style: 'display:flex;flex-direction:column;gap:10px;' });
+    sInp.oninput = function () {
+      memBookmarkSearch = sInp.value;
+      if (bookmarkSearchTimer) clearTimeout(bookmarkSearchTimer);
+      bookmarkSearchTimer = setTimeout(function () {
+        renderSavedListInto(listBox);
+      }, 120);
+    };
+    view.appendChild(sInp);
+    renderSavedListInto(listBox);
+    view.appendChild(listBox);
+    mainAreaEl.appendChild(view);
+  }
+
+  function renderSavedListInto(box) {
+    while (box.firstChild) box.removeChild(box.firstChild);
+    var q = String(memBookmarkSearch || '').trim().toLowerCase();
+    var filtered = memBookmarks.filter(function (b) {
+      if (!q) return true;
+      return (
+        String(b.answer || '').toLowerCase().indexOf(q) !== -1 ||
+        String(b.question || '').toLowerCase().indexOf(q) !== -1 ||
+        String(b.conversationTitle || '').toLowerCase().indexOf(q) !== -1
+      );
+    });
+    if (filtered.length === 0) {
+      box.appendChild(el('div', { className: 'tb-ai-empty' }, q ? t('noBookmarkMatch') : t('savedEmpty')));
+      return;
+    }
+    for (var i = 0; i < filtered.length; i++) {
+      (function (b) {
+        var card = el('div', { className: 'tb-ai-card' });
+        if (b.question) card.appendChild(el('div', { className: 'tb-ai-card-title' }, b.question));
+        card.appendChild(el('div', { className: 'tb-ai-card-preview', style: 'white-space:pre-wrap;color:#0F172A;' }, b.answer));
+        var meta = el('div', { className: 'tb-ai-card-meta' });
+        meta.appendChild(el('span', { className: 'tb-ai-badge' }, b.conversationTitle || 'Chat'));
+        meta.appendChild(el('span', null, fmtDateTime(b.createdAt)));
+        card.appendChild(meta);
+
+        var row = el('div', { className: 'tb-ai-btn-row' });
+        if (b.conversationId) {
+          var oBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn' }, t('openChat'));
+          oBtn.onclick = function () { openConversationById(b.conversationId); };
+          row.appendChild(oBtn);
+        }
+        var spkBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn' });
+        var isSpk = memSpeakingMsgId === b.id;
+        spkBtn.appendChild(svgIcon(isSpk ? 'stop' : 'speaker', 12));
+        spkBtn.appendChild(el('span', null, isSpk ? t('stop') : t('listen')));
+        spkBtn.onclick = function () { speakText(b.answer, b.id); };
+        row.appendChild(spkBtn);
+
+        var rmBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn' });
+        rmBtn.appendChild(svgIcon('trash', 12));
+        rmBtn.appendChild(el('span', null, t('remove')));
+        rmBtn.onclick = function () {
+          fetchApi('/api/admin-ai/bookmarks/' + encodeURIComponent(b.id), {
+            method: 'DELETE',
+            headers: authHeaders(false),
+          })
+            .then(parseJsonResponse)
+            .then(function (res) {
+              if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+              memBookmarks = memBookmarks.filter(function (x) { return x.id !== b.id; });
+              syncBookmarkMap();
+              renderMainArea();
+            })
+            .catch(function () {});
+        };
+        row.appendChild(rmBtn);
+        card.appendChild(row);
+        box.appendChild(card);
+      })(filtered[i]);
+    }
+  }
+
+  // ---- View 5: Daily App Health Reports (Admin-only protected) ----
+  function renderDailyReportsView() {
+    var view = el('div', { className: 'tb-ai-view' });
+    var hdr = el('div', { className: 'tb-ai-view-hdr' });
+    var hw = el('div');
+    hw.appendChild(el('div', { className: 'tb-ai-view-title' }, t('repTitle')));
+    hw.appendChild(el('div', { className: 'tb-ai-view-sub' }, t('repAdminOnly')));
+    hdr.appendChild(hw);
+
+    var actRow = el('div', { className: 'tb-ai-btn-row' });
+    var periods = [
+      { d: 1, lbl: t('repPeriod1') },
+      { d: 7, lbl: t('repPeriod7') },
+      { d: 30, lbl: t('repPeriod30') },
+    ];
+    for (var pi = 0; pi < periods.length; pi++) {
+      (function (p) {
+        var pBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn' + (memReportDays === p.d ? ' active' : '') }, p.lbl);
+        pBtn.onclick = function () { loadDailyReports(p.d); };
+        actRow.appendChild(pBtn);
+      })(periods[pi]);
+    }
+    var rBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn', style: 'min-height:30px;padding:4px 9px;' });
+    rBtn.appendChild(svgIcon('refresh', 13));
+    rBtn.onclick = function () { loadDailyReports(memReportDays); };
+    actRow.appendChild(rBtn);
+    hdr.appendChild(actRow);
+    view.appendChild(hdr);
+
+    // Live device status card (always real)
+    var meta = getClientMeta();
+    var devCard = el('div', { className: 'tb-ai-card' });
+    devCard.appendChild(el('div', { className: 'tb-ai-card-title' }, t('repDeviceStatus')));
+    var dGrid = el('div', { className: 'tb-ai-card-meta', style: 'gap:12px;margin-top:2px;' });
+    dGrid.appendChild(el('span', { className: 'tb-ai-badge' }, (meta.isOnline ? t('repOnline') : t('repOffline'))));
+    dGrid.appendChild(el('span', null, t('repSyncState') + ': ' + String(meta.syncStatus || 'local')));
+    dGrid.appendChild(el('span', null, t('repTables') + ': ' + String(meta.totalTables || 0) + ' / ' + String(meta.totalRows || 0)));
+    dGrid.appendChild(el('span', null, t('repClientErrs') + ': ' + String(memClientErrors.length)));
+    devCard.appendChild(dGrid);
+    if (memClientErrors.length > 0) {
+      devCard.appendChild(el('div', { className: 'tb-ai-card-preview' }, memClientErrors[0].message));
+    }
+    view.appendChild(devCard);
+
+    if (memReportLoading) {
+      view.appendChild(el('div', { className: 'tb-ai-empty' }, t('repLoading')));
+      mainAreaEl.appendChild(view);
+      return;
+    }
+    if (memReportError) {
+      view.appendChild(el('div', { className: 'tb-ai-err' }, memReportError));
+      var retry = el('button', { type: 'button', className: 'tb-ai-sec-btn', style: 'align-self:flex-start;' }, t('retry'));
+      retry.onclick = function () { loadDailyReports(memReportDays); };
+      view.appendChild(retry);
+      mainAreaEl.appendChild(view);
+      return;
+    }
+    if (!memDailyReport) {
+      mainAreaEl.appendChild(view);
+      return;
+    }
+
+    var rep = memDailyReport;
+    var kpis = el('div', { className: 'tb-ai-kpi-grid' });
+    var kpiItems = [
+      { lbl: t('repTodayErrors'), val: rep.todaySummary.errorCount },
+      { lbl: t('repSaveIssues'), val: rep.totals.saveIssueCount },
+      { lbl: t('repSyncIssues'), val: rep.totals.syncIssueCount },
+      { lbl: t('repActiveUsers'), val: rep.totals.activeLast15mCount },
+    ];
+    for (var ki = 0; ki < kpiItems.length; ki++) {
+      var kp = el('div', { className: 'tb-ai-kpi' });
+      kp.appendChild(el('div', { className: 'tb-ai-kpi-lbl' }, kpiItems[ki].lbl));
+      kp.appendChild(el('div', { className: 'tb-ai-kpi-val' }, String(kpiItems[ki].val)));
+      kpis.appendChild(kp);
+    }
+    view.appendChild(kpis);
+
+    // Recommendations
+    var recCard = el('div', { className: 'tb-ai-card' });
+    var recTitleRow = el('div', { className: 'tb-ai-card-row' });
+    recTitleRow.appendChild(el('div', { className: 'tb-ai-card-title' }, t('repRecs')));
+    var stLbl = rep.status === 'healthy' ? t('repHealthy') : (rep.status === 'attention' ? t('repAttention') : t('repWarning'));
+    recTitleRow.appendChild(el('span', { className: 'tb-ai-badge' }, stLbl));
+    recCard.appendChild(recTitleRow);
+    var recs = (rep.recommendations && (memPrefs.language === 'am' ? rep.recommendations.am : rep.recommendations.en)) || [];
+    for (var ri = 0; ri < recs.length; ri++) {
+      recCard.appendChild(el('div', { className: 'tb-ai-card-preview' }, '• ' + recs[ri]));
+    }
+    var analyzeBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn', style: 'align-self:flex-start;margin-top:4px;' }, t('repAnalyzeBtn'));
+    analyzeBtn.onclick = function () {
+      memScope = 'activity';
+      memView = 'chat';
+      renderAppShell();
+      var q = memPrefs.language === 'am'
+        ? 'የዛሬውን የመተግበሪያ ጤና ሪፖርት፣ ስህተቶች፣ የSync ሁኔታ እና መፍትሄዎችን አጠቃልልኝ።'
+        : 'Analyze the daily app health report, any errors or sync issues, and give prioritized recommendations.';
+      sendPrompt(q);
+    };
+    recCard.appendChild(analyzeBtn);
+    view.appendChild(recCard);
+
+    // Day-by-day timeline
+    view.appendChild(el('div', { className: 'tb-ai-card-title', style: 'margin-top:4px;' }, t('repDailyLog')));
+    var days = Array.isArray(rep.days) ? rep.days : [];
+    for (var di = 0; di < days.length; di++) {
+      var d = days[di];
+      var dc = el('div', { className: 'tb-ai-card' });
+      var dTop = el('div', { className: 'tb-ai-card-row' });
+      dTop.appendChild(el('div', { className: 'tb-ai-card-title' }, d.date));
+      dTop.appendChild(el('span', { className: 'tb-ai-badge' }, 'E:' + d.errorCount + ' · S:' + d.syncSuccessCount + '/' + d.syncIssueCount));
+      dc.appendChild(dTop);
+      if (!d.highlights || d.highlights.length === 0) {
+        dc.appendChild(el('div', { className: 'tb-ai-card-preview' }, t('repNoEvents')));
+      } else {
+        for (var hi = 0; hi < d.highlights.length; hi++) {
+          var h = d.highlights[hi];
+          dc.appendChild(el('div', { className: 'tb-ai-card-preview' }, '[' + h.action + '] ' + h.summary));
+        }
+      }
+      view.appendChild(dc);
+    }
+
+    mainAreaEl.appendChild(view);
+  }
+
+  // ---- View 6: Voice Settings ----
+  function renderVoiceSettingsView() {
+    var view = el('div', { className: 'tb-ai-view' });
+    var hdr = el('div', { className: 'tb-ai-view-hdr' });
+    hdr.appendChild(el('div', { className: 'tb-ai-view-title' }, t('voiceTitle')));
+    view.appendChild(hdr);
+
+    var addToggle = function (title, desc, value, onToggle) {
+      var row = el('div', { className: 'tb-ai-toggle-row' });
+      var tx = el('div');
+      tx.appendChild(el('div', { className: 'tb-ai-card-title' }, title));
+      tx.appendChild(el('div', { className: 'tb-ai-card-preview' }, desc));
+      row.appendChild(tx);
+      var btn = el('button', { type: 'button', className: 'tb-ai-toggle-btn' + (value ? ' on' : '') }, value ? t('on') : t('off'));
+      btn.onclick = onToggle;
+      row.appendChild(btn);
+      view.appendChild(row);
+    };
+
+    addToggle(t('voiceInputLbl'), t('voiceInputDesc'), memPrefs.voiceInputEnabled, function () {
+      savePreferences({ voiceInputEnabled: !memPrefs.voiceInputEnabled }, t('voiceSaved'));
+    });
+    addToggle(t('voiceOutputLbl'), t('voiceOutputDesc'), memPrefs.voiceOutputEnabled, function () {
+      savePreferences({ voiceOutputEnabled: !memPrefs.voiceOutputEnabled }, t('voiceSaved'));
+    });
+
+    // Voice language selector
+    var vlCard = el('div', { className: 'tb-ai-card' });
+    vlCard.appendChild(el('div', { className: 'tb-ai-card-title' }, t('voiceLangLbl')));
+    var vlGrid = el('div', { className: 'tb-ai-opt-grid', style: 'margin-top:4px;' });
+    var vLangs = [
+      { code: 'am', name: 'አማርኛ (Amharic)', sub: 'am-ET' },
+      { code: 'en', name: 'English', sub: 'en-US' },
+    ];
+    for (var vi = 0; vi < vLangs.length; vi++) {
+      (function (vl) {
+        var opt = el('button', { type: 'button', className: 'tb-ai-opt-card' + (memPrefs.voiceLang === vl.code ? ' active' : '') });
+        opt.appendChild(el('div', { className: 'tb-ai-card-title' }, vl.name));
+        opt.appendChild(el('div', { className: 'tb-ai-card-meta' }, vl.sub));
+        opt.onclick = function () { savePreferences({ voiceLang: vl.code }, t('voiceSaved')); };
+        vlGrid.appendChild(opt);
+      })(vLangs[vi]);
+    }
+    vlCard.appendChild(vlGrid);
+    view.appendChild(vlCard);
+
+    // Speech playback speed & controls
+    var spCard = el('div', { className: 'tb-ai-card' });
+    var spTop = el('div', { className: 'tb-ai-card-row' });
+    spTop.appendChild(el('div', { className: 'tb-ai-card-title' }, t('voiceRateLbl')));
+    var spVal = el('span', { className: 'tb-ai-badge' }, String(memPrefs.voiceRate) + 'x');
+    spTop.appendChild(spVal);
+    spCard.appendChild(spTop);
+
+    var rng = el('input', {
+      type: 'range',
+      className: 'tb-ai-range',
+      min: '0.75',
+      max: '1.5',
+      step: '0.05',
+      value: String(memPrefs.voiceRate),
+    });
+    rng.oninput = function () {
+      spVal.textContent = rng.value + 'x';
+      memPrefs.voiceRate = Number(rng.value) || 1;
+    };
+    rng.onchange = function () {
+      savePreferences({ voiceRate: Number(rng.value) || 1 }, t('voiceSaved'));
+    };
+    spCard.appendChild(rng);
+
+    var ctrlRow = el('div', { className: 'tb-ai-btn-row', style: 'margin-top:6px;' });
+    var testBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn' });
+    testBtn.appendChild(svgIcon('speaker', 15));
+    testBtn.appendChild(el('span', null, t('voiceTestBtn')));
+    testBtn.onclick = function () {
+      speakText(memPrefs.voiceLang === 'am' ? t('voiceTestAm') : t('voiceTestEn'), 'voice_test');
+    };
+    ctrlRow.appendChild(testBtn);
+
+    if (memSpeakingMsgId) {
+      var pBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn' }, memSpeechPaused ? t('resume') : t('pause'));
+      pBtn.onclick = togglePauseResumeSpeech;
+      ctrlRow.appendChild(pBtn);
+
+      var sBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn' });
+      sBtn.appendChild(svgIcon('stop', 14));
+      sBtn.appendChild(el('span', null, t('stop')));
+      sBtn.onclick = function () { stopSpeaking(); renderMainArea(); };
+      ctrlRow.appendChild(sBtn);
+    }
+    spCard.appendChild(ctrlRow);
+    view.appendChild(spCard);
+
+    mainAreaEl.appendChild(view);
+  }
+
+  // ---- View 7: Language ----
+  function renderLanguageView() {
+    var view = el('div', { className: 'tb-ai-view' });
+    var hdr = el('div', { className: 'tb-ai-view-hdr' });
+    var hw = el('div');
+    hw.appendChild(el('div', { className: 'tb-ai-view-title' }, t('langTitle')));
+    hw.appendChild(el('div', { className: 'tb-ai-view-sub' }, t('langDesc')));
+    hdr.appendChild(hw);
+    view.appendChild(hdr);
+
+    var grid = el('div', { className: 'tb-ai-opt-grid' });
+    var langs = [
+      { code: 'am', name: t('langAmName'), sub: t('langAmSub') },
+      { code: 'en', name: t('langEnName'), sub: t('langEnSub') },
+    ];
+    for (var i = 0; i < langs.length; i++) {
+      (function (lg) {
+        var isAct = memPrefs.language === lg.code;
+        var card = el('button', { type: 'button', className: 'tb-ai-opt-card' + (isAct ? ' active' : '') });
+        var top = el('div', { className: 'tb-ai-card-row', style: 'width:100%;align-items:center;' });
+        top.appendChild(el('div', { className: 'tb-ai-card-title' }, lg.name));
+        if (isAct) top.appendChild(svgIcon('check', 16));
+        card.appendChild(top);
+        card.appendChild(el('div', { className: 'tb-ai-card-preview' }, lg.sub));
+        card.onclick = function () {
+          savePreferences({ language: lg.code, voiceLang: lg.code }, STRINGS[lg.code].langSaved);
+        };
+        grid.appendChild(card);
+      })(langs[i]);
+    }
+    view.appendChild(grid);
+    mainAreaEl.appendChild(view);
+  }
+
+  // ---- View 8: Delete Confirm Modal (White-only, no window.confirm) ----
+  function renderConfirmModal() {
+    if (!panelEl) return;
+    var old = document.getElementById('tb-ai-confirm-ov');
+    if (old && old.parentNode) old.parentNode.removeChild(old);
+    if (!memConfirmState) return;
+
+    var st = memConfirmState;
+    var ov = el('div', { id: 'tb-ai-confirm-ov', className: 'tb-ai-confirm-ov' });
+    var card = el('div', { className: 'tb-ai-confirm-card', role: 'alertdialog' });
+    card.appendChild(el('div', { className: 'tb-ai-confirm-title' }, st.kind === 'all' ? t('delAllTitle') : t('delSingleTitle')));
+    card.appendChild(el('div', { className: 'tb-ai-confirm-desc' }, st.kind === 'all' ? t('delAllDesc') : (st.title ? '"' + st.title + '" — ' + t('delSingleDesc') : t('delSingleDesc'))));
+
+    var inclBm = false;
+    if (st.kind === 'all') {
+      var chkLbl = el('label', { className: 'tb-ai-chk-row' });
+      var chk = el('input', { type: 'checkbox' });
+      chk.onchange = function () { inclBm = Boolean(chk.checked); };
+      chkLbl.appendChild(chk);
+      chkLbl.appendChild(el('span', null, t('delAllInclBm')));
+      card.appendChild(chkLbl);
+    }
+
+    var btns = el('div', { className: 'tb-ai-btn-row', style: 'justify-content:flex-end;margin-top:4px;' });
+    var cancelBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn' }, t('cancel'));
+    cancelBtn.onclick = function () {
+      memConfirmState = null;
+      if (ov.parentNode) ov.parentNode.removeChild(ov);
+    };
+    var okBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn danger', style: 'background:#991B1B;color:#FFFFFF;border-color:#991B1B;' }, t('confirm'));
+    okBtn.onclick = function () {
+      okBtn.disabled = true;
+      if (st.kind === 'single') {
+        if (!st.id) {
+          memHistory = [];
+          memConversationTitle = '';
+          memConfirmState = null;
+          renderAppShell(t('delDone'));
+          return;
+        }
+        fetchApi('/api/admin-ai/conversations/' + encodeURIComponent(st.id), {
+          method: 'DELETE',
+          headers: authHeaders(false),
+        })
+          .then(parseJsonResponse)
+          .then(function (res) {
+            memConfirmState = null;
+            if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+            memConversations = memConversations.filter(function (c) { return c.id !== st.id; });
+            if (memConversationId === st.id) {
+              memConversationId = '';
+              memConversationTitle = '';
+              memHistory = [];
+            }
+            renderAppShell(t('delDone'));
+          })
+          .catch(function () {
+            memConfirmState = null;
+            renderAppShell(t('netErr'));
+          });
+      } else {
+        fetchApi('/api/admin-ai/conversations' + (inclBm ? '?clearBookmarks=1' : ''), {
+          method: 'DELETE',
+          headers: authHeaders(false),
+        })
+          .then(parseJsonResponse)
+          .then(function (res) {
+            memConfirmState = null;
+            if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+            memConversations = [];
+            memConversationId = '';
+            memConversationTitle = '';
+            memHistory = [];
+            memSearchResults = null;
+            if (inclBm) {
+              memBookmarks = [];
+              memBookmarkMsgIds = {};
+            }
+            renderAppShell(t('delDone'));
+          })
+          .catch(function () {
+            memConfirmState = null;
+            renderAppShell(t('netErr'));
+          });
+      }
+    };
+    btns.appendChild(cancelBtn);
+    btns.appendChild(okBtn);
+    card.appendChild(btns);
+    ov.appendChild(card);
+    ov.onclick = function (ev) {
+      if (ev.target === ov) {
+        memConfirmState = null;
+        if (ov.parentNode) ov.parentNode.removeChild(ov);
+      }
+    };
+    panelEl.appendChild(ov);
+  }
+
+  // ---- Send Chat Prompt (Auto-saves to server per user) ----
   function sendPrompt(text) {
     if (typeof checkAdminFn === 'function' && !checkAdminFn()) {
       clearMemSession(true);
@@ -356,12 +2221,13 @@
     }
     if (!hasValidMemToken()) {
       clearMemSession(false);
-      renderLockedView('Admin session expired. Please verify again.');
+      renderLockedView(t('sessionExpired'));
       return;
     }
     memSending = true;
-    memHistory.push({ role: 'user', text: text });
-    renderChatView();
+    var tempUserId = 'tmp_u_' + Date.now();
+    memHistory.push({ id: tempUserId, role: 'user', text: text, timestamp: new Date().toISOString() });
+    renderMainArea();
 
     var snap = {};
     try {
@@ -372,44 +2238,59 @@
 
     fetchApi('/api/admin-ai/chat', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + memToken,
-      },
+      headers: authHeaders(true),
       body: JSON.stringify({
         message: text,
         scope: memScope,
+        language: memPrefs.language,
+        conversationId: memConversationId || undefined,
         context: snap,
-        history: memHistory.slice(0, -1).slice(-8),
+        history: memHistory.slice(0, -1).slice(-8).map(function (m) {
+          return { role: m.role, text: m.text };
+        }),
       }),
     })
       .then(parseJsonResponse)
       .then(function (res) {
         memSending = false;
-        if (res.status === 401) {
-          clearMemSession(false);
-          renderLockedView((res.data && res.data.error) || 'Please verify administrator access again.');
-          return;
-        }
+        if (handleUnauthorized(res.status, res.data && res.data.error)) return;
         if (!res.data || !res.data.ok || !res.data.reply) {
           memHistory.pop();
-          renderChatView((res.data && res.data.error) || 'AI Assistant could not respond right now.');
+          renderAppShell((res.data && res.data.error) || 'AI Assistant could not respond right now.');
           return;
         }
-        memHistory.push({ role: 'assistant', text: res.data.reply });
-        if (memHistory.length > 24) memHistory = memHistory.slice(-24);
-        renderChatView();
+        if (res.data.conversation) {
+          memConversationId = res.data.conversation.id || memConversationId;
+          memConversationTitle = res.data.conversation.title || memConversationTitle;
+        }
+        if (res.data.userMessageId && memHistory.length > 0) {
+          memHistory[memHistory.length - 1].id = res.data.userMessageId;
+        }
+        var aiMsgId = res.data.assistantMessageId || ('msg_a_' + Date.now());
+        memHistory.push({
+          id: aiMsgId,
+          role: 'assistant',
+          text: res.data.reply,
+          timestamp: new Date().toISOString(),
+        });
+        if (memHistory.length > 60) memHistory = memHistory.slice(-60);
+        renderAppShell();
+        loadConversations('');
+        if (memPrefs.voiceOutputEnabled) {
+          speakText(res.data.reply, aiMsgId);
+        }
       })
       .catch(function () {
         memSending = false;
         memHistory.pop();
-        renderChatView('Network error reaching AI backend. TableBot continues working normally.');
+        renderAppShell(t('netErr'));
       });
   }
 
-  function open(snapshotGetter, adminChecker) {
+  function open(snapshotGetter, adminChecker, metaGetter) {
     getSnapshotFn = snapshotGetter || null;
     checkAdminFn = adminChecker || null;
+    getMetaFn = metaGetter || null;
     if (typeof checkAdminFn === 'function' && !checkAdminFn()) {
       clearMemSession(true);
       return;
@@ -417,7 +2298,7 @@
     injectStylesOnce();
     if (!backdropEl) {
       backdropEl = el('div', { id: 'tb-ai-backdrop' });
-      panelEl = el('div', { id: 'tb-ai-panel', role: 'dialog', 'aria-label': 'Admin AI Assistant' });
+      panelEl = el('div', { id: 'tb-ai-panel', role: 'dialog', 'aria-label': t('appTitle') });
       backdropEl.appendChild(panelEl);
       backdropEl.onclick = function (ev) {
         if (ev.target === backdropEl) safeClose();
@@ -426,7 +2307,10 @@
     }
 
     if (hasValidMemToken()) {
-      renderChatView();
+      renderAppShell();
+      loadConversations('');
+      loadBookmarks('');
+      loadPreferences();
       return;
     }
     renderLockedView();
