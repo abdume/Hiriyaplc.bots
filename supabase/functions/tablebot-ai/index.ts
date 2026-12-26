@@ -5,8 +5,6 @@
 // - Zero Cloud Run, zero paid hosting, zero paid voice APIs, zero billing required
 // - Zero changes to existing TableBot tables (optional additive RLS tables supported automatically)
 
-import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
-
 const FREE_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
 const DEFAULT_ALLOWED_ORIGIN = 'https://abdume.github.io';
 const MAX_MESSAGE_CHARS = 2000;
@@ -96,8 +94,7 @@ function getClientIp(req: Request): string {
 function getSupabaseEnv() {
   const url = (Deno.env.get('SUPABASE_URL') || '').trim().replace(/\/+$/, '');
   const anonKey = (Deno.env.get('SUPABASE_ANON_KEY') || '').trim();
-  const serviceKey = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '').trim();
-  return { url, anonKey, serviceKey };
+  return { url, anonKey };
 }
 
 function extractBearer(req: Request): string {
@@ -448,7 +445,7 @@ function extractRoutePath(req: Request): string {
   return sub.replace(/\/+$/, '') || '/';
 }
 
-serve(async (req: Request) => {
+Deno.serve(async (req: Request) => {
   const cors = corsHeaders(req);
   if (req.method === 'OPTIONS') {
     if (!cors.allowed) return new Response(null, { status: 403, headers: cors.headers });
