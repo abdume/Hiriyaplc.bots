@@ -158,14 +158,9 @@ function getValidSession(req: Request): AiSessionRecord | null {
   return sess;
 }
 
-function checkSameOrigin(req: Request, customAllowed?: (req: Request) => boolean): boolean {
-  if (typeof customAllowed === 'function') {
-    const origin = req.headers.origin;
-    if (!origin) return true;
-    return customAllowed(req);
-  }
-  const origin = req.headers.origin;
-  if (!origin || typeof origin !== 'string') return true;
+const ALLOWED_CROSS_ORIGINS = new Set<string>(['https://abdume.github.io']);
+
+function isSameOriginFallback(req: Request, origin: string): boolean {
   try {
     const parsedOrigin = new URL(origin);
     const hostHdr = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
@@ -174,6 +169,44 @@ function checkSameOrigin(req: Request, customAllowed?: (req: Request) => boolean
   } catch {
     return false;
   }
+}
+
+function resolveAllowedOrigin(req: Request, customAllowed?: (req: Request) => boolean): { allowed: boolean; corsOrigin: string } {
+  const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (!rawOrigin) return { allowed: true, corsOrigin: '' };
+  let normalizedOrigin = '';
+  try {
+    normalizedOrigin = new URL(rawOrigin).origin;
+  } catch {
+    return { allowed: false, corsOrigin: '' };
+  }
+  if (ALLOWED_CROSS_ORIGINS.has(normalizedOrigin)) {
+    return { allowed: true, corsOrigin: normalizedOrigin };
+  }
+  if (typeof customAllowed === 'function') {
+    if (customAllowed(req)) return { allowed: true, corsOrigin: normalizedOrigin };
+    return { allowed: false, corsOrigin: '' };
+  }
+  if (isSameOriginFallback(req, normalizedOrigin)) {
+    return { allowed: true, corsOrigin: normalizedOrigin };
+  }
+  return { allowed: false, corsOrigin: '' };
+}
+
+function applyAdminAiCors(req: Request, res: Response, deps: AdminAiRouteDeps): boolean {
+  res.setHeader('Vary', 'Origin');
+  const check = resolveAllowedOrigin(req, deps.isAllowedOrigin);
+  if (!check.allowed) {
+    res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
+    return false;
+  }
+  if (check.corsOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', check.corsOrigin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Max-Age', '600');
+  }
+  return true;
 }
 
 function isSensitiveKeyName(key: string): boolean {
@@ -306,13 +339,17 @@ const SYSTEM_INSTRUCTION = [
 ].join('\n');
 
 export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): void {
+  // Handle CORS preflight strictly for /api/admin-ai/* (never wildcard)
+  app.options(/^\/api\/admin-ai(\/.*)?$/, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    res.status(204).end();
+  });
+
   // Check status (never exposes secrets or API key)
   app.get('/api/admin-ai/status', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    if (!checkSameOrigin(req, deps.isAllowedOrigin)) {
-      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
-      return;
-    }
+    if (!applyAdminAiCors(req, res, deps)) return;
     const sess = getValidSession(req);
     const hasEnvPasscode = Boolean(String(process.env.ADMIN_PASSCODE || '').trim());
     res.json({
@@ -329,10 +366,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
   // Unlock an isolated short-lived in-memory Admin AI Bearer session (never alters existing auth or PIN)
   app.post('/api/admin-ai/session', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    if (!checkSameOrigin(req, deps.isAllowedOrigin)) {
-      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
-      return;
-    }
+    if (!applyAdminAiCors(req, res, deps)) return;
     const ip = getClientIp(req);
     if (isAuthLockedOut(ip)) {
       res.status(429).json({ ok: false, error: 'Too many failed attempts. Please wait 5 minutes and try again.' });
@@ -384,10 +418,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
   // Revoke session token immediately
   app.post('/api/admin-ai/logout', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!checkSameOrigin(req, deps.isAllowedOrigin)) {
-      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
-      return;
-    }
+    if (!applyAdminAiCors(req, res, deps)) return;
     const rawToken = extractBearerToken(req);
     if (rawToken) aiSessions.delete(sha256Hex(rawToken));
     res.json({ ok: true });
@@ -396,10 +427,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
   // Strictly read-only, admin-only, stateless Gemini chat endpoint
   app.post('/api/admin-ai/chat', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    if (!checkSameOrigin(req, deps.isAllowedOrigin)) {
-      res.status(403).json({ ok: false, error: 'Cross-origin request blocked.' });
-      return;
-    }
+    if (!applyAdminAiCors(req, res, deps)) return;
     const sess = getValidSession(req);
     if (!sess) {
       res.status(401).json({ ok: false, error: 'Administrator verification required for AI Assistant.' });

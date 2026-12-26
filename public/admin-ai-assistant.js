@@ -14,6 +14,57 @@
   var backdropEl = null;
   var getSnapshotFn = null;
   var checkAdminFn = null;
+  var DEFAULT_BACKEND_ORIGIN = 'https://ais-pre-kwg7lh25npjdudyksorlo7-674137162718.europe-west2.run.app';
+
+  function isGithubPagesHost() {
+    try {
+      var host = String((window.location && window.location.hostname) || '');
+      return host === 'abdume.github.io' || /(^|\.)github\.io$/i.test(host);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function getApiBase() {
+    try {
+      var override = window.__TB_ADMIN_AI_BACKEND_URL__;
+      if (typeof override === 'string' && /^https?:\/\//i.test(override.trim())) {
+        return override.trim().replace(/\/+$/, '');
+      }
+      if (isGithubPagesHost()) {
+        return DEFAULT_BACKEND_ORIGIN;
+      }
+    } catch (e) {}
+    return '';
+  }
+
+  function fetchApi(path, opts) {
+    var base = getApiBase();
+    var reqOpts = {};
+    if (opts) {
+      var keys = Object.keys(opts);
+      for (var i = 0; i < keys.length; i++) reqOpts[keys[i]] = opts[keys[i]];
+    }
+    if (base) {
+      reqOpts.mode = 'cors';
+      reqOpts.credentials = 'omit';
+    }
+    return fetch(base + path, reqOpts);
+  }
+
+  function parseJsonResponse(r) {
+    return r.text().then(function (txt) {
+      try {
+        return { status: r.status, ok: r.ok, data: txt ? JSON.parse(txt) : {} };
+      } catch (e) {
+        return {
+          status: r.status,
+          ok: r.ok,
+          data: { ok: false, error: 'AI server returned an unexpected response (HTTP ' + r.status + ').' },
+        };
+      }
+    });
+  }
 
   function el(tag, attrs, text) {
     var node = document.createElement(tag);
@@ -33,34 +84,34 @@
   function injectStylesOnce() {
     if (document.getElementById('tb-admin-ai-style')) return;
     var css = [
-      '#tb-ai-backdrop{position:fixed;inset:0;background:rgba(15,23,42,0.48);z-index:99980;display:flex;align-items:center;justify-content:center;padding:12px;}',
-      '#tb-ai-panel{width:100%;max-width:560px;max-height:88vh;background:#FFFFFF;border-radius:16px;box-shadow:0 24px 60px rgba(15,23,42,0.32);display:flex;flex-direction:column;overflow:hidden;border:1px solid #CBD5E1;font-family:Inter,"Noto Sans Ethiopic",Arial,sans-serif;color:#0F172A;}',
-      '.tb-ai-hdr{background:#0F172A;color:#FFFFFF;padding:14px 16px;display:flex;align-items:center;justify-content:space-between;gap:10px;}',
+      '#tb-ai-backdrop{position:fixed;inset:0;background:rgba(15,23,42,0.48);z-index:99980;display:flex;align-items:center;justify-content:center;padding:max(10px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left));}',
+      '#tb-ai-panel{width:100%;max-width:560px;max-height:90vh;max-height:90dvh;background:#FFFFFF;border-radius:16px;box-shadow:0 24px 60px rgba(15,23,42,0.32);display:flex;flex-direction:column;overflow:hidden;border:1px solid #CBD5E1;font-family:Inter,"Noto Sans Ethiopic",Arial,sans-serif;color:#0F172A;}',
+      '.tb-ai-hdr{background:#0F172A;color:#FFFFFF;padding:13px 15px;display:flex;align-items:center;justify-content:space-between;gap:10px;}',
       '.tb-ai-title{font-size:15px;font-weight:800;letter-spacing:-0.01em;}',
       '.tb-ai-sub{font-size:11px;color:#A7F3D0;font-weight:600;margin-top:2px;}',
-      '.tb-ai-hdr-btns{display:flex;align-items:center;gap:6px;}',
-      '.tb-ai-icon-btn{background:rgba(255,255,255,0.14);color:#FFFFFF;border:none;border-radius:8px;padding:6px 10px;font-size:11.5px;font-weight:700;cursor:pointer;}',
+      '.tb-ai-hdr-btns{display:flex;align-items:center;gap:6px;flex-shrink:0;}',
+      '.tb-ai-icon-btn{background:rgba(255,255,255,0.14);color:#FFFFFF;border:none;border-radius:8px;padding:7px 10px;font-size:11.5px;font-weight:700;cursor:pointer;min-height:34px;}',
       '.tb-ai-icon-btn:hover{background:rgba(255,255,255,0.24);}',
       '.tb-ai-ro-bar{background:#ECFDF5;border-bottom:1px solid #A7F3D0;color:#065F46;padding:8px 14px;font-size:11.5px;font-weight:700;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
-      '.tb-ai-scope-sel{font-size:11px;font-weight:700;color:#0F172A;background:#FFFFFF;border:1px solid #6EE7B7;border-radius:7px;padding:3px 6px;}',
-      '.tb-ai-body{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:10px;background:#F8FAFC;min-height:220px;}',
-      '.tb-ai-msg{max-width:90%;padding:10px 12px;border-radius:12px;font-size:13px;line-height:1.5;white-space:pre-wrap;word-break:break-word;}',
+      '.tb-ai-scope-sel{font-size:12px;font-weight:700;color:#0F172A;background:#FFFFFF;border:1px solid #6EE7B7;border-radius:7px;padding:4px 7px;min-height:32px;max-width:100%;}',
+      '.tb-ai-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px;display:flex;flex-direction:column;gap:10px;background:#F8FAFC;min-height:180px;}',
+      '.tb-ai-msg{max-width:92%;padding:10px 12px;border-radius:12px;font-size:13.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word;}',
       '.tb-ai-msg-user{align-self:flex-end;background:#1E3A8A;color:#FFFFFF;font-weight:500;}',
       '.tb-ai-msg-ai{align-self:flex-start;background:#FFFFFF;color:#0F172A;border:1px solid #CBD5E1;font-weight:500;}',
       '.tb-ai-msg-sys{align-self:center;background:#FFFBEB;color:#92400E;border:1px solid #FDE68A;font-size:12px;font-weight:600;text-align:center;max-width:96%;}',
-      '.tb-ai-err{align-self:stretch;background:#FEF2F2;color:#991B1B;border:1px solid #FECACA;border-radius:10px;padding:9px 11px;font-size:12px;font-weight:600;}',
+      '.tb-ai-err{align-self:stretch;background:#FEF2F2;color:#991B1B;border:1px solid #FECACA;border-radius:10px;padding:9px 11px;font-size:12px;font-weight:600;word-break:break-word;}',
       '.tb-ai-chips{padding:8px 12px 0;display:flex;gap:6px;flex-wrap:wrap;background:#FFFFFF;border-top:1px solid #E2E8F0;}',
-      '.tb-ai-chip{background:#EFF6FF;color:#1E40AF;border:1px solid #BFDBFE;border-radius:8px;padding:5px 9px;font-size:11.5px;font-weight:700;cursor:pointer;}',
+      '.tb-ai-chip{background:#EFF6FF;color:#1E40AF;border:1px solid #BFDBFE;border-radius:8px;padding:6px 10px;font-size:11.5px;font-weight:700;cursor:pointer;min-height:32px;}',
       '.tb-ai-chip:hover{background:#DBEAFE;}',
       '.tb-ai-foot{padding:10px 12px;background:#FFFFFF;display:flex;gap:8px;align-items:flex-end;}',
-      '.tb-ai-input{flex:1;border:1.5px solid #CBD5E1;border-radius:10px;padding:9px 11px;font-size:13px;font-family:inherit;resize:none;min-height:40px;max-height:110px;color:#0F172A;background:#FFFFFF;}',
+      '.tb-ai-input{flex:1;border:1.5px solid #CBD5E1;border-radius:10px;padding:9px 11px;font-size:15px;font-family:inherit;resize:none;min-height:42px;max-height:110px;color:#0F172A;background:#FFFFFF;}',
       '.tb-ai-input:focus{outline:none;border-color:#1D4ED8;}',
-      '.tb-ai-send{background:#1D4ED8;color:#FFFFFF;border:none;border-radius:10px;padding:10px 14px;font-size:12.5px;font-weight:800;cursor:pointer;white-space:nowrap;}',
+      '.tb-ai-send{background:#1D4ED8;color:#FFFFFF;border:none;border-radius:10px;padding:10px 15px;font-size:13px;font-weight:800;cursor:pointer;white-space:nowrap;min-height:42px;}',
       '.tb-ai-send:disabled{opacity:0.55;cursor:not-allowed;}',
-      '.tb-ai-gate{padding:24px 18px;display:flex;flex-direction:column;gap:12px;background:#FFFFFF;}',
+      '.tb-ai-gate{padding:20px 16px;display:flex;flex-direction:column;gap:12px;background:#FFFFFF;overflow-y:auto;}',
       '.tb-ai-gate-lbl{font-size:12.5px;font-weight:700;color:#1E293B;}',
-      '.tb-ai-gate-desc{font-size:12px;color:#475569;line-height:1.45;}',
-      '.tb-ai-gate-inp{width:100%;border:1.5px solid #CBD5E1;border-radius:10px;padding:10px 12px;font-size:14px;color:#0F172A;}',
+      '.tb-ai-gate-desc{font-size:12.5px;color:#475569;line-height:1.45;}',
+      '.tb-ai-gate-inp{width:100%;box-sizing:border-box;border:1.5px solid #CBD5E1;border-radius:10px;padding:11px 12px;font-size:16px;color:#0F172A;background:#FFFFFF;}',
       '.tb-ai-gate-inp:focus{outline:none;border-color:#1D4ED8;}',
     ].join('\n');
     var styleEl = document.createElement('style');
@@ -80,7 +131,7 @@
     memHistory = [];
     if (notifyServer && oldTok) {
       try {
-        fetch('/api/admin-ai/logout', {
+        fetchApi('/api/admin-ai/logout', {
           method: 'POST',
           headers: { Authorization: 'Bearer ' + oldTok },
         }).catch(function () {});
@@ -142,12 +193,12 @@
       }
       unlockBtn.disabled = true;
       unlockBtn.textContent = 'Verifying…';
-      fetch('/api/admin-ai/session', {
+      fetchApi('/api/admin-ai/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: code }),
       })
-        .then(function (r) { return r.json().then(function (d) { return { status: r.status, data: d }; }); })
+        .then(parseJsonResponse)
         .then(function (res) {
           if (!res.data || !res.data.ok || !res.data.token) {
             renderLockedView((res.data && res.data.error) || 'Verification failed.');
@@ -159,7 +210,10 @@
           renderChatView();
         })
         .catch(function () {
-          renderLockedView('Could not reach the backend AI endpoint. TableBot continues working normally.');
+          var netMsg = getApiBase()
+            ? 'Could not reach the TableBot AI backend server right now. Check your connection or confirm the hosted backend is published. TableBot continues working normally.'
+            : 'Could not reach the backend AI endpoint. TableBot continues working normally.';
+          renderLockedView(netMsg);
         });
     };
     unlockBtn.onclick = doUnlock;
@@ -316,7 +370,7 @@
       snap = {};
     }
 
-    fetch('/api/admin-ai/chat', {
+    fetchApi('/api/admin-ai/chat', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -329,7 +383,7 @@
         history: memHistory.slice(0, -1).slice(-8),
       }),
     })
-      .then(function (r) { return r.json().then(function (d) { return { status: r.status, data: d }; }); })
+      .then(parseJsonResponse)
       .then(function (res) {
         memSending = false;
         if (res.status === 401) {
@@ -371,48 +425,15 @@
       document.body.appendChild(backdropEl);
     }
 
-    var isStaticGithub = /(^|\.)github\.io$/i.test(String((window.location && window.location.hostname) || ''));
-    if (isStaticGithub) {
-      while (panelEl.firstChild) panelEl.removeChild(panelEl.firstChild);
-      var sHdr = el('div', { className: 'tb-ai-hdr' });
-      var sTw = el('div');
-      sTw.appendChild(el('div', { className: 'tb-ai-title' }, 'Admin AI Needs Hosted Server'));
-      sTw.appendChild(el('div', { className: 'tb-ai-sub' }, 'GitHub Pages is static-only'));
-      sHdr.appendChild(sTw);
-      var sClose = el('button', { type: 'button', className: 'tb-ai-icon-btn' }, 'Close');
-      sClose.onclick = safeClose;
-      sHdr.appendChild(sClose);
-      panelEl.appendChild(sHdr);
-      var sBody = el('div', { className: 'tb-ai-gate' });
-      sBody.appendChild(el('div', { className: 'tb-ai-gate-desc' }, 'GitHub Pages (abdume.github.io) only serves static files and cannot run the secure server-side AI endpoint without exposing API keys. Open the hosted TableBot app to use Admin AI safely.'));
-      var hostUrl = 'https://ais-dev-kwg7lh25npjdudyksorlo7-674137162718.europe-west2.run.app';
-      var uBox = el('div', { style: 'background:#F1F5F9;border:1px solid #CBD5E1;border-radius:10px;padding:9px 11px;font-size:11.5px;word-break:break-all;font-weight:700;color:#0F172A;' }, hostUrl);
-      sBody.appendChild(uBox);
-      var rowBtn = el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;' });
-      var linkA = el('a', { href: hostUrl, target: '_blank', rel: 'noopener noreferrer', style: 'background:#1D4ED8;color:#FFFFFF;text-decoration:none;border-radius:10px;padding:10px 14px;font-size:12.5px;font-weight:800;display:inline-block;' }, 'Open Hosted TableBot');
-      rowBtn.appendChild(linkA);
-      var cpBtn = el('button', { type: 'button', className: 'tb-ai-chip', style: 'padding:10px 14px;font-size:12.5px;' }, 'Copy Link');
-      cpBtn.onclick = function () {
-        try {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(hostUrl).then(function () { cpBtn.textContent = 'Copied!'; }).catch(function () {});
-          }
-        } catch (eCp) {}
-      };
-      rowBtn.appendChild(cpBtn);
-      sBody.appendChild(rowBtn);
-      panelEl.appendChild(sBody);
-      return;
-    }
-
     if (hasValidMemToken()) {
       renderChatView();
       return;
     }
     renderLockedView();
-    fetch('/api/admin-ai/status', { cache: 'no-store' })
-      .then(function (r) { return r.json(); })
-      .then(function (st) {
+    fetchApi('/api/admin-ai/status', { cache: 'no-store' })
+      .then(parseJsonResponse)
+      .then(function (res) {
+        var st = res && res.data;
         if (st && st.ok) {
           var prevMode = memAuthMode;
           memAuthMode = st.authMode || 'workspace_cyber_pin';

@@ -4966,8 +4966,10 @@ async function startServer(): Promise<void> {
       if (!originHdr) return true;
       if (isAllowedRequestOrigin(originHdr)) return true;
       try {
+        const parsedOrigin = new URL(originHdr);
+        if (parsedOrigin.origin === 'https://abdume.github.io') return true;
         const hostHdr = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-        return Boolean(hostHdr && new URL(originHdr).host.toLowerCase() === hostHdr.toLowerCase());
+        return Boolean(hostHdr && parsedOrigin.host.toLowerCase() === hostHdr.toLowerCase());
       } catch {
         return false;
       }
