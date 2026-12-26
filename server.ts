@@ -444,6 +444,8 @@ function resolveAppPort(): number {
     const parsed = Number(eqArg.split('=')[1]);
     if (Number.isFinite(parsed) && parsed > 0) return parsed;
   }
+  const envPort = Number(process.env.PORT);
+  if (Number.isFinite(envPort) && envPort > 0 && envPort <= 65535) return envPort;
   return 3000;
 }
 const PORT = resolveAppPort();
