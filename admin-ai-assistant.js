@@ -3,15 +3,23 @@
 
   if (window.__TB_ADMIN_AI__) return;
 
-  var DEFAULT_BACKEND_ORIGIN = 'https://ais-pre-kwg7lh25npjdudyksorlo7-674137162718.europe-west2.run.app';
+  var DEFAULT_BACKEND_ORIGIN = '';
   var LANG_STORAGE_KEY = 'tb_ai_ui_lang';
+  var LOCAL_STORE_PREFIX = 'tb_ai_local_v1:';
 
   var memToken = '';
   var memExpiresAt = 0;
   var memIsAdmin = true;
+  var memOwnerId = '';
   var memOwnerLabel = '';
   var memAuthMode = 'workspace_cyber_pin';
   var memAiConfigured = true;
+  var memBackendMode = 'express'; // 'express' | 'supabase-edge'
+  var memBackendBase = '';
+  var memStorageMode = 'cloud'; // 'cloud' | 'device'
+  var memVoiceMode = '';
+  var memSbAnonKey = '';
+  var memAdminToken = '';
 
   var memConversationId = '';
   var memConversationTitle = '';
@@ -398,7 +406,20 @@
     }
   }
 
+  function deriveSupabaseEdgeBase(sbUrl) {
+    try {
+      var raw = String(sbUrl || '').trim();
+      if (!raw) return '';
+      var m = raw.match(/^(https:\/\/[a-z0-9-]+\.supabase\.co)/i);
+      if (!m) return '';
+      return m[1].replace(/\/+$/, '') + '/functions/v1/tablebot-ai';
+    } catch (e) {
+      return '';
+    }
+  }
+
   function getApiBase() {
+    if (memBackendBase) return memBackendBase;
     try {
       var override = window.__TB_ADMIN_AI_BACKEND_URL__;
       if (typeof override === 'string' && /^https?:\/\//i.test(override.trim())) {
@@ -409,8 +430,16 @@
     return '';
   }
 
+  function mapApiPath(path) {
+    if (memBackendMode === 'supabase-edge') {
+      return String(path || '').replace(/^\/api\/admin-ai/, '') || '/';
+    }
+    return path;
+  }
+
   function fetchApi(path, opts) {
     var base = getApiBase();
+    var finalPath = mapApiPath(path);
     var reqOpts = {};
     if (opts) {
       var keys = Object.keys(opts);
@@ -420,14 +449,115 @@
       reqOpts.mode = 'cors';
       reqOpts.credentials = 'omit';
     }
-    return fetch(base + path, reqOpts);
+    return fetch(base + finalPath, reqOpts);
   }
 
   function authHeaders(withJson) {
     var h = {};
     if (withJson) h['Content-Type'] = 'application/json';
     if (memToken) h.Authorization = 'Bearer ' + memToken;
+    if (memBackendMode === 'supabase-edge') {
+      if (memSbAnonKey) h.apikey = memSbAnonKey;
+      if (memAdminToken) h['x-tb-admin-token'] = memAdminToken;
+    }
     return h;
+  }
+
+  // ---- Isolated Per-User Device Storage Fallback (used until optional additive SQL tables are approved) ----
+  function getLocalStoreKey() {
+    var id = String(memOwnerId || memOwnerLabel || 'anon').replace(/[^a-zA-Z0-9._:-]/g, '_').slice(0, 80);
+    return LOCAL_STORE_PREFIX + id;
+  }
+
+  function readLocalBucket() {
+    var empty = { conversations: [], bookmarks: [], preferences: null };
+    try {
+      if (!window.localStorage) return empty;
+      var raw = window.localStorage.getItem(getLocalStoreKey());
+      if (!raw) return empty;
+      var p = JSON.parse(raw);
+      if (!p || typeof p !== 'object') return empty;
+      return {
+        conversations: Array.isArray(p.conversations) ? p.conversations : [],
+        bookmarks: Array.isArray(p.bookmarks) ? p.bookmarks : [],
+        preferences: (p.preferences && typeof p.preferences === 'object') ? p.preferences : null,
+      };
+    } catch (e) {
+      return empty;
+    }
+  }
+
+  function writeLocalBucket(b) {
+    try {
+      if (!window.localStorage) return;
+      window.localStorage.setItem(getLocalStoreKey(), JSON.stringify(b));
+    } catch (e) {}
+  }
+
+  function localListConversations(query) {
+    var b = readLocalBucket();
+    var q = String(query || '').trim().toLowerCase();
+    var out = [];
+    for (var i = 0; i < b.conversations.length; i++) {
+      var c = b.conversations[i];
+      if (!c) continue;
+      var msgs = Array.isArray(c.messages) ? c.messages : [];
+      var title = String(c.title || 'Conversation');
+      if (q) {
+        var tMatch = title.toLowerCase().indexOf(q) !== -1;
+        var mMatch = null;
+        for (var j = 0; j < msgs.length; j++) {
+          if (msgs[j] && String(msgs[j].text || '').toLowerCase().indexOf(q) !== -1) {
+            mMatch = msgs[j];
+            break;
+          }
+        }
+        if (!tMatch && !mMatch) continue;
+        out.push({
+          id: c.id,
+          title: title,
+          createdAt: c.createdAt || c.updatedAt || '',
+          updatedAt: c.updatedAt || '',
+          language: c.language === 'am' ? 'am' : 'en',
+          messageCount: msgs.length,
+          matchRole: mMatch ? (mMatch.role === 'assistant' ? 'assistant' : 'user') : 'title',
+          snippet: mMatch ? String(mMatch.text || '').slice(0, 140) : '',
+        });
+      } else {
+        out.push({
+          id: c.id,
+          title: title,
+          createdAt: c.createdAt || c.updatedAt || '',
+          updatedAt: c.updatedAt || '',
+          language: c.language === 'am' ? 'am' : 'en',
+          messageCount: msgs.length,
+        });
+      }
+    }
+    return out;
+  }
+
+  function localUpsertConversation(convId, title, language, messages) {
+    var b = readLocalBucket();
+    var nowIso = new Date().toISOString();
+    var id = convId || ('conv_' + Date.now() + '_' + Math.floor(Math.random() * 1000));
+    var found = -1;
+    for (var i = 0; i < b.conversations.length; i++) {
+      if (b.conversations[i] && b.conversations[i].id === id) { found = i; break; }
+    }
+    var item = {
+      id: id,
+      title: String(title || 'Conversation').slice(0, 80),
+      language: language === 'am' ? 'am' : 'en',
+      messages: Array.isArray(messages) ? messages.slice(-60) : [],
+      createdAt: found >= 0 ? (b.conversations[found].createdAt || nowIso) : nowIso,
+      updatedAt: nowIso,
+    };
+    if (found >= 0) b.conversations.splice(found, 1);
+    b.conversations.unshift(item);
+    if (b.conversations.length > 40) b.conversations = b.conversations.slice(0, 40);
+    writeLocalBucket(b);
+    return item;
   }
 
   function parseJsonResponse(r) {
@@ -764,9 +894,10 @@
     memDailyReport = null;
     memSearchResults = null;
     memConfirmState = null;
+    memAdminToken = '';
     stopSpeaking();
     stopRecording();
-    if (notifyServer && oldTok) {
+    if (notifyServer && oldTok && memBackendMode === 'express') {
       try {
         fetchApi('/api/admin-ai/logout', {
           method: 'POST',
@@ -813,11 +944,26 @@
 
   function loadConversations(query, onDone) {
     if (!hasValidMemToken()) return;
+    if (memStorageMode === 'device') {
+      var list = localListConversations(query);
+      if (query) memSearchResults = list;
+      else memConversations = list;
+      if (onDone) onDone({ ok: true, conversations: list });
+      return;
+    }
     var url = '/api/admin-ai/conversations' + (query ? '?q=' + encodeURIComponent(query) : '');
     fetchApi(url, { headers: authHeaders(false), cache: 'no-store' })
       .then(parseJsonResponse)
       .then(function (res) {
         if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+        if (res.data && res.data.storageMode === 'device') {
+          memStorageMode = 'device';
+          var localList = localListConversations(query);
+          if (query) memSearchResults = localList;
+          else memConversations = localList;
+          if (onDone) onDone({ ok: true, conversations: localList });
+          return;
+        }
         if (res.data && res.data.ok && Array.isArray(res.data.conversations)) {
           if (query) memSearchResults = res.data.conversations;
           else memConversations = res.data.conversations;
@@ -831,11 +977,30 @@
 
   function loadBookmarks(query, onDone) {
     if (!hasValidMemToken()) return;
+    if (memStorageMode === 'device') {
+      var lb = readLocalBucket().bookmarks;
+      if (!query) {
+        memBookmarks = lb;
+        syncBookmarkMap();
+      }
+      if (onDone) onDone(lb);
+      return;
+    }
     var url = '/api/admin-ai/bookmarks' + (query ? '?q=' + encodeURIComponent(query) : '');
     fetchApi(url, { headers: authHeaders(false), cache: 'no-store' })
       .then(parseJsonResponse)
       .then(function (res) {
         if (handleUnauthorized(res.status, res.data && res.data.error)) return;
+        if (res.data && res.data.storageMode === 'device') {
+          memStorageMode = 'device';
+          var lb2 = readLocalBucket().bookmarks;
+          if (!query) {
+            memBookmarks = lb2;
+            syncBookmarkMap();
+          }
+          if (onDone) onDone(lb2);
+          return;
+        }
         if (res.data && res.data.ok && Array.isArray(res.data.bookmarks)) {
           if (!query) {
             memBookmarks = res.data.bookmarks;
@@ -853,6 +1018,19 @@
 
   function loadPreferences(onDone) {
     if (!hasValidMemToken()) return;
+    if (memStorageMode === 'device') {
+      var lp = readLocalBucket().preferences;
+      if (lp) {
+        memPrefs.language = lp.language === 'am' ? 'am' : 'en';
+        memPrefs.voiceInputEnabled = lp.voiceInputEnabled !== false;
+        memPrefs.voiceOutputEnabled = Boolean(lp.voiceOutputEnabled);
+        memPrefs.voiceLang = lp.voiceLang === 'en' ? 'en' : 'am';
+        memPrefs.voiceRate = Number(lp.voiceRate) || 1;
+        saveCachedLang(memPrefs.language);
+      }
+      if (onDone) onDone();
+      return;
+    }
     fetchApi('/api/admin-ai/preferences', { headers: authHeaders(false), cache: 'no-store' })
       .then(parseJsonResponse)
       .then(function (res) {
@@ -881,6 +1059,19 @@
       renderAppShell(toastTxt);
       return;
     }
+    if (memStorageMode === 'device') {
+      var b = readLocalBucket();
+      b.preferences = {
+        language: memPrefs.language,
+        voiceInputEnabled: memPrefs.voiceInputEnabled,
+        voiceOutputEnabled: memPrefs.voiceOutputEnabled,
+        voiceLang: memPrefs.voiceLang,
+        voiceRate: memPrefs.voiceRate,
+      };
+      writeLocalBucket(b);
+      renderAppShell(toastTxt || '');
+      return;
+    }
     fetchApi('/api/admin-ai/preferences', {
       method: 'POST',
       headers: authHeaders(true),
@@ -898,6 +1089,13 @@
 
   function saveCurrentConversationIfNeeded(onDone) {
     if (!hasValidMemToken() || memHistory.length === 0) {
+      if (onDone) onDone();
+      return;
+    }
+    if (memStorageMode === 'device') {
+      var saved = localUpsertConversation(memConversationId, memConversationTitle || (memHistory[0] && memHistory[0].text), memPrefs.language, memHistory);
+      memConversationId = saved.id;
+      memConversationTitle = saved.title;
       if (onDone) onDone();
       return;
     }
@@ -927,6 +1125,24 @@
   function openConversationById(id) {
     if (!hasValidMemToken() || !id) return;
     stopSpeaking();
+    if (memStorageMode === 'device') {
+      var b = readLocalBucket();
+      var found = null;
+      for (var i = 0; i < b.conversations.length; i++) {
+        if (b.conversations[i] && b.conversations[i].id === id) { found = b.conversations[i]; break; }
+      }
+      if (!found) {
+        renderAppShell('Could not open conversation.');
+        return;
+      }
+      memConversationId = found.id;
+      memConversationTitle = found.title || '';
+      memHistory = Array.isArray(found.messages) ? found.messages.slice() : [];
+      memView = 'chat';
+      if (!isDesktopLayout()) memMenuOpen = false;
+      renderAppShell();
+      return;
+    }
     fetchApi('/api/admin-ai/conversations/' + encodeURIComponent(id), {
       headers: authHeaders(false),
       cache: 'no-store',
@@ -985,6 +1201,15 @@
     if (!msg || msg.role !== 'assistant') return;
     var existingBmId = memBookmarkMsgIds[msg.id];
     if (existingBmId) {
+      if (memStorageMode === 'device') {
+        var bDel = readLocalBucket();
+        bDel.bookmarks = bDel.bookmarks.filter(function (b) { return b.id !== existingBmId && b.messageId !== msg.id; });
+        writeLocalBucket(bDel);
+        memBookmarks = bDel.bookmarks;
+        syncBookmarkMap();
+        renderMainArea();
+        return;
+      }
       fetchApi('/api/admin-ai/bookmarks/' + encodeURIComponent(existingBmId), {
         method: 'DELETE',
         headers: authHeaders(false),
@@ -1006,16 +1231,36 @@
         break;
       }
     }
+    var payload = {
+      conversationId: memConversationId || '',
+      conversationTitle: memConversationTitle || (prevQ ? prevQ.slice(0, 48) : 'Conversation'),
+      messageId: msg.id,
+      question: prevQ,
+      answer: msg.text,
+    };
+    if (memStorageMode === 'device') {
+      var bmLocal = {
+        id: 'bm_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+        conversationId: payload.conversationId,
+        conversationTitle: payload.conversationTitle,
+        messageId: payload.messageId,
+        question: payload.question,
+        answer: payload.answer,
+        createdAt: new Date().toISOString(),
+      };
+      var bAdd = readLocalBucket();
+      bAdd.bookmarks.unshift(bmLocal);
+      if (bAdd.bookmarks.length > 100) bAdd.bookmarks = bAdd.bookmarks.slice(0, 100);
+      writeLocalBucket(bAdd);
+      memBookmarks = bAdd.bookmarks;
+      syncBookmarkMap();
+      renderMainArea();
+      return;
+    }
     fetchApi('/api/admin-ai/bookmarks', {
       method: 'POST',
       headers: authHeaders(true),
-      body: JSON.stringify({
-        conversationId: memConversationId || '',
-        conversationTitle: memConversationTitle || (prevQ ? prevQ.slice(0, 48) : 'Conversation'),
-        messageId: msg.id,
-        question: prevQ,
-        answer: msg.text,
-      }),
+      body: JSON.stringify(payload),
     })
       .then(parseJsonResponse)
       .then(function (res) {
@@ -1075,7 +1320,8 @@
     renderMainArea();
 
     var useAm = memPrefs.voiceLang === 'am' || /[\u1200-\u137F]/.test(String(text));
-    if (useAm && hasValidMemToken()) {
+    var useFreeDeviceOnly = memBackendMode === 'supabase-edge' || memVoiceMode === 'device_free_web_speech';
+    if (useAm && !useFreeDeviceOnly && hasValidMemToken()) {
       fetchApi('/api/admin-ai/tts', {
         method: 'POST',
         headers: authHeaders(true),
@@ -1278,6 +1524,29 @@
       unlockBtn.disabled = true;
       unlockBtn.textContent = t('verifyingBtn');
       var meta = getClientMeta();
+      if (memBackendMode === 'supabase-edge') {
+        fetchApi('/api/admin-ai/admin-pin-check', {
+          method: 'POST',
+          headers: authHeaders(true),
+          body: JSON.stringify({ passcode: code }),
+        })
+          .then(parseJsonResponse)
+          .then(function (res) {
+            if (!res.data || !res.data.ok || !res.data.adminToken) {
+              renderLockedView((res.data && res.data.error) || 'Verification failed.');
+              return;
+            }
+            memAdminToken = res.data.adminToken;
+            memIsAdmin = true;
+            memView = 'reports';
+            renderAppShell();
+            loadDailyReports(memReportDays);
+          })
+          .catch(function () {
+            renderLockedView(t('netErr'));
+          });
+        return;
+      }
       fetchApi('/api/admin-ai/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1892,6 +2161,15 @@
         rmBtn.appendChild(svgIcon('trash', 12));
         rmBtn.appendChild(el('span', null, t('remove')));
         rmBtn.onclick = function () {
+          if (memStorageMode === 'device') {
+            var bRm = readLocalBucket();
+            bRm.bookmarks = bRm.bookmarks.filter(function (x) { return x.id !== b.id; });
+            writeLocalBucket(bRm);
+            memBookmarks = bRm.bookmarks;
+            syncBookmarkMap();
+            renderMainArea();
+            return;
+          }
           fetchApi('/api/admin-ai/bookmarks/' + encodeURIComponent(b.id), {
             method: 'DELETE',
             headers: authHeaders(false),
@@ -2221,6 +2499,20 @@
           renderAppShell(t('delDone'));
           return;
         }
+        if (memStorageMode === 'device') {
+          var bOne = readLocalBucket();
+          bOne.conversations = bOne.conversations.filter(function (c) { return c.id !== st.id; });
+          writeLocalBucket(bOne);
+          memConfirmState = null;
+          memConversations = localListConversations('');
+          if (memConversationId === st.id) {
+            memConversationId = '';
+            memConversationTitle = '';
+            memHistory = [];
+          }
+          renderAppShell(t('delDone'));
+          return;
+        }
         fetchApi('/api/admin-ai/conversations/' + encodeURIComponent(st.id), {
           method: 'DELETE',
           headers: authHeaders(false),
@@ -2242,6 +2534,24 @@
             renderAppShell(t('netErr'));
           });
       } else {
+        if (memStorageMode === 'device') {
+          var bAll = readLocalBucket();
+          bAll.conversations = [];
+          if (inclBm) bAll.bookmarks = [];
+          writeLocalBucket(bAll);
+          memConfirmState = null;
+          memConversations = [];
+          memConversationId = '';
+          memConversationTitle = '';
+          memHistory = [];
+          memSearchResults = null;
+          if (inclBm) {
+            memBookmarks = [];
+            memBookmarkMsgIds = {};
+          }
+          renderAppShell(t('delDone'));
+          return;
+        }
         fetchApi('/api/admin-ai/conversations' + (inclBm ? '?clearBookmarks=1' : ''), {
           method: 'DELETE',
           headers: authHeaders(false),
@@ -2342,6 +2652,12 @@
           timestamp: new Date().toISOString(),
         });
         if (memHistory.length > 60) memHistory = memHistory.slice(-60);
+        if (res.data.storageMode === 'device') memStorageMode = 'device';
+        if (memStorageMode === 'device') {
+          var savedLocal = localUpsertConversation(memConversationId, memConversationTitle || text, memPrefs.language, memHistory);
+          memConversationId = savedLocal.id;
+          memConversationTitle = savedLocal.title;
+        }
         renderAppShell();
         loadConversations('');
         if (memPrefs.voiceOutputEnabled) {
@@ -2393,13 +2709,82 @@
     };
 
     trySupabaseSession().then(function (sbAuth) {
+      // On GitHub Pages (or when explicitly pointed at Supabase Edge Function), use FREE Supabase Edge Function directly!
+      var explicitOverride = '';
+      try { explicitOverride = String(window.__TB_ADMIN_AI_BACKEND_URL__ || '').trim(); } catch (eOv) {}
+      var edgeFromSb = sbAuth && sbAuth.supabaseUrl ? deriveSupabaseEdgeBase(sbAuth.supabaseUrl) : '';
+      var shouldUseSupabaseEdge = Boolean(
+        (explicitOverride && /\/functions\/v1\/tablebot-ai/i.test(explicitOverride)) ||
+        (isGithubPagesHost() && edgeFromSb)
+      );
+
+      if (shouldUseSupabaseEdge) {
+        memBackendMode = 'supabase-edge';
+        memBackendBase = explicitOverride && /\/functions\/v1\/tablebot-ai/i.test(explicitOverride)
+          ? explicitOverride.replace(/\/+$/, '')
+          : edgeFromSb;
+        memSbAnonKey = (sbAuth && sbAuth.supabaseAnonKey) || '';
+        memVoiceMode = 'device_free_web_speech';
+
+        if (!sbAuth || !sbAuth.accessToken || !memSbAnonKey) {
+          renderConnectingView('Please sign in to TableBot with your Supabase account to use the free AI Assistant.');
+          return;
+        }
+        memToken = sbAuth.accessToken;
+        memExpiresAt = Date.now() + 55 * 60 * 1000;
+
+        fetchApi('/api/admin-ai/user-session', {
+          method: 'POST',
+          headers: authHeaders(true),
+          body: JSON.stringify({}),
+        })
+          .then(parseJsonResponse)
+          .then(function (res) {
+            if (res.status === 404 || res.status === 502 || res.status === 503) {
+              renderConnectingView('The free Supabase Edge Function is not deployed yet at ' + memBackendBase + '. Deploy supabase/functions/tablebot-ai/index.ts to your Supabase Free project and set GEMINI_API_KEY in Edge Function Secrets.');
+              return;
+            }
+            if (!res.data || !res.data.ok) {
+              clearMemSession(false);
+              renderConnectingView((res.data && res.data.error) || t('netErr'));
+              return;
+            }
+            memIsAdmin = Boolean(res.data.isAdmin);
+            memOwnerId = res.data.ownerId || '';
+            memOwnerLabel = res.data.ownerLabel || '';
+            memAiConfigured = res.data.aiConfigured !== false;
+            memStorageMode = res.data.storageMode === 'cloud' ? 'cloud' : 'device';
+            memVoiceMode = res.data.voiceMode || 'device_free_web_speech';
+            memMenuOpen = isDesktopLayout();
+            memView = 'chat';
+            loadPreferences(function () {
+              renderAppShell();
+              loadConversations('', function () { if (memView === 'history') renderMainArea(); });
+              loadBookmarks('', function () { if (memView === 'chat' || memView === 'saved') renderMainArea(); });
+            });
+          })
+          .catch(function () {
+            renderConnectingView('Could not reach the free Supabase Edge Function at ' + memBackendBase + '. Confirm tablebot-ai is deployed to your Supabase Free project.');
+          });
+        return;
+      }
+
+      if (isGithubPagesHost() && !edgeFromSb) {
+        renderConnectingView('Connect your free Supabase project in Cloud Sync and sign in first. TableBot AI runs free directly on your Supabase Edge Function (no Cloud Run or billing needed).');
+        return;
+      }
+
+      // Local / workspace preview Express backend
+      memBackendMode = 'express';
+      memBackendBase = '';
+      memStorageMode = 'cloud';
       if (!sbAuth || !sbAuth.accessToken || !sbAuth.supabaseUrl || !sbAuth.supabaseAnonKey) {
         renderLockedView();
         fetchApi('/api/admin-ai/status', { cache: 'no-store' })
           .then(parseJsonResponse)
           .then(function (res) {
             if (!res.ok && res.status >= 400) {
-              renderConnectingView('AI backend returned HTTP ' + res.status + '. Please confirm the TableBot backend is published and running.');
+              renderConnectingView('AI backend returned HTTP ' + res.status + '. Please confirm the backend is running.');
               return;
             }
             var st = res && res.data;
@@ -2428,7 +2813,7 @@
         .then(parseJsonResponse)
         .then(function (res) {
           if (res.status === 404 || res.status === 502 || res.status === 503) {
-            renderConnectingView('AI backend returned HTTP ' + res.status + '. Please confirm the TableBot backend is published and running.');
+            renderConnectingView('AI backend returned HTTP ' + res.status + '. Please confirm the backend is running.');
             return;
           }
           if (!res.data || !res.data.ok || !res.data.token) {
