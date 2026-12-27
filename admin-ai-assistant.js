@@ -50,6 +50,9 @@
   };
 
   var memVoiceRecording = false;
+  var memVoiceStatusText = '';
+  var memVoiceStatusKind = ''; // '' | 'recording' | 'error' | 'info'
+  var memVoiceLangRetried = false;
   var memRecognition = null;
   var memAudioEl = null;
   var memSpeakingMsgId = '';
@@ -155,10 +158,14 @@
       micStart: 'Voice input',
       micStop: 'Stop listening',
       micUnsupported: 'Voice input is not supported on this browser.',
-      micPermDenied: 'Microphone permission denied. Please allow microphone access in your browser settings.',
+      micPermDenied: 'Microphone permission denied. Allow microphone access in browser settings (or open the app directly outside preview iframe if blocked).',
       micNoSpeech: 'No speech detected. Please speak clearly and try again.',
       micNoDevice: 'No microphone found on this device.',
-      micError: 'Voice input error. Please check your microphone and try again.',
+      micNetwork: 'Speech service unavailable (network error). Check internet connection and try again.',
+      micLangFallback: 'Amharic speech recognition is unavailable on this browser; switched to English (en-US).',
+      micListeningAm: 'Listening (አማርኛ / am-ET)… Tap mic to stop.',
+      micListeningEn: 'Listening (English / en-US)… Tap mic to stop.',
+      micError: 'Voice input could not start. Check microphone permission and try again.',
       micLangTitle: 'Voice language (click to switch Amharic / English)',
       chipSum: 'Summarize Table',
       chipSumQ: 'Summarize the active table structure, row count, columns, and key totals.',
@@ -303,10 +310,14 @@
       micStart: 'በድምፅ ጠይቅ',
       micStop: 'ማዳመጥ አቁም',
       micUnsupported: 'ይህ ብራውዘር የድምፅ ግቤትን አይደግፍም።',
-      micPermDenied: 'የማይክሮፎን ፈቃድ ተከልክሏል። እባክዎ በብራውዘር ቅንብሮች ማይክሮፎን ይፍቀዱ።',
+      micPermDenied: 'የማይክሮፎን ፈቃድ ተከልክሏል። በብራውዘር ቅንብሮች ማይክሮፎን ይፍቀዱ (ወይም ከpreview iframe ውጭ መተግበሪያውን በቀጥታ ይክፈቱ)።',
       micNoSpeech: 'ድምፅ አልተሰማም። እባክዎ በግልጽ ይናገሩና እንደገና ይሞክሩ።',
       micNoDevice: 'በዚህ መሳሪያ ላይ ማይክሮፎን አልተገኘም።',
-      micError: 'የድምፅ ግቤት ስህተት። ማይክሮፎንዎን ያረጋግጡና እንደገና ይሞክሩ።',
+      micNetwork: 'የድምፅ አገልግሎት አልተገኘም (የኢንተርኔት ችግር)። ግንኙነትዎን ያረጋግጡ።',
+      micLangFallback: 'የአማርኛ ድምፅ መለየት በዚህ ብራውዘር የለም፤ ወደ እንግሊዝኛ (en-US) ተቀይሯል።',
+      micListeningAm: 'በማዳመጥ ላይ (አማርኛ / am-ET)… ለማቆም ማይክሮፎን ይጫኑ።',
+      micListeningEn: 'በማዳመጥ ላይ (English / en-US)… ለማቆም ማይክሮፎን ይጫኑ።',
+      micError: 'የድምፅ ግቤት መጀመር አልተቻለም። የማይክሮፎን ፈቃድዎን ያረጋግጡ።',
       micLangTitle: 'የድምፅ ቋንቋ (አማርኛ / እንግሊዝኛ ለመቀየር ይጫኑ)',
       chipSum: 'ሰንጠረዥ አጠቃል',
       chipSumQ: 'የተከፈተውን ሰንጠረዥ መዋቅር፣ የረድፍ ብዛት፣ አምዶች እና ዋና ድምሮች አጠቃልልኝ።',
@@ -810,9 +821,15 @@
       '.tb-ai-send{background:#0F172A;color:#FFFFFF;border:none;border-radius:12px;padding:10px 15px;font-size:13px;font-weight:700;cursor:pointer;white-space:nowrap;min-height:44px;display:inline-flex;align-items:center;justify-content:center;gap:6px;}',
       '.tb-ai-send:hover{background:#1E293B;}',
       '.tb-ai-send:disabled{opacity:0.45;cursor:not-allowed;}',
+      '@keyframes tbAiPulse{0%{box-shadow:0 0 0 0 rgba(220,38,38,0.45);}70%{box-shadow:0 0 0 8px rgba(220,38,38,0);}100%{box-shadow:0 0 0 0 rgba(220,38,38,0);}}',
+      '.tb-ai-voice-bar{padding:6px 12px;font-size:11.5px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-shrink:0;border-top:1px solid #E2E8F0;background:#F8FAFC;color:#334155;}',
+      '.tb-ai-voice-bar.recording{background:#FEF2F2;border-top-color:#FECACA;color:#991B1B;}',
+      '.tb-ai-voice-bar.error{background:#FEF2F2;border-top-color:#FECACA;color:#991B1B;}',
+      '.tb-ai-voice-bar.info{background:#EFF6FF;border-top-color:#BFDBFE;color:#1E40AF;}',
+      '.tb-ai-voice-dot{width:8px;height:8px;border-radius:999px;background:#DC2626;flex-shrink:0;animation:tbAiPulse 1.2s infinite;}',
       '.tb-ai-mic{background:#FFFFFF;color:#475569;border:1px solid #CBD5E1;border-radius:12px;width:44px;height:44px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;}',
       '.tb-ai-mic:hover{background:#F8FAFC;color:#0F172A;}',
-      '.tb-ai-mic.recording{background:#FEF2F2;color:#991B1B;border-color:#FCA5A5;}',
+      '.tb-ai-mic.recording{background:#FEF2F2;color:#DC2626;border-color:#EF4444;animation:tbAiPulse 1.2s infinite;}',
 
       // Secondary views (History, Search, Saved, Reports, Voice, Language)
       '.tb-ai-view{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:16px 14px;display:flex;flex-direction:column;gap:12px;background:#FFFFFF;}',
@@ -887,14 +904,66 @@
     } catch (eS) {}
   }
 
-  function stopRecording() {
+  function stopRecording(clearStatus) {
     memVoiceRecording = false;
     try {
       if (memRecognition) {
-        memRecognition.stop();
+        var oldRec = memRecognition;
         memRecognition = null;
+        oldRec.onresult = null;
+        oldRec.onerror = null;
+        oldRec.onend = null;
+        oldRec.stop();
       }
     } catch (eR) {}
+    if (clearStatus) {
+      memVoiceStatusText = '';
+      memVoiceStatusKind = '';
+    }
+    updateVoiceUiInPlace();
+  }
+
+  function updateVoiceUiInPlace() {
+    try {
+      var micBtn = document.getElementById('tb-ai-mic-btn');
+      if (micBtn) {
+        micBtn.className = 'tb-ai-mic' + (memVoiceRecording ? ' recording' : '');
+        micBtn.title = memVoiceRecording ? t('micStop') : t('micStart');
+        micBtn.setAttribute('aria-label', memVoiceRecording ? t('micStop') : t('micStart'));
+        micBtn.setAttribute('aria-pressed', memVoiceRecording ? 'true' : 'false');
+      }
+      var bar = document.getElementById('tb-ai-voice-bar');
+      if (!bar) return;
+      while (bar.firstChild) bar.removeChild(bar.firstChild);
+      if (!memVoiceRecording && !memVoiceStatusText) {
+        bar.style.display = 'none';
+        bar.className = 'tb-ai-voice-bar';
+        return;
+      }
+      bar.style.display = 'flex';
+      var kind = memVoiceRecording ? 'recording' : (memVoiceStatusKind || 'info');
+      bar.className = 'tb-ai-voice-bar ' + kind;
+      var left = el('span', { style: 'display:inline-flex;align-items:center;gap:6px;line-height:1.35;' });
+      if (memVoiceRecording) left.appendChild(el('span', { className: 'tb-ai-voice-dot' }));
+      left.appendChild(el('span', null, memVoiceStatusText || (memPrefs.voiceLang === 'en' ? t('micListeningEn') : t('micListeningAm'))));
+      bar.appendChild(left);
+      var xBtn = el('button', {
+        type: 'button',
+        className: 'tb-ai-mini-btn',
+        style: 'border:none;background:transparent;padding:2px;color:inherit;flex-shrink:0;',
+        'aria-label': t('close'),
+      });
+      xBtn.appendChild(svgIcon('close', 13));
+      xBtn.onclick = function () {
+        if (memVoiceRecording) stopRecording(true);
+        else {
+          memVoiceStatusText = '';
+          memVoiceStatusKind = '';
+          updateVoiceUiInPlace();
+        }
+      };
+      bar.appendChild(xBtn);
+    } catch (eUi) {}
   }
 
   function clearMemSession(notifyServer) {
@@ -1585,75 +1654,137 @@
     } catch (e) {}
   }
 
-  function toggleVoiceInput(textareaEl) {
-    if (!memPrefs.voiceInputEnabled) return;
-    if (memVoiceRecording) {
-      stopRecording();
-      renderMainArea();
-      return;
-    }
+  function startSpeechRecognitionAttempt(textareaEl, bcp47Lang, isFallback) {
     var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) {
-      renderAppShell(t('micUnsupported'));
+      memVoiceRecording = false;
+      memVoiceStatusKind = 'error';
+      memVoiceStatusText = t('micUnsupported');
+      updateVoiceUiInPlace();
       return;
     }
-    var baseVal = '';
+    var initTarget = document.getElementById('tb-ai-composer') || textareaEl;
+    var baseVal = initTarget ? String(initTarget.value || '').trim() : '';
     var finalAccum = '';
+    var hadError = false;
+    var retried = false;
+
     try {
-      var initTarget = document.getElementById('tb-ai-composer') || textareaEl;
-      baseVal = initTarget ? String(initTarget.value || '').trim() : '';
       var rec = new SR();
-      rec.lang = memPrefs.voiceLang === 'en' ? 'en-US' : 'am-ET';
+      rec.lang = bcp47Lang;
       rec.interimResults = true;
       rec.continuous = false;
       rec.maxAlternatives = 1;
-      memRecognition = rec;
-      memVoiceRecording = true;
-      renderMainArea();
+
+      rec.onstart = function () {
+        memVoiceRecording = true;
+        if (!isFallback) {
+          memVoiceStatusKind = 'recording';
+          memVoiceStatusText = bcp47Lang.indexOf('en') === 0 ? t('micListeningEn') : t('micListeningAm');
+        }
+        updateVoiceUiInPlace();
+      };
+
       rec.onresult = function (ev) {
         try {
           var interim = '';
           var finals = '';
           for (var i = 0; i < ev.results.length; i++) {
-            var seg = (ev.results[i] && ev.results[i][0] && ev.results[i][0].transcript) ? String(ev.results[i][0].transcript) : '';
-            if (ev.results[i].isFinal) finals += seg;
+            var res = ev.results[i];
+            var seg = (res && res[0] && res[0].transcript) ? String(res[0].transcript) : '';
+            if (res && res.isFinal) finals += seg;
             else interim += seg;
           }
           if (finals) finalAccum = finals.trim();
-          var combined = (baseVal ? baseVal + ' ' : '') + ((finalAccum + ' ' + interim).trim());
+          var liveText = (finalAccum + ' ' + interim).trim();
+          var combined = (baseVal ? baseVal + ' ' : '') + liveText;
           var target = document.getElementById('tb-ai-composer') || textareaEl;
           if (target) {
             target.value = combined.trim();
-            target.focus();
+            try { target.scrollTop = target.scrollHeight; } catch (eSc) {}
           }
         } catch (eR) {}
       };
+
       rec.onerror = function (ev) {
+        var code = ev && ev.error ? String(ev.error) : '';
+        if (code === 'aborted') {
+          memVoiceRecording = false;
+          memRecognition = null;
+          updateVoiceUiInPlace();
+          return;
+        }
+        // Automatically fall back to en-US if browser lacks am-ET speech recognition
+        if (code === 'language-not-supported' && bcp47Lang.indexOf('am') === 0 && !memVoiceLangRetried) {
+          memVoiceLangRetried = true;
+          retried = true;
+          memRecognition = null;
+          memVoiceStatusKind = 'info';
+          memVoiceStatusText = t('micLangFallback');
+          updateVoiceUiInPlace();
+          try { startSpeechRecognitionAttempt(textareaEl, 'en-US', true); } catch (eFb) {}
+          return;
+        }
+        hadError = true;
         memVoiceRecording = false;
         memRecognition = null;
-        var code = ev && ev.error ? String(ev.error) : '';
         var msg = t('micError');
         if (code === 'not-allowed' || code === 'service-not-allowed') msg = t('micPermDenied');
         else if (code === 'no-speech') msg = t('micNoSpeech');
         else if (code === 'audio-capture') msg = t('micNoDevice');
-        renderMainArea(code === 'aborted' ? '' : msg);
+        else if (code === 'network') msg = t('micNetwork');
+        else if (code) msg = t('micError') + ' (' + code + ')';
+        memVoiceStatusKind = 'error';
+        memVoiceStatusText = msg;
+        updateVoiceUiInPlace();
       };
+
       rec.onend = function () {
+        if (retried) return;
         memVoiceRecording = false;
         memRecognition = null;
-        var keepVal = (baseVal ? baseVal + ' ' : '') + finalAccum;
-        renderMainArea();
-        if (keepVal.trim()) {
-          var afterEl = document.getElementById('tb-ai-composer');
-          if (afterEl && !afterEl.value.trim()) afterEl.value = keepVal.trim();
+        if (!hadError) {
+          var target = document.getElementById('tb-ai-composer') || textareaEl;
+          if (target && finalAccum && !target.value.trim()) {
+            target.value = ((baseVal ? baseVal + ' ' : '') + finalAccum).trim();
+          }
+          if (memVoiceStatusKind === 'recording') {
+            memVoiceStatusText = '';
+            memVoiceStatusKind = '';
+          }
         }
+        updateVoiceUiInPlace();
       };
+
+      memRecognition = rec;
+      memVoiceRecording = true;
+      if (!isFallback) {
+        memVoiceStatusKind = 'recording';
+        memVoiceStatusText = bcp47Lang.indexOf('en') === 0 ? t('micListeningEn') : t('micListeningAm');
+      }
+      // Call rec.start() synchronously inside the click gesture BEFORE touching layout
       rec.start();
+      updateVoiceUiInPlace();
     } catch (eStart) {
       memVoiceRecording = false;
       memRecognition = null;
-      renderMainArea(t('micError'));
+      var detail = (eStart && eStart.name) ? (' (' + String(eStart.name) + ')') : '';
+      memVoiceStatusKind = 'error';
+      memVoiceStatusText = t('micError') + detail;
+      updateVoiceUiInPlace();
     }
+  }
+
+  function toggleVoiceInput(textareaEl) {
+    if (!memPrefs.voiceInputEnabled) return;
+    if (memVoiceRecording) {
+      stopRecording(true);
+      return;
+    }
+    stopSpeaking();
+    memVoiceLangRetried = false;
+    var bcp = memPrefs.voiceLang === 'en' ? 'en-US' : 'am-ET';
+    startSpeechRecognitionAttempt(textareaEl, bcp, false);
   }
 
   function renderConnectingView(errText) {
@@ -2123,6 +2254,9 @@
     }
     mainAreaEl.appendChild(chips);
 
+    var voiceBar = el('div', { id: 'tb-ai-voice-bar', className: 'tb-ai-voice-bar', style: 'display:none;' });
+    mainAreaEl.appendChild(voiceBar);
+
     var foot = el('div', { className: 'tb-ai-foot' });
     var inp = el('textarea', {
       id: 'tb-ai-composer',
@@ -2136,11 +2270,12 @@
       var vLangBtn = el('button', {
         type: 'button',
         className: 'tb-ai-mini-btn',
-        style: 'min-width:34px;justify-content:center;font-weight:700;padding:4px 6px;',
+        style: 'min-width:34px;height:44px;justify-content:center;font-weight:700;padding:4px 6px;',
         title: t('micLangTitle'),
         'aria-label': t('micLangTitle'),
       }, memPrefs.voiceLang === 'en' ? 'EN' : 'አማ');
       vLangBtn.onclick = function () {
+        if (memVoiceRecording) stopRecording(true);
         var nextVL = memPrefs.voiceLang === 'en' ? 'am' : 'en';
         var draft = String(inp.value || '');
         savePreferences({ voiceLang: nextVL }, '');
@@ -2150,13 +2285,18 @@
       foot.appendChild(vLangBtn);
 
       var micBtn = el('button', {
+        id: 'tb-ai-mic-btn',
         type: 'button',
         className: 'tb-ai-mic' + (memVoiceRecording ? ' recording' : ''),
         title: memVoiceRecording ? t('micStop') : t('micStart'),
         'aria-label': memVoiceRecording ? t('micStop') : t('micStart'),
+        'aria-pressed': memVoiceRecording ? 'true' : 'false',
       });
       micBtn.appendChild(svgIcon('voice', 18));
-      micBtn.onclick = function () { toggleVoiceInput(inp); };
+      micBtn.onclick = function (ev) {
+        try { ev.preventDefault(); } catch (eP) {}
+        toggleVoiceInput(inp);
+      };
       foot.appendChild(micBtn);
     }
 
@@ -2164,9 +2304,12 @@
     sendBtn.appendChild(svgIcon('send', 15));
     sendBtn.appendChild(el('span', null, memSending ? t('sendingBtn') : t('askBtn')));
     var triggerSend = function () {
+      if (memVoiceRecording) stopRecording(true);
       var q = String(inp.value || '').trim();
       if (!q || memSending) return;
       inp.value = '';
+      memVoiceStatusText = '';
+      memVoiceStatusKind = '';
       sendPrompt(q);
     };
     sendBtn.onclick = triggerSend;
@@ -2178,6 +2321,7 @@
     };
     foot.appendChild(sendBtn);
     mainAreaEl.appendChild(foot);
+    updateVoiceUiInPlace();
 
     setTimeout(function () { body.scrollTop = body.scrollHeight; }, 10);
   }
