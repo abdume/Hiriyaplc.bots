@@ -2634,7 +2634,8 @@
         if (handleUnauthorized(res.status, res.data && res.data.error)) return;
         if (!res.data || !res.data.ok || !res.data.reply) {
           memHistory.pop();
-          renderAppShell((res.data && res.data.error) || 'AI Assistant could not respond right now.');
+          var chatErr = (res.data && (res.data.error || res.data.message)) || ('AI server returned HTTP ' + res.status + '.');
+          renderAppShell(chatErr);
           return;
         }
         if (res.data.conversation) {
@@ -2744,9 +2745,15 @@
               renderConnectingView('The free Supabase Edge Function is not deployed yet at ' + memBackendBase + '. Deploy supabase/functions/tablebot-ai/index.ts to your Supabase Free project and set GEMINI_API_KEY in Edge Function Secrets.');
               return;
             }
+            if (res.data && res.data.source === '@supabase/server') {
+              clearMemSession(false);
+              renderConnectingView('tablebot-ai is currently running Supabase\'s default starter template (@supabase/server) instead of the TableBot AI code. Open Supabase Dashboard → Edge Functions → tablebot-ai → Code, replace ALL code with supabase/functions/tablebot-ai/index.ts, turn OFF Verify JWT, and click Deploy.');
+              return;
+            }
             if (!res.data || !res.data.ok) {
               clearMemSession(false);
-              renderConnectingView((res.data && res.data.error) || t('netErr'));
+              var sessErr = (res.data && (res.data.error || res.data.message)) || ('AI backend returned HTTP ' + res.status + '.');
+              renderConnectingView(sessErr);
               return;
             }
             memIsAdmin = Boolean(res.data.isAdmin);
