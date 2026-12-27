@@ -155,6 +155,11 @@
       micStart: 'Voice input',
       micStop: 'Stop listening',
       micUnsupported: 'Voice input is not supported on this browser.',
+      micPermDenied: 'Microphone permission denied. Please allow microphone access in your browser settings.',
+      micNoSpeech: 'No speech detected. Please speak clearly and try again.',
+      micNoDevice: 'No microphone found on this device.',
+      micError: 'Voice input error. Please check your microphone and try again.',
+      micLangTitle: 'Voice language (click to switch Amharic / English)',
       chipSum: 'Summarize Table',
       chipSumQ: 'Summarize the active table structure, row count, columns, and key totals.',
       chipForm: 'Explain Formulas',
@@ -298,6 +303,11 @@
       micStart: 'በድምፅ ጠይቅ',
       micStop: 'ማዳመጥ አቁም',
       micUnsupported: 'ይህ ብራውዘር የድምፅ ግቤትን አይደግፍም።',
+      micPermDenied: 'የማይክሮፎን ፈቃድ ተከልክሏል። እባክዎ በብራውዘር ቅንብሮች ማይክሮፎን ይፍቀዱ።',
+      micNoSpeech: 'ድምፅ አልተሰማም። እባክዎ በግልጽ ይናገሩና እንደገና ይሞክሩ።',
+      micNoDevice: 'በዚህ መሳሪያ ላይ ማይክሮፎን አልተገኘም።',
+      micError: 'የድምፅ ግቤት ስህተት። ማይክሮፎንዎን ያረጋግጡና እንደገና ይሞክሩ።',
+      micLangTitle: 'የድምፅ ቋንቋ (አማርኛ / እንግሊዝኛ ለመቀየር ይጫኑ)',
       chipSum: 'ሰንጠረዥ አጠቃል',
       chipSumQ: 'የተከፈተውን ሰንጠረዥ መዋቅር፣ የረድፍ ብዛት፣ አምዶች እና ዋና ድምሮች አጠቃልልኝ።',
       chipForm: 'ቀመሮችን አብራራ',
@@ -1421,7 +1431,39 @@
       .catch(function () {});
   }
 
-  // ---- Voice Helpers (Backend Amharic TTS + Device Fallback + SpeechRecognition) ----
+  // ---- Voice Helpers (Bilingual STT am-ET/en-US + Language-Matched TTS) ----
+  function detectMessageLanguage(text) {
+    var s = String(text || '');
+    if (/[\u1200-\u137F]/.test(s)) return 'am';
+    if (/[A-Za-z]{2,}/.test(s)) return 'en';
+    return memPrefs.voiceLang === 'en' ? 'en' : 'am';
+  }
+
+  function pickSpeechVoice(targetLang) {
+    try {
+      if (!window.speechSynthesis || typeof window.speechSynthesis.getVoices !== 'function') return null;
+      var voices = window.speechSynthesis.getVoices() || [];
+      if (!voices.length) return null;
+      var wantPrefix = targetLang === 'am' ? 'am' : 'en';
+      var exactTag = targetLang === 'am' ? 'am-et' : 'en-us';
+      var altTag = targetLang === 'am' ? 'am-et' : 'en-gb';
+      var i, l;
+      for (i = 0; i < voices.length; i++) {
+        l = String(voices[i].lang || '').toLowerCase();
+        if (l === exactTag) return voices[i];
+      }
+      for (i = 0; i < voices.length; i++) {
+        l = String(voices[i].lang || '').toLowerCase();
+        if (l === altTag) return voices[i];
+      }
+      for (i = 0; i < voices.length; i++) {
+        l = String(voices[i].lang || '').toLowerCase();
+        if (l.indexOf(wantPrefix) === 0) return voices[i];
+      }
+    } catch (eV) {}
+    return null;
+  }
+
   function speakWithDeviceFallback(text, lang, msgId) {
     try {
       if (!window.speechSynthesis) {
@@ -1430,8 +1472,14 @@
         return;
       }
       window.speechSynthesis.cancel();
+      var targetLang = lang === 'am' ? 'am' : 'en';
       var u = new SpeechSynthesisUtterance(String(text || '').slice(0, 1200));
-      u.lang = lang === 'am' ? 'am-ET' : 'en-US';
+      u.lang = targetLang === 'am' ? 'am-ET' : 'en-US';
+      var matchedVoice = pickSpeechVoice(targetLang);
+      if (matchedVoice) {
+        u.voice = matchedVoice;
+        if (matchedVoice.lang) u.lang = matchedVoice.lang;
+      }
       u.rate = Number(memPrefs.voiceRate) || 1;
       u.onend = function () {
         if (memSpeakingMsgId === msgId) {
@@ -1466,7 +1514,7 @@
     memSpeechPaused = false;
     renderMainArea();
 
-    var useAm = memPrefs.voiceLang === 'am' || /[\u1200-\u137F]/.test(String(text));
+    var useAm = detectMessageLanguage(text) === 'am';
     var useFreeDeviceOnly = memBackendMode === 'supabase-edge' || memVoiceMode === 'device_free_web_speech';
     if (useAm && !useFreeDeviceOnly && hasValidMemToken()) {
       fetchApi('/api/admin-ai/tts', {
@@ -1549,41 +1597,62 @@
       renderAppShell(t('micUnsupported'));
       return;
     }
+    var baseVal = '';
+    var finalAccum = '';
     try {
+      var initTarget = document.getElementById('tb-ai-composer') || textareaEl;
+      baseVal = initTarget ? String(initTarget.value || '').trim() : '';
       var rec = new SR();
-      rec.lang = memPrefs.voiceLang === 'am' ? 'am-ET' : 'en-US';
-      rec.interimResults = false;
+      rec.lang = memPrefs.voiceLang === 'en' ? 'en-US' : 'am-ET';
+      rec.interimResults = true;
+      rec.continuous = false;
       rec.maxAlternatives = 1;
       memRecognition = rec;
       memVoiceRecording = true;
       renderMainArea();
       rec.onresult = function (ev) {
         try {
-          var tr = ev.results && ev.results[0] && ev.results[0][0] ? ev.results[0][0].transcript : '';
-          if (tr) {
-            var target = document.getElementById('tb-ai-composer') || textareaEl;
-            if (target) {
-              target.value = (target.value ? target.value + ' ' : '') + tr;
-              target.focus();
-            }
+          var interim = '';
+          var finals = '';
+          for (var i = 0; i < ev.results.length; i++) {
+            var seg = (ev.results[i] && ev.results[i][0] && ev.results[i][0].transcript) ? String(ev.results[i][0].transcript) : '';
+            if (ev.results[i].isFinal) finals += seg;
+            else interim += seg;
+          }
+          if (finals) finalAccum = finals.trim();
+          var combined = (baseVal ? baseVal + ' ' : '') + ((finalAccum + ' ' + interim).trim());
+          var target = document.getElementById('tb-ai-composer') || textareaEl;
+          if (target) {
+            target.value = combined.trim();
+            target.focus();
           }
         } catch (eR) {}
       };
-      rec.onerror = function () {
+      rec.onerror = function (ev) {
         memVoiceRecording = false;
         memRecognition = null;
-        renderMainArea();
+        var code = ev && ev.error ? String(ev.error) : '';
+        var msg = t('micError');
+        if (code === 'not-allowed' || code === 'service-not-allowed') msg = t('micPermDenied');
+        else if (code === 'no-speech') msg = t('micNoSpeech');
+        else if (code === 'audio-capture') msg = t('micNoDevice');
+        renderMainArea(code === 'aborted' ? '' : msg);
       };
       rec.onend = function () {
         memVoiceRecording = false;
         memRecognition = null;
+        var keepVal = (baseVal ? baseVal + ' ' : '') + finalAccum;
         renderMainArea();
+        if (keepVal.trim()) {
+          var afterEl = document.getElementById('tb-ai-composer');
+          if (afterEl && !afterEl.value.trim()) afterEl.value = keepVal.trim();
+        }
       };
       rec.start();
     } catch (eStart) {
       memVoiceRecording = false;
       memRecognition = null;
-      renderMainArea();
+      renderMainArea(t('micError'));
     }
   }
 
@@ -2064,6 +2133,22 @@
     foot.appendChild(inp);
 
     if (memPrefs.voiceInputEnabled) {
+      var vLangBtn = el('button', {
+        type: 'button',
+        className: 'tb-ai-mini-btn',
+        style: 'min-width:34px;justify-content:center;font-weight:700;padding:4px 6px;',
+        title: t('micLangTitle'),
+        'aria-label': t('micLangTitle'),
+      }, memPrefs.voiceLang === 'en' ? 'EN' : 'አማ');
+      vLangBtn.onclick = function () {
+        var nextVL = memPrefs.voiceLang === 'en' ? 'am' : 'en';
+        var draft = String(inp.value || '');
+        savePreferences({ voiceLang: nextVL }, '');
+        var afterInp = document.getElementById('tb-ai-composer');
+        if (afterInp && draft) afterInp.value = draft;
+      };
+      foot.appendChild(vLangBtn);
+
       var micBtn = el('button', {
         type: 'button',
         className: 'tb-ai-mic' + (memVoiceRecording ? ' recording' : ''),
@@ -2760,14 +2845,11 @@
     renderMainArea();
 
     var meta = getClientMeta();
-    var waitReady = (meta && typeof meta.waitForSyncReady === 'function' && !(meta.totalTables > 0 && meta.syncReady))
-      ? meta.waitForSyncReady(1200).catch(function () { return null; })
-      : Promise.resolve(null);
-
-    waitReady.then(function () {
+    var reqLang = detectMessageLanguage(text);
+    var buildAndSend = function () {
       var snap = {};
       try {
-        if (typeof getSnapshotFn === 'function') snap = getSnapshotFn(memScope) || {};
+        if (typeof getSnapshotFn === 'function') snap = getSnapshotFn(memScope, text) || {};
       } catch (eSnap) {
         snap = {};
       }
@@ -2798,7 +2880,8 @@
         body: JSON.stringify({
           message: text,
           scope: memScope,
-          language: memPrefs.language,
+          language: reqLang,
+          voiceLang: memPrefs.voiceLang,
           conversationId: memConversationId || undefined,
           context: snap,
           appDiagnostics: diag,
@@ -2807,7 +2890,13 @@
           }),
         }),
       });
-    })
+    };
+
+    var waitReady = (meta && typeof meta.waitForSyncReady === 'function' && !(meta.totalTables > 0))
+      ? meta.waitForSyncReady(600).catch(function () { return null; })
+      : Promise.resolve(null);
+
+    waitReady.then(buildAndSend)
       .then(parseJsonResponse)
       .then(function (res) {
         memSending = false;
@@ -2945,11 +3034,12 @@
             memVoiceMode = res.data.voiceMode || 'device_free_web_speech';
             memMenuOpen = isDesktopLayout();
             memView = 'chat';
+            renderAppShell();
             loadPreferences(function () {
-              renderAppShell();
-              loadConversations('', function () { if (memView === 'history') renderMainArea(); });
-              loadBookmarks('', function () { if (memView === 'chat' || memView === 'saved') renderMainArea(); });
+              if (memView === 'chat' || memView === 'voice' || memView === 'language') renderAppShell();
             });
+            loadConversations('', function () { if (memView === 'history') renderMainArea(); });
+            loadBookmarks('', function () { if (memView === 'chat' || memView === 'saved') renderMainArea(); });
           })
           .catch(function () {
             renderConnectingView('Could not reach the free Supabase Edge Function at ' + memBackendBase + '. Confirm tablebot-ai is deployed to your Supabase Free project.');

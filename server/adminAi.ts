@@ -671,8 +671,47 @@ function sanitizeClientContext(
         folder: redactSensitiveText(t.folder, 40),
         rowCount: Number.isFinite(Number(t.rowCount)) ? Math.max(0, Math.floor(Number(t.rowCount))) : 0,
         colCount: Number.isFinite(Number(t.colCount)) ? Math.max(0, Math.floor(Number(t.colCount))) : 0,
+        balanceColumn: typeof t.balanceColumn === 'string' && t.balanceColumn ? redactSensitiveText(t.balanceColumn, 48) : undefined,
       };
     }).filter(Boolean);
+  }
+
+  if (Array.isArray(src.matchedRows) && src.matchedRows.length > 0) {
+    result.matchedRows = src.matchedRows.slice(0, 15).map((mr) => {
+      if (!mr || typeof mr !== 'object') return null;
+      const m = mr as Record<string, unknown>;
+      const rowSrc = (m.row && typeof m.row === 'object') ? (m.row as Record<string, unknown>) : {};
+      const cleanedRow: Record<string, string> = {};
+      Object.keys(rowSrc).slice(0, MAX_CONTEXT_COLS).forEach((k) => {
+        const cleanKey = redactSensitiveText(k, 40);
+        if (!cleanKey) return;
+        cleanedRow[cleanKey] = isSensitiveKeyName(k) ? '[MASKED]' : redactSensitiveText(rowSrc[k], 80);
+      });
+      return {
+        tableName: redactSensitiveText(m.tableName || '', 60),
+        folder: redactSensitiveText(m.folder || '', 40),
+        balanceColumn: redactSensitiveText(m.balanceColumn || '', 48),
+        balanceValue: redactSensitiveText(m.balanceValue ?? '', 48),
+        row: cleanedRow,
+      };
+    }).filter(Boolean);
+  }
+
+  if (isAdmin && src.todaySummary && typeof src.todaySummary === 'object') {
+    const ts = src.todaySummary as Record<string, unknown>;
+    const num = (v: unknown) => (Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : 0);
+    result.todaySummary = {
+      date: String(ts.date || new Date().toISOString().slice(0, 10)).slice(0, 16),
+      appOpens: num(ts.appOpens),
+      writesCount: num(ts.writesCount),
+      errorCount: num(ts.errorCount),
+      saveIssueCount: num(ts.saveIssueCount),
+      syncIssueCount: num(ts.syncIssueCount),
+      syncSuccessCount: num(ts.syncSuccessCount),
+      activeLast15mCount: num(ts.activeLast15mCount),
+      paidOrActiveUsers: num(ts.paidOrActiveUsers),
+      totalTrackedUsers: num(ts.totalTrackedUsers),
+    };
   }
 
   const diagSrc = (rawAppDiagnostics && typeof rawAppDiagnostics === 'object')
@@ -707,14 +746,24 @@ function sanitizeClientContext(
   return result;
 }
 
+function detectRequestLanguageServer(message: string, fallbackLang?: unknown, voiceLang?: unknown): 'am' | 'en' {
+  if (/[\u1200-\u137F]/.test(message)) return 'am';
+  if (/[A-Za-z]{2,}/.test(message)) return 'en';
+  if (voiceLang === 'am' || fallbackLang === 'am') return 'am';
+  return 'en';
+}
+
 const SYSTEM_INSTRUCTION = [
-  'አንተ የTableBot መተግበሪያ ረዳት ነህ። ሁልጊዜ በንጹህ አማርኛ ብቻ መልስ (ሌላ ቋንቋ እንደ ግሪክ አትቀላቅል)።',
-  'ተጠቃሚው ስለ መተግበሪያው ችግር፣ ስለ update/ዝማኔ፣ ወይም ስለ ባህሪያት (features) ሲጠይቅ በተሰጠው appDiagnostics snapshot ላይ ብቻ ተመርኩዘህ መልስ፦',
-  '1. የአሁኑን ስሪት (version) እና የመጨረሻ ዝማኔ/sync ጊዜ ግለጽ።',
-  '2. ያሉትን ችግሮች (sync/auth/error logs) በቅደም ተከተል ዘርዝርና መፍትሄ ጠቁም።',
-  '3. የመተግበሪያውን ዋና ባህሪያት እና በRead-Only Mode ምን ማየት እንደሚቻል አብራራ።',
-  '4. ዳታው ባዶ ከሆነ (rowCount: 0) ምን መፈተሽ እንዳለበት በአጭሩ ንገር።',
-  'የራስህን የኮድ ፋይል በቀጥታ ማንበብ እንደማትችል በግልጽ አስቀምጥ።',
+  'አንተ የTableBot መተግበሪያ ረዳት ነህ። በተጠቃሚው ቋንቋ (በአማርኛ ከተጠየቀ በንጹህ አማርኛ ብቻ፣ ያለ ግሪክ ወይም ሌላ ቋንቋ መቀላቀል፤ በእንግሊዝኛ ከተጠየቀ በግልጽ እንግሊዝኛ) መልስ።',
+  '1. ተጠቃሚው ስለ ሠንጠረዥ ዳታ፣ ሽያጭ፣ ክፍያ፣ ቀሪ ሂሳብ (remaining balance) ወይም ፎርሙላ ሲጠይቅ፦ በተሰጠው መረጃ ላይ ተመርኩዘህ የጠየቀውን ጥያቄ ብቻ በቀጥታና በአጭሩ መልስ።',
+  '2. ተጠቃሚው **በግልጽ** ስለ መተግበሪያው ችግር (error/bug)፣ ስለ update/ዝማኔ፣ ወይም ስለ ባህሪያት (features) ሲጠይቅ ብቻ በappDiagnostics snapshot ላይ ተመርኩዘህ ስሪቱን (version)፣ የsync ሁኔታውን፣ ችግሮችንና ዋና ባህሪያትን ዘርዝር።',
+  '3. የራስህን የኮድ ፋይል በቀጥታ ማንበብ አትችልም። ዳታው ባዶ ከሆነ (rowCount: 0) መረጃ አለመላኩን በአጭሩ ንገር።',
+  '4. ተጠቃሚው በአጠቃላይ ስለ መተግበሪያው እንቅስቃሴ፣ የዛሬ አጠቃቀም፣ ማን እንደገባ/እንደተጠቀመ፣ ምን እንደተሸጠ ወይም የዛሬ ገቢ ምን ያህል እንደሆነ ሲጠይቅ፦',
+  '   - በተሰጠው snapshot እና daily report/appDiagnostics መሰረት ብቻ መልስ (ያልተላከን ቁጥር አትፍጠር)።',
+  '   - የዛሬ የመተግበሪያ ክፍተቶች (App Opens) እና የገቡ ተጠቃሚዎችን (Active/Paid Users) ግለጽ።',
+  '   - የተከናወኑ እንቅስቃሴዎችን (Inserts/Writes፣ የተሻጡ ነገሮች/ሠንጠረዦች) እና የዛሬ ገቢ/ክፍያ ድምርን በአጭሩ ዘርዝር።',
+  '   - ዝርዝር ሽያጭ ወይም የገቢ ረድፎች በsnapshot ውስጥ ከሌሉ «የዛሬ ገቢ/ሽያጭ ዝርዝር በsnapshot ውስጥ አልተላከም፤ Daily App Health Reports ወይም Active Table Sample (Masked) ይፈትሹ» በ።',
+  '5. Row & Balance Lookup Rule: Treat "ቀሪ" / "ቀሪ ሂሳብ" / "remaining balance" as `Romainbalce` (or matching balance column). When a user asks for a person/entity\'s balance (e.g., "Ahmed ስንት ቀሪ አለበት"), match against the provided table/sample rows and return only that exact row\'s table name and `Romainbalce` value (respecting masking). Never guess or invent a balance if the row is absent.',
 ].join('\n');
 
 export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): void {
@@ -1309,14 +1358,19 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
       if (txt) safeHistoryLines.push(`${role}: ${txt}`);
     }
 
+    const detectedLang = detectRequestLanguageServer(message, req.body?.language, req.body?.voiceLang);
+    const langDirective = detectedLang === 'am'
+      ? 'Response language: pure Amharic only (no Greek or foreign script).'
+      : 'Response language: clear English only.';
     const promptParts = [
+      langDirective,
       'READ-ONLY SANITIZED APPLICATION SNAPSHOT (JSON):',
       contextJson,
     ];
     if (safeHistoryLines.length > 0) {
       promptParts.push('', 'RECENT CONVERSATION:', safeHistoryLines.join('\n'));
     }
-    promptParts.push('', 'ADMIN QUESTION:', redactSensitiveText(message, MAX_MESSAGE_CHARS));
+    promptParts.push('', 'USER QUESTION:', redactSensitiveText(message, MAX_MESSAGE_CHARS));
 
     try {
       const interaction = await client.interactions.create({

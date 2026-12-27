@@ -296,14 +296,13 @@ function sanitizeContext(raw: unknown, requestedScope: string, isAdmin: boolean,
   const rawColCount = ctx.colCount !== undefined ? Number(ctx.colCount) : Number(ov.activeTableColCount);
   let colCount = Number.isFinite(rawColCount) ? Math.max(0, Math.floor(rawColCount)) : 0;
 
-  // Fallback to matching/non-empty entry from tablesSummary so we never report rowCount: 0 when rows are loaded
+  // Fallback to matching/non-empty entry from tablesSummary (ANY table, never hardcoded) so we never report rowCount: 0 when rows are loaded
   if ((!tableName || rowCount === 0) && tablesSummary.length > 0) {
     const matchedByName = tableName
       ? tablesSummary.find((t) => t.name.toLowerCase() === tableName.toLowerCase() && t.rowCount > 0)
       : undefined;
-    const priorityMatch = tablesSummary.find((t) => /shamse|shmsesale|sisayisale/i.test(t.name) && t.rowCount > 0);
     const largest = [...tablesSummary].sort((a, b) => b.rowCount - a.rowCount)[0];
-    const chosen = matchedByName || priorityMatch || largest;
+    const chosen = matchedByName || largest;
     if (chosen && chosen.rowCount > 0) {
       tableName = chosen.name;
       folder = folder || chosen.folder;
@@ -364,7 +363,15 @@ function sanitizeContext(raw: unknown, requestedScope: string, isAdmin: boolean,
       syncReady,
       lastSyncAt,
     },
-    tablesSummary,
+    tablesSummary: tablesSummary.map((tb, idx) => {
+      const orig = Array.isArray(ctx.tablesSummary) && ctx.tablesSummary[idx] && typeof ctx.tablesSummary[idx] === 'object'
+        ? (ctx.tablesSummary[idx] as Record<string, unknown>)
+        : {};
+      return {
+        ...tb,
+        balanceColumn: typeof orig.balanceColumn === 'string' && orig.balanceColumn ? orig.balanceColumn.slice(0, 48) : undefined,
+      };
+    }),
     columns: Array.isArray(ctx.columns)
       ? ctx.columns.slice(0, MAX_CONTEXT_COLS).map((c) => {
           const obj = (c && typeof c === 'object') ? (c as Record<string, unknown>) : {};
@@ -391,6 +398,43 @@ function sanitizeContext(raw: unknown, requestedScope: string, isAdmin: boolean,
     totals: totalsOut,
     appDiagnostics: mergedDiag,
   };
+
+  // Preserve PII-masked exact row/balance lookups across any loaded table
+  if (Array.isArray(ctx.matchedRows) && ctx.matchedRows.length > 0) {
+    out.matchedRows = ctx.matchedRows.slice(0, 15).map((mr) => {
+      const m = (mr && typeof mr === 'object') ? (mr as Record<string, unknown>) : {};
+      const rowSrc = (m.row && typeof m.row === 'object') ? (m.row as Record<string, unknown>) : {};
+      const cleanedRow: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rowSrc).slice(0, MAX_CONTEXT_COLS)) {
+        cleanedRow[scrubDiagText(k, 40)] = maskPiiValue(v);
+      }
+      return {
+        tableName: scrubDiagText(m.tableName || '', 60),
+        folder: scrubDiagText(m.folder || '', 40),
+        balanceColumn: scrubDiagText(m.balanceColumn || '', 48),
+        balanceValue: maskPiiValue(m.balanceValue ?? ''),
+        row: cleanedRow,
+      };
+    });
+  }
+
+  // Preserve admin-only todaySummary for accurate daily usage / activity questions
+  if (isAdmin && ctx.todaySummary && typeof ctx.todaySummary === 'object') {
+    const ts = ctx.todaySummary as Record<string, unknown>;
+    const num = (v: unknown) => (Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : 0);
+    out.todaySummary = {
+      date: String(ts.date || new Date().toISOString().slice(0, 10)).slice(0, 16),
+      appOpens: num(ts.appOpens),
+      writesCount: num(ts.writesCount),
+      errorCount: num(ts.errorCount),
+      saveIssueCount: num(ts.saveIssueCount),
+      syncIssueCount: num(ts.syncIssueCount),
+      syncSuccessCount: num(ts.syncSuccessCount),
+      activeLast15mCount: num(ts.activeLast15mCount),
+      paidOrActiveUsers: num(ts.paidOrActiveUsers),
+      totalTrackedUsers: num(ts.totalTrackedUsers),
+    };
+  }
 
   if (effectiveScope === 'activity' && isAdmin && ctx.activitySummary && typeof ctx.activitySummary === 'object') {
     const a = ctx.activitySummary as Record<string, unknown>;
@@ -425,7 +469,7 @@ function sanitizeContext(raw: unknown, requestedScope: string, isAdmin: boolean,
     json = JSON.stringify(out);
   }
   if (json.length > MAX_CONTEXT_BYTES) {
-    out.tablesSummary = tablesSummary.slice(0, 12);
+    out.tablesSummary = (out.tablesSummary as unknown[]).slice(0, 12);
     json = JSON.stringify(out).slice(0, MAX_CONTEXT_BYTES);
   }
   return { privacyScope: effectiveScope, json };
@@ -590,14 +634,24 @@ async function detectCloudStorage(user: VerifiedUser): Promise<boolean> {
   return probe.ok && !probe.tableMissing;
 }
 
+function detectRequestLanguage(message: string, fallbackLang?: unknown, voiceLang?: unknown): 'am' | 'en' {
+  if (/[\u1200-\u137F]/.test(message)) return 'am';
+  if (/[A-Za-z]{2,}/.test(message)) return 'en';
+  if (voiceLang === 'am' || fallbackLang === 'am') return 'am';
+  return 'en';
+}
+
 const SYSTEM_PROMPT = [
-  'አንተ የTableBot መተግበሪያ ረዳት ነህ። ሁልጊዜ በንጹህ አማርኛ ብቻ መልስ (ሌላ ቋንቋ እንደ ግሪክ አትቀላቅል)።',
-  'ተጠቃሚው ስለ መተግበሪያው ችግር፣ ስለ update/ዝማኔ፣ ወይም ስለ ባህሪያት (features) ሲጠይቅ በተሰጠው appDiagnostics snapshot ላይ ብቻ ተመርኩዘህ መልስ፦',
-  '1. የአሁኑን ስሪት (version) እና የመጨረሻ ዝማኔ/sync ጊዜ ግለጽ።',
-  '2. ያሉትን ችግሮች (sync/auth/error logs) በቅደም ተከተል ዘርዝርና መፍትሄ ጠቁም።',
-  '3. የመተግበሪያውን ዋና ባህሪያት እና በRead-Only Mode ምን ማየት እንደሚቻል አብራራ።',
-  '4. ዳታው ባዶ ከሆነ (rowCount: 0) ምን መፈተሽ እንዳለበት በአጭሩ ንገር።',
-  'የራስህን የኮድ ፋይል በቀጥታ ማንበብ እንደማትችል በግልጽ አስቀምጥ።',
+  'አንተ የTableBot መተግበሪያ ረዳት ነህ። በተጠቃሚው ቋንቋ (በአማርኛ ከተጠየቀ በንጹህ አማርኛ ብቻ፣ ያለ ግሪክ ወይም ሌላ ቋንቋ መቀላቀል፤ በእንግሊዝኛ ከተጠየቀ በግልጽ እንግሊዝኛ) መልስ።',
+  '1. ተጠቃሚው ስለ ሠንጠረዥ ዳታ፣ ሽያጭ፣ ክፍያ፣ ቀሪ ሂሳብ (remaining balance) ወይም ፎርሙላ ሲጠይቅ፦ በተሰጠው መረጃ ላይ ተመርኩዘህ የጠየቀውን ጥያቄ ብቻ በቀጥታና በአጭሩ መልስ።',
+  '2. ተጠቃሚው **በግልጽ** ስለ መተግበሪያው ችግር (error/bug)፣ ስለ update/ዝማኔ፣ ወይም ስለ ባህሪያት (features) ሲጠይቅ ብቻ በappDiagnostics snapshot ላይ ተመርኩዘህ ስሪቱን (version)፣ የsync ሁኔታውን፣ ችግሮችንና ዋና ባህሪያትን ዘርዝር።',
+  '3. የራስህን የኮድ ፋይል በቀጥታ ማንበብ አትችልም። ዳታው ባዶ ከሆነ (rowCount: 0) መረጃ አለመላኩን በአጭሩ ንገር።',
+  '4. ተጠቃሚው በአጠቃላይ ስለ መተግበሪያው እንቅስቃሴ፣ የዛሬ አጠቃቀም፣ ማን እንደገባ/እንደተጠቀመ፣ ምን እንደተሸጠ ወይም የዛሬ ገቢ ምን ያህል እንደሆነ ሲጠይቅ፦',
+  '   - በተሰጠው snapshot እና daily report/appDiagnostics መሰረት ብቻ መልስ (ያልተላከን ቁጥር አትፍጠር)።',
+  '   - የዛሬ የመተግበሪያ ክፍተቶች (App Opens) እና የገቡ ተጠቃሚዎችን (Active/Paid Users) ግለጽ።',
+  '   - የተከናወኑ እንቅስቃሴዎችን (Inserts/Writes፣ የተሻጡ ነገሮች/ሠንጠረዦች) እና የዛሬ ገቢ/ክፍያ ድምርን በአጭሩ ዘርዝር።',
+  '   - ዝርዝር ሽያጭ ወይም የገቢ ረድፎች በsnapshot ውስጥ ከሌሉ «የዛሬ ገቢ/ሽያጭ ዝርዝር በsnapshot ውስጥ አልተላከም፤ Daily App Health Reports ወይም Active Table Sample (Masked) ይፈትሹ» በ።',
+  '5. Row & Balance Lookup Rule: Treat "ቀሪ" / "ቀሪ ሂሳብ" / "remaining balance" as `Romainbalce` (or matching balance column). When a user asks for a person/entity\'s balance (e.g., "Ahmed ስንት ቀሪ አለበት"), match against the provided table/sample rows and return only that exact row\'s table name and `Romainbalce` value (respecting masking). Never guess or invent a balance if the row is absent.',
 ].join('\n');
 
 function extractRoutePath(req: Request): string {
@@ -713,7 +767,7 @@ Deno.serve(async (req: Request) => {
     if (!message || message.length > MAX_MESSAGE_CHARS) {
       return jsonResp({ ok: false, error: 'Message must be between 1 and 2000 characters.' }, 400, cors.headers);
     }
-    const reqLang = body.language === 'am' ? 'am' : 'en';
+    const reqLang = detectRequestLanguage(message, body.language, body.voiceLang);
     const requestedScope = typeof body.scope === 'string' ? body.scope : 'summary';
     const sanitized = sanitizeContext(body.context, requestedScope, user.isAdmin, body.appDiagnostics);
 
@@ -726,7 +780,10 @@ Deno.serve(async (req: Request) => {
         }).filter((t) => t.content[0].text.length > 0)
       : [];
 
-    const contextIntro = `Authorized read-only TableBot snapshot (${sanitized.privacyScope}): ${sanitized.json}`;
+    const langDirective = reqLang === 'am'
+      ? 'Response language: pure Amharic only (no Greek or foreign script).'
+      : 'Response language: clear English only.';
+    const contextIntro = `${langDirective}\nAuthorized read-only TableBot snapshot (${sanitized.privacyScope}): ${sanitized.json}`;
     const inputPayload = [
       ...priorTurns,
       {
