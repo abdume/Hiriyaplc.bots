@@ -201,6 +201,9 @@
       repSaveIssues: 'Save Issues',
       repSyncIssues: 'Sync Issues',
       repActiveUsers: 'Active (15m)',
+      repAppOpens: 'App Opens',
+      repWrites: 'Inserts / Writes',
+      repPaidActiveUsers: 'Active / Paid Users',
       repDeviceStatus: 'Current Device & Sync Status',
       repOnline: 'Online',
       repOffline: 'Offline',
@@ -341,6 +344,9 @@
       repSaveIssues: 'የማስቀመጥ ችግሮች',
       repSyncIssues: 'የማመሳሰል ችግሮች',
       repActiveUsers: 'ንቁ (15 ደቂቃ)',
+      repAppOpens: 'የመተግበሪያ መክፈት',
+      repWrites: 'መጨመር / ማስተካከል',
+      repPaidActiveUsers: 'ንቁ / የተከፈለ ተጠቃሚ',
       repDeviceStatus: 'የአሁኑ መሳሪያ እና Sync ሁኔታ',
       repOnline: 'መስመር ላይ',
       repOffline: 'ከመስመር ውጭ',
@@ -1167,31 +1173,172 @@
       });
   }
 
+  function scrubAiClientDiag(val, maxLen) {
+    var s = String(val === undefined || val === null ? '' : val);
+    if (!s) return '';
+    s = s.replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer [redacted]');
+    s = s.replace(/eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*/g, '[redacted-jwt]');
+    s = s.replace(/(AIza[0-9A-Za-z_\-]{20,}|sb_(?:secret|publishable)_[A-Za-z0-9_\-]+)/g, '[redacted-key]');
+    s = s.replace(/((?:password|passwd|secret|token|api[_-]?key|apikey|pin)\s*[:=]\s*)([^\s,;&"']+)/gi, '$1[redacted]');
+    s = s.replace(/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/gi, '[redacted-email]');
+    return s.slice(0, maxLen || 180);
+  }
+
+  function getScrubbedSessionErrors() {
+    var out = [];
+    for (var i = 0; i < memClientErrors.length && i < 15; i++) {
+      var e = memClientErrors[i];
+      if (!e) continue;
+      var msg = scrubAiClientDiag(e.message || '', 180);
+      if (!msg) continue;
+      out.push({
+        timestamp: String(e.timestamp || '').slice(0, 40),
+        source: scrubAiClientDiag(e.source || 'session', 40),
+        message: msg,
+      });
+    }
+    return out;
+  }
+
+  function buildReportErrorMessage(status, data, fallbackUrl) {
+    var srvMsg = data && (data.error || data.message || data.code);
+    if (status) {
+      return 'HTTP ' + String(status) + ': ' + (srvMsg ? String(srvMsg) : 'Could not load report.');
+    }
+    return 'Network/CORS error reaching ' + String(fallbackUrl || getApiBase() || 'backend') + '.';
+  }
+
+  function normalizeDailyReport(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var totalsIn = (raw.totals && typeof raw.totals === 'object') ? raw.totals : {};
+    var todayIn = (raw.todaySummary && typeof raw.todaySummary === 'object') ? raw.todaySummary : {};
+    var rawDays = Array.isArray(raw.days) ? raw.days : (Array.isArray(raw.daily) ? raw.daily : []);
+    var normDays = rawDays.map(function (d) {
+      if (!d || typeof d !== 'object') return null;
+      var hl = Array.isArray(d.highlights) ? d.highlights : (Array.isArray(d.events) ? d.events : []);
+      return {
+        date: String(d.date || ''),
+        totalEvents: Number(d.totalEvents) || 0,
+        appOpens: Number(d.appOpens) || 0,
+        writesCount: Number(d.writesCount) || 0,
+        errorCount: Number(d.errorCount) || 0,
+        saveIssueCount: Number(d.saveIssueCount !== undefined ? d.saveIssueCount : d.saveIssues) || 0,
+        syncIssueCount: Number(d.syncIssueCount !== undefined ? d.syncIssueCount : d.syncIssues) || 0,
+        syncSuccessCount: Number(d.syncSuccessCount) || 0,
+        highlights: hl.map(function (h) {
+          return {
+            timestamp: String((h && h.timestamp) || ''),
+            action: String((h && h.action) || 'EVENT'),
+            summary: String((h && h.summary) || (typeof h === 'string' ? h : '')),
+          };
+        }),
+      };
+    }).filter(Boolean);
+
+    var recsOut = { en: [], am: [] };
+    if (Array.isArray(raw.recommendations)) {
+      recsOut.en = raw.recommendations.map(String);
+      recsOut.am = raw.recommendations.map(String);
+    } else if (raw.recommendations && typeof raw.recommendations === 'object') {
+      if (Array.isArray(raw.recommendations.en)) recsOut.en = raw.recommendations.en.map(String);
+      if (Array.isArray(raw.recommendations.am)) recsOut.am = raw.recommendations.am.map(String);
+    }
+
+    return {
+      generatedAt: String(raw.generatedAt || ''),
+      periodDays: Number(raw.periodDays) || memReportDays || 7,
+      status: String(raw.status || 'healthy'),
+      hosting: String(raw.hosting || ''),
+      model: String(raw.model || ''),
+      todaySummary: {
+        errorCount: Number(todayIn.errorCount !== undefined ? todayIn.errorCount : (totalsIn.errorsToday !== undefined ? totalsIn.errorsToday : totalsIn.errorCount)) || 0,
+        saveIssueCount: Number(todayIn.saveIssueCount !== undefined ? todayIn.saveIssueCount : (totalsIn.saveIssueCount !== undefined ? totalsIn.saveIssueCount : totalsIn.saveIssues)) || 0,
+        syncIssueCount: Number(todayIn.syncIssueCount !== undefined ? todayIn.syncIssueCount : (totalsIn.syncIssueCount !== undefined ? totalsIn.syncIssueCount : totalsIn.syncIssues)) || 0,
+        appOpens: Number(todayIn.appOpens) || 0,
+        writesCount: Number(todayIn.writesCount) || 0,
+      },
+      totals: {
+        errorCount: Number(totalsIn.errorCount !== undefined ? totalsIn.errorCount : totalsIn.errorsToday) || 0,
+        saveIssueCount: Number(totalsIn.saveIssueCount !== undefined ? totalsIn.saveIssueCount : totalsIn.saveIssues) || 0,
+        syncIssueCount: Number(totalsIn.syncIssueCount !== undefined ? totalsIn.syncIssueCount : totalsIn.syncIssues) || 0,
+        activeLast15mCount: Number(totalsIn.activeLast15mCount !== undefined ? totalsIn.activeLast15mCount : totalsIn.activeUsers15m) || 1,
+        appOpens: Number(totalsIn.appOpens) || 0,
+        writesCount: Number(totalsIn.writesCount) || 0,
+        paidOrActiveUsers: Number(totalsIn.paidOrActiveUsers) || 0,
+        totalTrackedUsers: Number(totalsIn.totalTrackedUsers) || 0,
+      },
+      recommendations: recsOut,
+      days: normDays,
+    };
+  }
+
   function loadDailyReports(days, onDone) {
-    if (!hasValidMemToken()) return;
+    if (!hasValidMemToken()) {
+      memReportLoading = false;
+      memReportError = t('sessionExpired');
+      renderMainArea();
+      return;
+    }
     memReportLoading = true;
     memReportError = '';
     memReportDays = days || memReportDays || 7;
     renderMainArea();
-    fetchApi('/api/admin-ai/daily-reports?days=' + encodeURIComponent(String(memReportDays)), {
-      headers: authHeaders(false),
-      cache: 'no-store',
-    })
+
+    var meta = getClientMeta();
+    var targetPath = '/api/admin-ai/daily-reports?days=' + encodeURIComponent(String(memReportDays));
+    var fullDiagUrl = (getApiBase() || '') + mapApiPath(targetPath);
+
+    var sendReportReq = function (usePost) {
+      if (usePost) {
+        var usagePayload = null;
+        try {
+          if (meta && typeof meta.getUsageBreakdown === 'function') {
+            usagePayload = meta.getUsageBreakdown(memReportDays);
+          }
+        } catch (eUsg) { usagePayload = null; }
+        return fetchApi(targetPath, {
+          method: 'POST',
+          headers: authHeaders(true),
+          cache: 'no-store',
+          body: JSON.stringify({
+            days: memReportDays,
+            usage: usagePayload,
+            sessionErrors: getScrubbedSessionErrors(),
+          }),
+        });
+      }
+      return fetchApi(targetPath, {
+        method: 'GET',
+        headers: authHeaders(false),
+        cache: 'no-store',
+      });
+    };
+
+    var preferPost = memBackendMode === 'supabase-edge';
+    sendReportReq(preferPost)
+      .then(function (resp) {
+        if (preferPost && resp && resp.status === 405) {
+          return sendReportReq(false);
+        }
+        return resp;
+      })
       .then(parseJsonResponse)
       .then(function (res) {
         memReportLoading = false;
         if (handleUnauthorized(res.status, res.data && res.data.error)) return;
-        if (!res.data || !res.data.ok || !res.data.report) {
-          memReportError = (res.data && res.data.error) || 'Could not load report.';
+        if (!res.ok || !res.data || !res.data.ok || !res.data.report) {
+          memReportError = buildReportErrorMessage(res.status, res.data, fullDiagUrl);
         } else {
-          memDailyReport = res.data.report;
+          memDailyReport = normalizeDailyReport(res.data.report);
+          if (!memDailyReport) memReportError = 'Invalid report response format from server.';
         }
         renderMainArea();
         if (onDone) onDone();
       })
-      .catch(function () {
+      .catch(function (err) {
         memReportLoading = false;
-        memReportError = t('netErr');
+        var detail = (err && err.message) ? (' (' + scrubAiClientDiag(err.message, 90) + ')') : '';
+        memReportError = buildReportErrorMessage(0, null, fullDiagUrl) + detail;
         renderMainArea();
       });
   }
@@ -2267,11 +2414,16 @@
     var rep = memDailyReport;
     var kpis = el('div', { className: 'tb-ai-kpi-grid' });
     var kpiItems = [
-      { lbl: t('repTodayErrors'), val: rep.todaySummary.errorCount },
-      { lbl: t('repSaveIssues'), val: rep.totals.saveIssueCount },
-      { lbl: t('repSyncIssues'), val: rep.totals.syncIssueCount },
-      { lbl: t('repActiveUsers'), val: rep.totals.activeLast15mCount },
+      { lbl: t('repTodayErrors'), val: (rep.todaySummary && rep.todaySummary.errorCount) || 0 },
+      { lbl: t('repSaveIssues'), val: (rep.totals && rep.totals.saveIssueCount) || 0 },
+      { lbl: t('repSyncIssues'), val: (rep.totals && rep.totals.syncIssueCount) || 0 },
+      { lbl: t('repActiveUsers'), val: (rep.totals && rep.totals.activeLast15mCount) || 0 },
     ];
+    if (rep.totals && (rep.totals.appOpens || rep.totals.writesCount || rep.totals.paidOrActiveUsers)) {
+      kpiItems.push({ lbl: t('repAppOpens'), val: rep.totals.appOpens || 0 });
+      kpiItems.push({ lbl: t('repWrites'), val: rep.totals.writesCount || 0 });
+      kpiItems.push({ lbl: t('repPaidActiveUsers'), val: rep.totals.paidOrActiveUsers || 0 });
+    }
     for (var ki = 0; ki < kpiItems.length; ki++) {
       var kp = el('div', { className: 'tb-ai-kpi' });
       kp.appendChild(el('div', { className: 'tb-ai-kpi-lbl' }, kpiItems[ki].lbl));
@@ -2607,26 +2759,54 @@
     memHistory.push({ id: tempUserId, role: 'user', text: text, timestamp: new Date().toISOString() });
     renderMainArea();
 
-    var snap = {};
-    try {
-      if (typeof getSnapshotFn === 'function') snap = getSnapshotFn(memScope) || {};
-    } catch (eSnap) {
-      snap = {};
-    }
+    var meta = getClientMeta();
+    var waitReady = (meta && typeof meta.waitForSyncReady === 'function' && !(meta.totalTables > 0 && meta.syncReady))
+      ? meta.waitForSyncReady(1200).catch(function () { return null; })
+      : Promise.resolve(null);
 
-    fetchApi('/api/admin-ai/chat', {
-      method: 'POST',
-      headers: authHeaders(true),
-      body: JSON.stringify({
-        message: text,
-        scope: memScope,
-        language: memPrefs.language,
-        conversationId: memConversationId || undefined,
-        context: snap,
-        history: memHistory.slice(0, -1).slice(-8).map(function (m) {
-          return { role: m.role, text: m.text };
+    waitReady.then(function () {
+      var snap = {};
+      try {
+        if (typeof getSnapshotFn === 'function') snap = getSnapshotFn(memScope) || {};
+      } catch (eSnap) {
+        snap = {};
+      }
+      var curMeta = getClientMeta();
+      var diag = null;
+      try {
+        if (curMeta && typeof curMeta.getAppDiagnostics === 'function') {
+          diag = curMeta.getAppDiagnostics(getScrubbedSessionErrors());
+        }
+      } catch (eDiag) { diag = null; }
+      if (!diag) {
+        diag = (snap && snap.appDiagnostics && typeof snap.appDiagnostics === 'object')
+          ? snap.appDiagnostics
+          : {
+              syncStatus: String((curMeta && curMeta.syncStatus) || 'local'),
+              syncReady: Boolean(curMeta && curMeta.syncReady),
+              tablesCount: Number((curMeta && curMeta.totalTables) || 0),
+              rowsCount: Number((curMeta && curMeta.totalRows) || 0),
+              lastSyncAt: (curMeta && curMeta.lastSyncAt) || null,
+              sessionErrors: getScrubbedSessionErrors(),
+            };
+      }
+      if (snap && typeof snap === 'object') snap.appDiagnostics = diag;
+
+      return fetchApi('/api/admin-ai/chat', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({
+          message: text,
+          scope: memScope,
+          language: memPrefs.language,
+          conversationId: memConversationId || undefined,
+          context: snap,
+          appDiagnostics: diag,
+          history: memHistory.slice(0, -1).slice(-8).map(function (m) {
+            return { role: m.role, text: m.text };
+          }),
         }),
-      }),
+      });
     })
       .then(parseJsonResponse)
       .then(function (res) {
@@ -2665,10 +2845,11 @@
           speakText(res.data.reply, aiMsgId);
         }
       })
-      .catch(function () {
+      .catch(function (err) {
         memSending = false;
         memHistory.pop();
-        renderAppShell(t('netErr'));
+        var detail = (err && err.message) ? (' (' + scrubAiClientDiag(err.message, 90) + ')') : '';
+        renderAppShell(t('netErr') + detail);
       });
   }
 

@@ -222,34 +222,193 @@ function maskPiiValue(val: unknown): string {
   return out.slice(0, 80);
 }
 
-function sanitizeContext(raw: unknown, requestedScope: string, isAdmin: boolean) {
-  let effectiveScope: 'summary' | 'sample' | 'activity' = 'summary';
-  if (requestedScope === 'sample') effectiveScope = 'sample';
+function scrubDiagText(val: unknown, maxLen = 180): string {
+  const s = String(val ?? '');
+  if (!s) return '';
+  let out = s;
+  out = out.replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer [redacted]');
+  out = out.replace(/eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*/g, '[redacted-jwt]');
+  out = out.replace(/(AIza[0-9A-Za-z_\-]{20,}|sb_(?:secret|publishable)_[A-Za-z0-9_\-]+)/g, '[redacted-key]');
+  out = out.replace(/((?:password|passwd|secret|token|api[_-]?key|apikey|pin)\s*[:=]\s*)([^\s,;&"']+)/gi, '$1[redacted]');
+  out = out.replace(/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/gi, '[redacted-email]');
+  return out.slice(0, maxLen);
+}
+
+function sanitizeAppDiagnostics(rawDiag: unknown, fallback: Record<string, unknown> = {}): Record<string, unknown> {
+  const d = (rawDiag && typeof rawDiag === 'object') ? (rawDiag as Record<string, unknown>) : {};
+  const errsRaw = Array.isArray(d.sessionErrors) ? d.sessionErrors : [];
+  const sessionErrors = errsRaw.slice(0, 15).map((item) => {
+    const obj = (item && typeof item === 'object') ? (item as Record<string, unknown>) : {};
+    return {
+      timestamp: String(obj.timestamp || '').slice(0, 40),
+      source: scrubDiagText(obj.source || 'session', 40),
+      message: scrubDiagText(typeof item === 'string' ? item : (obj.message || ''), 180),
+    };
+  }).filter((e) => e.message.length > 0);
+  const featsRaw = Array.isArray(d.activeFeatures) ? d.activeFeatures : [];
+  const activeFeatures = featsRaw.slice(0, 20).map((f) => scrubDiagText(f, 40)).filter(Boolean);
+  const numOr = (v: unknown, fb: number) => (Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : fb);
+  return {
+    appVersion: scrubDiagText(d.appVersion || '2026.12.27', 32),
+    buildId: scrubDiagText(d.buildId || 'tb-gh-shell-v1', 48),
+    syncStatus: scrubDiagText(d.syncStatus || fallback.syncStatus || 'local', 40),
+    syncReady: d.syncReady !== undefined ? Boolean(d.syncReady) : Boolean(fallback.syncReady),
+    isOnline: d.isOnline !== undefined ? d.isOnline !== false : fallback.isOnline !== false,
+    tablesCount: numOr(d.tablesCount, numOr(fallback.tablesCount, 0)),
+    rowsCount: numOr(d.rowsCount, numOr(fallback.rowsCount, 0)),
+    lastSyncAt: (typeof d.lastSyncAt === 'string' && d.lastSyncAt) ? d.lastSyncAt.slice(0, 48) : (typeof fallback.lastSyncAt === 'string' ? fallback.lastSyncAt.slice(0, 48) : null),
+    activeFeatures,
+    sessionErrors,
+  };
+}
+
+function sanitizeContext(raw: unknown, requestedScope: string, isAdmin: boolean, rawAppDiagnostics?: unknown) {
+  let effectiveScope: 'summary' | 'table_sample' | 'activity' = 'summary';
+  if (requestedScope === 'sample' || requestedScope === 'table_sample') effectiveScope = 'table_sample';
   else if (requestedScope === 'activity' && isAdmin) effectiveScope = 'activity';
 
   const ctx = (raw && typeof raw === 'object') ? (raw as Record<string, unknown>) : {};
-  const out: Record<string, unknown> = {
-    privacyScope: effectiveScope,
-    tableName: typeof ctx.tableName === 'string' ? ctx.tableName.slice(0, 80) : '',
-    folder: typeof ctx.folder === 'string' ? ctx.folder.slice(0, 60) : '',
-    rowCount: Number.isFinite(Number(ctx.rowCount)) ? Number(ctx.rowCount) : 0,
-    colCount: Number.isFinite(Number(ctx.colCount)) ? Number(ctx.colCount) : 0,
-    syncStatus: typeof ctx.syncStatus === 'string' ? ctx.syncStatus.slice(0, 40) : '',
+  const ov = (ctx.workspaceOverview && typeof ctx.workspaceOverview === 'object')
+    ? (ctx.workspaceOverview as Record<string, unknown>)
+    : {};
+
+  const tablesSummary = Array.isArray(ctx.tablesSummary)
+    ? ctx.tablesSummary.slice(0, 30).map((tb) => {
+        const obj = (tb && typeof tb === 'object') ? (tb as Record<string, unknown>) : {};
+        return {
+          name: String(obj.name || '').slice(0, 60),
+          folder: String(obj.folder || '').slice(0, 40),
+          rowCount: Number.isFinite(Number(obj.rowCount)) ? Math.max(0, Math.floor(Number(obj.rowCount))) : 0,
+          colCount: Number.isFinite(Number(obj.colCount)) ? Math.max(0, Math.floor(Number(obj.colCount))) : 0,
+        };
+      }).filter((tb) => tb.name.length > 0)
+    : [];
+
+  let tableName = typeof ctx.tableName === 'string' && ctx.tableName.trim()
+    ? ctx.tableName.trim().slice(0, 80)
+    : (typeof ov.activeTableName === 'string' ? ov.activeTableName.trim().slice(0, 80) : '');
+  let folder = typeof ctx.folder === 'string' && ctx.folder.trim()
+    ? ctx.folder.trim().slice(0, 60)
+    : (typeof ov.activeTableFolder === 'string' ? ov.activeTableFolder.trim().slice(0, 60) : '');
+
+  const rawRowCount = ctx.rowCount !== undefined ? Number(ctx.rowCount) : Number(ov.activeTableRowCount);
+  let rowCount = Number.isFinite(rawRowCount) ? Math.max(0, Math.floor(rawRowCount)) : 0;
+  const rawColCount = ctx.colCount !== undefined ? Number(ctx.colCount) : Number(ov.activeTableColCount);
+  let colCount = Number.isFinite(rawColCount) ? Math.max(0, Math.floor(rawColCount)) : 0;
+
+  // Fallback to matching/non-empty entry from tablesSummary so we never report rowCount: 0 when rows are loaded
+  if ((!tableName || rowCount === 0) && tablesSummary.length > 0) {
+    const matchedByName = tableName
+      ? tablesSummary.find((t) => t.name.toLowerCase() === tableName.toLowerCase() && t.rowCount > 0)
+      : undefined;
+    const priorityMatch = tablesSummary.find((t) => /shamse|shmsesale|sisayisale/i.test(t.name) && t.rowCount > 0);
+    const largest = [...tablesSummary].sort((a, b) => b.rowCount - a.rowCount)[0];
+    const chosen = matchedByName || priorityMatch || largest;
+    if (chosen && chosen.rowCount > 0) {
+      tableName = chosen.name;
+      folder = folder || chosen.folder;
+      rowCount = chosen.rowCount;
+      colCount = colCount || chosen.colCount;
+    }
+  }
+
+  const totalTables = Number.isFinite(Number(ov.totalTables)) ? Math.max(0, Math.floor(Number(ov.totalTables))) : tablesSummary.length;
+  const totalRowsFromList = tablesSummary.reduce((sum, t) => sum + t.rowCount, 0);
+  const totalRows = Number.isFinite(Number(ov.totalRows)) && Number(ov.totalRows) > 0
+    ? Math.floor(Number(ov.totalRows))
+    : totalRowsFromList;
+  const totalFolders = Number.isFinite(Number(ov.totalFolders)) ? Math.max(0, Math.floor(Number(ov.totalFolders))) : 0;
+  const syncStatus = scrubDiagText(ctx.syncStatus || ov.syncStatus || 'local', 40);
+  const syncReady = ctx.syncReady !== undefined ? Boolean(ctx.syncReady) : Boolean(ov.syncReady ?? (totalRows > 0));
+  const lastSyncAt = (typeof ctx.lastSyncAt === 'string' && ctx.lastSyncAt)
+    ? ctx.lastSyncAt.slice(0, 48)
+    : ((typeof ov.lastSyncAt === 'string' && ov.lastSyncAt) ? ov.lastSyncAt.slice(0, 48) : null);
+
+  const mergedDiag = sanitizeAppDiagnostics(rawAppDiagnostics || ctx.appDiagnostics, {
+    syncStatus,
+    syncReady,
     isOnline: ctx.isOnline !== false,
+    tablesCount: totalTables,
+    rowsCount: totalRows,
+    lastSyncAt,
+  });
+
+  const totalsOut: Record<string, number | string> = {};
+  if (ctx.totals && typeof ctx.totals === 'object') {
+    for (const [k, v] of Object.entries(ctx.totals as Record<string, unknown>).slice(0, MAX_CONTEXT_COLS)) {
+      if (typeof v === 'number' && Number.isFinite(v)) totalsOut[scrubDiagText(k, 48)] = v;
+      else if (typeof v === 'string') totalsOut[scrubDiagText(k, 48)] = maskPiiValue(v);
+    }
+  }
+
+  const out: Record<string, unknown> = {
+    accessMode: 'READ_ONLY',
+    privacyScope: effectiveScope,
+    tableName,
+    folder,
+    rowCount,
+    colCount,
+    syncStatus,
+    syncReady,
+    lastSyncAt,
+    isOnline: ctx.isOnline !== false,
+    workspaceOverview: {
+      totalTables,
+      totalFolders,
+      totalRows,
+      activeTableName: tableName,
+      activeTableFolder: folder,
+      activeTableRowCount: rowCount,
+      activeTableColCount: colCount,
+      syncStatus,
+      syncReady,
+      lastSyncAt,
+    },
+    tablesSummary,
     columns: Array.isArray(ctx.columns)
       ? ctx.columns.slice(0, MAX_CONTEXT_COLS).map((c) => {
           const obj = (c && typeof c === 'object') ? (c as Record<string, unknown>) : {};
-          return {
+          const fExpr = typeof obj.formulaExpr === 'string'
+            ? obj.formulaExpr
+            : (typeof obj.formula === 'string' ? obj.formula : '');
+          const colEntry: Record<string, unknown> = {
             name: String(obj.name || '').slice(0, 48),
             type: String(obj.type || 'text').slice(0, 24),
-            formula: typeof obj.formula === 'string' ? obj.formula.slice(0, 120) : '',
           };
+          if (fExpr) {
+            colEntry.formula = fExpr.slice(0, 120);
+            colEntry.formulaExpr = fExpr.slice(0, 120);
+          }
+          if (obj.filledCount !== undefined && Number.isFinite(Number(obj.filledCount))) {
+            colEntry.filledCount = Math.max(0, Math.floor(Number(obj.filledCount)));
+          }
+          if (obj.total !== undefined && obj.total !== null && obj.total !== '') {
+            colEntry.total = typeof obj.total === 'number' ? obj.total : maskPiiValue(obj.total);
+          }
+          return colEntry;
         })
       : [],
-    totals: (ctx.totals && typeof ctx.totals === 'object') ? ctx.totals : {},
+    totals: totalsOut,
+    appDiagnostics: mergedDiag,
   };
 
-  if (effectiveScope === 'sample' && Array.isArray(ctx.sampleRows)) {
+  if (effectiveScope === 'activity' && isAdmin && ctx.activitySummary && typeof ctx.activitySummary === 'object') {
+    const a = ctx.activitySummary as Record<string, unknown>;
+    const num = (v: unknown) => (Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : 0);
+    out.activitySummary = {
+      periodDays: Math.min(30, Math.max(1, num(a.periodDays) || 7)),
+      appOpens: num(a.appOpens),
+      writesCount: num(a.writesCount),
+      errorCount: num(a.errorCount),
+      saveIssueCount: num(a.saveIssueCount),
+      syncIssueCount: num(a.syncIssueCount),
+      activeLast15mCount: num(a.activeLast15mCount),
+      paidOrActiveUsers: num(a.paidOrActiveUsers),
+      totalTrackedUsers: num(a.totalTrackedUsers),
+    };
+  }
+
+  if (effectiveScope === 'table_sample' && Array.isArray(ctx.sampleRows)) {
     out.sampleRows = ctx.sampleRows.slice(0, MAX_CONTEXT_ROWS).map((r) => {
       const src = (r && typeof r === 'object') ? (r as Record<string, unknown>) : {};
       const cleaned: Record<string, string> = {};
@@ -263,6 +422,10 @@ function sanitizeContext(raw: unknown, requestedScope: string, isAdmin: boolean)
   let json = JSON.stringify(out);
   if (json.length > MAX_CONTEXT_BYTES) {
     delete out.sampleRows;
+    json = JSON.stringify(out);
+  }
+  if (json.length > MAX_CONTEXT_BYTES) {
+    out.tablesSummary = tablesSummary.slice(0, 12);
     json = JSON.stringify(out).slice(0, MAX_CONTEXT_BYTES);
   }
   return { privacyScope: effectiveScope, json };
@@ -428,12 +591,13 @@ async function detectCloudStorage(user: VerifiedUser): Promise<boolean> {
 }
 
 const SYSTEM_PROMPT = [
-  'You are the TableBot AI Assistant — strictly READ-ONLY, private, helpful, and concise.',
-  '1. Respond in the same language the user writes in (Amharic አማርኛ or English), unless they ask to switch.',
-  '2. You can explain tables, columns, formulas, totals, sync health, app errors, and practical next steps.',
-  '3. NEVER modify, delete, or claim to edit database records, Supabase tables, PINs, or settings.',
-  '4. Never invent customer numbers or pretend to see data not included in the provided context.',
-  '5. Format replies cleanly with plain text and simple dashes or numbered points.',
+  'አንተ የTableBot መተግበሪያ ረዳት ነህ። ሁልጊዜ በንጹህ አማርኛ ብቻ መልስ (ሌላ ቋንቋ እንደ ግሪክ አትቀላቅል)።',
+  'ተጠቃሚው ስለ መተግበሪያው ችግር፣ ስለ update/ዝማኔ፣ ወይም ስለ ባህሪያት (features) ሲጠይቅ በተሰጠው appDiagnostics snapshot ላይ ብቻ ተመርኩዘህ መልስ፦',
+  '1. የአሁኑን ስሪት (version) እና የመጨረሻ ዝማኔ/sync ጊዜ ግለጽ።',
+  '2. ያሉትን ችግሮች (sync/auth/error logs) በቅደም ተከተል ዘርዝርና መፍትሄ ጠቁም።',
+  '3. የመተግበሪያውን ዋና ባህሪያት እና በRead-Only Mode ምን ማየት እንደሚቻል አብራራ።',
+  '4. ዳታው ባዶ ከሆነ (rowCount: 0) ምን መፈተሽ እንዳለበት በአጭሩ ንገር።',
+  'የራስህን የኮድ ፋይል በቀጥታ ማንበብ እንደማትችል በግልጽ አስቀምጥ።',
 ].join('\n');
 
 function extractRoutePath(req: Request): string {
@@ -551,7 +715,7 @@ Deno.serve(async (req: Request) => {
     }
     const reqLang = body.language === 'am' ? 'am' : 'en';
     const requestedScope = typeof body.scope === 'string' ? body.scope : 'summary';
-    const sanitized = sanitizeContext(body.context, requestedScope, user.isAdmin);
+    const sanitized = sanitizeContext(body.context, requestedScope, user.isAdmin, body.appDiagnostics);
 
     const priorTurns = Array.isArray(body.history)
       ? body.history.slice(-MAX_HISTORY_TURNS).map((m) => {
@@ -571,10 +735,7 @@ Deno.serve(async (req: Request) => {
       },
     ];
 
-    const aiResult = await callGeminiFreeModel(
-      `${SYSTEM_PROMPT}\nPreferred UI language: ${reqLang === 'am' ? 'Amharic (አማርኛ)' : 'English'}.`,
-      inputPayload,
-    );
+    const aiResult = await callGeminiFreeModel(SYSTEM_PROMPT, inputPayload);
     if (!aiResult.ok) {
       return jsonResp({ ok: false, code: aiResult.code, error: aiResult.error }, aiResult.status, cors.headers);
     }
@@ -862,44 +1023,159 @@ Deno.serve(async (req: Request) => {
     return jsonResp({ ok: true, storageMode: resDb.ok && !resDb.tableMissing ? 'cloud' : 'device' }, 200, cors.headers);
   }
 
-  // ---- Admin-Only Protected Daily App Health Diagnostics ----
-  if (route === '/daily-reports' && req.method === 'GET') {
+  // ---- Admin-Only Protected Daily App Health Reports (supports GET & POST) ----
+  if (route === '/daily-reports' && (req.method === 'GET' || req.method === 'POST')) {
     if (!user.isAdmin) {
       return jsonResp({
         ok: false,
         error: 'Administrator authorization is required for private server diagnostics. Regular AI chat remains available to all signed-in users.',
       }, 403, cors.headers);
     }
-    const days = Math.min(30, Math.max(1, Number(url.searchParams.get('days')) || 7));
+    const postBody = req.method === 'POST'
+      ? (await req.json().catch(() => ({})) as Record<string, unknown>)
+      : {};
+    const daysParam = url.searchParams.get('days') ?? postBody.days;
+    const periodDays = Math.min(30, Math.max(1, Number(daysParam) || 7));
     const today = new Date().toISOString().slice(0, 10);
+    const usage = (postBody.usage && typeof postBody.usage === 'object')
+      ? (postBody.usage as Record<string, unknown>)
+      : {};
+    const toCount = (v: unknown) => (Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : 0);
+
+    const appOpens = toCount(usage.appOpens);
+    const writesCount = toCount(usage.writesCount);
+    const errorCount = toCount(usage.errorCount);
+    const saveIssueCount = toCount(usage.saveIssueCount);
+    const syncIssueCount = toCount(usage.syncIssueCount);
+    const syncSuccessCount = toCount(usage.syncSuccessCount);
+    const activeLast15mCount = Math.max(1, toCount(usage.activeLast15mCount) || 1);
+    const paidOrActiveUsers = Math.max(activeLast15mCount, toCount(usage.paidOrActiveUsers));
+    const totalTrackedUsers = Math.max(paidOrActiveUsers, toCount(usage.totalTrackedUsers));
+
+    const clientErrorsRaw = Array.isArray(postBody.sessionErrors) ? postBody.sessionErrors : [];
+    const sessionErrHighlights = clientErrorsRaw.slice(0, 10).map((e) => {
+      const obj = (e && typeof e === 'object') ? (e as Record<string, unknown>) : {};
+      return {
+        timestamp: String(obj.timestamp || new Date().toISOString()).slice(0, 40),
+        action: scrubDiagText(obj.source || 'SESSION_ERR', 32),
+        botName: '',
+        summary: scrubDiagText(obj.message || 'Session error', 140),
+        severity: 'error',
+      };
+    }).filter((h) => h.summary.length > 0);
+
+    const rawDays = Array.isArray(usage.days) ? usage.days : [];
+    const days = rawDays.length > 0
+      ? rawDays.slice(0, periodDays).map((dRaw) => {
+          const d = (dRaw && typeof dRaw === 'object') ? (dRaw as Record<string, unknown>) : {};
+          const hList = Array.isArray(d.highlights)
+            ? d.highlights.slice(0, 8).map((hRaw) => {
+                const h = (hRaw && typeof hRaw === 'object') ? (hRaw as Record<string, unknown>) : {};
+                return {
+                  timestamp: String(h.timestamp || '').slice(0, 40),
+                  action: scrubDiagText(h.action || 'EVENT', 32),
+                  botName: scrubDiagText(h.botName || '', 48),
+                  summary: scrubDiagText(h.summary || '', 140),
+                  severity: h.severity === 'error' ? 'error' : (h.severity === 'warn' ? 'warn' : 'info'),
+                };
+              })
+            : [];
+          return {
+            date: String(d.date || today).slice(0, 10),
+            totalEvents: toCount(d.totalEvents),
+            appOpens: toCount(d.appOpens),
+            writesCount: toCount(d.writesCount),
+            errorCount: toCount(d.errorCount),
+            saveIssueCount: toCount(d.saveIssueCount),
+            syncIssueCount: toCount(d.syncIssueCount),
+            syncSuccessCount: toCount(d.syncSuccessCount),
+            highlights: hList,
+          };
+        })
+      : [{
+          date: today,
+          totalEvents: sessionErrHighlights.length,
+          appOpens,
+          writesCount,
+          errorCount: errorCount + sessionErrHighlights.length,
+          saveIssueCount,
+          syncIssueCount,
+          syncSuccessCount,
+          highlights: sessionErrHighlights,
+        }];
+
+    const todayEntry = days.find((d) => d.date === today) || days[0];
+    const totalErrorsCombined = Math.max(errorCount, todayEntry.errorCount);
+    const aiConfigured = Boolean((Deno.env.get('GEMINI_API_KEY') || '').trim());
+    const status = totalErrorsCombined === 0 && syncIssueCount === 0
+      ? 'healthy'
+      : (totalErrorsCombined >= 5 || syncIssueCount >= 3 ? 'attention' : 'warning');
+
+    const recsEn: string[] = [
+      `Free-tier Supabase Edge Function (tablebot-ai) and Gemini (${getSelectedFreeModel()}) are active.`,
+      `Usage (${periodDays}d): ${appOpens} app open(s), ${writesCount} insert/write event(s), ${paidOrActiveUsers} active/paid user(s).`,
+    ];
+    const recsAm: string[] = [
+      `የነጻው Supabase Edge Function (tablebot-ai) እና Gemini (${getSelectedFreeModel()}) በስራ ላይ ናቸው።`,
+      `አጠቃቀም (${periodDays} ቀን)፦ ${appOpens} የመተግበሪያ መክፈት፣ ${writesCount} መረጃ መጨመር/ማስተካከል፣ ${paidOrActiveUsers} ንቁ/የተከፈለ ተጠቃሚዎች።`,
+    ];
+    if (totalErrorsCombined > 0) {
+      recsEn.push(`Review ${totalErrorsCombined} error/warning event(s) detected in the selected window.`);
+      recsAm.push(`በተመረጠው ጊዜ ውስጥ የተመዘገቡ ${totalErrorsCombined} ስህተት/ማስጠንቀቂያ ክስተቶችን ይመልከቱ።`);
+    }
+    if (saveIssueCount > 0) {
+      recsEn.push(`Check ${saveIssueCount} save/upload issue(s) and browser/mobile storage capacity.`);
+      recsAm.push(`${saveIssueCount} የማስቀመጥ/መጫን ችግሮችን እና የስልክ ማከማቻ ቦታን ያረጋግጡ።`);
+    }
+    if (syncIssueCount > 0) {
+      recsEn.push(`Investigate ${syncIssueCount} sync issue(s) — verify internet connection and Supabase sign-in.`);
+      recsAm.push(`${syncIssueCount} የማመሳሰል (Sync) ችግሮችን ይመርምሩ — ኢንተርኔት እና የSupabase መግቢያን ያረጋግጡ።`);
+    }
+    if (!aiConfigured) {
+      recsEn.push('GEMINI_API_KEY is missing in Supabase Edge Function Secrets.');
+      recsAm.push('በSupabase Edge Function Secrets ውስጥ GEMINI_API_KEY አልተዘጋጀም።');
+    }
+
     return jsonResp({
       ok: true,
       report: {
-        status: 'healthy',
-        periodDays: days,
+        status,
+        periodDays,
         generatedAt: new Date().toISOString(),
         hosting: 'Supabase Edge Functions (Free Tier)',
         model: getSelectedFreeModel(),
-        totals: {
-          errorsToday: 0,
-          saveIssues: 0,
-          syncIssues: 0,
-          activeUsers15m: 1,
+        todaySummary: {
+          date: todayEntry.date,
+          totalEvents: todayEntry.totalEvents,
+          appOpens: todayEntry.appOpens,
+          writesCount: todayEntry.writesCount,
+          errorCount: todayEntry.errorCount,
+          saveIssueCount: todayEntry.saveIssueCount,
+          syncIssueCount: todayEntry.syncIssueCount,
+          syncSuccessCount: todayEntry.syncSuccessCount,
         },
-        recommendations: [
-          'Free-tier Supabase Edge Function and Gemini API model are active with zero Cloud Run billing.',
-          'Device-side sync and runtime errors are shown directly from your current browser session.',
-          'Check Supabase Dashboard → Logs → Edge Functions for server-side request logs and free quota usage.',
-        ],
-        daily: [
-          {
-            date: today,
-            errorCount: 0,
-            saveIssueCount: 0,
-            syncIssueCount: 0,
-            events: [],
-          },
-        ],
+        totals: {
+          errorCount: totalErrorsCombined,
+          saveIssueCount,
+          syncIssueCount,
+          syncSuccessCount,
+          activeLast15mCount,
+          appOpens,
+          writesCount,
+          paidOrActiveUsers,
+          totalTrackedUsers,
+          aiConfigured,
+          // legacy aliases kept for backward compatibility
+          errorsToday: todayEntry.errorCount,
+          saveIssues: saveIssueCount,
+          syncIssues: syncIssueCount,
+          activeUsers15m: activeLast15mCount,
+        },
+        recommendations: {
+          en: recsEn,
+          am: recsAm,
+        },
+        days,
       },
     }, 200, cors.headers);
   }

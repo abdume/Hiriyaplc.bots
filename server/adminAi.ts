@@ -574,8 +574,9 @@ function sanitizeClientContext(
   scope: string,
   deps: AdminAiRouteDeps,
   isAdmin: boolean,
+  rawAppDiagnostics?: unknown,
 ): Record<string, unknown> {
-  const requestedScope = scope === 'table_sample' || scope === 'activity' ? scope : 'summary';
+  const requestedScope = (scope === 'table_sample' || scope === 'sample') ? 'table_sample' : (scope === 'activity' ? 'activity' : 'summary');
   const safeScope = requestedScope === 'activity' && !isAdmin ? 'summary' : requestedScope;
   const result: Record<string, unknown> = {
     accessMode: 'READ_ONLY',
@@ -661,18 +662,59 @@ function sanitizeClientContext(
     }).filter(Boolean);
   }
 
+  if (Array.isArray(src.tablesSummary)) {
+    result.tablesSummary = src.tablesSummary.slice(0, 30).map((tb) => {
+      if (!tb || typeof tb !== 'object') return null;
+      const t = tb as Record<string, unknown>;
+      return {
+        name: redactSensitiveText(t.name, 60),
+        folder: redactSensitiveText(t.folder, 40),
+        rowCount: Number.isFinite(Number(t.rowCount)) ? Math.max(0, Math.floor(Number(t.rowCount))) : 0,
+        colCount: Number.isFinite(Number(t.colCount)) ? Math.max(0, Math.floor(Number(t.colCount))) : 0,
+      };
+    }).filter(Boolean);
+  }
+
+  const diagSrc = (rawAppDiagnostics && typeof rawAppDiagnostics === 'object')
+    ? (rawAppDiagnostics as Record<string, unknown>)
+    : ((src.appDiagnostics && typeof src.appDiagnostics === 'object') ? (src.appDiagnostics as Record<string, unknown>) : null);
+  if (diagSrc) {
+    result.appDiagnostics = {
+      appVersion: redactSensitiveText(diagSrc.appVersion || '2026.12.27', 32),
+      buildId: redactSensitiveText(diagSrc.buildId || 'tb-gh-shell-v1', 48),
+      syncStatus: redactSensitiveText(diagSrc.syncStatus || 'local', 40),
+      syncReady: Boolean(diagSrc.syncReady),
+      isOnline: diagSrc.isOnline !== false,
+      tablesCount: Number.isFinite(Number(diagSrc.tablesCount)) ? Math.max(0, Math.floor(Number(diagSrc.tablesCount))) : 0,
+      rowsCount: Number.isFinite(Number(diagSrc.rowsCount)) ? Math.max(0, Math.floor(Number(diagSrc.rowsCount))) : 0,
+      lastSyncAt: typeof diagSrc.lastSyncAt === 'string' ? diagSrc.lastSyncAt.slice(0, 48) : null,
+      activeFeatures: Array.isArray(diagSrc.activeFeatures)
+        ? diagSrc.activeFeatures.slice(0, 20).map((f) => redactSensitiveText(f, 40)).filter(Boolean)
+        : [],
+      sessionErrors: Array.isArray(diagSrc.sessionErrors)
+        ? diagSrc.sessionErrors.slice(0, 15).map((e) => {
+            const eo = (e && typeof e === 'object') ? (e as Record<string, unknown>) : {};
+            return {
+              timestamp: String(eo.timestamp || '').slice(0, 40),
+              source: redactSensitiveText(eo.source || 'session', 40),
+              message: redactSensitiveText(typeof e === 'string' ? e : (eo.message || ''), 180),
+            };
+          }).filter((e) => e.message.length > 0)
+        : [],
+    };
+  }
+
   return result;
 }
 
 const SYSTEM_INSTRUCTION = [
-  'You are TableBot Admin AI Assistant, a strictly READ-ONLY advisory assistant for the workspace administrator of Hiriya Salt Production PLC / TableBot.',
-  'STRICT RULES:',
-  '1. You have READ-ONLY access ONLY. You CANNOT run SQL, mutate databases, create/edit/delete records, change Supabase schema, modify settings, edit formulas, or alter application code.',
-  '2. If asked to change/delete data, run SQL, bypass security, or reveal secrets/tokens/API keys/PINs, politely refuse and explain read-only mode.',
-  '3. Never fabricate numbers or customer records. Base answers strictly on the provided sanitized snapshot. If data is masked or omitted due to privacy scope, clearly mention that.',
-  '4. Reply in the same language as the admin (clear English or clear Amharic / አማርኛ).',
-  '5. Keep answers concise, structured, accurate, and practical for business decisions, formula explanations, data quality checks, overdue balance insights, and report summaries.',
-  '6. Format responses as clean plain text with simple dashes or short numbered points (avoid giant markdown tables unless helpful).',
+  'አንተ የTableBot መተግበሪያ ረዳት ነህ። ሁልጊዜ በንጹህ አማርኛ ብቻ መልስ (ሌላ ቋንቋ እንደ ግሪክ አትቀላቅል)።',
+  'ተጠቃሚው ስለ መተግበሪያው ችግር፣ ስለ update/ዝማኔ፣ ወይም ስለ ባህሪያት (features) ሲጠይቅ በተሰጠው appDiagnostics snapshot ላይ ብቻ ተመርኩዘህ መልስ፦',
+  '1. የአሁኑን ስሪት (version) እና የመጨረሻ ዝማኔ/sync ጊዜ ግለጽ።',
+  '2. ያሉትን ችግሮች (sync/auth/error logs) በቅደም ተከተል ዘርዝርና መፍትሄ ጠቁም።',
+  '3. የመተግበሪያውን ዋና ባህሪያት እና በRead-Only Mode ምን ማየት እንደሚቻል አብራራ።',
+  '4. ዳታው ባዶ ከሆነ (rowCount: 0) ምን መፈተሽ እንዳለበት በአጭሩ ንገር።',
+  'የራስህን የኮድ ፋይል በቀጥታ ማንበብ እንደማትችል በግልጽ አስቀምጥ።',
 ].join('\n');
 
 export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): void {
@@ -1242,7 +1284,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
     }
 
     const scope = typeof req.body?.scope === 'string' ? req.body.scope : 'summary';
-    const sanitizedContext = sanitizeClientContext(req.body?.context, scope, deps, sess.isAdmin);
+    const sanitizedContext = sanitizeClientContext(req.body?.context, scope, deps, sess.isAdmin, req.body?.appDiagnostics);
     let contextJson = '';
     try {
       contextJson = JSON.stringify(sanitizedContext);

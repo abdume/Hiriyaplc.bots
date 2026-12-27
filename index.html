@@ -57787,32 +57787,302 @@
             return false;
           }
         };
-        var buildReadOnlyAiSnapshot = function (scope) {
-          var bots = (Array.isArray(state.bots) ? state.bots : []).filter(function (b) {
-            return b && !(typeof isBotTombstoned === 'function' && isBotTombstoned(b));
-          });
+        var TB_AI_APP_VERSION = '2026.12.27';
+        var TB_AI_BUILD_ID = 'tb-gh-shell-v1';
+        var TB_AI_PRIORITY_TABLES = ['shamse', 'shmsesale', 'sisayisale data'];
+        var scrubAiDiagText = function (val, maxLen) {
+          var s = String(val === undefined || val === null ? '' : val);
+          if (!s) return '';
+          s = s.replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer [redacted]');
+          s = s.replace(/eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*/g, '[redacted-jwt]');
+          s = s.replace(/(AIza[0-9A-Za-z_\-]{20,}|sb_(?:secret|publishable)_[A-Za-z0-9_\-]+)/g, '[redacted-key]');
+          s = s.replace(/((?:password|passwd|secret|token|api[_-]?key|apikey|pin)\s*[:=]\s*)([^\s,;&"']+)/gi, '$1[redacted]');
+          s = s.replace(/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/gi, '[redacted-email]');
+          return s.slice(0, maxLen || 180);
+        };
+        var loadCleanBotsForAi = function () {
+          var filterValid = function (arr) {
+            return (Array.isArray(arr) ? arr : []).filter(function (b) {
+              if (!b || !b.id) return false;
+              if (typeof SECURITY_BOT_ID === 'string' && b.id === SECURITY_BOT_ID) return false;
+              if (typeof NOTIFICATION_BOT_ID === 'string' && b.id === NOTIFICATION_BOT_ID) return false;
+              if (typeof ACTIVITY_BOT_ID === 'string' && b.id === ACTIVITY_BOT_ID) return false;
+              if (typeof isBotTombstoned === 'function' && isBotTombstoned(b)) return false;
+              return true;
+            });
+          };
+          var bots = filterValid(state.bots);
+          if (bots.length === 0) {
+            try {
+              var rawCached = (typeof STORAGE_BOTS === 'string' && window.localStorage) ? window.localStorage.getItem(STORAGE_BOTS) : '';
+              if (rawCached) {
+                var parsedCached = JSON.parse(rawCached);
+                bots = filterValid(parsedCached);
+              }
+            } catch (eCacheBots) {}
+          }
+          return bots;
+        };
+        var resolveActiveBotForAi = function (bots) {
+          if (!Array.isArray(bots) || bots.length === 0) return null;
+          var i;
+          if (state.activeBotId) {
+            for (i = 0; i < bots.length; i++) {
+              if (bots[i].id === state.activeBotId) return bots[i];
+            }
+          }
+          if (state.lastActiveBotId) {
+            for (i = 0; i < bots.length; i++) {
+              if (bots[i].id === state.lastActiveBotId) return bots[i];
+            }
+          }
+          for (var p = 0; p < TB_AI_PRIORITY_TABLES.length; p++) {
+            var targetNm = TB_AI_PRIORITY_TABLES[p];
+            for (i = 0; i < bots.length; i++) {
+              var bn = String(bots[i].name || '').trim().toLowerCase();
+              if (bn === targetNm || bn.indexOf(targetNm) !== -1) {
+                if (Array.isArray(bots[i].rows) && bots[i].rows.length > 0) return bots[i];
+              }
+            }
+          }
+          var best = null;
+          var bestRows = -1;
+          for (i = 0; i < bots.length; i++) {
+            var rc = Array.isArray(bots[i].rows) ? bots[i].rows.length : 0;
+            if (rc > bestRows) {
+              bestRows = rc;
+              best = bots[i];
+            }
+          }
+          return best || bots[0];
+        };
+        var computeSyncStatsForAi = function () {
+          var bots = loadCleanBotsForAi();
           var totalRowsAll = 0;
-          var activeBot = null;
           for (var i = 0; i < bots.length; i++) {
             totalRowsAll += Array.isArray(bots[i].rows) ? bots[i].rows.length : 0;
-            if (state.activeBotId && bots[i].id === state.activeBotId) activeBot = bots[i];
           }
+          var idbHydrated = false;
+          try { idbHydrated = Boolean(_tbIdbHydrated); } catch (eIdb) { idbHydrated = false; }
+          var syncSt = String(state.syncStatus || 'local');
+          var syncReady = Boolean(idbHydrated || bots.length > 0 || (syncSt !== 'syncing' && syncSt !== 'checking'));
+          return {
+            bots: bots,
+            totalTables: bots.length,
+            totalRows: totalRowsAll,
+            syncStatus: syncSt,
+            syncReady: syncReady,
+            idbHydrated: idbHydrated,
+            lastSyncAt: state.lastSyncAt ? String(state.lastSyncAt) : null,
+            isOnline: typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+          };
+        };
+        var getActiveFeaturesForAi = function () {
+          var feats = ['tables', 'formulas', 'read_only_ai', 'voice_web_speech', 'offline_cache'];
+          if (state.supabaseConfig && state.supabaseConfig.isConnected) feats.push('supabase_sync');
+          if (typeof hasBackendApiServer === 'function' && hasBackendApiServer()) feats.push('express_backend');
+          if (typeof buildCsv === 'function' || typeof exportBotToExcel === 'function') feats.push('excel_csv_export');
+          if (isAdminReady()) feats.push('daily_health_reports');
+          return feats;
+        };
+        var getAppDiagnosticsForAi = function (extraErrors) {
+          var st = computeSyncStatsForAi();
+          var errs = [];
+          var seen = {};
+          var pushErr = function (item) {
+            if (!item) return;
+            var msg = scrubAiDiagText(typeof item === 'string' ? item : (item.message || item.summary || ''), 180);
+            if (!msg || seen[msg]) return;
+            seen[msg] = true;
+            errs.push({
+              timestamp: String((item && item.timestamp) || '').slice(0, 40),
+              source: scrubAiDiagText((item && (item.source || item.action)) || 'session', 40),
+              message: msg
+            });
+          };
+          if (Array.isArray(extraErrors)) {
+            for (var ei = 0; ei < extraErrors.length && errs.length < 15; ei++) pushErr(extraErrors[ei]);
+          }
+          var errLogRe = /(error|fail|failed|exception|timeout|reject|denied|401|403|404|500|502|503|sync issue|conflict)/i;
+          var aLogs = Array.isArray(state.auditLogs) ? state.auditLogs : [];
+          for (var li = 0; li < aLogs.length && errs.length < 15; li++) {
+            var lg = aLogs[li];
+            if (!lg) continue;
+            var hay = String(lg.action || '') + ' ' + String(lg.summary || '');
+            if (errLogRe.test(hay)) {
+              pushErr({ timestamp: lg.timestamp, source: lg.action || 'audit', message: lg.summary || lg.action });
+            }
+          }
+          return {
+            appVersion: TB_AI_APP_VERSION,
+            buildId: TB_AI_BUILD_ID,
+            syncStatus: st.syncStatus,
+            syncReady: st.syncReady,
+            idbHydrated: st.idbHydrated,
+            isOnline: st.isOnline,
+            tablesCount: st.totalTables,
+            rowsCount: st.totalRows,
+            lastSyncAt: st.lastSyncAt,
+            activeFeatures: getActiveFeaturesForAi(),
+            sessionErrors: errs
+          };
+        };
+        var getUsageBreakdownForAi = function (daysParam) {
+          var periodDays = Math.min(30, Math.max(1, parseInt(String(daysParam || 7), 10) || 7));
+          var cutoffMs = Date.now() - periodDays * 86400000;
+          var todayKey = new Date().toISOString().slice(0, 10);
+          var logs = Array.isArray(state.auditLogs) ? state.auditLogs : [];
+          var users = Array.isArray(state.workspaceUsers) ? state.workspaceUsers : [];
+          var errRe = /(error|fail|failed|exception|crash|timeout|reject|denied|blocked|401|403|404|500|502|503|unable|cannot|invalid)/i;
+          var saveRe = /(save|upload|export|write|backup|persist|storage|quota|truncate|image|csv|excel|pdf)/i;
+          var syncRe = /(sync|supabase|offline|reconnect|network|fetch|cloud|conflict|push|pull|connection)/i;
+          var openRe = /^(app_open|open|login|signin|session_start)$/i;
+          var writeRe = /^(add|edit|update|insert|create|save|import|restore|duplicate|row_add|row_edit)$/i;
+
+          var dayMap = {};
+          var ensureDay = function (dk) {
+            if (!dayMap[dk]) {
+              dayMap[dk] = {
+                date: dk,
+                totalEvents: 0,
+                appOpens: 0,
+                writesCount: 0,
+                errorCount: 0,
+                saveIssueCount: 0,
+                syncIssueCount: 0,
+                syncSuccessCount: 0,
+                highlights: []
+              };
+            }
+            return dayMap[dk];
+          };
+          ensureDay(todayKey);
+
+          var appOpens = 0;
+          var writesCount = 0;
+          var errorCount = 0;
+          var saveIssueCount = 0;
+          var syncIssueCount = 0;
+          var syncSuccessCount = 0;
+          var activeActorsMap = {};
+
+          for (var i = 0; i < logs.length && i < 1200; i++) {
+            var lg = logs[i];
+            if (!lg) continue;
+            var tsMs = lg.timestamp ? Date.parse(lg.timestamp) : NaN;
+            if (isFinite(tsMs) && tsMs < cutoffMs) continue;
+            var dk = isFinite(tsMs) ? new Date(tsMs).toISOString().slice(0, 10) : todayKey;
+            var d = ensureDay(dk);
+            d.totalEvents++;
+            var act = String(lg.action || '').trim();
+            var actLow = act.toLowerCase();
+            var actorKey = String(lg.actor || lg.telegramId || '').trim().toLowerCase();
+            if (actorKey && actorKey !== 'system') activeActorsMap[actorKey] = true;
+            var hay = act + ' ' + String(lg.summary || '') + ' ' + String(lg.botName || '');
+            var isOpen = openRe.test(actLow) || /app\s*open|opened\s+tablebot/i.test(hay);
+            var isWrite = writeRe.test(actLow);
+            var isErr = errRe.test(hay);
+            var isSave = saveRe.test(hay);
+            var isSync = syncRe.test(hay);
+            if (isOpen) { appOpens++; d.appOpens++; }
+            if (isWrite) { writesCount++; d.writesCount++; }
+            if (isErr) { errorCount++; d.errorCount++; }
+            if (isErr && isSave) { saveIssueCount++; d.saveIssueCount++; }
+            if (isSync) {
+              if (isErr) { syncIssueCount++; d.syncIssueCount++; }
+              else { syncSuccessCount++; d.syncSuccessCount++; }
+            }
+            if ((isErr || isSync) && d.highlights.length < 8) {
+              d.highlights.push({
+                timestamp: String(lg.timestamp || '').slice(0, 40),
+                action: scrubAiDiagText(act || 'EVENT', 32),
+                botName: scrubAiDiagText(lg.botName || '', 48),
+                summary: scrubAiDiagText(lg.summary || act, 140),
+                severity: isErr ? 'error' : 'info'
+              });
+            }
+          }
+
+          var nowMs = Date.now();
+          var active15m = 0;
+          var paidOrActive = 0;
+          for (var ui = 0; ui < users.length; ui++) {
+            var u = users[ui];
+            if (!u || u.blocked) continue;
+            var lsMs = u.lastSeen ? Date.parse(u.lastSeen) : NaN;
+            if (isFinite(lsMs) && (nowMs - lsMs) <= 15 * 60 * 1000) active15m++;
+            var hasPlan = Boolean(u.paid || u.isPaid || String(u.plan || u.tier || '').toLowerCase() === 'paid' || String(u.plan || u.tier || '').toLowerCase() === 'pro');
+            var hasRecentAct = isFinite(lsMs) && lsMs >= cutoffMs;
+            if (hasPlan || hasRecentAct) paidOrActive++;
+          }
+          var actorActiveCount = Object.keys(activeActorsMap).length;
+          if (actorActiveCount > paidOrActive) paidOrActive = actorActiveCount;
+          if (active15m < 1) active15m = 1;
+
+          var dayList = Object.keys(dayMap).sort().reverse().slice(0, periodDays).map(function (k) { return dayMap[k]; });
+          return {
+            periodDays: periodDays,
+            appOpens: appOpens,
+            writesCount: writesCount,
+            errorCount: errorCount,
+            saveIssueCount: saveIssueCount,
+            syncIssueCount: syncIssueCount,
+            syncSuccessCount: syncSuccessCount,
+            activeLast15mCount: active15m,
+            paidOrActiveUsers: paidOrActive,
+            totalTrackedUsers: users.length || Math.max(1, actorActiveCount),
+            days: dayList
+          };
+        };
+        var buildReadOnlyAiSnapshot = function (scope) {
+          var normScope = (scope === 'sample' || scope === 'table_sample') ? 'table_sample' : (scope === 'activity' ? 'activity' : 'summary');
+          var st = computeSyncStatsForAi();
+          var bots = st.bots;
+          var activeBot = resolveActiveBotForAi(bots);
           var folderCount = 0;
           try {
             folderCount = (typeof getAllFolders === 'function' ? getAllFolders() : []).length;
           } catch (eF) { folderCount = 0; }
+          var activeTableName = activeBot ? String(activeBot.name || '') : '';
+          var activeTableFolder = activeBot ? String(activeBot.folder || '') : '';
+          var activeTableRowCount = (activeBot && Array.isArray(activeBot.rows)) ? activeBot.rows.length : 0;
+          var activeTableColCount = (activeBot && Array.isArray(activeBot.columns)) ? activeBot.columns.length : 0;
+
+          var tablesSummary = bots.slice(0, 30).map(function (b) {
+            return {
+              name: String(b.name || '').slice(0, 60),
+              folder: String(b.folder || '').slice(0, 40),
+              rowCount: Array.isArray(b.rows) ? b.rows.length : 0,
+              colCount: Array.isArray(b.columns) ? b.columns.length : 0
+            };
+          });
+
           var out = {
+            tableName: activeTableName,
+            folder: activeTableFolder,
+            rowCount: activeTableRowCount,
+            colCount: activeTableColCount,
+            syncStatus: st.syncStatus,
+            syncReady: st.syncReady,
+            lastSyncAt: st.lastSyncAt,
+            isOnline: st.isOnline,
             workspaceOverview: {
-              totalTables: bots.length,
+              totalTables: st.totalTables,
               totalFolders: folderCount,
-              totalRows: totalRowsAll,
-              activeTableName: activeBot ? String(activeBot.name || '') : '',
-              activeTableFolder: activeBot ? String(activeBot.folder || '') : '',
-              activeTableRowCount: (activeBot && Array.isArray(activeBot.rows)) ? activeBot.rows.length : 0,
-              activeTableColCount: (activeBot && Array.isArray(activeBot.columns)) ? activeBot.columns.length : 0,
-              activeLanguage: state.lang === 'am' ? 'am' : 'en'
+              totalRows: st.totalRows,
+              activeTableName: activeTableName,
+              activeTableFolder: activeTableFolder,
+              activeTableRowCount: activeTableRowCount,
+              activeTableColCount: activeTableColCount,
+              activeLanguage: state.lang === 'am' ? 'am' : 'en',
+              syncStatus: st.syncStatus,
+              syncReady: st.syncReady,
+              lastSyncAt: st.lastSyncAt
             },
-            columns: []
+            tablesSummary: tablesSummary,
+            columns: [],
+            totals: {},
+            appDiagnostics: getAppDiagnosticsForAi([])
           };
           if (activeBot && Array.isArray(activeBot.columns)) {
             var aRows = Array.isArray(activeBot.rows) ? activeBot.rows : [];
@@ -57828,15 +58098,19 @@
                   if (isFinite(n)) sum += n;
                 }
               }
+              var roundedTotal = isNum ? (Math.round(sum * 100) / 100) : undefined;
+              var colNm = String(c.name || '');
+              if (roundedTotal !== undefined && colNm) out.totals[colNm] = roundedTotal;
               return {
-                name: String(c.name || ''),
+                name: colNm,
                 type: String(c.type || 'text'),
+                formula: (typeof c.formulaExpr === 'string' && c.formulaExpr) ? c.formulaExpr : undefined,
                 formulaExpr: (typeof c.formulaExpr === 'string' && c.formulaExpr) ? c.formulaExpr : undefined,
                 filledCount: filled,
-                total: isNum ? (Math.round(sum * 100) / 100) : undefined
+                total: roundedTotal
               };
             });
-            if (scope === 'table_sample') {
+            if (normScope === 'table_sample') {
               out.sampleRows = aRows.slice(0, 40).map(function (r) {
                 var rowObj = {};
                 activeBot.columns.slice(0, 18).forEach(function (c) {
@@ -57852,6 +58126,20 @@
                 return rowObj;
               });
             }
+          }
+          if (normScope === 'activity' && isAdminReady()) {
+            var u7 = getUsageBreakdownForAi(7);
+            out.activitySummary = {
+              periodDays: u7.periodDays,
+              appOpens: u7.appOpens,
+              writesCount: u7.writesCount,
+              errorCount: u7.errorCount,
+              saveIssueCount: u7.saveIssueCount,
+              syncIssueCount: u7.syncIssueCount,
+              activeLast15mCount: u7.activeLast15mCount,
+              paidOrActiveUsers: u7.paidOrActiveUsers,
+              totalTrackedUsers: u7.totalTrackedUsers
+            };
           }
           return out;
         };
@@ -57906,22 +58194,35 @@
         };
         var getReadOnlyAiMeta = function () {
           try {
-            var bots = (Array.isArray(state.bots) ? state.bots : []).filter(function (b) {
-              return b && !(typeof isBotTombstoned === 'function' && isBotTombstoned(b));
-            });
-            var totalRowsAll = 0;
-            for (var i = 0; i < bots.length; i++) {
-              totalRowsAll += Array.isArray(bots[i].rows) ? bots[i].rows.length : 0;
-            }
+            var st = computeSyncStatsForAi();
             var em = (state.authSession && state.authSession.email)
               ? String(state.authSession.email).trim()
               : ((state.supabaseConfig && state.supabaseConfig.userEmail) ? String(state.supabaseConfig.userEmail).trim() : '');
             return {
               userEmail: em,
-              isOnline: typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
-              syncStatus: String(state.syncStatus || 'local'),
-              totalTables: bots.length,
-              totalRows: totalRowsAll,
+              isOnline: st.isOnline,
+              syncStatus: st.syncStatus,
+              syncReady: st.syncReady,
+              lastSyncAt: st.lastSyncAt,
+              totalTables: st.totalTables,
+              totalRows: st.totalRows,
+              getAppDiagnostics: getAppDiagnosticsForAi,
+              getUsageBreakdown: getUsageBreakdownForAi,
+              waitForSyncReady: function (timeoutMs) {
+                var maxWait = Math.min(2000, Math.max(200, Number(timeoutMs) || 1200));
+                return new Promise(function (resolve) {
+                  var started = Date.now();
+                  var tick = function () {
+                    var cur = computeSyncStatsForAi();
+                    if (cur.totalTables > 0 || cur.idbHydrated || cur.syncReady || (Date.now() - started) >= maxWait) {
+                      resolve(cur);
+                      return;
+                    }
+                    setTimeout(tick, 120);
+                  };
+                  tick();
+                });
+              },
               getSupabaseAuth: function () {
                 return new Promise(function (resolve) {
                   try {
@@ -57950,7 +58251,7 @@
               }
             };
           } catch (eMeta) {
-            return { userEmail: '', isOnline: true, syncStatus: 'local', totalTables: 0, totalRows: 0 };
+            return { userEmail: '', isOnline: true, syncStatus: 'local', syncReady: false, totalTables: 0, totalRows: 0 };
           }
         };
         var openLazyAi = function () {
