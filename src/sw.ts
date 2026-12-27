@@ -15,7 +15,7 @@ interface SyncEvent extends ExtendableEvent {
   readonly lastChance: boolean;
 }
 
-const SHELL_CACHE = 'tb-shell-v3';
+const SHELL_CACHE = 'tb-shell-v4';
 const API_CACHE = 'tb-api-v1';
 const ASSETS_CACHE = 'tb-assets-v1';
 const CDN_CACHE = 'tb-cdn-v1';
@@ -25,12 +25,10 @@ const DB_NAME = 'TableBotOfflineDB';
 const DB_VERSION = 1;
 const STORE_QUEUE = 'sync_queue';
 
-const CORE_PREWARM_URLS = [
-  '/',
-  '/index.html',
-  '/manifest.webmanifest',
-  '/icon.svg',
-  '/pwa-192x192.png',
+const CORE_PREWARM_URLS: string[] = [
+  'manifest.webmanifest',
+  'icon.svg',
+  'pwa-192x192.png',
 ];
 
 const CDN_PREWARM_URLS: string[] = [];
@@ -78,19 +76,34 @@ async function warmUrlIntoCache(cacheName: string, url: string): Promise<void> {
   }
 }
 
-async function prewarmAppCaches(extraUrls: string[] = []): Promise<void> {
-  const origin = self.location.origin;
-  const scopePath = new URL(self.registration.scope).pathname.replace(/\/+$/, '');
-  const shellTargets = new Set<string>(CORE_PREWARM_URLS);
-  if (scopePath && scopePath !== '') {
-    shellTargets.add(scopePath + '/');
-    shellTargets.add(scopePath + '/index.html');
-    shellTargets.add(scopePath + '/manifest.webmanifest');
+function isSlowOrSaveData(): boolean {
+  try {
+    const conn = (navigator as unknown as { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    if (!conn) return false;
+    return Boolean(conn.saveData || /slow-2g|2g/i.test(String(conn.effectiveType || '')));
+  } catch {
+    return false;
   }
-  shellTargets.add(origin + '/Hiriyaplc.bots/');
+}
+
+async function prewarmAppCaches(extraUrls: string[] = []): Promise<void> {
+  if (isSlowOrSaveData()) return;
+  const scopeBase = self.registration.scope.replace(/\/+$/, '/');
+  const cache = await caches.open(SHELL_CACHE);
+  const shellTargets = new Set<string>();
+  // Warm ONLY one copy of index.html if not already precached/cached
+  const hasIndex = (await matchPrecache('index.html')) || (await cache.match(scopeBase + 'index.html'));
+  if (!hasIndex) {
+    shellTargets.add(scopeBase + 'index.html');
+  }
+  for (const rel of CORE_PREWARM_URLS) {
+    const full = scopeBase + rel;
+    if (!(await cache.match(full))) shellTargets.add(full);
+  }
   extraUrls.forEach((u) => {
     if (typeof u === 'string' && u.trim()) shellTargets.add(u.trim());
   });
+  if (shellTargets.size === 0) return;
 
   await Promise.allSettled([
     ...Array.from(shellTargets).map((u) => warmUrlIntoCache(SHELL_CACHE, u)),
@@ -147,35 +160,27 @@ registerRoute(
   ({ request }) => request.mode === 'navigate',
   async ({ request, event }) => {
     const shellCache = await caches.open(SHELL_CACHE);
+    const scopeIndexUrl = self.registration.scope.replace(/\/+$/, '/') + 'index.html';
     const cached = await findCachedNavigationShell(shellCache, request);
 
     const networkPromise = fetch(request)
       .then(async (networkRes) => {
         if (networkRes && networkRes.ok) {
-          await Promise.allSettled([
-            shellCache.put(request, networkRes.clone()),
-            shellCache.put('/', networkRes.clone()),
-            shellCache.put('/index.html', networkRes.clone()),
-          ]);
+          await shellCache.put(scopeIndexUrl, networkRes.clone());
         }
         return networkRes;
       })
       .catch(() => null);
 
+    // Instant cache-first open (0ms delay) on repeat visits; refresh silently in background
     if (cached) {
-      // Keep background update alive even if we respond fast with cached shell
       if (event && typeof event.waitUntil === 'function') {
         event.waitUntil(networkPromise);
       }
-      const fastNetwork = await Promise.race([
-        networkPromise,
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
-      ]);
-      if (fastNetwork && fastNetwork.ok) return fastNetwork;
       return cached;
     }
 
-    // Cold open (nothing in cache yet): wait for network without premature abort
+    // Cold open (nothing in cache yet): wait for network
     const coldRes = await networkPromise;
     if (coldRes && coldRes.ok) return coldRes;
     return buildOfflineFallbackResponse();

@@ -4998,10 +4998,15 @@
 <body>
   <div id="app">
     <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:linear-gradient(155deg,#071329 0%,#0F172A 52%,#064E3B 100%);color:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;">
+      <style>@keyframes tbBootBar{0%{width:12%}50%{width:72%}100%{width:94%}}@keyframes tbSlowHint{0%,85%{opacity:0}100%{opacity:1}}</style>
       <div style="text-align:center;max-width:340px;">
         <div style="width:52px;height:52px;margin:0 auto 14px;border-radius:14px;background:rgba(16,185,129,0.18);border:1px solid rgba(110,231,183,0.45);display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:800;color:#6EE7B7;">TB</div>
         <div style="font-size:17px;font-weight:800;letter-spacing:0.01em;">HIRIYA SALT PRODUCTION PLC</div>
         <div style="font-size:13px;font-weight:700;color:#6EE7B7;margin-top:4px;">TableBot Workspace Loading...</div>
+        <div style="width:180px;height:4px;margin:14px auto 0;border-radius:999px;background:rgba(255,255,255,0.14);overflow:hidden;">
+          <div style="height:100%;border-radius:999px;background:#34D399;animation:tbBootBar 8s ease-out forwards;"></div>
+        </div>
+        <div style="font-size:11.5px;color:rgba(226,232,240,0.82);margin-top:10px;opacity:0;animation:tbSlowHint 9s ease-in forwards;">Slow connection detected — caching for instant next open...</div>
       </div>
     </div>
   </div>
@@ -5011,8 +5016,8 @@
   <div id="cyber-prompt-root"></div>
   <div id="toast-root"></div>
   <div id="notify-banner-root"></div>
-  <audio id="tb-daily-voice-el" referrerpolicy="no-referrer" playsinline webkit-playsinline preload="auto" style="display:none;"></audio>
-  <audio id="tb-name-voice-el" referrerpolicy="no-referrer" playsinline webkit-playsinline preload="auto" style="display:none;"></audio>
+  <audio id="tb-daily-voice-el" referrerpolicy="no-referrer" playsinline webkit-playsinline preload="none" style="display:none;"></audio>
+  <audio id="tb-name-voice-el" referrerpolicy="no-referrer" playsinline webkit-playsinline preload="none" style="display:none;"></audio>
 
   <script>
   (function () {
@@ -7974,8 +7979,12 @@
       if (!root) return;
       var promptInfo = getDailyAmharicWorkPrompt();
       setTimeout(function () {
+        try {
+          var cn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+          if (cn && (cn.saveData || /slow-2g|2g|3g/i.test(String(cn.effectiveType || '')))) return;
+        } catch (eCn) {}
         warmDailyVoiceCache(promptInfo.spokenText, promptInfo.dayIndex);
-      }, 900);
+      }, 2800);
 
       if (isAccessUnlocked()) {
         _dailyVoiceCtrl.splashDismissed = true;
@@ -24811,7 +24820,13 @@
       var greetName = (greetUser && greetUser.displayName) ? greetUser.displayName : 'Onelove A';
       var dp = getDailyAmharicWorkPrompt();
       if (window._tbWarmVoiceTimer) clearTimeout(window._tbWarmVoiceTimer);
-      window._tbWarmVoiceTimer = setTimeout(function () { warmDailyVoiceCache(dp.spokenText, dp.dayIndex); }, 950);
+      window._tbWarmVoiceTimer = setTimeout(function () {
+        try {
+          var cn2 = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+          if (cn2 && (cn2.saveData || /slow-2g|2g|3g/i.test(String(cn2.effectiveType || '')))) return;
+        } catch (eCn2) {}
+        warmDailyVoiceCache(dp.spokenText, dp.dayIndex);
+      }, 3500);
       var heroPlayLabel = _dailyVoiceCtrl.status === 'loading'
         ? (state.lang === 'am' ? '🔊 በመክፈት ላይ...' : '🔊 Starting...')
         : (_dailyVoiceCtrl.status === 'playing'
@@ -57641,16 +57656,7 @@
 
       var doRegister = async function () {
         var swUrl = './sw.js';
-        var regOpts = { scope: '/' };
-        try {
-          var probe = await fetch(swUrl, { cache: 'no-store' });
-          if (probe && probe.ok) {
-            var txt = await probe.text();
-            if (/^\s*(import|export)\b/m.test(txt)) {
-              regOpts.type = 'module';
-            }
-          }
-        } catch (eProbe) {}
+        var regOpts = { scope: './' };
         try {
           var reg = await navigator.serviceWorker.register(swUrl, regOpts);
           state.offlineReady = true;
@@ -57703,16 +57709,27 @@
     });
 
     registerTableBotServiceWorker();
-    setTimeout(function () {
-      var bootOpenFmt = formatAppOpenTimestamp(state.appOpenedAt);
-      pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: bootOpenFmt.fullText });
-      pullServerActivityState('boot');
-    }, 90);
-    setTimeout(function () {
+    var tbRunWhenIdle = function (fn, delayMs) {
+      setTimeout(function () {
+        try {
+          if (typeof window.requestIdleCallback === 'function') {
+            window.requestIdleCallback(function () { try { fn(); } catch (eI) {} }, { timeout: 1200 });
+            return;
+          }
+        } catch (eRic) {}
+        try { fn(); } catch (eF) {}
+      }, delayMs);
+    };
+    tbRunWhenIdle(function () {
       hydrateOfflineCacheFromIdb().then(function () {
         return syncAllNow('boot');
       });
-    }, 140);
+    }, 350);
+    tbRunWhenIdle(function () {
+      var bootOpenFmt = formatAppOpenTimestamp(state.appOpenedAt);
+      pushActivityHeartbeat(1, 'APP_OPEN', { appOpened: true, appOpenTime: state.appOpenedAt, appOpenDisplay: bootOpenFmt.fullText });
+      pullServerActivityState('boot');
+    }, 1200);
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('online', function () {
         if (typeof refreshOneDriveStatus === 'function') {
@@ -57733,15 +57750,17 @@
         }
       });
     }
-    setTimeout(function () {
-      if (typeof refreshOneDriveStatus === 'function') refreshOneDriveStatus({ isStartup: true, reRenderModal: Boolean(state.modal && state.modal.type === 'onedrive') });
-    }, 550);
-    if (state.auditLogs.length > 0 && isAppOnline()) {
-      setTimeout(function () {
+    tbRunWhenIdle(function () {
+      if (hasBackendApiServer() && typeof refreshOneDriveStatus === 'function') {
+        refreshOneDriveStatus({ isStartup: true, reRenderModal: Boolean(state.modal && state.modal.type === 'onedrive') });
+      }
+    }, 2500);
+    if (hasBackendApiServer() && state.auditLogs.length > 0 && isAppOnline()) {
+      tbRunWhenIdle(function () {
         pushActivityLogToServer(state.auditLogs.slice(0, 200).map(function (lg) {
           return Object.assign({}, lg, { skipNotify: true });
         }));
-      }, 650);
+      }, 4000);
     }
 
     // Isolated Admin-Only Read-Only AI Assistant Lazy Entry Point (Zero startup overhead)

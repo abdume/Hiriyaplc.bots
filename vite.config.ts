@@ -16,7 +16,7 @@ export default defineConfig(() => {
         filename: 'sw.ts',
         registerType: 'autoUpdate',
         injectRegister: false,
-        scope: '/',
+        scope: './',
         includeAssets: [
           'icon.svg',
           'apple-touch-icon.png',
@@ -25,13 +25,13 @@ export default defineConfig(() => {
           'pwa-maskable-512x512.png',
         ],
         manifest: {
-          id: '/',
+          id: './',
           name: 'TableBot - Telegram Bot Manager & Cloud Database',
           short_name: 'TableBot',
           description:
             'Offline-ready Telegram Bot Manager, spreadsheet database, customer ledger & multi-device Supabase sync.',
-          start_url: '/',
-          scope: '/',
+          start_url: './',
+          scope: './',
           display: 'standalone',
           orientation: 'portrait-primary',
           theme_color: '#0F172A',
@@ -60,7 +60,7 @@ export default defineConfig(() => {
         injectManifest: {
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,svg,webmanifest}', 'pwa-*.png', 'apple-touch-icon.png'],
-          globIgnores: ['**/Screenshot_*.jpg', '**/assets/aistudio/file_*.png', '**/assets/aistudio/20261202_*.jpg', '**/voice/*.mp3'],
+          globIgnores: ['**/Screenshot_*.jpg', '**/assets/aistudio/file_*.png', '**/assets/aistudio/20261202_*.jpg', '**/voice/*.mp3', '**/index (1).html'],
         },
         devOptions: {
           enabled: true,
