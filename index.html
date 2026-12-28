@@ -57920,17 +57920,84 @@
           s = s.replace(/(\+?\d[\d\s\-()]{6,}\d)/g, '[redacted-number]');
           return s.slice(0, maxLen || 80);
         };
-        var balColReForAi = /(running\s*bal|remaining\s*bal|reaming\s*bal|outstanding|romain|roming|romin|roman|remin|reamin|balanc|balce|balnce|\bremain(?:ing)?\b|\bunpaid\b|\bowed\b|\bdebt\b|\bdue\b|ቀሪ|ያልተከፈለ)/i;
+        var normalizeAiHeaderKey = function (name) {
+          return String(name === undefined || name === null ? '' : name)
+            .trim()
+            .toLowerCase()
+            .replace(/[\u200B-\u200D\uFEFF]/g, '')
+            .replace(/[\s_\-\/\\.:]+/g, '');
+        };
+        var isRawFormulaStrForAi = function (val) {
+          return typeof val === 'string' && val.trim().charAt(0) === '=';
+        };
+        var getEvaluatedCellValueForAi = function (row, col, bot) {
+          if (!row || !col) return '';
+          var rawVal = row[col.id];
+          var isForm = false;
+          try {
+            if (typeof isFormulaCol === 'function' && isFormulaCol(col)) isForm = true;
+          } catch (eFc0) {}
+          if (!isForm) {
+            try {
+              if (typeof isCellFormulaValue === 'function' && isCellFormulaValue(rawVal)) isForm = true;
+            } catch (eFc1) {}
+          }
+          if (!isForm && isRawFormulaStrForAi(rawVal)) isForm = true;
+          if (isForm) {
+            try {
+              if (typeof evalFormulaCell === 'function') {
+                var ev = evalFormulaCell(row, col, bot, 0);
+                if (ev !== undefined && ev !== null && String(ev).trim() !== '' && !isRawFormulaStrForAi(ev)) {
+                  if (typeof ev === 'number') {
+                    if (isFinite(ev)) return ev;
+                  } else {
+                    return ev;
+                  }
+                }
+              }
+            } catch (eEvNum) {}
+            try {
+              if (typeof evalFormulaTextResult === 'function') {
+                var expr = isRawFormulaStrForAi(rawVal) ? rawVal : (col.formulaExpr || '');
+                if (expr) {
+                  var evTxt = evalFormulaTextResult(String(expr), row, bot, 0);
+                  if (evTxt !== undefined && evTxt !== null && String(evTxt).trim() !== '' && !isRawFormulaStrForAi(evTxt)) {
+                    return evTxt;
+                  }
+                }
+              }
+            } catch (eEvTxt) {}
+            try {
+              if (typeof formatCell === 'function') {
+                var fmtF = formatCell(rawVal, col, row, bot);
+                if (fmtF !== undefined && fmtF !== null && !isRawFormulaStrForAi(fmtF)) return fmtF;
+              }
+            } catch (eFmtF) {}
+            return isRawFormulaStrForAi(rawVal) ? '' : (rawVal === undefined || rawVal === null ? '' : rawVal);
+          }
+          return rawVal === undefined || rawVal === null ? '' : rawVal;
+        };
+        var exactBalKeysForAi = {
+          romainbalce:1, romainbalance:1, romingbalance:1, romingbalce:1,
+          rominbalce:1, rominbalance:1, romanbalce:1, romanbalance:1,
+          remainbalance:1, remainbalce:1, remainingbalance:1, remainingbalce:1,
+          runningbalance:1, reamingbalance:1, reamingbalce:1,
+          balance:1, balce:1, balnce:1, unpaidbalance:1,
+          'ቀሪ':1, 'ቀሪሂሳብ':1, 'ቀሪብር':1, 'ያልተከፈለ':1, 'ያልተከፈለሂሳብ':1
+        };
+        var balColReForAi = /(running\s*bal|remaining\s*bal|remain\s*bal|reaming\s*bal|outstanding|romain|roming|romin|roman|remin|reamin|balanc|balce|balnce|\bremain(?:ing)?\b|\bunpaid\b|\bowed\b|\bdebt\b|\bdue\b|ቀሪ|ያልተከፈለ)/i;
         var findBalanceColumn = function (columns) {
           if (!Array.isArray(columns)) return null;
-          var i, nm;
+          var i, nm, norm;
           for (i = 0; i < columns.length; i++) {
-            nm = String((columns[i] && columns[i].name) || '').trim().toLowerCase();
-            if (nm === 'romainbalce' || nm === 'romainbalance' || nm === 'romingbalance' || nm === 'romingbalce' || nm === 'rominbalce' || nm === 'remainingbalance' || nm === 'remaining balance') return columns[i];
+            if (!columns[i] || columns[i].type === 'date') continue;
+            norm = normalizeAiHeaderKey(columns[i].name);
+            if (exactBalKeysForAi[norm]) return columns[i];
           }
           for (i = 0; i < columns.length; i++) {
-            nm = String((columns[i] && columns[i].name) || '').trim().toLowerCase();
-            if (balColReForAi.test(nm) && columns[i].type !== 'date') return columns[i];
+            if (!columns[i] || columns[i].type === 'date') continue;
+            nm = String(columns[i].name || '').trim().toLowerCase();
+            if (balColReForAi.test(nm)) return columns[i];
           }
           return null;
         };
@@ -57983,12 +58050,19 @@
           }
           return bots;
         };
+        var exactPaidKeysForAi = {
+          paid:1, paidamount:1, payment:1, received:1, totalpaid:1, 'ክፍያ':1, 'የተከፈለ':1, 'የተከፈለብር':1
+        };
+        var exactSalesKeysForAi = {
+          total:1, sale:1, sales:1, amount:1, totalprice:1, totalsales:1, gross:1, 'ሽያጭ':1, 'ጠቅላላ':1, 'ጠቅላላዋጋ':1
+        };
         var findPaidColumn = function (columns) {
           if (!Array.isArray(columns)) return null;
-          var i, nm;
+          var i, nm, norm;
           for (i = 0; i < columns.length; i++) {
-            nm = String((columns[i] && columns[i].name) || '').trim().toLowerCase();
-            if (nm === 'paid' || nm === 'paid amount' || nm === 'payment' || nm === 'received' || nm === 'ክፍያ' || nm === 'የተከፈለ') return columns[i];
+            if (!columns[i]) continue;
+            norm = normalizeAiHeaderKey(columns[i].name);
+            if (exactPaidKeysForAi[norm]) return columns[i];
           }
           for (i = 0; i < columns.length; i++) {
             nm = String((columns[i] && columns[i].name) || '').trim().toLowerCase();
@@ -57998,10 +58072,11 @@
         };
         var findSalesColumn = function (columns) {
           if (!Array.isArray(columns)) return null;
-          var i, nm;
+          var i, nm, norm;
           for (i = 0; i < columns.length; i++) {
-            nm = String((columns[i] && columns[i].name) || '').trim().toLowerCase();
-            if (nm === 'total' || nm === 'sale' || nm === 'sales' || nm === 'amount' || nm === 'total price' || nm === 'ሽያጭ' || nm === 'ጠቅላላ') return columns[i];
+            if (!columns[i]) continue;
+            norm = normalizeAiHeaderKey(columns[i].name);
+            if (exactSalesKeysForAi[norm]) return columns[i];
           }
           for (i = 0; i < columns.length; i++) {
             nm = String((columns[i] && columns[i].name) || '').trim().toLowerCase();
@@ -58010,10 +58085,20 @@
           return null;
         };
         var parseNumericCellForAi = function (val) {
-          if (val === undefined || val === null || val === '') return NaN;
+          if (val === undefined || val === null || val === '' || typeof val === 'boolean') return NaN;
           if (typeof val === 'number') return isFinite(val) ? val : NaN;
-          var s = String(val).replace(/,/g, '').replace(/[^0-9.\-]/g, '');
-          if (!s || s === '-' || s === '.') return NaN;
+          if (typeof val !== 'string') return NaN;
+          var trimmed = val.trim();
+          if (!trimmed || trimmed.charAt(0) === '=' || /^#(?:REF|DIV\/0|VALUE|NAME\?|N\/A|ERROR|NUM)!?$/i.test(trimmed)) return NaN;
+          var s = trimmed
+            .replace(/\u00A0/g, ' ')
+            .replace(/\b(?:etb|birr|usd|eur|gbp)\b/gi, '')
+            .replace(/ብር|\$|€|£/g, '')
+            .replace(/,/g, '')
+            .replace(/\s+/g, '')
+            .trim();
+          if (!s || s === '-' || s === '+' || s === '.') return NaN;
+          if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(s)) return NaN;
           var n = parseFloat(s);
           return isFinite(n) ? n : NaN;
         };
@@ -58035,7 +58120,7 @@
             var upd = String(r._updatedAt || r.updatedAt || r.createdAt || r.date || '').trim();
             if (upd && upd.indexOf(todayKey) === 0) isTodayRow = true;
             if (balCol) {
-              var bv = parseNumericCellForAi(r[balCol.id]);
+              var bv = parseNumericCellForAi(getEvaluatedCellValueForAi(r, balCol, bot));
               if (isFinite(bv)) {
                 balSum += bv; balHas = true; balCnt++;
                 if (bv > balMax) balMax = bv;
@@ -58043,11 +58128,11 @@
               }
             }
             if (paidCol) {
-              var pv = parseNumericCellForAi(r[paidCol.id]);
+              var pv = parseNumericCellForAi(getEvaluatedCellValueForAi(r, paidCol, bot));
               if (isFinite(pv)) { paidSum += pv; paidHas = true; }
             }
             if (salesCol) {
-              var sv = parseNumericCellForAi(r[salesCol.id]);
+              var sv = parseNumericCellForAi(getEvaluatedCellValueForAi(r, salesCol, bot));
               if (isFinite(sv)) { salesSum += sv; salesHas = true; }
             }
             if (isTodayRow) todayCount++;
@@ -58061,6 +58146,7 @@
             balanceTotal: balHas ? Math.round(balSum * 100) / 100 : undefined,
             balanceAvg: balCnt > 0 ? Math.round((balSum / balCnt) * 100) / 100 : undefined,
             balanceMax: balCnt > 0 ? Math.round(balMax * 100) / 100 : undefined,
+            hasEvaluatedBalance: balHas,
             unpaidCount: unpaidCount > 0 ? unpaidCount : undefined,
             paidColumn: paidCol ? String(paidCol.name || '') : undefined,
             paidTotal: paidHas ? Math.round(paidSum * 100) / 100 : undefined,
@@ -58133,35 +58219,52 @@
           var limit = Math.min(20, Math.max(1, maxMatches || 15));
           var matches = [];
           var wantsBalance = /ቀሪ|ሂሳብ|ያልተከፈለ|remaining|remain|balance|romain|roming|romin|roman|remin|reamin|balce|balnce|unpaid|owed|debt|due/i.test(String(queryText || ''));
-          for (var bi = 0; bi < bots.length && matches.length < limit; bi++) {
+          // Scan ALL rows across ALL bots before sorting & slicing (never break early!)
+          for (var bi = 0; bi < bots.length; bi++) {
             var b = bots[bi];
             if (!b || !Array.isArray(b.rows) || b.rows.length === 0 || !Array.isArray(b.columns)) continue;
             var cols = b.columns.slice(0, 18);
-            var balCol = findBalanceColumn(cols);
+            var balCol = findBalanceColumn(b.columns);
+            var paidCol = findPaidColumn(b.columns);
+            var salesCol = findSalesColumn(b.columns);
             var botRows = b.rows;
-            for (var ri = 0; ri < botRows.length && matches.length < limit; ri++) {
+            for (var ri = 0; ri < botRows.length; ri++) {
               var r = botRows[ri];
               if (!r) continue;
               var rowText = '';
               var formattedVals = {};
+              var rawEvalVals = {};
               for (var ci = 0; ci < cols.length; ci++) {
                 var c = cols[ci];
-                var v = '';
-                try {
-                  v = (typeof formatCell === 'function') ? formatCell(r[c.id], c, r, b) : r[c.id];
-                } catch (eFc) {
-                  v = r[c.id];
+                var evRaw = getEvaluatedCellValueForAi(r, c, b);
+                rawEvalVals[c.id] = evRaw;
+                var v = evRaw;
+                if (typeof evRaw !== 'number') {
+                  try {
+                    if (typeof formatCell === 'function' && !isRawFormulaStrForAi(r[c.id])) {
+                      var fc = formatCell(evRaw, c, r, b);
+                      if (fc !== undefined && fc !== null && !isRawFormulaStrForAi(fc)) v = fc;
+                    }
+                  } catch (eFc) {
+                    v = evRaw;
+                  }
                 }
-                var s = (v === undefined || v === null) ? '' : String(v);
+                var s = (v === undefined || v === null || isRawFormulaStrForAi(v)) ? '' : String(v);
                 formattedVals[c.id] = s;
                 rowText += ' ' + s.toLowerCase();
               }
               var matchedTok = false;
               var score = 0;
               for (var ti = 0; ti < tokens.length; ti++) {
-                if (rowText.indexOf(tokens[ti]) !== -1) {
+                var tk = tokens[ti];
+                var idxT = rowText.indexOf(tk);
+                if (idxT !== -1) {
                   matchedTok = true;
-                  score++;
+                  score += 2;
+                  // Bonus for exact word-boundary hit (prevents partial substring beating exact customer name)
+                  var chBefore = idxT > 0 ? rowText.charAt(idxT - 1) : ' ';
+                  var chAfter = (idxT + tk.length) < rowText.length ? rowText.charAt(idxT + tk.length) : ' ';
+                  if (/[\s,;:|\/\-()]/.test(chBefore) && /[\s,;:|\/\-()]/.test(chAfter)) score += 3;
                 }
               }
               if (!matchedTok) continue;
@@ -58172,15 +58275,41 @@
                 cleanedRow[cName] = maskMode ? maskAiCellValue(formattedVals[c2.id], 80) : String(formattedVals[c2.id] || '').slice(0, 80);
               }
               var balColName = balCol ? String(balCol.name || '') : '';
-              var balVal = balCol ? (maskMode ? maskAiCellValue(formattedVals[balCol.id], 48) : String(formattedVals[balCol.id] || '').slice(0, 48)) : '';
-              matches.push({
+              var balEval = balCol ? getEvaluatedCellValueForAi(r, balCol, b) : '';
+              var balNum = balCol ? parseNumericCellForAi(balEval) : NaN;
+              var balStr = balCol
+                ? (isFinite(balNum)
+                    ? String(Math.round(balNum * 100) / 100)
+                    : (isRawFormulaStrForAi(balEval) ? '' : (maskMode ? maskAiCellValue(balEval, 48) : String(balEval || '').slice(0, 48))).trim())
+                : '';
+              var balFound = Boolean(balCol && (isFinite(balNum) || balStr.length > 0));
+              if (balCol && !cleanedRow[balColName] && balStr) cleanedRow[balColName] = balStr;
+              var paidEval = paidCol ? getEvaluatedCellValueForAi(r, paidCol, b) : '';
+              var salesEval = salesCol ? getEvaluatedCellValueForAi(r, salesCol, b) : '';
+              var paidNum = paidCol ? parseNumericCellForAi(paidEval) : NaN;
+              var salesNum = salesCol ? parseNumericCellForAi(salesEval) : NaN;
+              var entry = {
                 tableName: String(b.name || '').slice(0, 60),
                 folder: String(b.folder || '').slice(0, 40),
-                balanceColumn: balColName,
-                balanceValue: balVal,
-                score: score + (wantsBalance && balCol ? 1 : 0),
+                balanceColumn: balColName || undefined,
+                balanceValue: balFound ? balStr : null,
+                balanceNum: isFinite(balNum) ? Math.round(balNum * 100) / 100 : null,
+                balanceFound: balFound,
+                paidValue: paidCol ? (isFinite(paidNum) ? String(Math.round(paidNum * 100) / 100) : (maskMode ? maskAiCellValue(paidEval, 32) : String(paidEval || '').slice(0, 32))) : undefined,
+                salesValue: salesCol ? (isFinite(salesNum) ? String(Math.round(salesNum * 100) / 100) : (maskMode ? maskAiCellValue(salesEval, 32) : String(salesEval || '').slice(0, 32))) : undefined,
+                score: score + (wantsBalance && balFound ? 1 : 0),
                 row: cleanedRow
-              });
+              };
+              // Bounded top-K buffer so scanning thousands of rows stays fast & memory-safe
+              if (matches.length < 80) {
+                matches.push(entry);
+              } else {
+                var minI = 0;
+                for (var mi = 1; mi < matches.length; mi++) {
+                  if (matches[mi].score < matches[minI].score) minI = mi;
+                }
+                if (entry.score > matches[minI].score) matches[minI] = entry;
+              }
             }
           }
           matches.sort(function (a, b) { return b.score - a.score; });
@@ -58190,6 +58319,10 @@
               folder: m.folder,
               balanceColumn: m.balanceColumn,
               balanceValue: m.balanceValue,
+              balanceNum: m.balanceNum,
+              balanceFound: m.balanceFound,
+              paidValue: m.paidValue,
+              salesValue: m.salesValue,
               row: m.row
             };
           });
@@ -58417,9 +58550,10 @@
           for (var tiB = 0; tiB < allTablesAgg.length; tiB++) {
             var ta = allTablesAgg[tiB];
             if (ta && ta.balanceColumn) {
-              var bTot = typeof ta.balanceTotal === 'number' && isFinite(ta.balanceTotal) ? ta.balanceTotal : 0;
+              var hasBal = typeof ta.balanceTotal === 'number' && isFinite(ta.balanceTotal);
+              var bTot = hasBal ? ta.balanceTotal : null;
               var bUnp = typeof ta.unpaidCount === 'number' && isFinite(ta.unpaidCount) ? ta.unpaidCount : 0;
-              grandBalTotal += bTot;
+              if (hasBal) grandBalTotal += ta.balanceTotal;
               grandUnpaidRows += bUnp;
               perTableBalances.push({
                 tableName: ta.name,
@@ -58428,13 +58562,18 @@
                 rowCount: ta.rowCount,
                 unpaidCount: bUnp,
                 balanceTotal: bTot,
+                hasEvaluatedBalance: hasBal,
                 balanceMax: ta.balanceMax,
                 paidTotal: ta.paidTotal,
                 salesTotal: ta.salesTotal
               });
             }
           }
-          perTableBalances.sort(function (a, b) { return (b.balanceTotal || 0) - (a.balanceTotal || 0); });
+          perTableBalances.sort(function (a, b) {
+            var av = a.balanceTotal === null ? -Infinity : a.balanceTotal;
+            var bv = b.balanceTotal === null ? -Infinity : b.balanceTotal;
+            return bv - av;
+          });
 
           var formatBotRowMasked = function (b, r) {
             var cols = Array.isArray(b.columns) ? b.columns.slice(0, 14) : [];
@@ -58442,23 +58581,29 @@
             for (var ci = 0; ci < cols.length; ci++) {
               var c = cols[ci];
               var nm = String(c.name || c.id || 'col');
-              var v = '';
-              try {
-                v = (typeof formatCell === 'function') ? formatCell(r[c.id], c, r, b) : r[c.id];
-              } catch (eFc) {
-                v = r[c.id];
+              var evVal = getEvaluatedCellValueForAi(r, c, b);
+              var v = evVal;
+              if (typeof evVal !== 'number') {
+                try {
+                  if (typeof formatCell === 'function' && !isRawFormulaStrForAi(r[c.id])) {
+                    var fc = formatCell(evVal, c, r, b);
+                    if (fc !== undefined && fc !== null && !isRawFormulaStrForAi(fc)) v = fc;
+                  }
+                } catch (eFc) {
+                  v = evVal;
+                }
               }
-              rowObj[nm] = maskAiCellValue(v, 72);
+              rowObj[nm] = maskAiCellValue(isRawFormulaStrForAi(v) ? '' : v, 72);
             }
             return rowObj;
           };
 
-          var findCustNameForAi = function (cols, row) {
+          var findCustNameForAi = function (cols, row, bot) {
             if (!Array.isArray(cols) || !row) return '';
             for (var ciC = 0; ciC < cols.length; ciC++) {
               var cn = String((cols[ciC] && cols[ciC].name) || '').toLowerCase();
               if (/customer|client|buyer|^name$|fullname|full name|ስም|ደንበኛ/.test(cn)) {
-                var cv = row[cols[ciC].id];
+                var cv = getEvaluatedCellValueForAi(row, cols[ciC], bot);
                 if (cv !== undefined && cv !== null && String(cv).trim() !== '') return maskAiCellValue(cv, 48);
               }
             }
@@ -58477,17 +58622,19 @@
               for (var riU = 0; riU < bu.rows.length; riU++) {
                 var ru = bu.rows[riU];
                 if (!ru) continue;
-                var uBalNum = parseNumericCellForAi(ru[uBalCol.id]);
+                var uBalNum = parseNumericCellForAi(getEvaluatedCellValueForAi(ru, uBalCol, bu));
                 if (!isFinite(uBalNum) || uBalNum <= 0) continue;
+                var uPaidEval = uPaidCol ? getEvaluatedCellValueForAi(ru, uPaidCol, bu) : undefined;
+                var uSalesEval = uSalesCol ? getEvaluatedCellValueForAi(ru, uSalesCol, bu) : undefined;
                 topUnpaidRows.push({
                   tableName: String(bu.name || '').slice(0, 50),
                   folder: String(bu.folder || '').slice(0, 40),
                   balanceColumn: String(uBalCol.name || ''),
                   balanceNum: Math.round(uBalNum * 100) / 100,
                   balanceValue: String(Math.round(uBalNum * 100) / 100),
-                  customer: findCustNameForAi(bu.columns, ru),
-                  paidValue: uPaidCol ? maskAiCellValue(ru[uPaidCol.id], 32) : undefined,
-                  salesValue: uSalesCol ? maskAiCellValue(ru[uSalesCol.id], 32) : undefined
+                  customer: findCustNameForAi(bu.columns, ru, bu),
+                  paidValue: uPaidCol ? maskAiCellValue(uPaidEval, 32) : undefined,
+                  salesValue: uSalesCol ? maskAiCellValue(uSalesEval, 32) : undefined
                 });
               }
             }
@@ -58528,20 +58675,21 @@
                 var rr = bb.rows[ri2];
                 if (!rr) continue;
                 var hit = false;
+                var bEval = bBalCol ? getEvaluatedCellValueForAi(rr, bBalCol, bb) : undefined;
                 if (wantsUnpaid && bBalCol) {
-                  var bValNum = parseNumericCellForAi(rr[bBalCol.id]);
+                  var bValNum = parseNumericCellForAi(bEval);
                   if (isFinite(bValNum) && bValNum > 0) hit = true;
                 }
                 if (!hit && wantsTodayOrSales) {
                   var dStr = String(rr._updatedAt || rr.updatedAt || rr.createdAt || rr.date || '');
                   if (dStr && dStr.indexOf(todayKey) === 0) hit = true;
-                  else if (bPaidCol && parseNumericCellForAi(rr[bPaidCol.id]) > 0 && todayRows.length < 10) hit = true;
+                  else if (bPaidCol && parseNumericCellForAi(getEvaluatedCellValueForAi(rr, bPaidCol, bb)) > 0 && todayRows.length < 10) hit = true;
                 }
                 if (hit) {
                   todayRows.push({
                     tableName: String(bb.name || '').slice(0, 50),
                     balanceColumn: bBalCol ? String(bBalCol.name || '') : undefined,
-                    balanceValue: bBalCol ? maskAiCellValue(rr[bBalCol.id], 36) : undefined,
+                    balanceValue: bBalCol ? maskAiCellValue(bEval, 36) : undefined,
                     row: formatBotRowMasked(bb, rr)
                   });
                 }
@@ -58597,6 +58745,12 @@
             allTablesBalanceReport: allTablesBalanceReport,
             tablesSummary: tablesSummary,
             matchedRows: matchedRows,
+            searchStats: {
+              tablesSearched: st.totalTables,
+              rowsSearched: st.totalRows,
+              matchedTotalCount: matchedRows.length,
+              found: matchedRows.length > 0
+            },
             todayRows: todayRows.length > 0 ? todayRows : undefined,
             todaySummary: todaySummary,
             columns: [],
@@ -58609,15 +58763,16 @@
               var isNum = c.type === 'amount' || c.type === 'number' || (typeof isFormulaCol === 'function' && isFormulaCol(c));
               var filled = 0;
               var sum = 0;
+              var hasAnyNum = false;
               for (var ri = 0; ri < aRows.length; ri++) {
-                var rawV = aRows[ri] ? aRows[ri][c.id] : '';
-                if (rawV !== undefined && rawV !== null && String(rawV).trim() !== '') filled++;
+                var evalV = aRows[ri] ? getEvaluatedCellValueForAi(aRows[ri], c, activeBot) : '';
+                if (evalV !== undefined && evalV !== null && String(evalV).trim() !== '') filled++;
                 if (isNum) {
-                  var n = parseNumericCellForAi(rawV);
-                  if (isFinite(n)) sum += n;
+                  var n = parseNumericCellForAi(evalV);
+                  if (isFinite(n)) { sum += n; hasAnyNum = true; }
                 }
               }
-              var roundedTotal = isNum ? (Math.round(sum * 100) / 100) : undefined;
+              var roundedTotal = (isNum && hasAnyNum) ? (Math.round(sum * 100) / 100) : undefined;
               var colNm = String(c.name || '');
               if (roundedTotal !== undefined && colNm) out.totals[colNm] = roundedTotal;
               return {

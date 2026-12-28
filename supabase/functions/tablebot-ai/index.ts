@@ -18,6 +18,7 @@ const ALLOWED_AUDIO_MIMES = new Set<string>([
 const MAX_AUDIO_BASE64_CHARS = 4_500_000;
 const DEFAULT_ALLOWED_ORIGIN = 'https://abdume.github.io';
 const MAX_MESSAGE_CHARS = 2000;
+const MAX_TTS_CHARS = 600;
 const MAX_HISTORY_TURNS = 8;
 const MAX_CONTEXT_BYTES = 36 * 1024;
 const MAX_CONTEXT_ROWS = 40;
@@ -829,11 +830,35 @@ interface ParsedBot {
 
 const userBotsCache = new Map<string, { fetchedAt: number; bots: ParsedBot[]; pages: number }>();
 
+function normalizeHeaderKey(name: unknown): string {
+  return String(name ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[\s_\-\/\\.:]+/g, '');
+}
+
+function isRawFormulaString(val: unknown): boolean {
+  if (typeof val !== 'string') return false;
+  return val.trim().startsWith('=');
+}
+
 function parseNumLoose(val: unknown): number {
-  if (val === undefined || val === null || val === '') return NaN;
+  if (val === undefined || val === null || val === '' || typeof val === 'boolean') return NaN;
   if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
-  const s = String(val).replace(/,/g, '').replace(/[^0-9.\-]/g, '');
-  if (!s || s === '-' || s === '.') return NaN;
+  if (typeof val !== 'string') return NaN;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.startsWith('=') || /^#(?:REF|DIV\/0|VALUE|NAME\?|N\/A|ERROR|NUM)!?$/i.test(trimmed)) return NaN;
+  // Strip currency labels (ETB, ብር, birr, USD, $), commas, and spaces before strict numeric parsing
+  let s = trimmed
+    .replace(/\u00A0/g, ' ')
+    .replace(/\b(?:etb|birr|usd|eur|gbp)\b/gi, '')
+    .replace(/ብር|\$|€|£/g, '')
+    .replace(/,/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+  if (!s || s === '-' || s === '+' || s === '.') return NaN;
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(s)) return NaN;
   const n = parseFloat(s);
   return Number.isFinite(n) ? n : NaN;
 }
@@ -862,21 +887,71 @@ function extractIsoDate(raw: unknown): string {
   return '';
 }
 
+const EXACT_BALANCE_KEYS = new Set<string>([
+  'romainbalce',
+  'romainbalance',
+  'romingbalance',
+  'romingbalce',
+  'rominbalce',
+  'rominbalance',
+  'romanbalce',
+  'romanbalance',
+  'remainbalance',
+  'remainbalce',
+  'remainingbalance',
+  'remainingbalce',
+  'runningbalance',
+  'reamingbalance',
+  'reamingbalce',
+  'balance',
+  'balce',
+  'balnce',
+  'unpaidbalance',
+  'ቀሪ',
+  'ቀሪሂሳብ',
+  'ቀሪብር',
+  'ያልተከፈለ',
+  'ያልተከፈለሂሳብ',
+]);
+
+const EXACT_PAID_KEYS = new Set<string>([
+  'paid',
+  'paidamount',
+  'payment',
+  'received',
+  'totalpaid',
+  'ክፍያ',
+  'የተከፈለ',
+  'የተከፈለብር',
+]);
+
+const EXACT_SALES_KEYS = new Set<string>([
+  'total',
+  'sale',
+  'sales',
+  'amount',
+  'totalprice',
+  'totalsales',
+  'gross',
+  'ሽያጭ',
+  'ጠቅላላ',
+  'ጠቅላላዋጋ',
+]);
+
 function findColByRole(cols: ParsedBotCol[], role: 'balance' | 'paid' | 'sales' | 'date'): ParsedBotCol | null {
   if (role === 'balance') {
     for (const c of cols) {
-      const nm = c.name.trim().toLowerCase();
-      if (nm === 'romainbalce' || nm === 'romainbalance' || nm === 'romingbalance' || nm === 'romingbalce' || nm === 'rominbalce' || nm === 'remainingbalance' || nm === 'remaining balance') return c;
+      if (c.type === 'date') continue;
+      if (EXACT_BALANCE_KEYS.has(normalizeHeaderKey(c.name))) return c;
     }
     for (const c of cols) {
-      if (c.type !== 'date' && /(running\s*bal|remaining\s*bal|reaming\s*bal|outstanding|romain|roming|romin|roman|remin|reamin|balanc|balce|balnce|\bremain(?:ing)?\b|\bunpaid\b|\bowed\b|\bdebt\b|\bdue\b|ቀሪ|ያልተከፈለ)/.test(c.name.toLowerCase())) return c;
+      if (c.type !== 'date' && /(running\s*bal|remaining\s*bal|remain\s*bal|reaming\s*bal|outstanding|romain|roming|romin|roman|remin|reamin|balanc|balce|balnce|\bremain(?:ing)?\b|\bunpaid\b|\bowed\b|\bdebt\b|\bdue\b|ቀሪ|ያልተከፈለ)/.test(c.name.toLowerCase())) return c;
     }
     return null;
   }
   if (role === 'paid') {
     for (const c of cols) {
-      const nm = c.name.trim().toLowerCase();
-      if (nm === 'paid' || nm === 'paid amount' || nm === 'payment' || nm === 'received' || nm === 'ክፍያ' || nm === 'የተከፈለ') return c;
+      if (EXACT_PAID_KEYS.has(normalizeHeaderKey(c.name))) return c;
     }
     for (const c of cols) {
       const nm = c.name.toLowerCase();
@@ -886,8 +961,7 @@ function findColByRole(cols: ParsedBotCol[], role: 'balance' | 'paid' | 'sales' 
   }
   if (role === 'sales') {
     for (const c of cols) {
-      const nm = c.name.trim().toLowerCase();
-      if (nm === 'total' || nm === 'sale' || nm === 'sales' || nm === 'amount' || nm === 'total price' || nm === 'ሽያጭ' || nm === 'ጠቅላላ') return c;
+      if (EXACT_SALES_KEYS.has(normalizeHeaderKey(c.name))) return c;
     }
     for (const c of cols) {
       const nm = c.name.toLowerCase();
@@ -1093,7 +1167,7 @@ function computeAnalyticsFromAuthorizedBots(bots: ParsedBot[], pages: number, me
 
   const folderMap = new Map<string, { folder: string; tableCount: number; rowCount: number; balanceTotal: number; paidTotal: number; salesTotal: number }>();
   const tablesSummary: Array<Record<string, unknown>> = [];
-  const allMatches: Array<{ score: number; tableName: string; folder: string; balanceColumn: string; balanceValue: string; balNum: number; paidNum: number; salesNum: number; date: string; row: Record<string, string> }> = [];
+  const allMatches: Array<{ score: number; tableName: string; folder: string; balanceColumn: string; balanceValue: string | null; balanceFound: boolean; balNum: number | null; paidNum: number | null; salesNum: number | null; date: string; row: Record<string, string> }> = [];
   const balCandidates: Array<{ tableName: string; folder: string; balanceColumn: string; balNum: number; row: Record<string, string> }> = [];
   const missingByTable: Array<{ tableName: string; missingCount: number; rowCount: number }> = [];
   const dateBuckets = new Map<string, { date: string; count: number; sales: number; paid: number; balance: number }>();
@@ -1105,6 +1179,7 @@ function computeAnalyticsFromAuthorizedBots(bots: ParsedBot[], pages: number, me
   let grandUnpaidRows = 0;
   let grandTodayRows = 0;
   let grandMissingRows = 0;
+  let rawFormulaBalanceCells = 0;
 
   let matchedCount = 0;
   let matchedBalSum = 0;
@@ -1131,7 +1206,11 @@ function computeAnalyticsFromAuthorizedBots(bots: ParsedBot[], pages: number, me
 
     for (const row of bot.rows) {
       totalRows += 1;
-      const bVal = balCol ? parseNumLoose(row[balCol.id]) : NaN;
+      const rawBalCell = balCol ? row[balCol.id] : undefined;
+      if (balCol && (isRawFormulaString(rawBalCell) || (Boolean(balCol.formulaExpr) && (rawBalCell === undefined || rawBalCell === null || rawBalCell === '')))) {
+        rawFormulaBalanceCells += 1;
+      }
+      const bVal = balCol ? parseNumLoose(rawBalCell) : NaN;
       const pVal = paidCol ? parseNumLoose(row[paidCol.id]) : NaN;
       const sVal = salesCol ? parseNumLoose(row[salesCol.id]) : NaN;
 
@@ -1220,19 +1299,33 @@ function computeAnalyticsFromAuthorizedBots(bots: ParsedBot[], pages: number, me
         if (Number.isFinite(pVal)) { matchedPaidSum += pVal; matchedPaidCount += 1; }
         if (Number.isFinite(sVal)) { matchedSalesSum += sVal; matchedSalesCount += 1; }
 
-        if (allMatches.length < 40 || score > 3) {
-          allMatches.push({
-            score,
-            tableName: bot.name,
-            folder: bot.folder,
-            balanceColumn: balCol ? balCol.name : '',
-            balanceValue: Number.isFinite(bVal) ? String(round2(bVal)) : (balCol ? maskPiiValue(row[balCol.id]) : ''),
-            balNum: Number.isFinite(bVal) ? round2(bVal) : 0,
-            paidNum: Number.isFinite(pVal) ? round2(pVal) : 0,
-            salesNum: Number.isFinite(sVal) ? round2(sVal) : 0,
-            date: rowDate,
-            row: maskRowForAi(bot.columns, row),
-          });
+        const rawBalDisplay = balCol ? row[balCol.id] : undefined;
+        const rawBalStr = (rawBalDisplay === undefined || rawBalDisplay === null || isRawFormulaString(rawBalDisplay)) ? '' : maskPiiValue(rawBalDisplay).trim();
+        const balFound = Number.isFinite(bVal) || rawBalStr.length > 0;
+        const candidateMatch = {
+          score,
+          tableName: bot.name,
+          folder: bot.folder,
+          balanceColumn: balCol ? balCol.name : '',
+          balanceValue: Number.isFinite(bVal) ? String(round2(bVal)) : (rawBalStr || null),
+          balanceFound: balFound,
+          balNum: Number.isFinite(bVal) ? round2(bVal) : null,
+          paidNum: Number.isFinite(pVal) ? round2(pVal) : null,
+          salesNum: Number.isFinite(sVal) ? round2(sVal) : null,
+          date: rowDate,
+          row: maskRowForAi(bot.columns, row),
+        };
+        // Keep bounded top-60 across ALL scanned rows so late high-scoring matches are never dropped
+        if (allMatches.length < 60) {
+          allMatches.push(candidateMatch);
+        } else {
+          let minIdx = 0;
+          for (let mi = 1; mi < allMatches.length; mi++) {
+            if (allMatches[mi].score < allMatches[minIdx].score) minIdx = mi;
+          }
+          if (score > allMatches[minIdx].score || (score === allMatches[minIdx].score && rowDate > allMatches[minIdx].date)) {
+            allMatches[minIdx] = candidateMatch;
+          }
         }
       }
     }
@@ -1280,7 +1373,8 @@ function computeAnalyticsFromAuthorizedBots(bots: ParsedBot[], pages: number, me
     tableName: m.tableName,
     folder: m.folder,
     balanceColumn: m.balanceColumn || undefined,
-    balanceValue: m.balanceValue || undefined,
+    balanceValue: m.balanceValue !== null ? m.balanceValue : undefined,
+    balanceFound: m.balanceFound,
     date: m.date || undefined,
     row: m.row,
   }));
@@ -1334,12 +1428,13 @@ function computeAnalyticsFromAuthorizedBots(bots: ParsedBot[], pages: number, me
       balanceColumn: t.balanceColumn,
       rowCount: t.rowCount,
       unpaidCount: Number(t.unpaidCount) || 0,
-      balanceTotal: typeof t.balanceTotal === 'number' ? t.balanceTotal : 0,
+      balanceTotal: typeof t.balanceTotal === 'number' ? t.balanceTotal : null,
+      hasEvaluatedBalance: typeof t.balanceTotal === 'number',
       balanceMax: t.balanceMax,
       paidTotal: t.paidTotal,
       salesTotal: t.salesTotal,
     }))
-    .sort((a, b) => (b.balanceTotal || 0) - (a.balanceTotal || 0));
+    .sort((a, b) => (b.balanceTotal ?? -1) - (a.balanceTotal ?? -1));
 
   const topUnpaidRows = balCandidates.length > 0
     ? [...balCandidates].sort((a, b) => b.balNum - a.balNum).slice(0, 25).map((c) => {
@@ -1396,9 +1491,17 @@ function computeAnalyticsFromAuthorizedBots(bots: ParsedBot[], pages: number, me
     extremeRows,
     historicalByDate,
     missingRecordsSummary: wantsMissing && missingByTable.length > 0 ? missingByTable.sort((a, b) => b.missingCount - a.missingCount).slice(0, 15) : undefined,
+    searchSummary: {
+      queryTokens: tokens,
+      tablesSearched: bots.length,
+      rowsSearched: totalRows,
+      matchedTotalCount: matchedCount,
+      found: matchedCount > 0,
+      hasRawFormulaBalanceCells: rawFormulaBalanceCells > 0,
+    },
   };
 
-  return { dataAccess, payloadObj };
+  return { dataAccess, payloadObj, hasRawFormulaBalanceCells: rawFormulaBalanceCells > 0 };
 }
 
 const SYSTEM_PROMPT = [
@@ -1410,8 +1513,8 @@ const SYSTEM_PROMPT = [
   '   - በተሰጠው snapshot፣ allTablesBalanceReport እና daily report/appDiagnostics መሰረት ብቻ መልስ (ያልተላከን ቁጥር አትፍጠር)።',
   '   - የዛሬ የመተግበሪያ ክፍተቶች (App Opens) እና የገቡ ተጠቃሚዎችን (Active/Paid Users) ግለጽ።',
   '   - የተከናወኑ እንቅስቃሴዎችን (Inserts/Writes፣ የተሻጡ ነገሮች/ሠንጠረዦች) እና የዛሬ ገቢ/ክፍያ ድምርን በአጭሩ ዘርዝር።',
-  '5. Balance / RomingBalance Lookup Rule: Treat "romingbalance", "roming", "rominbalce", "Romainbalce", "romanbalce", "remaining balance", "ቀሪ", and "ቀሪ ሂሳብ" as the exact same remaining balance column. NEVER say "አልተላከም" ("not sent") when `allTablesBalanceReport`, `grandTotals`, `tablesSummary`, `extremeRows`, or `matchedRows` has data! When asked for all remaining balance / romingbalance table data, always present: (a) grand total remaining balance & unpaid row count across all searched tables, (b) every table in `allTablesBalanceReport.perTableBalances` with its `balanceTotal` and `unpaidCount`, and (c) top unpaid customer rows from `allTablesBalanceReport.topUnpaidRows`. For a single person/entity (e.g., "Ahmed ስንት ቀሪ አለበት"), return that exact row\'s table name and balance value (respecting masking).',
-  '6. Accuracy & Coverage Rule: Always use exact numbers from `allTablesBalanceReport`, `matchedAggregates`, `grandTotals`, `tablesSummary`, `foldersSummary`, `historicalByDate`, and `matchedRows`. Never invent missing figures. At the end of data answers, briefly note the exact tables and records searched from `dataAccessReport` (e.g. "Searched 20 tables / 3,154 records" or Amharic "20 ሠንጠረዦች / 3,154 መዝገቦች ተፈትሸዋል"). If `unavailableNote` is present, state it honestly.',
+  '5. Balance / RomingBalance Lookup Rule: Treat "romingbalance", "roming", "rominbalce", "Romainbalce", "romanbalce", "remain balance", "remaining balance", "balance", "ቀሪ", and "ቀሪ ሂሳብ" as the exact same remaining balance column. NEVER default a missing row, missing customer, or blank/missing balance column to 0! If a requested row/customer or balance column is genuinely absent across all searched rows (e.g. `matchedTotalCount: 0` or `balanceFound: false`), state clearly in the matching language that it was not found instead of returning `0`. When asked for all remaining balance / romingbalance table data, always present: (a) grand total remaining balance & unpaid row count across all searched tables, (b) every table in `allTablesBalanceReport.perTableBalances` with its `balanceTotal` (or "not found / formula unavailable" if null) and `unpaidCount`, and (c) top unpaid customer rows from `allTablesBalanceReport.topUnpaidRows`. For a single person/entity (e.g., "Ahmed ስንት ቀሪ አለበት"), search all matched rows (preferring evaluated client `matchedRows` / `allTablesBalanceReport` whenever a server balance cell is a formula or blank) and return that exact row\'s table name and evaluated balance value (respecting masking).',
+  '6. Accuracy, Bilingual & Coverage Rule: Always respond in pure Amharic (no Greek/foreign mixing) for Amharic queries and clear English for English queries. Always use exact evaluated numbers from `allTablesBalanceReport`, `matchedAggregates`, `grandTotals`, `tablesSummary`, `foldersSummary`, `historicalByDate`, and `matchedRows`. Never invent missing figures and never turn missing/blank values into 0. At the end of data answers, briefly note the exact tables and records searched from `dataAccessReport` (e.g. "Searched 20 tables / 3,154 records" or Amharic "20 ሠንጠረዦች / 3,154 መዝገቦች ተፈትሸዋል"). If `unavailableNote` is present, state it honestly.',
 ].join('\n');
 
 function extractRoutePath(req: Request): string {
@@ -1445,6 +1548,8 @@ Deno.serve(async (req: Request) => {
       paginatedDataAccess: true,
       model: getSelectedFreeModel(),
       aiConfigured: Boolean((Deno.env.get('GEMINI_API_KEY') || '').trim()),
+      ttsSupported: true,
+      ttsConfigured: Boolean((Deno.env.get('TTS_API_KEY') || '').trim()),
       timestamp: new Date().toISOString(),
     }, 200, cors.headers);
   }
@@ -1462,6 +1567,8 @@ Deno.serve(async (req: Request) => {
       authMode: hasPasscode ? 'supabase_jwt_or_admin_pin' : 'supabase_jwt',
       voiceMode: 'device_free_web_speech',
       voiceChatSupported: true,
+      ttsSupported: true,
+      ttsConfigured: Boolean((Deno.env.get('TTS_API_KEY') || '').trim()),
     }, 200, cors.headers);
   }
 
@@ -1487,6 +1594,8 @@ Deno.serve(async (req: Request) => {
       storageMode: cloudEnabled ? 'cloud' : 'device',
       voiceMode: 'device_free_web_speech',
       voiceChatSupported: true,
+      ttsSupported: true,
+      ttsConfigured: Boolean((Deno.env.get('TTS_API_KEY') || '').trim()),
     }, 200, cors.headers);
   }
 
@@ -1538,6 +1647,20 @@ Deno.serve(async (req: Request) => {
     if (dbRes.ok && dbRes.bots.length > 0) {
       const analyzed = computeAnalyticsFromAuthorizedBots(dbRes.bots, dbRes.pages, message);
       dataAccess = analyzed.dataAccess;
+      // Preserve client-evaluated formula results when server user_bots stores raw formula strings (=...) or empty computed cells
+      if (analyzed.hasRawFormulaBalanceCells) {
+        try {
+          const clientObj = JSON.parse(sanitized.json) as Record<string, unknown>;
+          if (Array.isArray(clientObj.matchedRows) && clientObj.matchedRows.length > 0) {
+            analyzed.payloadObj.clientEvaluatedMatchedRows = clientObj.matchedRows.slice(0, 15);
+          }
+          if (clientObj.allTablesBalanceReport && typeof clientObj.allTablesBalanceReport === 'object') {
+            analyzed.payloadObj.clientEvaluatedBalanceReport = clientObj.allTablesBalanceReport;
+          }
+        } catch {
+          // ignore malformed client context JSON
+        }
+      }
       let sJson = JSON.stringify(analyzed.payloadObj);
       if (sJson.length > MAX_CONTEXT_BYTES) {
         delete analyzed.payloadObj.extremeRows;
@@ -1739,6 +1862,81 @@ Deno.serve(async (req: Request) => {
       transcript,
       transcribeModel: tr.model,
     });
+  }
+
+  // ---- Backend TTS Fallback (POST /tts or ?action=tts, requires verified JWT + server-side TTS_API_KEY) ----
+  const actionParam = (url.searchParams.get('action') || '').trim().toLowerCase();
+  if ((route === '/tts' || actionParam === 'tts') && req.method === 'POST') {
+    if (!checkRateLimit(`tts:u:${user.id}`, USER_RATE_LIMIT) || !checkRateLimit(`tts:ip:${ip}`, IP_RATE_LIMIT)) {
+      return jsonResp({ ok: false, error: 'Rate limit reached. Please wait a moment.' }, 429, cors.headers);
+    }
+    const ttsApiKey = (Deno.env.get('TTS_API_KEY') || '').trim();
+    if (!ttsApiKey) {
+      return jsonResp({ ok: false, code: 'TTS_NOT_CONFIGURED', error: 'TTS service is not configured.' }, 503, cors.headers);
+    }
+    const body = await req.json().catch(() => ({})) as { text?: unknown; lang?: unknown };
+    const rawText = typeof body?.text === 'string' ? body.text : '';
+    const cleanedText = rawText
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/[*_#`>~]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, MAX_TTS_CHARS);
+    if (!cleanedText) {
+      return jsonResp({ ok: false, code: 'TTS_TEXT_EMPTY', error: 'Text is required.' }, 400, cors.headers);
+    }
+    const rawLang = typeof body?.lang === 'string' ? body.lang.trim().toLowerCase() : '';
+    const isAmharic = rawLang.startsWith('am') || (!rawLang.startsWith('en') && /[\u1200-\u137F]/.test(cleanedText));
+    const languageCode = isAmharic ? 'am-ET' : 'en-US';
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 9000);
+    let ttsResp: Response;
+    try {
+      ttsResp = await fetch('https://texttospeech.googleapis.com/v1/text:synthesize', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': ttsApiKey,
+        },
+        body: JSON.stringify({
+          input: { text: cleanedText },
+          voice: { languageCode, ssmlGender: 'NEUTRAL' },
+          audioConfig: { audioEncoding: 'MP3', speakingRate: 1.0 },
+        }),
+        signal: controller.signal,
+      });
+    } catch {
+      return jsonResp({ ok: false, code: 'TTS_UPSTREAM_TIMEOUT', error: 'TTS service unreachable.' }, 502, cors.headers);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!ttsResp.ok) {
+      return jsonResp({ ok: false, code: 'TTS_UPSTREAM_ERROR', error: `TTS upstream returned HTTP ${ttsResp.status}.` }, 502, cors.headers);
+    }
+
+    const ttsJson = await ttsResp.json().catch(() => null) as { audioContent?: unknown } | null;
+    const b64 = typeof ttsJson?.audioContent === 'string' ? ttsJson.audioContent.trim() : '';
+    if (!b64) {
+      return jsonResp({ ok: false, code: 'TTS_EMPTY_AUDIO', error: 'No audio returned by TTS service.' }, 502, cors.headers);
+    }
+
+    try {
+      const binStr = atob(b64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          ...cors.headers,
+          'Content-Type': 'audio/mpeg',
+          'Cache-Control': 'no-store',
+        },
+      });
+    } catch {
+      return jsonResp({ ok: false, code: 'TTS_DECODE_ERROR', error: 'Could not decode synthesized audio.' }, 502, cors.headers);
+    }
   }
 
   // ---- Conversations (RLS-isolated when optional table exists; otherwise signals 'device') ----
