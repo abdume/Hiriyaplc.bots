@@ -5038,8 +5038,10 @@
             : (_odBootCode
                 ? { type: 'OAUTH_PKCE_CODE', code: _odBootCode, state: _odBootState, ts: Date.now() }
                 : { type: 'OAUTH_AUTH_ERROR', error: 'Missing authorization code from Microsoft.', ts: Date.now() });
+          var _odOpenerAlive = false;
+          try { _odOpenerAlive = Boolean(window.opener && window.opener !== window && !window.opener.closed); } catch (eOpChk) { _odOpenerAlive = false; }
           try {
-            if (window.opener && window.opener !== window) {
+            if (_odOpenerAlive) {
               window.opener.postMessage(_odBootMsg, window.location.origin);
             } else {
               localStorage.setItem('tablebot_od_auth_handoff_v1', JSON.stringify(_odBootMsg));
@@ -5052,7 +5054,7 @@
               setTimeout(function () { try { _odBootBc.close(); } catch (eBcC) {} }, 250);
             }
           } catch (eOdBc) {}
-          if (window.opener && window.opener !== window) {
+          if (_odOpenerAlive) {
             try { window.close(); } catch (eOdClose) {}
             return;
           }
@@ -42015,6 +42017,7 @@
     var _odSyncDebounceTimer = null;
     var _odSyncWorkerPromise = null;
     var _odStatusRefreshPromise = null;
+    var _odSpaRefreshPromise = null;
     var _odStartupFlushTimer = null;
     var _odWorkspaceTrailTimer = null;
     var _odLastWorkspaceSyncAt = 0;
@@ -42023,13 +42026,18 @@
     var OD_FOLDER_CACHE_TTL_MS = 10 * 60 * 1000;
     var _odState = {
       connected: false,
+      restoring: false,
       mode: 'none',
+      sessionSource: '',
+      persistent: false,
       hasServerSecret: false,
       serverInfo: null,
       account: null,
       memAccessToken: '',
       memRefreshToken: '',
       memExpiresAt: 0,
+      vaultClientId: '',
+      vaultTenant: '',
       connecting: false,
       syncing: false,
       progressText: '',
@@ -42179,12 +42187,14 @@
         var q = getOneDriveQueuedCount();
         return q > 0 ? String(q) : 'On';
       }
+      if (_odState.restoring && _odCfg.lastAccountEmail) return '...';
       return 'Setup';
     }
 
     function getOneDriveBadgeStyle() {
       if (_odState.syncing) return 'background:#DBEAFE;color:#1D4ED8;';
       if (isOneDriveConnected()) return 'background:#DCFCE7;color:#15803D;';
+      if (_odState.restoring && _odCfg.lastAccountEmail) return 'background:#E0F2FE;color:#0369A1;';
       return 'background:#FEF3C7;color:#B45309;';
     }
 
@@ -42193,6 +42203,9 @@
       if (isOneDriveConnected()) {
         var acct = (_odState.account && (_odState.account.email || _odState.account.name)) || _odCfg.lastAccountEmail || 'Connected';
         return acct + ' -> /' + (_odCfg.rootFolder || 'TableBot_Data');
+      }
+      if (_odState.restoring && _odCfg.lastAccountEmail) {
+        return 'Reconnecting ' + _odCfg.lastAccountEmail + '...';
       }
       var q = getOneDriveQueuedCount();
       if (q > 0) return q + ' pending upload(s) queued — tap to connect';
@@ -42349,16 +42362,25 @@
 
     async function odSaveVaultSession(sessionPayload) {
       try {
+        if (!sessionPayload || typeof sessionPayload !== 'object') return false;
+        var nextPayload = Object.assign({}, sessionPayload, { savedAt: Date.now() });
+        if (!nextPayload.refreshToken) {
+          var prevVault = await odLoadVaultSession();
+          if (prevVault && prevVault.refreshToken &&
+              (!prevVault.account || !nextPayload.account || !prevVault.account.id || !nextPayload.account.id || prevVault.account.id === nextPayload.account.id)) {
+            nextPayload.refreshToken = prevVault.refreshToken;
+          }
+        }
         var db = await openOneDriveVaultDb();
         if (!db) return false;
         var key = await getOrCreateOdVaultKey(db);
         if (!key) return false;
         var iv = window.crypto.getRandomValues(new Uint8Array(12));
-        var encoded = new TextEncoder().encode(JSON.stringify(sessionPayload));
+        var encoded = new TextEncoder().encode(JSON.stringify(nextPayload));
         var cipher = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, encoded);
         return await new Promise(function (resolve) {
           var tx = db.transaction('sessions', 'readwrite');
-          tx.objectStore('sessions').put({ iv: Array.from(iv), data: Array.from(new Uint8Array(cipher)) }, 'primary');
+          tx.objectStore('sessions').put({ iv: Array.from(iv), data: Array.from(new Uint8Array(cipher)), savedAt: Date.now() }, 'primary');
           tx.oncomplete = function () { resolve(true); };
           tx.onerror = function () { resolve(false); };
         });
@@ -42518,23 +42540,43 @@
     async function refreshOneDriveStatus(opts) {
       opts = opts || {};
       if (_odStatusRefreshPromise) return _odStatusRefreshPromise;
+      var hadPrevAcct = Boolean(_odCfg.lastAccountEmail || isOneDriveConnected());
+      if (hadPrevAcct && !isOneDriveConnected()) {
+        _odState.restoring = true;
+        refreshOneDriveUiWidgets();
+      }
       _odStatusRefreshPromise = (async function () {
+        var serverAnswered = false;
+        var serverHasLongLived = false;
         try {
           restoreOneDriveQueueMeta();
           await consumeOdAuthHandoffIfPresent();
           if (hasBackendApiServer() && isAppOnline()) {
             try {
-              var resp = await fetch('/api/auth/status', { credentials: 'include', cache: 'no-store' });
+              var resp = await fetch('/api/auth/status', {
+                credentials: 'include',
+                cache: 'no-store',
+                headers: { 'X-TableBot-Od-Read': '1' }
+              });
               if (resp.ok) {
+                serverAnswered = true;
                 var data = await resp.json();
                 _odState.hasServerSecret = Boolean(data && data.hasServerSecret);
                 _odState.serverInfo = data || null;
                 _odState.reconnectHint = (data && data.reconnectHint) ? String(data.reconnectHint) : '';
                 if (data && data.connected) {
                   _odState.connected = true;
+                  _odState.restoring = false;
                   _odState.mode = 'server';
+                  _odState.sessionSource = String(data.sessionSource || 'web');
+                  _odState.persistent = Boolean(data.persistent || _odState.sessionSource === 'web' || _odState.sessionSource === 'device_code');
+                  serverHasLongLived = _odState.persistent;
                   _odState.account = data.account || null;
                   _odState.reconnectHint = '';
+                  if (serverHasLongLived) {
+                    // Clean up any older 24-hour SPA browser vault copy so it never fights the 90-day server session.
+                    odClearVaultSession().catch(function () {});
+                  }
                   if (data.account) {
                     var nextName = data.account.name || _odCfg.lastAccountName;
                     var nextEmail = data.account.email || _odCfg.lastAccountEmail;
@@ -42555,63 +42597,88 @@
             } catch (eStat) {}
           }
 
-          // Restore persistent session from WebCrypto-encrypted IndexedDB vault (Desktop Chrome, Phone Chrome & Telegram fallback)
-          if (!_odState.memAccessToken) {
-            var vaulted = await odLoadVaultSession();
-            if (vaulted && (vaulted.refreshToken || (vaulted.accessToken && Date.now() < Number(vaulted.expiresAt || 0)))) {
-              _odState.memAccessToken = String(vaulted.accessToken || '');
-              _odState.memRefreshToken = String(vaulted.refreshToken || '');
-              _odState.memExpiresAt = Number(vaulted.expiresAt) || 0;
-              _odState.mode = 'spa_pkce';
-              _odState.account = vaulted.account || _odState.account;
-              var hasFreshAccessTok = Boolean(_odState.memAccessToken && Date.now() < _odState.memExpiresAt - 60000);
-              _odState.connected = Boolean(_odState.memAccessToken || _odState.memRefreshToken);
-              if (isAppOnline()) {
-                var validTok = hasFreshAccessTok ? _odState.memAccessToken : await getValidSpaOneDriveAccessToken();
-                _odState.connected = Boolean(validTok);
-                // Silently re-promote restored vault session back to server if backend cookie was cleared/restarted
-                if (validTok && hasBackendApiServer()) {
-                  try {
-                    var reProm = await fetch('/api/onedrive/session', {
-                      method: 'POST',
-                      credentials: 'include',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({
-                        accessToken: _odState.memAccessToken,
-                        refreshToken: _odState.memRefreshToken,
-                        expiresIn: Math.max(60, Math.round((_odState.memExpiresAt - Date.now()) / 1000)),
-                        clientId: vaulted.clientId || _odCfg.clientId || DEFAULT_ONEDRIVE_CLIENT_ID,
-                        tenant: vaulted.tenant || _odCfg.tenant || 'common'
-                      })
-                    });
-                    if (reProm.ok) {
-                      _odState.mode = 'server';
-                      _odState.connected = true;
-                    }
-                  } catch (eReProm) {}
-                }
+          // Restore persistent session from WebCrypto-encrypted IndexedDB vault (Desktop Chrome, Phone Chrome, GitHub Pages & Telegram fallback)
+          var vaulted = (!_odState.memAccessToken && !_odState.memRefreshToken)
+            ? await odLoadVaultSession()
+            : {
+                accessToken: _odState.memAccessToken,
+                refreshToken: _odState.memRefreshToken,
+                expiresAt: _odState.memExpiresAt,
+                clientId: _odState.vaultClientId || _odCfg.clientId || DEFAULT_ONEDRIVE_CLIENT_ID,
+                tenant: _odState.vaultTenant || _odCfg.tenant || 'common',
+                account: _odState.account
+              };
+          if (vaulted && (vaulted.refreshToken || (vaulted.accessToken && Date.now() < Number(vaulted.expiresAt || 0)))) {
+            _odState.memAccessToken = String(vaulted.accessToken || '');
+            _odState.memRefreshToken = String(vaulted.refreshToken || '');
+            _odState.memExpiresAt = Number(vaulted.expiresAt) || 0;
+            _odState.vaultClientId = String(vaulted.clientId || _odCfg.clientId || DEFAULT_ONEDRIVE_CLIENT_ID);
+            _odState.vaultTenant = sanitizeOneDriveTenantClient(vaulted.tenant || _odCfg.tenant || 'common');
+            _odState.mode = 'spa_pkce';
+            _odState.sessionSource = 'spa';
+            _odState.persistent = false;
+            _odState.account = vaulted.account || _odState.account;
+            var hasFreshAccessTok = Boolean(_odState.memAccessToken && Date.now() < _odState.memExpiresAt - 60000);
+            _odState.connected = Boolean(_odState.memAccessToken || _odState.memRefreshToken);
+            if (isAppOnline()) {
+              var validTok = hasFreshAccessTok ? _odState.memAccessToken : await getValidSpaOneDriveAccessToken();
+              _odState.connected = Boolean(validTok || _odState.memRefreshToken);
+              if (validTok && !_odState.reconnectHint) {
+                // Keep quiet while active; warn softly only if token actually expires later.
               }
-              refreshOneDriveUiWidgets();
-              if (opts.reRenderModal && state.modal && state.modal.type === 'onedrive') renderOneDriveModal(state.modal);
-              if (_odState.connected) {
-                if (opts.isStartup) scheduleStartupOneDriveResumeFlush();
-                else flushOneDriveSyncOnOnline('startup_resume');
+              // Silently re-promote restored vault session back to server if backend cookie was cleared/restarted (never overwrites a long-lived session).
+              if (validTok && hasBackendApiServer() && !serverHasLongLived) {
+                try {
+                  var reProm = await fetch('/api/onedrive/session', {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      accessToken: _odState.memAccessToken,
+                      refreshToken: _odState.memRefreshToken,
+                      expiresIn: Math.max(60, Math.round((_odState.memExpiresAt - Date.now()) / 1000)),
+                      clientId: _odState.vaultClientId,
+                      tenant: _odState.vaultTenant
+                    })
+                  });
+                  if (reProm.ok) {
+                    var rpJson = await reProm.json().catch(function () { return {}; });
+                    _odState.mode = 'server';
+                    _odState.connected = true;
+                    _odState.sessionSource = String((rpJson && rpJson.sessionSource) || 'spa');
+                    _odState.persistent = Boolean(rpJson && rpJson.persistent);
+                    if (rpJson && rpJson.account) _odState.account = rpJson.account;
+                    if (_odState.persistent) odClearVaultSession().catch(function () {});
+                  }
+                } catch (eReProm) {}
               }
-              return { connected: _odState.connected, mode: _odState.mode };
             }
+            _odState.restoring = false;
+            refreshOneDriveUiWidgets();
+            if (opts.reRenderModal && state.modal && state.modal.type === 'onedrive') renderOneDriveModal(state.modal);
+            if (_odState.connected && isAppOnline()) {
+              if (opts.isStartup) scheduleStartupOneDriveResumeFlush();
+              else flushOneDriveSyncOnOnline('startup_resume');
+            }
+            return { connected: _odState.connected, mode: _odState.mode };
           }
 
-          if (_odState.mode === 'server' && !_odState.memAccessToken) {
+          // Only drop server connected state when backend explicitly responded connected:false (never on transient offline/timeout errors).
+          if (_odState.mode === 'server' && serverAnswered && !_odState.memAccessToken && !_odState.memRefreshToken) {
             _odState.connected = false;
             _odState.mode = 'none';
+            _odState.sessionSource = '';
+            _odState.persistent = false;
             _odState.account = null;
           }
+          _odState.restoring = false;
           refreshOneDriveUiWidgets();
           if (opts.reRenderModal && state.modal && state.modal.type === 'onedrive') {
             renderOneDriveModal(state.modal);
           }
           return { connected: isOneDriveConnected(), mode: _odState.mode };
         } finally {
+          _odState.restoring = false;
           _odStatusRefreshPromise = null;
         }
       })();
@@ -42652,8 +42719,14 @@
       _odState.memAccessToken = data.access_token;
       _odState.memRefreshToken = data.refresh_token || '';
       _odState.memExpiresAt = Date.now() + expiresInSec * 1000;
+      _odState.vaultClientId = pkceMeta.clientId;
+      _odState.vaultTenant = sanitizeOneDriveTenantClient(pkceMeta.tenant || 'common');
       _odState.mode = 'spa_pkce';
+      _odState.sessionSource = 'spa';
+      _odState.persistent = false;
       _odState.connected = true;
+      _odState.restoring = false;
+      _odState.reconnectHint = '';
       _odState.lastError = '';
       try {
         var meResp = await fetch('https://graph.microsoft.com/v1.0/me?$select=id,displayName,mail,userPrincipalName', {
@@ -42678,12 +42751,12 @@
         accessToken: _odState.memAccessToken,
         refreshToken: _odState.memRefreshToken,
         expiresAt: _odState.memExpiresAt,
-        clientId: pkceMeta.clientId,
-        tenant: pkceMeta.tenant || 'common',
+        clientId: _odState.vaultClientId,
+        tenant: _odState.vaultTenant,
         account: _odState.account
       });
 
-      // Also promote to persistent 90-day server workspace session so Desktop Chrome, Phone Chrome & Telegram share one-time login
+      // Also promote to server workspace session (explicit interactive login sets forceReplace: true).
       if (hasBackendApiServer()) {
         try {
           var promResp = await fetch('/api/onedrive/session', {
@@ -42694,12 +42767,15 @@
               accessToken: _odState.memAccessToken,
               refreshToken: _odState.memRefreshToken,
               expiresIn: expiresInSec,
-              clientId: pkceMeta.clientId,
-              tenant: pkceMeta.tenant || 'common'
+              clientId: _odState.vaultClientId,
+              tenant: _odState.vaultTenant,
+              forceReplace: true
             })
           });
           if (promResp.ok) {
             _odState.mode = 'server';
+            _odState.sessionSource = 'spa';
+            _odState.persistent = false;
             _odState.reconnectHint = '';
           }
         } catch (eProm) {}
@@ -43029,11 +43105,17 @@
     async function disconnectOneDriveAccount(modalRef) {
       stopOneDriveDevicePolling();
       _odDeviceFlow = null;
+      _odSpaRefreshPromise = null;
       _odState.memAccessToken = '';
       _odState.memRefreshToken = '';
       _odState.memExpiresAt = 0;
+      _odState.vaultClientId = '';
+      _odState.vaultTenant = '';
       _odState.connected = false;
+      _odState.restoring = false;
       _odState.mode = 'none';
+      _odState.sessionSource = '';
+      _odState.persistent = false;
       _odState.account = null;
       _odState.browseItems = [];
       _odVerifiedFolderCache = {};
@@ -43065,48 +43147,62 @@
         await odClearVaultSession();
         return '';
       }
-      try {
-        var tenant = encodeURIComponent(_odCfg.tenant || 'common');
-        var resp = await fetch('https://login.microsoftonline.com/' + tenant + '/oauth2/v2.0/token', {
-          method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/x-www-form-urlencoded'
-          },
-          body: new URLSearchParams({
-            client_id: _odCfg.clientId || DEFAULT_ONEDRIVE_CLIENT_ID,
-            grant_type: 'refresh_token',
-            refresh_token: _odState.memRefreshToken,
-            scope: 'offline_access Files.ReadWrite User.Read'
-          }).toString()
-        });
-        var data = await resp.json().catch(function () { return {}; });
-        if (!resp.ok || !data.access_token) {
-          if (data && data.error === 'invalid_grant') {
-            _odState.connected = false;
-            _odState.memAccessToken = '';
-            _odState.memRefreshToken = '';
-            await odClearVaultSession();
-            return '';
+      if (_odSpaRefreshPromise) return _odSpaRefreshPromise;
+      _odSpaRefreshPromise = (async function () {
+        try {
+          var activeClientId = _odState.vaultClientId || _odCfg.clientId || DEFAULT_ONEDRIVE_CLIENT_ID;
+          var activeTenant = sanitizeOneDriveTenantClient(_odState.vaultTenant || _odCfg.tenant || 'common');
+          var resp = await fetch('https://login.microsoftonline.com/' + encodeURIComponent(activeTenant) + '/oauth2/v2.0/token', {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/x-www-form-urlencoded'
+            },
+            body: new URLSearchParams({
+              client_id: activeClientId,
+              grant_type: 'refresh_token',
+              refresh_token: _odState.memRefreshToken,
+              scope: 'offline_access Files.ReadWrite User.Read'
+            }).toString()
+          });
+          var data = await resp.json().catch(function () { return {}; });
+          if (!resp.ok || !data.access_token) {
+            if (data && data.error === 'invalid_grant') {
+              var desc = String(data.error_description || '');
+              _odState.reconnectHint = /AADSTS700084|single page app/i.test(desc)
+                ? 'Microsoft limits browser-only SPA tokens to 24 hours. Connect once using "Code Sign-In (90-Day)" when on the server backend for long-term auto-connect across Chrome & Telegram.'
+                : 'Microsoft session expired. Reconnect once to resume automatic OneDrive sync.';
+              _odState.connected = false;
+              _odState.memAccessToken = '';
+              _odState.memRefreshToken = '';
+              await odClearVaultSession();
+              return '';
+            }
+            return (_odState.memAccessToken && Date.now() < _odState.memExpiresAt) ? _odState.memAccessToken : '';
           }
+          _odState.memAccessToken = data.access_token;
+          if (data.refresh_token) _odState.memRefreshToken = data.refresh_token;
+          _odState.memExpiresAt = Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000;
+          _odState.vaultClientId = activeClientId;
+          _odState.vaultTenant = activeTenant;
+          _odState.connected = true;
+          _odState.reconnectHint = '';
+          await odSaveVaultSession({
+            accessToken: _odState.memAccessToken,
+            refreshToken: _odState.memRefreshToken,
+            expiresAt: _odState.memExpiresAt,
+            clientId: activeClientId,
+            tenant: activeTenant,
+            account: _odState.account
+          });
+          return _odState.memAccessToken;
+        } catch (eRef) {
           return (_odState.memAccessToken && Date.now() < _odState.memExpiresAt) ? _odState.memAccessToken : '';
+        } finally {
+          _odSpaRefreshPromise = null;
         }
-        _odState.memAccessToken = data.access_token;
-        if (data.refresh_token) _odState.memRefreshToken = data.refresh_token;
-        _odState.memExpiresAt = Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000;
-        _odState.connected = true;
-        await odSaveVaultSession({
-          accessToken: _odState.memAccessToken,
-          refreshToken: _odState.memRefreshToken,
-          expiresAt: _odState.memExpiresAt,
-          clientId: _odCfg.clientId || DEFAULT_ONEDRIVE_CLIENT_ID,
-          tenant: _odCfg.tenant || 'common',
-          account: _odState.account
-        });
-        return _odState.memAccessToken;
-      } catch (eRef) {
-        return (_odState.memAccessToken && Date.now() < _odState.memExpiresAt) ? _odState.memAccessToken : '';
-      }
+      })();
+      return _odSpaRefreshPromise;
     }
 
     async function odSpaEnsureFolderHierarchy(token, folderPath, forceVerify) {
@@ -43716,9 +43812,13 @@
         ? '<div style="padding:10px 12px;border-radius:10px;font-size:12px;font-weight:600;background:' + (m.statusType === 'error' ? '#FEF2F2;color:#991B1B;border:1px solid #FECACA;' : '#ECFDF5;color:#065F46;border:1px solid #A7F3D0;') + '">' + esc(m.statusMsg) + '</div>'
         : '') + hintNote;
 
-      var modeBadgeTxt = shouldUseExpressOneDriveBackend()
-        ? 'Express Server OAuth (Confidential)'
-        : 'Browser SPA PKCE (GitHub Pages & Direct Ready)';
+      var modeBadgeTxt = connected
+        ? (_odState.persistent
+            ? '90-Day Persistent (Chrome & Telegram Auto)'
+            : (_odState.mode === 'server' ? 'Server Session (24h SPA Token)' : 'Browser Vault (24h Microsoft SPA Cap)'))
+        : (shouldUseExpressOneDriveBackend()
+            ? 'Express Server OAuth (90-Day Persistent)'
+            : (hasBackendApiServer() ? 'Use Code Sign-In for 90-Day Auto-Connect' : 'Browser SPA PKCE (GitHub Pages Ready)'));
 
       var browseRowsHtml = '';
       if (connected) {
@@ -43766,9 +43866,9 @@
           '<div style="padding:12px;border-radius:12px;border:1px solid ' + (connected ? '#86EFAC;background:#F0FDF4' : '#BAE6FD;background:#F0F9FF') + ';display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
             '<div style="min-width:0;flex:1;">' +
               '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-                '<span class="sync-dot ' + (connected ? 'dot-synced' : 'dot-error') + '"></span>' +
-                '<span style="font-weight:800;font-size:13px;color:#0F172A;">' + (connected ? 'OneDrive Connected' : 'Not Connected') + '</span>' +
-                '<span style="font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:6px;background:#E0F2FE;color:#0369A1;">' + esc(modeBadgeTxt) + '</span>' +
+                '<span class="sync-dot ' + (connected ? 'dot-synced' : (_odState.restoring ? 'dot-syncing' : 'dot-error')) + '"></span>' +
+                '<span style="font-weight:800;font-size:13px;color:#0F172A;">' + (connected ? 'OneDrive Connected' : (_odState.restoring && _odCfg.lastAccountEmail ? 'Reconnecting...' : 'Not Connected')) + '</span>' +
+                '<span style="font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:6px;background:' + (connected && _odState.persistent ? '#DCFCE7;color:#166534;' : '#E0F2FE;color:#0369A1;') + '">' + esc(modeBadgeTxt) + '</span>' +
               '</div>' +
               '<div style="font-size:11.5px;color:#475569;margin-top:4px;" id="od-live-progress-line">' +
                 (_odState.syncing
@@ -43777,10 +43877,15 @@
                       ? ('Root: /' + esc(cfg.rootFolder) + (queuedCnt > 0 ? (' · ' + queuedCnt + ' queued') : '') + (cfg.lastSyncSummary ? (' · ' + esc(cfg.lastSyncSummary)) : ''))
                       : (queuedCnt > 0 ? (queuedCnt + ' local change(s) queued — connect to upload automatically.') : 'Every update, new table, and folder saves as real Excel (.xlsx) & backup JSON in OneDrive.'))) +
               '</div>' +
+              (connected && !_odState.persistent && hasBackendApiServer()
+                ? '<div style="font-size:10.5px;color:#B45309;margin-top:4px;font-weight:600;">Tip: Tap "Upgrade to 90-Day" below once so closing Chrome or Telegram never asks you to reconnect again.</div>'
+                : '') +
             '</div>' +
             '<div style="display:flex;gap:7px;flex-wrap:wrap;">' +
-              '<button type="button" id="od-btn-connect" class="btn btn-dark-blue" ' + (_odState.connecting ? 'disabled' : '') + '>' + icon('login', 14) + '<span>' + (_odState.connecting ? 'Waiting for Microsoft...' : (connected ? 'Switch / Reconnect' : 'Connect OneDrive')) + '</span></button>' +
-              ((!connected && hasBackendApiServer()) ? '<button type="button" id="od-btn-device-code" class="btn btn-outline" style="border-color:#0369A1;color:#0369A1;">Code Sign-In (No URI)</button>' : '') +
+              ((!connected && hasBackendApiServer() && !shouldUseExpressOneDriveBackend()) ? '<button type="button" id="od-btn-device-code" class="btn btn-dark-blue">Connect Once (90-Day Code)</button>' : '') +
+              '<button type="button" id="od-btn-connect" class="btn ' + ((!connected && hasBackendApiServer() && !shouldUseExpressOneDriveBackend()) ? 'btn-outline' : 'btn-dark-blue') + '" ' + (_odState.connecting ? 'disabled' : '') + '>' + icon('login', 14) + '<span>' + (_odState.connecting ? 'Waiting for Microsoft...' : (connected ? 'Switch / Reconnect' : 'Connect OneDrive')) + '</span></button>' +
+              ((connected && !_odState.persistent && hasBackendApiServer()) ? '<button type="button" id="od-btn-device-code" class="btn btn-outline" style="border-color:#0369A1;color:#0369A1;">Upgrade to 90-Day</button>' : '') +
+              ((!connected && hasBackendApiServer() && shouldUseExpressOneDriveBackend()) ? '<button type="button" id="od-btn-device-code" class="btn btn-outline" style="border-color:#0369A1;color:#0369A1;">Code Sign-In (No URI)</button>' : '') +
               (connected ? '<button type="button" id="od-btn-disconnect" class="btn btn-outline" style="color:#DC2626;border-color:#FCA5A5;">Disconnect</button>' : '') +
             '</div>' +
           '</div>' +
@@ -50210,7 +50315,7 @@
         [/^customer/i, /^client/i, /^buyer/i, /^name$/i, /\bname\b/i, /^username$/i, /^user$/i, /^account/i, /ስም|ደንበኛ/i]
       );
       var typeCol = findCol(['type', 'tx type', 'transaction type', 'entry type'], [/\btype\b/i]);
-      var balNameRe = /running\s*bal|remaining\s*bal|reaming\s*bal|outstanding|romain|r[aeo]m[aeio]+n\w*[\s_.-]*bal\w*|rom[aeio]*b[aei]*l\w*|rem[aeio]*b[aei]*l\w*|romin\w*bal\w*|remin\w*bal\w*|reaming\w*bal\w*|\br[\s./_-]*bal(?:ance)?\b|\bbalance\b|bal\s*ce|balnce|\bremain(?:ing)?\b|\brom[aeio]*n\w*|\brem[aeio]*n\w*|\bowed\b|\bunpaid\b|ቀሪ/i;
+      var balNameRe = /running\s*bal|remaining\s*bal|reaming\s*bal|outstanding|romain|roming|roman|r[aeo]m[aeio]+n\w*[\s_.-]*bal\w*|rom[aeio]*b[aei]*l\w*|rem[aeio]*b[aei]*l\w*|romin\w*bal\w*|remin\w*bal\w*|reaming\w*bal\w*|\br[\s./_-]*bal(?:ance)?\b|\bbalance\b|bal\s*ce|balnce|\bremain(?:ing)?\b|\brom[aeio]*n\w*|\brem[aeio]*n\w*|\bowed\b|\bunpaid\b|ቀሪ/i;
       var balCol = findCol(
         ['running balance', 'outstanding balance', 'remaining balance', 'romainbalce', 'rominbalce', 'reminbalce', 'remingbalce', 'romingbalce', 'reamingbalce', 'romibalce', 'reaming balance', 'romain balance', 'remain', 'remaining', 'balance', 'due', 'owed', 'unpaid'],
         [balNameRe],
@@ -57741,20 +57846,29 @@
         }
       });
       var _lastOdVisCheck = 0;
-      document.addEventListener('visibilitychange', function () {
-        if (document.visibilityState === 'visible' && Date.now() - _lastOdVisCheck > 15000) {
-          _lastOdVisCheck = Date.now();
-          if (typeof refreshOneDriveStatus === 'function') {
-            refreshOneDriveStatus({ reRenderModal: Boolean(state.modal && state.modal.type === 'onedrive') });
-          }
+      var _triggerOdResumeCheck = function (forceNow) {
+        if (!forceNow && Date.now() - _lastOdVisCheck < 15000) return;
+        _lastOdVisCheck = Date.now();
+        if (typeof refreshOneDriveStatus === 'function') {
+          refreshOneDriveStatus({ reRenderModal: Boolean(state.modal && state.modal.type === 'onedrive') });
         }
+      };
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') _triggerOdResumeCheck(false);
+      });
+      window.addEventListener('pageshow', function () {
+        _triggerOdResumeCheck(true);
+      });
+      window.addEventListener('focus', function () {
+        _triggerOdResumeCheck(false);
       });
     }
+    // Always restore OneDrive session automatically on startup — works for backend servers, GitHub Pages, Chrome & Telegram WebView
     tbRunWhenIdle(function () {
-      if (hasBackendApiServer() && typeof refreshOneDriveStatus === 'function') {
+      if (typeof refreshOneDriveStatus === 'function') {
         refreshOneDriveStatus({ isStartup: true, reRenderModal: Boolean(state.modal && state.modal.type === 'onedrive') });
       }
-    }, 2500);
+    }, 300);
     if (hasBackendApiServer() && state.auditLogs.length > 0 && isAppOnline()) {
       tbRunWhenIdle(function () {
         pushActivityLogToServer(state.auditLogs.slice(0, 200).map(function (lg) {
@@ -57806,16 +57920,17 @@
           s = s.replace(/(\+?\d[\d\s\-()]{6,}\d)/g, '[redacted-number]');
           return s.slice(0, maxLen || 80);
         };
+        var balColReForAi = /(running\s*bal|remaining\s*bal|reaming\s*bal|outstanding|romain|roming|romin|roman|remin|reamin|balanc|balce|balnce|\bremain(?:ing)?\b|\bunpaid\b|\bowed\b|\bdebt\b|\bdue\b|ቀሪ|ያልተከፈለ)/i;
         var findBalanceColumn = function (columns) {
           if (!Array.isArray(columns)) return null;
           var i, nm;
           for (i = 0; i < columns.length; i++) {
             nm = String((columns[i] && columns[i].name) || '').trim().toLowerCase();
-            if (nm === 'romainbalce' || nm === 'romainbalance' || nm === 'remainingbalance' || nm === 'remaining balance') return columns[i];
+            if (nm === 'romainbalce' || nm === 'romainbalance' || nm === 'romingbalance' || nm === 'romingbalce' || nm === 'rominbalce' || nm === 'remainingbalance' || nm === 'remaining balance') return columns[i];
           }
           for (i = 0; i < columns.length; i++) {
             nm = String((columns[i] && columns[i].name) || '').trim().toLowerCase();
-            if (/romain|remain|balanc|balce|ቀሪ/.test(nm)) return columns[i];
+            if (balColReForAi.test(nm) && columns[i].type !== 'date') return columns[i];
           }
           return null;
         };
@@ -57824,10 +57939,14 @@
           if (!raw) return [];
           var stopWords = {
             the:1, and:1, for:1, with:1, what:1, how:1, much:1, many:1, show:1, tell:1, give:1, me:1, my:1, is:1, are:1, was:1, in:1, of:1, to:1, on:1, at:1, by:1,
-            from:1, today:1, table:1, row:1, rows:1, balance:1, remaining:1, total:1, sum:1, sales:1, sale:1, paid:1, payment:1, data:1, list:1, find:1, lookup:1, check:1,
-            about:1, please:1, can:1, you:1, does:1, have:1, has:1, any:1, all:1, active:1, summary:1, report:1, romainbalce:1,
-            ስንት:1, ቀሪ:1, ሂሳብ:1, አለበት:1, አለው:1, አላት:1, አለ:1, የዛሬ:1, ዛሬ:1, ሽያጭ:1, ገቢ:1, ክፍያ:1, ሠንጠረዥ:1, ሰንጠረዥ:1, ዳታ:1, መረጃ:1,
-            ስለ:1, ምን:1, ማን:1, ንገረኝ:1, አሳየኝ:1, እባክህ:1, ነው:1, ናቸው:1, እና:1, ወይም:1, ውስጥ:1, ያለው:1, ድምር:1, ብር:1, ፈልግ:1, አጠቃላይ:1
+            from:1, today:1, table:1, tables:1, folder:1, folders:1, row:1, rows:1, record:1, records:1,
+            balance:1, remaining:1, remainingbalance:1, romainbalce:1, romainbalance:1, romain:1, romingbalance:1, romingbalce:1, roming:1,
+            rominbalce:1, romin:1, romanbalce:1, roman:1, reminbalce:1, remin:1, reamingbalce:1, reaming:1, balce:1, balnce:1, unpaid:1, owed:1, debt:1, due:1,
+            total:1, sum:1, sales:1, sale:1, paid:1, payment:1, data:1, list:1, find:1, lookup:1, check:1,
+            about:1, please:1, can:1, you:1, does:1, have:1, has:1, any:1, all:1, active:1, summary:1, report:1, say:1, ask:1,
+            ስንት:1, ቀሪ:1, ሂሳብ:1, አለበት:1, አለው:1, አላት:1, አለ:1, የዛሬ:1, ዛሬ:1, ሽያጭ:1, ገቢ:1, ክፍያ:1, ሠንጠረዥ:1, ሰንጠረዥ:1, ሠንጠረዦች:1, ሰንጠረዦች:1, ዳታ:1, መረጃ:1,
+            ስለ:1, ምን:1, ማን:1, ንገረኝ:1, አሳየኝ:1, አሳይ:1, እባክህ:1, ነው:1, ናቸው:1, እና:1, ወይም:1, ውስጥ:1, ያለው:1, ድምር:1, ብር:1, ፈልግ:1, አጠቃላይ:1,
+            ሁሉም:1, ሁሉንም:1, ዝርዝር:1, ያልተከፈለ:1, የተከፈለ:1
           };
           var parts = raw.replace(/[?.,!;:()"'«»`\/\\]/g, ' ').split(/\s+/);
           var out = [];
@@ -57904,7 +58023,7 @@
           var balCol = findBalanceColumn(cols);
           var paidCol = findPaidColumn(cols);
           var salesCol = findSalesColumn(cols);
-          var balSum = 0, balHas = false;
+          var balSum = 0, balHas = false, balCnt = 0, balMax = -Infinity, unpaidCount = 0;
           var paidSum = 0, paidHas = false;
           var salesSum = 0, salesHas = false;
           var todayKey = new Date().toISOString().slice(0, 10);
@@ -57917,7 +58036,11 @@
             if (upd && upd.indexOf(todayKey) === 0) isTodayRow = true;
             if (balCol) {
               var bv = parseNumericCellForAi(r[balCol.id]);
-              if (isFinite(bv)) { balSum += bv; balHas = true; }
+              if (isFinite(bv)) {
+                balSum += bv; balHas = true; balCnt++;
+                if (bv > balMax) balMax = bv;
+                if (bv > 0) unpaidCount++;
+              }
             }
             if (paidCol) {
               var pv = parseNumericCellForAi(r[paidCol.id]);
@@ -57936,6 +58059,9 @@
             colCount: cols.length,
             balanceColumn: balCol ? String(balCol.name || '') : undefined,
             balanceTotal: balHas ? Math.round(balSum * 100) / 100 : undefined,
+            balanceAvg: balCnt > 0 ? Math.round((balSum / balCnt) * 100) / 100 : undefined,
+            balanceMax: balCnt > 0 ? Math.round(balMax * 100) / 100 : undefined,
+            unpaidCount: unpaidCount > 0 ? unpaidCount : undefined,
             paidColumn: paidCol ? String(paidCol.name || '') : undefined,
             paidTotal: paidHas ? Math.round(paidSum * 100) / 100 : undefined,
             salesColumn: salesCol ? String(salesCol.name || '') : undefined,
@@ -58006,7 +58132,7 @@
           if (!Array.isArray(bots) || bots.length === 0 || tokens.length === 0) return [];
           var limit = Math.min(20, Math.max(1, maxMatches || 15));
           var matches = [];
-          var wantsBalance = /ቀሪ|ሂሳብ|remaining|balance|romainbalce|balce/i.test(String(queryText || ''));
+          var wantsBalance = /ቀሪ|ሂሳብ|ያልተከፈለ|remaining|remain|balance|romain|roming|romin|roman|remin|reamin|balce|balnce|unpaid|owed|debt|due/i.test(String(queryText || ''));
           for (var bi = 0; bi < bots.length && matches.length < limit; bi++) {
             var b = bots[bi];
             if (!b || !Array.isArray(b.rows) || b.rows.length === 0 || !Array.isArray(b.columns)) continue;
@@ -58252,7 +58378,7 @@
           var st = computeSyncStatsForAi();
           var bots = st.bots;
           var qText = String(queryText || '').trim();
-          var wantsUnpaid = /(unpaid|owe|debt|due|remain|balance|romainbalce|balce|ቀሪ|ያልተከፈለ)/i.test(qText);
+          var wantsUnpaid = /(unpaid|owe|owed|debt|due|remain|balance|romain|roming|romin|roman|remin|reamin|balce|balnce|ቀሪ|ሂሳብ|ያልተከፈለ)/i.test(qText);
           var wantsTodayOrSales = /(today|sale|sales|paid|payment|income|revenue|daily|latest|recent|ዛሬ|ሽያጭ|ክፍያ|ገቢ|ተከፈለ)/i.test(qText);
 
           // Always search ALL tables & ALL rows for any customer/entity/value mentioned in text or voice transcript
@@ -58281,11 +58407,35 @@
           var activeTableRowCount = (activeBot && Array.isArray(activeBot.rows)) ? activeBot.rows.length : 0;
           var activeTableColCount = (activeBot && Array.isArray(activeBot.columns)) ? activeBot.columns.length : 0;
 
-          var tablesSummary = bots.slice(0, 30).map(computeTableAggregatesForAi);
+          var allTablesAgg = bots.map(computeTableAggregatesForAi);
+          var tablesSummary = allTablesAgg.slice(0, 40);
 
-          // Also collect cross-table today / paid / unpaid highlights when relevant so broad questions get REAL data
-          var todayRows = [];
-          var todayKey = new Date().toISOString().slice(0, 10);
+          // Build complete cross-table remaining balance report (never drops any table with a balance column!)
+          var grandBalTotal = 0;
+          var grandUnpaidRows = 0;
+          var perTableBalances = [];
+          for (var tiB = 0; tiB < allTablesAgg.length; tiB++) {
+            var ta = allTablesAgg[tiB];
+            if (ta && ta.balanceColumn) {
+              var bTot = typeof ta.balanceTotal === 'number' && isFinite(ta.balanceTotal) ? ta.balanceTotal : 0;
+              var bUnp = typeof ta.unpaidCount === 'number' && isFinite(ta.unpaidCount) ? ta.unpaidCount : 0;
+              grandBalTotal += bTot;
+              grandUnpaidRows += bUnp;
+              perTableBalances.push({
+                tableName: ta.name,
+                folder: ta.folder,
+                balanceColumn: ta.balanceColumn,
+                rowCount: ta.rowCount,
+                unpaidCount: bUnp,
+                balanceTotal: bTot,
+                balanceMax: ta.balanceMax,
+                paidTotal: ta.paidTotal,
+                salesTotal: ta.salesTotal
+              });
+            }
+          }
+          perTableBalances.sort(function (a, b) { return (b.balanceTotal || 0) - (a.balanceTotal || 0); });
+
           var formatBotRowMasked = function (b, r) {
             var cols = Array.isArray(b.columns) ? b.columns.slice(0, 14) : [];
             var rowObj = {};
@@ -58302,13 +58452,79 @@
             }
             return rowObj;
           };
+
+          var findCustNameForAi = function (cols, row) {
+            if (!Array.isArray(cols) || !row) return '';
+            for (var ciC = 0; ciC < cols.length; ciC++) {
+              var cn = String((cols[ciC] && cols[ciC].name) || '').toLowerCase();
+              if (/customer|client|buyer|^name$|fullname|full name|ስም|ደንበኛ/.test(cn)) {
+                var cv = row[cols[ciC].id];
+                if (cv !== undefined && cv !== null && String(cv).trim() !== '') return maskAiCellValue(cv, 48);
+              }
+            }
+            return '';
+          };
+
+          var topUnpaidRows = [];
+          if (wantsUnpaid || perTableBalances.length > 0) {
+            for (var biU = 0; biU < bots.length; biU++) {
+              var bu = bots[biU];
+              if (!bu || !Array.isArray(bu.rows) || bu.rows.length === 0) continue;
+              var uBalCol = findBalanceColumn(bu.columns);
+              if (!uBalCol) continue;
+              var uPaidCol = findPaidColumn(bu.columns);
+              var uSalesCol = findSalesColumn(bu.columns);
+              for (var riU = 0; riU < bu.rows.length; riU++) {
+                var ru = bu.rows[riU];
+                if (!ru) continue;
+                var uBalNum = parseNumericCellForAi(ru[uBalCol.id]);
+                if (!isFinite(uBalNum) || uBalNum <= 0) continue;
+                topUnpaidRows.push({
+                  tableName: String(bu.name || '').slice(0, 50),
+                  folder: String(bu.folder || '').slice(0, 40),
+                  balanceColumn: String(uBalCol.name || ''),
+                  balanceNum: Math.round(uBalNum * 100) / 100,
+                  balanceValue: String(Math.round(uBalNum * 100) / 100),
+                  customer: findCustNameForAi(bu.columns, ru),
+                  paidValue: uPaidCol ? maskAiCellValue(ru[uPaidCol.id], 32) : undefined,
+                  salesValue: uSalesCol ? maskAiCellValue(ru[uSalesCol.id], 32) : undefined
+                });
+              }
+            }
+            topUnpaidRows.sort(function (a, b) { return b.balanceNum - a.balanceNum; });
+            topUnpaidRows = topUnpaidRows.slice(0, 25).map(function (u) {
+              return {
+                tableName: u.tableName,
+                folder: u.folder,
+                balanceColumn: u.balanceColumn,
+                balanceValue: u.balanceValue,
+                customer: u.customer || undefined,
+                paidValue: u.paidValue,
+                salesValue: u.salesValue
+              };
+            });
+          }
+
+          var allTablesBalanceReport = {
+            grandBalanceTotal: Math.round(grandBalTotal * 100) / 100,
+            grandUnpaidRows: grandUnpaidRows,
+            tablesWithBalanceCount: perTableBalances.length,
+            totalTables: st.totalTables,
+            totalRows: st.totalRows,
+            perTableBalances: perTableBalances.slice(0, 40),
+            topUnpaidRows: topUnpaidRows
+          };
+
+          // Also collect cross-table today / paid / unpaid highlights when relevant so broad questions get REAL data
+          var todayRows = [];
+          var todayKey = new Date().toISOString().slice(0, 10);
           if (wantsTodayOrSales || wantsUnpaid) {
-            for (var bi = 0; bi < bots.length && todayRows.length < 12; bi++) {
+            for (var bi = 0; bi < bots.length && todayRows.length < 15; bi++) {
               var bb = bots[bi];
               if (!bb || !Array.isArray(bb.rows) || bb.rows.length === 0) continue;
               var bBalCol = findBalanceColumn(bb.columns);
               var bPaidCol = findPaidColumn(bb.columns);
-              for (var ri2 = bb.rows.length - 1; ri2 >= 0 && todayRows.length < 12; ri2--) {
+              for (var ri2 = bb.rows.length - 1; ri2 >= 0 && todayRows.length < 15; ri2--) {
                 var rr = bb.rows[ri2];
                 if (!rr) continue;
                 var hit = false;
@@ -58319,7 +58535,7 @@
                 if (!hit && wantsTodayOrSales) {
                   var dStr = String(rr._updatedAt || rr.updatedAt || rr.createdAt || rr.date || '');
                   if (dStr && dStr.indexOf(todayKey) === 0) hit = true;
-                  else if (bPaidCol && parseNumericCellForAi(rr[bPaidCol.id]) > 0 && todayRows.length < 8) hit = true;
+                  else if (bPaidCol && parseNumericCellForAi(rr[bPaidCol.id]) > 0 && todayRows.length < 10) hit = true;
                 }
                 if (hit) {
                   todayRows.push({
@@ -58370,6 +58586,15 @@
               syncReady: st.syncReady,
               lastSyncAt: st.lastSyncAt
             },
+            grandTotals: {
+              tablesCount: st.totalTables,
+              foldersCount: folderCount,
+              totalRows: st.totalRows,
+              grandBalanceTotal: allTablesBalanceReport.grandBalanceTotal,
+              grandUnpaidRows: allTablesBalanceReport.grandUnpaidRows,
+              tablesWithBalanceCount: allTablesBalanceReport.tablesWithBalanceCount
+            },
+            allTablesBalanceReport: allTablesBalanceReport,
             tablesSummary: tablesSummary,
             matchedRows: matchedRows,
             todayRows: todayRows.length > 0 ? todayRows : undefined,

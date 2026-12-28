@@ -461,7 +461,9 @@ async function transcribeAudioServer(
 
   const promptText = voiceHintLang === 'en'
     ? 'Transcribe this spoken audio accurately in its original language (English or Amharic). Return only the exact transcript text with no extra commentary.'
-    : 'Transcribe this spoken audio accurately in its original language (Amharic or English). Return only the exact transcript text with no extra commentary.';
+    : (voiceHintLang === 'am'
+      ? 'This audio is likely spoken in Amharic (may include English table/customer names like Romainbalce, Ahmed, Shamse). Transcribe ALL Amharic words in Ge\'ez (Amharic) script — do NOT translate to English. Return only the exact transcript text with no extra commentary.'
+      : 'Transcribe this spoken audio accurately in the exact language spoken. If spoken in Amharic, write Amharic words in Ge\'ez script (do NOT translate to English). If spoken in English, write in English. Return only the exact transcript text with no extra commentary.');
 
   for (const model of TRANSCRIBE_MODELS) {
     try {
@@ -779,7 +781,7 @@ function sanitizeClientContext(
   if (Array.isArray(src.tablesSummary)) {
     const optNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
     const optStr = (v: unknown) => (typeof v === 'string' && v.trim() ? redactSensitiveText(v, 48) : undefined);
-    result.tablesSummary = src.tablesSummary.slice(0, 30).map((tb) => {
+    result.tablesSummary = src.tablesSummary.slice(0, 40).map((tb) => {
       if (!tb || typeof tb !== 'object') return null;
       const t = tb as Record<string, unknown>;
       return {
@@ -789,6 +791,9 @@ function sanitizeClientContext(
         colCount: Number.isFinite(Number(t.colCount)) ? Math.max(0, Math.floor(Number(t.colCount))) : 0,
         balanceColumn: optStr(t.balanceColumn),
         balanceTotal: optNum(t.balanceTotal),
+        balanceAvg: optNum(t.balanceAvg),
+        balanceMax: optNum(t.balanceMax),
+        unpaidCount: optNum(t.unpaidCount),
         paidColumn: optStr(t.paidColumn),
         paidTotal: optNum(t.paidTotal),
         salesColumn: optStr(t.salesColumn),
@@ -796,6 +801,62 @@ function sanitizeClientContext(
         todayRowCount: optNum(t.todayRowCount),
       };
     }).filter(Boolean);
+  }
+
+  if (src.grandTotals && typeof src.grandTotals === 'object') {
+    const gt = src.grandTotals as Record<string, unknown>;
+    const toN = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+    result.grandTotals = {
+      tablesCount: toN(gt.tablesCount),
+      foldersCount: toN(gt.foldersCount),
+      totalRows: toN(gt.totalRows),
+      grandBalanceTotal: toN(gt.grandBalanceTotal),
+      grandUnpaidRows: toN(gt.grandUnpaidRows),
+      tablesWithBalanceCount: toN(gt.tablesWithBalanceCount),
+    };
+  }
+
+  if (src.allTablesBalanceReport && typeof src.allTablesBalanceReport === 'object') {
+    const br = src.allTablesBalanceReport as Record<string, unknown>;
+    const toN = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+    const optN = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+    const perTblRaw = Array.isArray(br.perTableBalances) ? br.perTableBalances : [];
+    const topUnpRaw = Array.isArray(br.topUnpaidRows) ? br.topUnpaidRows : [];
+    result.allTablesBalanceReport = {
+      grandBalanceTotal: toN(br.grandBalanceTotal),
+      grandUnpaidRows: toN(br.grandUnpaidRows),
+      tablesWithBalanceCount: toN(br.tablesWithBalanceCount),
+      totalTables: toN(br.totalTables),
+      totalRows: toN(br.totalRows),
+      perTableBalances: perTblRaw.slice(0, 40).map((it) => {
+        if (!it || typeof it !== 'object') return null;
+        const o = it as Record<string, unknown>;
+        return {
+          tableName: redactSensitiveText(o.tableName || o.name, 60),
+          folder: redactSensitiveText(o.folder, 40),
+          balanceColumn: redactSensitiveText(o.balanceColumn, 48),
+          rowCount: toN(o.rowCount),
+          unpaidCount: toN(o.unpaidCount),
+          balanceTotal: toN(o.balanceTotal),
+          balanceMax: optN(o.balanceMax),
+          paidTotal: optN(o.paidTotal),
+          salesTotal: optN(o.salesTotal),
+        };
+      }).filter(Boolean),
+      topUnpaidRows: topUnpRaw.slice(0, 25).map((it) => {
+        if (!it || typeof it !== 'object') return null;
+        const o = it as Record<string, unknown>;
+        return {
+          tableName: redactSensitiveText(o.tableName, 50),
+          folder: redactSensitiveText(o.folder, 40),
+          balanceColumn: redactSensitiveText(o.balanceColumn, 48),
+          balanceValue: redactSensitiveText(o.balanceValue ?? '', 36),
+          customer: typeof o.customer === 'string' && o.customer ? redactSensitiveText(o.customer, 48) : undefined,
+          paidValue: typeof o.paidValue === 'string' && o.paidValue ? redactSensitiveText(o.paidValue, 32) : undefined,
+          salesValue: typeof o.salesValue === 'string' && o.salesValue ? redactSensitiveText(o.salesValue, 32) : undefined,
+        };
+      }).filter(Boolean),
+    };
   }
 
   if (Array.isArray(src.todayRows) && src.todayRows.length > 0) {
@@ -917,23 +978,24 @@ function sanitizeClientContext(
 
 function detectRequestLanguageServer(message: string, fallbackLang?: unknown, voiceLang?: unknown): 'am' | 'en' {
   if (/[\u1200-\u137F]/.test(message)) return 'am';
+  if (voiceLang === 'am') return 'am';
+  if (voiceLang === 'en' && /[A-Za-z]{2,}/.test(message)) return 'en';
   if (/[A-Za-z]{2,}/.test(message)) return 'en';
-  if (voiceLang === 'am' || fallbackLang === 'am') return 'am';
+  if (fallbackLang === 'am') return 'am';
   return 'en';
 }
 
 const SYSTEM_INSTRUCTION = [
   'አንተ የTableBot መተግበሪያ ረዳት ነህ። በተጠቃሚው ቋንቋ (በአማርኛ ከተጠየቀ በንጹህ አማርኛ ብቻ፣ ያለ ግሪክ ወይም ሌላ ቋንቋ መቀላቀል፤ በእንግሊዝኛ ከተጠየቀ በግልጽ እንግሊዝኛ) መልስ።',
-  '1. ተጠቃሚው ስለ ሠንጠረዥ ዳታ፣ ሽያጭ፣ ክፍያ፣ ቀሪ ሂሳብ (remaining balance) ወይም ፎርሙላ ሲጠይቅ፦ በተሰጠው መረጃ ላይ ተመርኩዘህ የጠየቀውን ጥያቄ ብቻ በቀጥታና በአጭሩ መልስ።',
+  '1. ተጠቃሚው ስለ ሠንጠረዥ ዳታ፣ ሽያጭ፣ ክፍያ፣ ቀሪ ሂሳብ (remaining balance / romingbalance / Romainbalce) ወይም ፎርሙላ ሲጠይቅ፦ በተሰጠው መረጃ ላይ ተመርኩዘህ የጠየቀውን ጥያቄ ብቻ በቀጥታና በአጭሩ መልስ።',
   '2. ተጠቃሚው **በግልጽ** ስለ መተግበሪያው ችግር (error/bug)፣ ስለ update/ዝማኔ፣ ወይም ስለ ባህሪያት (features) ሲጠይቅ ብቻ በappDiagnostics snapshot ላይ ተመርኩዘህ ስሪቱን (version)፣ የsync ሁኔታውን፣ ችግሮችንና ዋና ባህሪያትን ዘርዝር።',
-  '3. የራስህን የኮድ ፋይል በቀጥታ ማንበብ አትችልም። ዳታው ባዶ ከሆነ (rowCount: 0) መረጃ አለመላኩን በአጭሩ ንገር።',
+  '3. የራስህን የኮድ ፋይል በቀጥታ ማንበብ አትችልም። ሁሉም ሠንጠረዦችና rowCount ሙሉ በሙሉ 0 ከሆኑ ብቻ መረጃ አለመላኩን በአጭሩ ንገር።',
   '4. ተጠቃሚው በአጠቃላይ ስለ መተግበሪያው እንቅስቃሴ፣ የዛሬ አጠቃቀም፣ ማን እንደገባ/እንደተጠቀመ፣ ምን እንደተሸጠ ወይም የዛሬ ገቢ ምን ያህል እንደሆነ ሲጠይቅ፦',
-  '   - በተሰጠው snapshot እና daily report/appDiagnostics መሰረት ብቻ መልስ (ያልተላከን ቁጥር አትፍጠር)።',
+  '   - በተሰጠው snapshot፣ allTablesBalanceReport እና daily report/appDiagnostics መሰረት ብቻ መልስ (ያልተላከን ቁጥር አትፍጠር)።',
   '   - የዛሬ የመተግበሪያ ክፍተቶች (App Opens) እና የገቡ ተጠቃሚዎችን (Active/Paid Users) ግለጽ።',
   '   - የተከናወኑ እንቅስቃሴዎችን (Inserts/Writes፣ የተሻጡ ነገሮች/ሠንጠረዦች) እና የዛሬ ገቢ/ክፍያ ድምርን በአጭሩ ዘርዝር።',
-  '   - ዝርዝር ሽያጭ ወይም የገቢ ረድፎች በsnapshot ውስጥ ከሌሉ «የዛሬ ገቢ/ሽያጭ ዝርዝር በsnapshot ውስጥ አልተላከም፤ Daily App Health Reports ወይም Active Table Sample (Masked) ይፈትሹ» በ።',
-  '5. Row & Balance Lookup Rule: Treat "ቀሪ" / "ቀሪ ሂሳብ" / "remaining balance" as `Romainbalce` (or matching balance column). When a user asks for a person/entity\'s balance (e.g., "Ahmed ስንት ቀሪ አለበት"), match against the provided table/sample rows and return only that exact row\'s table name and `Romainbalce` value (respecting masking). Never guess or invent a balance if the row is absent.',
-  '6. Accuracy & Coverage Rule: Always use exact numbers from the snapshot (`workspaceOverview`, `tablesSummary`, `todayRows`, `matchedRows`, `sampleRows`). Never invent missing figures. At the end of data answers, briefly note the exact tables and records searched from `dataAccessReport`. If data is incomplete or unavailable, state it honestly.',
+  '5. Balance / RomingBalance Lookup Rule: Treat "romingbalance", "roming", "rominbalce", "Romainbalce", "romanbalce", "remaining balance", "ቀሪ", and "ቀሪ ሂሳብ" as the exact same remaining balance column. NEVER say "አልተላከም" ("not sent") when `allTablesBalanceReport`, `grandTotals`, `tablesSummary`, or `matchedRows` has data! When asked for all remaining balance / romingbalance table data, always present: (a) grand total remaining balance & unpaid row count across all searched tables, (b) every table in `allTablesBalanceReport.perTableBalances` with its `balanceTotal` and `unpaidCount`, and (c) top unpaid customer rows from `allTablesBalanceReport.topUnpaidRows`. For a single person/entity (e.g., "Ahmed ስንት ቀሪ አለበት"), return that exact row\'s table name and balance value (respecting masking).',
+  '6. Accuracy & Coverage Rule: Always use exact numbers from `allTablesBalanceReport`, `grandTotals`, `workspaceOverview`, `tablesSummary`, `todayRows`, `matchedRows`, and `sampleRows`. Never invent missing figures. At the end of data answers, briefly note the exact tables and records searched from `dataAccessReport`. If data is incomplete or unavailable, state it honestly.',
 ].join('\n');
 
 export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): void {

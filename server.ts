@@ -27,6 +27,7 @@ import {
   getRedirectUri,
   getWorkspacePrimarySessionId,
   isAllowedRequestOrigin,
+  isLongLivedOneDriveSource,
   renderOAuthCallbackHtml,
   sanitizeMicrosoftClientId,
   sanitizeMicrosoftTenant,
@@ -34,6 +35,7 @@ import {
   sanitizeOneDriveSegment,
   saveOAuthSession,
   savePendingDeviceCode,
+  touchOAuthSession,
   type OAuthAccountProfile,
   type OAuthSessionEntry,
 } from './server/oauthHelpers.ts';
@@ -4106,15 +4108,11 @@ async function startServer(): Promise<void> {
 
   function isTrustedOneDriveReadRequest(req: Request): boolean {
     const fetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
-    if (fetchSite === 'cross-site') {
-      // Still allow embedded preview iframe when Origin matches APP_URL
-      if (!isAllowedRequestOrigin(req.headers.origin)) return false;
-    }
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
     if (originHeader) {
       if (isAllowedRequestOrigin(originHeader)) return true;
       try {
-        const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
         const originHost = new URL(originHeader).host.toLowerCase();
         return Boolean(reqHost && originHost === reqHost);
       } catch {
@@ -4126,11 +4124,15 @@ async function startServer(): Promise<void> {
       try {
         const refOrigin = new URL(referer).origin;
         if (isAllowedRequestOrigin(refOrigin)) return true;
-        const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
         return Boolean(reqHost && new URL(referer).host.toLowerCase() === reqHost);
       } catch {
         return false;
       }
+    }
+    // Browsers/WebViews (Chrome iframe, Telegram Mini App) may omit Origin & Referer on GET requests with Sec-Fetch-Site: cross-site.
+    // Only trust non-mutation reads without Origin/Referer when fetchSite is not explicitly foreign.
+    if (fetchSite === 'cross-site') {
+      return req.method === 'GET' && String(req.headers['x-tablebot-od-read'] || '') === '1';
     }
     return fetchSite === '' || fetchSite === 'same-origin' || fetchSite === 'same-site' || fetchSite === 'none';
   }
@@ -4248,6 +4250,21 @@ async function startServer(): Promise<void> {
     if (cookieSid) {
       const fromCookie = await ensureValidOneDriveSession(cookieSid);
       if (fromCookie) {
+        // If this browser cookie points to an old short-lived SPA session but the workspace has an active long-lived session, upgrade seamlessly.
+        if (!isLongLivedOneDriveSource(fromCookie.session.source) && isTrustedOneDriveReadRequest(req)) {
+          const primarySid = getWorkspacePrimarySessionId();
+          if (primarySid && primarySid !== cookieSid) {
+            const primaryEntry = getOAuthSession(primarySid);
+            if (primaryEntry && isLongLivedOneDriveSource(primaryEntry.source)) {
+              const fromPrimary = await ensureValidOneDriveSession(primarySid);
+              if (fromPrimary) {
+                touchOAuthSession(primarySid);
+                return { sessionId: primarySid, session: fromPrimary.session, accessToken: fromPrimary.accessToken, usedFallback: true };
+              }
+            }
+          }
+        }
+        touchOAuthSession(cookieSid);
         return { sessionId: cookieSid, session: fromCookie.session, accessToken: fromCookie.accessToken, usedFallback: false };
       }
     }
@@ -4256,6 +4273,7 @@ async function startServer(): Promise<void> {
     if (!primarySid || primarySid === cookieSid) return null;
     const fromPrimary = await ensureValidOneDriveSession(primarySid);
     if (!fromPrimary) return null;
+    touchOAuthSession(primarySid);
     return { sessionId: primarySid, session: fromPrimary.session, accessToken: fromPrimary.accessToken, usedFallback: true };
   }
 
@@ -4548,6 +4566,7 @@ async function startServer(): Promise<void> {
 
         const account = await fetchMicrosoftProfile(tokenData.access_token);
         const sessionId = crypto.randomBytes(32).toString('hex');
+        odLastReconnectHint = '';
         saveOAuthSession(sessionId, {
           accessToken: tokenData.access_token,
           refreshToken: tokenData.refresh_token || '',
@@ -4556,7 +4575,7 @@ async function startServer(): Promise<void> {
           tenant: pending.tenant,
           account,
           source: 'web',
-        });
+        }, { markWorkspacePrimary: true });
 
         res.cookie(SESSION_COOKIE_NAME, sessionId, {
           ...BASE_COOKIE_OPTIONS,
@@ -4586,6 +4605,7 @@ async function startServer(): Promise<void> {
       account: valid ? valid.session.account : null,
       expiresAt: valid ? valid.session.expiresAt : null,
       sessionSource: valid ? (valid.session.source || 'web') : null,
+      persistent: valid ? isLongLivedOneDriveSource(valid.session.source || 'web') : false,
       reconnectHint: valid ? '' : odLastReconnectHint,
       hasServerSecret: Boolean(String(process.env['MICROSOFT_CLIENT_SECRET'] || '').trim()),
       defaultClientId: sanitizeMicrosoftClientId(process.env['MICROSOFT_CLIENT_ID']),
@@ -4607,12 +4627,38 @@ async function startServer(): Promise<void> {
       expiresIn?: unknown;
       clientId?: unknown;
       tenant?: unknown;
+      forceReplace?: unknown;
     };
     const accessToken = typeof body.accessToken === 'string' ? body.accessToken.trim() : '';
     const refreshToken = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
+    const forceReplace = Boolean(body.forceReplace);
     if (!accessToken || accessToken.length < 20) {
       res.status(400).json({ ok: false, error: 'Invalid access token' });
       return;
+    }
+    // Never let a silent/background 24-hour SPA vault restore clobber an active 90-day web/device_code primary session.
+    if (!forceReplace) {
+      const existingPrimarySid = getWorkspacePrimarySessionId();
+      const existingPrimary = existingPrimarySid ? getOAuthSession(existingPrimarySid) : null;
+      if (existingPrimarySid && existingPrimary && isLongLivedOneDriveSource(existingPrimary.source)) {
+        const validPrimary = await ensureValidOneDriveSession(existingPrimarySid);
+        if (validPrimary) {
+          touchOAuthSession(existingPrimarySid);
+          res.cookie(SESSION_COOKIE_NAME, existingPrimarySid, {
+            ...BASE_COOKIE_OPTIONS,
+            maxAge: SESSION_TTL_MS,
+          });
+          res.json({
+            ok: true,
+            connected: true,
+            keptPrimary: true,
+            sessionSource: validPrimary.session.source || 'device_code',
+            persistent: true,
+            account: validPrimary.session.account,
+          });
+          return;
+        }
+      }
     }
     const clientId = sanitizeMicrosoftClientId(body.clientId);
     const tenant = sanitizeMicrosoftTenant(body.tenant);
@@ -4621,25 +4667,36 @@ async function startServer(): Promise<void> {
       res.status(401).json({ ok: false, error: 'Microsoft rejected token verification' });
       return;
     }
+    const existingPrimarySidAfter = getWorkspacePrimarySessionId();
+    const existingPrimaryAfter = existingPrimarySidAfter ? getOAuthSession(existingPrimarySidAfter) : null;
+    const preserveLongLivedPrimary = Boolean(
+      !forceReplace && existingPrimaryAfter && isLongLivedOneDriveSource(existingPrimaryAfter.source),
+    );
     const prevSid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    if (prevSid) deleteOAuthSession(prevSid, { clearPrimary: false });
+    if (prevSid && prevSid !== existingPrimarySidAfter) {
+      deleteOAuthSession(prevSid, { clearPrimary: false });
+    }
     const sessionId = crypto.randomBytes(32).toString('hex');
     odLastReconnectHint = '';
-    saveOAuthSession(sessionId, {
-      accessToken,
-      refreshToken,
-      expiresAt: Date.now() + Math.max(60, Number(body.expiresIn) || 3600) * 1000,
-      clientId,
-      tenant,
-      account,
-      source: 'spa',
-      origin: getExpectedOrigin(),
-    });
+    saveOAuthSession(
+      sessionId,
+      {
+        accessToken,
+        refreshToken,
+        expiresAt: Date.now() + Math.max(60, Number(body.expiresIn) || 3600) * 1000,
+        clientId,
+        tenant,
+        account,
+        source: 'spa',
+        origin: getExpectedOrigin(),
+      },
+      { markWorkspacePrimary: !preserveLongLivedPrimary },
+    );
     res.cookie(SESSION_COOKIE_NAME, sessionId, {
       ...BASE_COOKIE_OPTIONS,
       maxAge: SESSION_TTL_MS,
     });
-    res.json({ ok: true, connected: true, account });
+    res.json({ ok: true, connected: true, sessionSource: 'spa', persistent: false, account });
   });
 
   app.post(['/api/auth/logout', '/api/onedrive/logout'], (req: Request, res: Response) => {
@@ -4765,6 +4822,7 @@ async function startServer(): Promise<void> {
       deletePendingDeviceCode(flowId);
       const account = await fetchMicrosoftProfile(data.access_token);
       const sessionId = crypto.randomBytes(32).toString('hex');
+      odLastReconnectHint = '';
       saveOAuthSession(sessionId, {
         accessToken: data.access_token,
         refreshToken: data.refresh_token || '',
@@ -4773,12 +4831,12 @@ async function startServer(): Promise<void> {
         tenant: entry.tenant,
         account,
         source: 'device_code',
-      });
+      }, { markWorkspacePrimary: true });
       res.cookie(SESSION_COOKIE_NAME, sessionId, {
         ...BASE_COOKIE_OPTIONS,
         maxAge: SESSION_TTL_MS,
       });
-      res.json({ ok: true, status: 'connected', account });
+      res.json({ ok: true, status: 'connected', sessionSource: 'device_code', persistent: true, account });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Device sign-in polling failed';
       res.status(400).json({ ok: false, error: msg });

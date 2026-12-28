@@ -402,6 +402,22 @@ export function getOAuthSession(sessionId: string | undefined): OAuthSessionEntr
   return entry;
 }
 
+export function touchOAuthSession(sessionId: string | undefined, minRemainingMs = 75 * 24 * 60 * 60 * 1000): void {
+  if (!sessionId) return;
+  loadSessionsFromDiskOnce();
+  const entry = sessions.get(sessionId);
+  if (!entry) return;
+  const now = Date.now();
+  if (entry.sessionExpiresAt - now < minRemainingMs) {
+    entry.sessionExpiresAt = now + SESSION_TTL_MS;
+    persistSessionsToDisk();
+  }
+}
+
+export function isLongLivedOneDriveSource(source?: OAuthSessionEntry['source']): boolean {
+  return source === 'web' || source === 'device_code';
+}
+
 export function deleteOAuthSession(sessionId: string | undefined, opts?: { clearPrimary?: boolean }): void {
   if (!sessionId) return;
   loadSessionsFromDiskOnce();

@@ -1873,7 +1873,7 @@
     }
   }
 
-  function speakText(text, msgId) {
+  function speakText(text, msgId, explicitLang) {
     if (!text) return;
     if (memSpeakingMsgId === msgId && memSpeakingMsgId) {
       stopSpeaking();
@@ -1885,13 +1885,14 @@
     memSpeechPaused = false;
     renderMainArea();
 
-    var useAm = detectMessageLanguage(text) === 'am';
+    var hasEth = /[\u1200-\u137F]/.test(String(text || ''));
+    var useAm = hasEth || explicitLang === 'am' || memPrefs.voiceLang === 'am' || (explicitLang !== 'en' && detectMessageLanguage(text) === 'am');
     var useFreeDeviceOnly = memBackendMode === 'supabase-edge' || memVoiceMode === 'device_free_web_speech';
     if (useAm && !useFreeDeviceOnly && hasValidMemToken()) {
       fetchApi('/api/admin-ai/tts', {
         method: 'POST',
         headers: authHeaders(true),
-        body: JSON.stringify({ text: String(text).slice(0, 480) }),
+        body: JSON.stringify({ text: String(text).slice(0, 480), lang: 'am' }),
       })
         .then(parseJsonResponse)
         .then(function (res) {
@@ -2330,14 +2331,15 @@
     }
     var uId = res.data.userMessageId || ('msg_u_' + Date.now());
     var aId = res.data.assistantMessageId || ('msg_a_' + Date.now());
+    var replyLang = res.data.language || (memPrefs.voiceLang === 'am' ? 'am' : detectMessageLanguage(replyText));
     memHistory.push(
       { id: uId, role: 'user', text: transcript, timestamp: nowIso },
-      { id: aId, role: 'assistant', text: replyText, timestamp: nowIso, dataAccess: res.data.dataAccess || null }
+      { id: aId, role: 'assistant', text: replyText, timestamp: nowIso, language: replyLang, dataAccess: res.data.dataAccess || null }
     );
     if (memHistory.length > 60) memHistory = memHistory.slice(-60);
     if (res.data.storageMode === 'device') memStorageMode = 'device';
     if (memStorageMode === 'device') {
-      var savedLocal = localUpsertConversation(memConversationId, memConversationTitle || transcript, res.data.language || memPrefs.language, memHistory);
+      var savedLocal = localUpsertConversation(memConversationId, memConversationTitle || transcript, replyLang || memPrefs.language, memHistory);
       memConversationId = savedLocal.id;
       memConversationTitle = savedLocal.title;
     }
@@ -2346,7 +2348,7 @@
     renderAppShell();
     loadConversations('');
     if (memPrefs.voiceOutputEnabled) {
-      speakText(replyText, aId);
+      speakText(replyText, aId, replyLang);
     }
   }
 
@@ -3121,7 +3123,7 @@
             var spkBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn' });
             spkBtn.appendChild(svgIcon('speaker', 12));
             spkBtn.appendChild(el('span', null, t('listen')));
-            spkBtn.onclick = function () { speakText(item.text, item.id); };
+            spkBtn.onclick = function () { speakText(item.text, item.id, item.language); };
             metaBar.appendChild(spkBtn);
           }
 
@@ -3741,7 +3743,7 @@
     testBtn.appendChild(el('span', null, t('voiceTestBtn')));
     testBtn.onclick = function () {
       var testAm = memPrefs.voiceLang === 'am' || (memPrefs.voiceLang === 'auto' && memPrefs.language === 'am');
-      speakText(testAm ? t('voiceTestAm') : t('voiceTestEn'), 'voice_test');
+      speakText(testAm ? t('voiceTestAm') : t('voiceTestEn'), 'voice_test', testAm ? 'am' : 'en');
     };
     ctrlRow.appendChild(testBtn);
 
@@ -4024,11 +4026,13 @@
           memHistory[memHistory.length - 1].id = res.data.userMessageId;
         }
         var aiMsgId = res.data.assistantMessageId || ('msg_a_' + Date.now());
+        var aiReplyLang = res.data.language || (memPrefs.voiceLang === 'am' ? 'am' : detectMessageLanguage(res.data.reply));
         memHistory.push({
           id: aiMsgId,
           role: 'assistant',
           text: res.data.reply,
           timestamp: new Date().toISOString(),
+          language: aiReplyLang,
           dataAccess: res.data.dataAccess || null,
         });
         if (memHistory.length > 60) memHistory = memHistory.slice(-60);
@@ -4041,7 +4045,7 @@
         renderAppShell();
         loadConversations('');
         if (memPrefs.voiceOutputEnabled) {
-          speakText(res.data.reply, aiMsgId);
+          speakText(res.data.reply, aiMsgId, aiReplyLang);
         }
       })
       .catch(function (err) {

@@ -676,7 +676,9 @@ async function transcribeAudioWithGemini(
 
   const promptText = voiceHintLang === 'en'
     ? 'Transcribe this spoken audio accurately in its original language (English or Amharic). Return only the exact transcript text with no extra commentary.'
-    : 'Transcribe this spoken audio accurately in its original language (Amharic or English). Return only the exact transcript text with no extra commentary.';
+    : (voiceHintLang === 'am'
+      ? 'This audio is likely spoken in Amharic (may include English table/customer names like Romainbalce, Ahmed, Shamse). Transcribe ALL Amharic words in Ge\'ez (Amharic) script — do NOT translate to English. Return only the exact transcript text with no extra commentary.'
+      : 'Transcribe this spoken audio accurately in the exact language spoken. If spoken in Amharic, write Amharic words in Ge\'ez script (do NOT translate to English). If spoken in English, write in English. Return only the exact transcript text with no extra commentary.');
 
   for (const model of TRANSCRIBE_MODELS) {
     try {
@@ -793,8 +795,10 @@ async function detectCloudStorage(user: VerifiedUser): Promise<boolean> {
 
 function detectRequestLanguage(message: string, fallbackLang?: unknown, voiceLang?: unknown): 'am' | 'en' {
   if (/[\u1200-\u137F]/.test(message)) return 'am';
+  if (voiceLang === 'am') return 'am';
+  if (voiceLang === 'en' && /[A-Za-z]{2,}/.test(message)) return 'en';
   if (/[A-Za-z]{2,}/.test(message)) return 'en';
-  if (voiceLang === 'am' || fallbackLang === 'am') return 'am';
+  if (fallbackLang === 'am') return 'am';
   return 'en';
 }
 
@@ -862,10 +866,10 @@ function findColByRole(cols: ParsedBotCol[], role: 'balance' | 'paid' | 'sales' 
   if (role === 'balance') {
     for (const c of cols) {
       const nm = c.name.trim().toLowerCase();
-      if (nm === 'romainbalce' || nm === 'romainbalance' || nm === 'remainingbalance' || nm === 'remaining balance') return c;
+      if (nm === 'romainbalce' || nm === 'romainbalance' || nm === 'romingbalance' || nm === 'romingbalce' || nm === 'rominbalce' || nm === 'remainingbalance' || nm === 'remaining balance') return c;
     }
     for (const c of cols) {
-      if (/romain|remain|balanc|balce|ቀሪ/.test(c.name.toLowerCase())) return c;
+      if (c.type !== 'date' && /(running\s*bal|remaining\s*bal|reaming\s*bal|outstanding|romain|roming|romin|roman|remin|reamin|balanc|balce|balnce|\bremain(?:ing)?\b|\bunpaid\b|\bowed\b|\bdebt\b|\bdue\b|ቀሪ|ያልተከፈለ)/.test(c.name.toLowerCase())) return c;
     }
     return null;
   }
@@ -905,13 +909,15 @@ function extractQueryTokensServer(queryText: string): string[] {
     'table', 'tables', 'folder', 'folders', 'row', 'rows', 'record', 'records', 'balance', 'remaining',
     'total', 'totals', 'sum', 'average', 'avg', 'count', 'sales', 'sale', 'paid', 'payment', 'data',
     'list', 'find', 'lookup', 'check', 'about', 'please', 'can', 'you', 'does', 'have', 'has', 'any',
-    'all', 'active', 'summary', 'report', 'romainbalce', 'balce', 'missing', 'blank', 'empty', 'compare',
+    'all', 'active', 'summary', 'report', 'remainingbalance', 'romainbalce', 'romainbalance', 'romain',
+    'romingbalance', 'romingbalce', 'roming', 'rominbalce', 'romin', 'romanbalce', 'roman',
+    'reminbalce', 'remin', 'reamingbalce', 'reaming', 'balce', 'balnce', 'missing', 'blank', 'empty', 'compare',
     'highest', 'lowest', 'top', 'most', 'least', 'max', 'min', 'last', 'days', 'week', 'month', 'date',
-    'between', 'range', 'history', 'historical', 'unpaid', 'owe', 'due',
+    'between', 'range', 'history', 'historical', 'unpaid', 'owe', 'owed', 'debt', 'due', 'say', 'ask',
     'ስንት', 'ቀሪ', 'ሂሳብ', 'አለበት', 'አለው', 'አላት', 'አለ', 'የዛሬ', 'ዛሬ', 'ትላንት', 'ሽያጭ', 'ገቢ',
-    'ክፍያ', 'ሠንጠረዥ', 'ሰንጠረዥ', 'ዳታ', 'መረጃ', 'ስለ', 'ምን', 'ማን', 'ንገረኝ', 'አሳየኝ', 'እባክህ',
+    'ክፍያ', 'ሠንጠረዥ', 'ሰንጠረዥ', 'ሠንጠረዦች', 'ሰንጠረዦች', 'ዳታ', 'መረጃ', 'ስለ', 'ምን', 'ማን', 'ንገረኝ', 'አሳየኝ', 'አሳይ', 'እባክህ',
     'ነው', 'ናቸው', 'እና', 'ወይም', 'ውስጥ', 'ያለው', 'ድምር', 'አማካይ', 'ብር', 'ፈልግ', 'አጠቃላይ', 'ከፍተኛ',
-    'ዝቅተኛ', 'ንጽጽር', 'ያልተከፈለ', 'የተከፈለ', 'ጎደሎ', 'ቀን', 'ሳምንት', 'ወር',
+    'ዝቅተኛ', 'ንጽጽር', 'ያልተከፈለ', 'የተከፈለ', 'ጎደሎ', 'ቀን', 'ሳምንት', 'ወር', 'ሁሉም', 'ሁሉንም', 'ዝርዝር',
   ]);
   const parts = String(queryText || '').replace(/[?.,!;:()"'«»`\/\\]/g, ' ').split(/\s+/);
   const out: string[] = [];
@@ -1078,7 +1084,7 @@ function computeAnalyticsFromAuthorizedBots(bots: ParsedBot[], pages: number, me
   const tokens = extractQueryTokensServer(message);
   const dateRange = parseQueryDateRange(message);
   const qLow = message.toLowerCase();
-  const wantsUnpaid = /(unpaid|owe|debt|due|remain|balance|romainbalce|balce|ቀሪ|ያልተከፈለ)/i.test(qLow);
+  const wantsUnpaid = /(unpaid|owe|owed|debt|due|remain|balance|romain|roming|romin|roman|remin|reamin|balce|balnce|ቀሪ|ሂሳብ|ያልተከፈለ)/i.test(qLow);
   const wantsPaid = /(paid|payment|received|income|revenue|ክፍያ|የተከፈለ|ገቢ)/i.test(qLow);
   const wantsMissing = /(missing|blank|empty|incomplete|null|ጎደሎ|ባዶ|ያልተሞላ)/i.test(qLow);
   const wantsHighest = /(highest|largest|biggest|max|top|most|ከፍተኛ|ትልቅ)/i.test(qLow);
@@ -1320,6 +1326,44 @@ function computeAnalyticsFromAuthorizedBots(bots: ParsedBot[], pages: number, me
     readOnly: true as const,
   };
 
+  const perTableBalances = tablesSummary
+    .filter((t) => Boolean(t.balanceColumn))
+    .map((t) => ({
+      tableName: t.name,
+      folder: t.folder,
+      balanceColumn: t.balanceColumn,
+      rowCount: t.rowCount,
+      unpaidCount: Number(t.unpaidCount) || 0,
+      balanceTotal: typeof t.balanceTotal === 'number' ? t.balanceTotal : 0,
+      balanceMax: t.balanceMax,
+      paidTotal: t.paidTotal,
+      salesTotal: t.salesTotal,
+    }))
+    .sort((a, b) => (b.balanceTotal || 0) - (a.balanceTotal || 0));
+
+  const topUnpaidRows = balCandidates.length > 0
+    ? [...balCandidates].sort((a, b) => b.balNum - a.balNum).slice(0, 25).map((c) => {
+        const custEntry = Object.entries(c.row || {}).find(([k, v]) => /customer|client|buyer|^name$|fullname|full name|ስም|ደንበኛ/i.test(k) && v);
+        return {
+          tableName: c.tableName,
+          folder: c.folder,
+          balanceColumn: c.balanceColumn,
+          balanceValue: String(c.balNum),
+          customer: custEntry ? String(custEntry[1]).slice(0, 48) : undefined,
+        };
+      })
+    : [];
+
+  const allTablesBalanceReport = {
+    grandBalanceTotal: round2(grandBalanceTotal),
+    grandUnpaidRows,
+    tablesWithBalanceCount: perTableBalances.length,
+    totalTables: bots.length,
+    totalRows,
+    perTableBalances: perTableBalances.slice(0, 40),
+    topUnpaidRows,
+  };
+
   const payloadObj: Record<string, unknown> = {
     dataAccessReport: dataAccess,
     grandTotals: {
@@ -1332,9 +1376,11 @@ function computeAnalyticsFromAuthorizedBots(bots: ParsedBot[], pages: number, me
       grandUnpaidRows,
       grandTodayRows,
       grandMissingRows,
+      tablesWithBalanceCount: perTableBalances.length,
     },
+    allTablesBalanceReport,
     foldersSummary,
-    tablesSummary: tablesSummary.slice(0, 35),
+    tablesSummary: tablesSummary.slice(0, 40),
     matchedAggregates: matchedCount > 0 ? {
       dateFilter: dateRange?.label,
       matchedTotalCount: matchedCount,
@@ -1357,16 +1403,15 @@ function computeAnalyticsFromAuthorizedBots(bots: ParsedBot[], pages: number, me
 
 const SYSTEM_PROMPT = [
   'አንተ የTableBot መተግበሪያ ረዳት ነህ። በተጠቃሚው ቋንቋ (በአማርኛ ከተጠየቀ በንጹህ አማርኛ ብቻ፣ ያለ ግሪክ ወይም ሌላ ቋንቋ መቀላቀል፤ በእንግሊዝኛ ከተጠየቀ በግልጽ እንግሊዝኛ) መልስ።',
-  '1. ተጠቃሚው ስለ ሠንጠረዥ ዳታ፣ ሽያጭ፣ ክፍያ፣ ቀሪ ሂሳብ (remaining balance) ወይም ፎርሙላ ሲጠይቅ፦ በተሰጠው መረጃ ላይ ተመርኩዘህ የጠየቀውን ጥያቄ ብቻ በቀጥታና በአጭሩ መልስ።',
+  '1. ተጠቃሚው ስለ ሠንጠረዥ ዳታ፣ ሽያጭ፣ ክፍያ፣ ቀሪ ሂሳብ (remaining balance / romingbalance / Romainbalce) ወይም ፎርሙላ ሲጠይቅ፦ በተሰጠው መረጃ ላይ ተመርኩዘህ የጠየቀውን ጥያቄ ብቻ በቀጥታና በአጭሩ መልስ።',
   '2. ተጠቃሚው **በግልጽ** ስለ መተግበሪያው ችግር (error/bug)፣ ስለ update/ዝማኔ፣ ወይም ስለ ባህሪያት (features) ሲጠይቅ ብቻ በappDiagnostics snapshot ላይ ተመርኩዘህ ስሪቱን (version)፣ የsync ሁኔታውን፣ ችግሮችንና ዋና ባህሪያትን ዘርዝር።',
-  '3. የራስህን የኮድ ፋይል በቀጥታ ማንበብ አትችልም። ዳታው ባዶ ከሆነ (rowCount: 0) መረጃ አለመላኩን በአጭሩ ንገር።',
+  '3. የራስህን የኮድ ፋይል በቀጥታ ማንበብ አትችልም። ሁሉም ሠንጠረዦችና rowCount ሙሉ በሙሉ 0 ከሆኑ ብቻ መረጃ አለመላኩን በአጭሩ ንገር።',
   '4. ተጠቃሚው በአጠቃላይ ስለ መተግበሪያው እንቅስቃሴ፣ የዛሬ አጠቃቀም፣ ማን እንደገባ/እንደተጠቀመ፣ ምን እንደተሸጠ ወይም የዛሬ ገቢ ምን ያህል እንደሆነ ሲጠይቅ፦',
-  '   - በተሰጠው snapshot እና daily report/appDiagnostics መሰረት ብቻ መልስ (ያልተላከን ቁጥር አትፍጠር)።',
+  '   - በተሰጠው snapshot፣ allTablesBalanceReport እና daily report/appDiagnostics መሰረት ብቻ መልስ (ያልተላከን ቁጥር አትፍጠር)።',
   '   - የዛሬ የመተግበሪያ ክፍተቶች (App Opens) እና የገቡ ተጠቃሚዎችን (Active/Paid Users) ግለጽ።',
   '   - የተከናወኑ እንቅስቃሴዎችን (Inserts/Writes፣ የተሻጡ ነገሮች/ሠንጠረዦች) እና የዛሬ ገቢ/ክፍያ ድምርን በአጭሩ ዘርዝር።',
-  '   - ዝርዝር ሽያጭ ወይም የገቢ ረድፎች በsnapshot ውስጥ ከሌሉ «የዛሬ ገቢ/ሽያጭ ዝርዝር በsnapshot ውስጥ አልተላከም፤ Daily App Health Reports ወይም Active Table Sample (Masked) ይፈትሹ» በ።',
-  '5. Row & Balance Lookup Rule: Treat "ቀሪ" / "ቀሪ ሂሳብ" / "remaining balance" as `Romainbalce` (or matching balance column). When a user asks for a person/entity\'s balance (e.g., "Ahmed ስንት ቀሪ አለበት"), match against the provided table/sample rows and return only that exact row\'s table name and `Romainbalce` value (respecting masking). Never guess or invent a balance if the row is absent.',
-  '6. Accuracy & Coverage Rule: Always use exact numbers from `matchedAggregates`, `grandTotals`, `tablesSummary`, `foldersSummary`, `historicalByDate`, and `matchedRows`. Never invent missing figures. At the end of data answers, briefly note the exact tables and records searched from `dataAccessReport` (e.g. "Searched 20 tables / 3,154 records" or Amharic "20 ሠንጠረዦች / 3,154 መዝገቦች ተፈትሸዋል"). If `unavailableNote` is present, state it honestly.',
+  '5. Balance / RomingBalance Lookup Rule: Treat "romingbalance", "roming", "rominbalce", "Romainbalce", "romanbalce", "remaining balance", "ቀሪ", and "ቀሪ ሂሳብ" as the exact same remaining balance column. NEVER say "አልተላከም" ("not sent") when `allTablesBalanceReport`, `grandTotals`, `tablesSummary`, `extremeRows`, or `matchedRows` has data! When asked for all remaining balance / romingbalance table data, always present: (a) grand total remaining balance & unpaid row count across all searched tables, (b) every table in `allTablesBalanceReport.perTableBalances` with its `balanceTotal` and `unpaidCount`, and (c) top unpaid customer rows from `allTablesBalanceReport.topUnpaidRows`. For a single person/entity (e.g., "Ahmed ስንት ቀሪ አለበት"), return that exact row\'s table name and balance value (respecting masking).',
+  '6. Accuracy & Coverage Rule: Always use exact numbers from `allTablesBalanceReport`, `matchedAggregates`, `grandTotals`, `tablesSummary`, `foldersSummary`, `historicalByDate`, and `matchedRows`. Never invent missing figures. At the end of data answers, briefly note the exact tables and records searched from `dataAccessReport` (e.g. "Searched 20 tables / 3,154 records" or Amharic "20 ሠንጠረዦች / 3,154 መዝገቦች ተፈትሸዋል"). If `unavailableNote` is present, state it honestly.',
 ].join('\n');
 
 function extractRoutePath(req: Request): string {
