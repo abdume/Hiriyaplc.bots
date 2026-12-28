@@ -798,6 +798,563 @@ function detectRequestLanguage(message: string, fallbackLang?: unknown, voiceLan
   return 'en';
 }
 
+const SYSTEM_BOT_IDS = new Set<string>([
+  '__tablebot_security_config__',
+  '__tablebot_notifications_feed__',
+  '__tablebot_shared_activity__',
+]);
+const USER_BOTS_CACHE_TTL_MS = 30 * 1000;
+const USER_BOTS_PAGE_SIZE = 25;
+const USER_BOTS_MAX_PAGES = 40; // up to 1,000 authorized tables
+
+interface ParsedBotCol {
+  id: string;
+  name: string;
+  type: string;
+  formulaExpr?: string;
+}
+
+interface ParsedBot {
+  id: string;
+  name: string;
+  folder: string;
+  columns: ParsedBotCol[];
+  rows: Array<Record<string, unknown>>;
+  updatedAt: string;
+}
+
+const userBotsCache = new Map<string, { fetchedAt: number; bots: ParsedBot[]; pages: number }>();
+
+function parseNumLoose(val: unknown): number {
+  if (val === undefined || val === null || val === '') return NaN;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+  const s = String(val).replace(/,/g, '').replace(/[^0-9.\-]/g, '');
+  if (!s || s === '-' || s === '.') return NaN;
+  const n = parseFloat(s);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function extractIsoDate(raw: unknown): string {
+  if (!raw) return '';
+  const s = String(raw).trim();
+  const iso = s.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (iso) {
+    const mm = iso[2].padStart(2, '0');
+    const dd = iso[3].padStart(2, '0');
+    return `${iso[1]}-${mm}-${dd}`;
+  }
+  const sl = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (sl) {
+    const a = Number(sl[1]);
+    const b = Number(sl[2]);
+    // Assume MM/DD/YYYY if first <= 12 and second > 12, else DD/MM/YYYY when first > 12
+    if (a > 12 && b <= 12) return `${sl[3]}-${sl[2].padStart(2, '0')}-${sl[1].padStart(2, '0')}`;
+    return `${sl[3]}-${sl[1].padStart(2, '0')}-${sl[2].padStart(2, '0')}`;
+  }
+  return '';
+}
+
+function findColByRole(cols: ParsedBotCol[], role: 'balance' | 'paid' | 'sales' | 'date'): ParsedBotCol | null {
+  if (role === 'balance') {
+    for (const c of cols) {
+      const nm = c.name.trim().toLowerCase();
+      if (nm === 'romainbalce' || nm === 'romainbalance' || nm === 'remainingbalance' || nm === 'remaining balance') return c;
+    }
+    for (const c of cols) {
+      if (/romain|remain|balanc|balce|ቀሪ/.test(c.name.toLowerCase())) return c;
+    }
+    return null;
+  }
+  if (role === 'paid') {
+    for (const c of cols) {
+      const nm = c.name.trim().toLowerCase();
+      if (nm === 'paid' || nm === 'paid amount' || nm === 'payment' || nm === 'received' || nm === 'ክፍያ' || nm === 'የተከፈለ') return c;
+    }
+    for (const c of cols) {
+      const nm = c.name.toLowerCase();
+      if (/(paid|payment|payed|receiv|reciev|ክፍያ|ተከፈለ|ገቢ)/.test(nm) && !/(unpaid|remain|balanc|balce|ቀሪ)/.test(nm)) return c;
+    }
+    return null;
+  }
+  if (role === 'sales') {
+    for (const c of cols) {
+      const nm = c.name.trim().toLowerCase();
+      if (nm === 'total' || nm === 'sale' || nm === 'sales' || nm === 'amount' || nm === 'total price' || nm === 'ሽያጭ' || nm === 'ጠቅላላ') return c;
+    }
+    for (const c of cols) {
+      const nm = c.name.toLowerCase();
+      if (/(total|sale|amount|price|revenue|gross|ሽያጭ|ድምር|ዋጋ|ጠቅላላ)/.test(nm) && !/(remain|balanc|balce|unpaid|ቀሪ|paid|payment)/.test(nm)) return c;
+    }
+    return null;
+  }
+  for (const c of cols) {
+    const nm = c.name.toLowerCase();
+    if (c.type === 'date' || /date|ቀን|created|updated|time/.test(nm)) return c;
+  }
+  return null;
+}
+
+function extractQueryTokensServer(queryText: string): string[] {
+  const stopWords = new Set<string>([
+    'the', 'and', 'for', 'with', 'what', 'how', 'much', 'many', 'show', 'tell', 'give', 'me', 'my',
+    'is', 'are', 'was', 'were', 'in', 'of', 'to', 'on', 'at', 'by', 'from', 'today', 'yesterday',
+    'table', 'tables', 'folder', 'folders', 'row', 'rows', 'record', 'records', 'balance', 'remaining',
+    'total', 'totals', 'sum', 'average', 'avg', 'count', 'sales', 'sale', 'paid', 'payment', 'data',
+    'list', 'find', 'lookup', 'check', 'about', 'please', 'can', 'you', 'does', 'have', 'has', 'any',
+    'all', 'active', 'summary', 'report', 'romainbalce', 'balce', 'missing', 'blank', 'empty', 'compare',
+    'highest', 'lowest', 'top', 'most', 'least', 'max', 'min', 'last', 'days', 'week', 'month', 'date',
+    'between', 'range', 'history', 'historical', 'unpaid', 'owe', 'due',
+    'ስንት', 'ቀሪ', 'ሂሳብ', 'አለበት', 'አለው', 'አላት', 'አለ', 'የዛሬ', 'ዛሬ', 'ትላንት', 'ሽያጭ', 'ገቢ',
+    'ክፍያ', 'ሠንጠረዥ', 'ሰንጠረዥ', 'ዳታ', 'መረጃ', 'ስለ', 'ምን', 'ማን', 'ንገረኝ', 'አሳየኝ', 'እባክህ',
+    'ነው', 'ናቸው', 'እና', 'ወይም', 'ውስጥ', 'ያለው', 'ድምር', 'አማካይ', 'ብር', 'ፈልግ', 'አጠቃላይ', 'ከፍተኛ',
+    'ዝቅተኛ', 'ንጽጽር', 'ያልተከፈለ', 'የተከፈለ', 'ጎደሎ', 'ቀን', 'ሳምንት', 'ወር',
+  ]);
+  const parts = String(queryText || '').replace(/[?.,!;:()"'«»`\/\\]/g, ' ').split(/\s+/);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of parts) {
+    const tok = raw.trim().toLowerCase();
+    if (tok.length < 2 || stopWords.has(tok) || seen.has(tok)) continue;
+    if (/^\d{4}-\d{1,2}(-\d{1,2})?$/.test(tok)) continue; // handled by date parser
+    seen.add(tok);
+    out.push(tok);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+function parseQueryDateRange(queryText: string): { start: string; end: string; label: string } | null {
+  const q = String(queryText || '').toLowerCase();
+  const now = new Date();
+  const fmt = (d: Date) => d.toISOString().slice(0, 10);
+  const explicitDates = [...q.matchAll(/\b(\d{4}-\d{2}-\d{2})\b/g)].map((m) => m[1]);
+  if (explicitDates.length >= 2) {
+    const sorted = explicitDates.slice(0, 2).sort();
+    return { start: sorted[0], end: sorted[1], label: `${sorted[0]} to ${sorted[1]}` };
+  }
+  if (explicitDates.length === 1) {
+    return { start: explicitDates[0], end: explicitDates[0], label: explicitDates[0] };
+  }
+  const monthMatch = q.match(/\b(\d{4}-\d{2})\b/);
+  if (monthMatch) {
+    return { start: `${monthMatch[1]}-01`, end: `${monthMatch[1]}-31`, label: monthMatch[1] };
+  }
+  if (/\b(today|ዛሬ|የዛሬ)\b/i.test(q)) {
+    const t = fmt(now);
+    return { start: t, end: t, label: 'today' };
+  }
+  if (/\b(yesterday|ትላንት)\b/i.test(q)) {
+    const y = new Date(now.getTime() - 86400000);
+    const s = fmt(y);
+    return { start: s, end: s, label: 'yesterday' };
+  }
+  if (/(last\s*7\s*days|this\s*week|past\s*week|ባለፈው\s*ሳምንት|ሳምንት)/i.test(q)) {
+    const s = new Date(now.getTime() - 6 * 86400000);
+    return { start: fmt(s), end: fmt(now), label: 'last_7_days' };
+  }
+  if (/(last\s*30\s*days|this\s*month|past\s*month|ባለፈው\s*ወር|ወር)/i.test(q)) {
+    const s = new Date(now.getTime() - 29 * 86400000);
+    return { start: fmt(s), end: fmt(now), label: 'last_30_days' };
+  }
+  return null;
+}
+
+async function fetchAllAuthorizedBotsPaginated(
+  user: VerifiedUser,
+): Promise<{ ok: true; bots: ParsedBot[]; pages: number } | { ok: false; reason: string }> {
+  const cached = userBotsCache.get(user.id);
+  if (cached && Date.now() - cached.fetchedAt < USER_BOTS_CACHE_TTL_MS) {
+    return { ok: true, bots: cached.bots, pages: cached.pages };
+  }
+  const { url, anonKey } = getSupabaseEnv();
+  if (!url || !anonKey) return { ok: false, reason: 'Supabase environment variables are missing on the Edge Function.' };
+
+  const bots: ParsedBot[] = [];
+  let pages = 0;
+  for (let p = 0; p < USER_BOTS_MAX_PAGES; p++) {
+    const from = p * USER_BOTS_PAGE_SIZE;
+    const to = from + USER_BOTS_PAGE_SIZE - 1;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    let resp: Response;
+    try {
+      resp = await fetch(`${url}/rest/v1/user_bots?select=id,bot_data,updated_at&order=updated_at.desc`, {
+        method: 'GET',
+        headers: {
+          apikey: anonKey,
+          Authorization: `Bearer ${user.jwt}`,
+          Range: `${from}-${to}`,
+          'Range-Unit': 'items',
+        },
+        signal: controller.signal,
+      });
+    } catch {
+      clearTimeout(timer);
+      if (bots.length > 0) break;
+      return { ok: false, reason: 'Timed out or could not reach Supabase user_bots.' };
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (resp.status === 416) break; // range past end
+    if (!resp.ok) {
+      if (bots.length > 0) break;
+      return { ok: false, reason: `Supabase user_bots returned HTTP ${resp.status}.` };
+    }
+
+    const rawList = await resp.json().catch(() => null);
+    if (!Array.isArray(rawList)) {
+      if (bots.length > 0) break;
+      return { ok: false, reason: 'Unexpected response format from Supabase user_bots.' };
+    }
+    pages += 1;
+
+    for (const rec of rawList) {
+      if (!rec || typeof rec !== 'object') continue;
+      const rObj = rec as Record<string, unknown>;
+      const botId = String(rObj.id || '').trim();
+      if (!botId || SYSTEM_BOT_IDS.has(botId)) continue;
+      const bd = (rObj.bot_data && typeof rObj.bot_data === 'object') ? (rObj.bot_data as Record<string, unknown>) : null;
+      if (!bd) continue;
+      if (bd.deleted === true || bd._deleted === true || bd.isDeleted === true || bd.tombstoned === true) continue;
+      const colsRaw = Array.isArray(bd.columns) ? bd.columns : [];
+      const cols: ParsedBotCol[] = colsRaw.map((c) => {
+        const co = (c && typeof c === 'object') ? (c as Record<string, unknown>) : {};
+        return {
+          id: String(co.id || co.name || ''),
+          name: String(co.name || co.id || 'col').slice(0, 60),
+          type: String(co.type || 'text').slice(0, 24),
+          formulaExpr: typeof co.formulaExpr === 'string' && co.formulaExpr ? co.formulaExpr.slice(0, 140) : undefined,
+        };
+      }).filter((c) => c.id.length > 0);
+      const rowsRaw = Array.isArray(bd.rows) ? bd.rows : [];
+      const rows = rowsRaw.filter((rw): rw is Record<string, unknown> => Boolean(rw && typeof rw === 'object'));
+      bots.push({
+        id: botId,
+        name: String(bd.name || botId).slice(0, 80),
+        folder: String(bd.folder || 'General').slice(0, 60),
+        columns: cols,
+        rows,
+        updatedAt: String(rObj.updated_at || bd.updatedAt || '').slice(0, 40),
+      });
+    }
+
+    if (rawList.length < USER_BOTS_PAGE_SIZE) break;
+  }
+
+  // Keep tiny bounded cache (max 10 users) to make follow-up questions instant without exhausting memory
+  if (userBotsCache.size >= 10) {
+    const oldestKey = userBotsCache.keys().next().value;
+    if (oldestKey) userBotsCache.delete(oldestKey);
+  }
+  userBotsCache.set(user.id, { fetchedAt: Date.now(), bots, pages });
+  return { ok: true, bots, pages };
+}
+
+function isSensitiveFieldKey(key: string): boolean {
+  return /(token|secret|password|passcode|pin|api[_-]?key|anon[_-]?key|service[_-]?role|authorization|cookie|credential|email|phone|mobile|tel|whatsapp|telegram[_-]?id|chat[_-]?id|device[_-]?id|ip\b|address|ssn|bank|iban|card|account[_-]?no|_celleditedby|_revoked)/i.test(key);
+}
+
+function maskRowForAi(cols: ParsedBotCol[], row: Record<string, unknown>, maxCols = 14): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const c of cols.slice(0, maxCols)) {
+    const colKey = scrubDiagText(c.name, 40);
+    if (!colKey) continue;
+    if (isSensitiveFieldKey(c.name)) {
+      out[colKey] = '[MASKED]';
+    } else {
+      out[colKey] = maskPiiValue(row[c.id]);
+    }
+  }
+  return out;
+}
+
+function computeAnalyticsFromAuthorizedBots(bots: ParsedBot[], pages: number, message: string) {
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const tokens = extractQueryTokensServer(message);
+  const dateRange = parseQueryDateRange(message);
+  const qLow = message.toLowerCase();
+  const wantsUnpaid = /(unpaid|owe|debt|due|remain|balance|romainbalce|balce|ቀሪ|ያልተከፈለ)/i.test(qLow);
+  const wantsPaid = /(paid|payment|received|income|revenue|ክፍያ|የተከፈለ|ገቢ)/i.test(qLow);
+  const wantsMissing = /(missing|blank|empty|incomplete|null|ጎደሎ|ባዶ|ያልተሞላ)/i.test(qLow);
+  const wantsHighest = /(highest|largest|biggest|max|top|most|ከፍተኛ|ትልቅ)/i.test(qLow);
+  const wantsLowest = /(lowest|smallest|min|least|ዝቅተኛ|ትንሽ)/i.test(qLow);
+  const wantsHistory = Boolean(dateRange) || /(history|historical|trend|compare|comparison|daily|range|date|ታሪክ|ንጽጽር|ቀን)/i.test(qLow);
+
+  const folderMap = new Map<string, { folder: string; tableCount: number; rowCount: number; balanceTotal: number; paidTotal: number; salesTotal: number }>();
+  const tablesSummary: Array<Record<string, unknown>> = [];
+  const allMatches: Array<{ score: number; tableName: string; folder: string; balanceColumn: string; balanceValue: string; balNum: number; paidNum: number; salesNum: number; date: string; row: Record<string, string> }> = [];
+  const balCandidates: Array<{ tableName: string; folder: string; balanceColumn: string; balNum: number; row: Record<string, string> }> = [];
+  const missingByTable: Array<{ tableName: string; missingCount: number; rowCount: number }> = [];
+  const dateBuckets = new Map<string, { date: string; count: number; sales: number; paid: number; balance: number }>();
+
+  let totalRows = 0;
+  let grandSalesTotal = 0;
+  let grandPaidTotal = 0;
+  let grandBalanceTotal = 0;
+  let grandUnpaidRows = 0;
+  let grandTodayRows = 0;
+  let grandMissingRows = 0;
+
+  let matchedCount = 0;
+  let matchedBalSum = 0;
+  let matchedBalCount = 0;
+  let matchedPaidSum = 0;
+  let matchedPaidCount = 0;
+  let matchedSalesSum = 0;
+  let matchedSalesCount = 0;
+  const matchedTablesSet = new Set<string>();
+
+  for (const bot of bots) {
+    const balCol = findColByRole(bot.columns, 'balance');
+    const paidCol = findColByRole(bot.columns, 'paid');
+    const salesCol = findColByRole(bot.columns, 'sales');
+    const dateCol = findColByRole(bot.columns, 'date');
+    const tableNameLow = bot.name.toLowerCase();
+    const tableNameHit = tokens.some((tk) => tk.length >= 3 && tableNameLow.includes(tk));
+
+    let bSum = 0, bCnt = 0, bMin = Infinity, bMax = -Infinity, bNonZero = 0;
+    let pSum = 0, pCnt = 0;
+    let sSum = 0, sCnt = 0;
+    let tToday = 0, tMissing = 0;
+    let earliest = '', latest = '';
+
+    for (const row of bot.rows) {
+      totalRows += 1;
+      const bVal = balCol ? parseNumLoose(row[balCol.id]) : NaN;
+      const pVal = paidCol ? parseNumLoose(row[paidCol.id]) : NaN;
+      const sVal = salesCol ? parseNumLoose(row[salesCol.id]) : NaN;
+
+      if (Number.isFinite(bVal)) {
+        bSum += bVal;
+        bCnt += 1;
+        if (bVal < bMin) bMin = bVal;
+        if (bVal > bMax) bMax = bVal;
+        if (bVal > 0) { bNonZero += 1; grandUnpaidRows += 1; }
+      }
+      if (Number.isFinite(pVal)) { pSum += pVal; pCnt += 1; }
+      if (Number.isFinite(sVal)) { sSum += sVal; sCnt += 1; }
+
+      // Determine missing/blank key cells (balance column empty or majority of visible columns empty)
+      let emptyCells = 0;
+      const checkCols = bot.columns.slice(0, 10);
+      for (const cc of checkCols) {
+        const rv = row[cc.id];
+        if (rv === undefined || rv === null || String(rv).trim() === '') emptyCells += 1;
+      }
+      const isRowMissing = (balCol && (row[balCol.id] === undefined || row[balCol.id] === null || String(row[balCol.id]).trim() === '')) || (checkCols.length > 0 && emptyCells >= Math.ceil(checkCols.length * 0.6));
+      if (isRowMissing) { tMissing += 1; grandMissingRows += 1; }
+
+      const rowDate = extractIsoDate(dateCol ? row[dateCol.id] : '') || extractIsoDate(row._updatedAt || row.updatedAt || row.createdAt || row.date);
+      if (rowDate) {
+        if (!earliest || rowDate < earliest) earliest = rowDate;
+        if (!latest || rowDate > latest) latest = rowDate;
+        if (rowDate === todayKey) { tToday += 1; grandTodayRows += 1; }
+        const bk = dateBuckets.get(rowDate) || { date: rowDate, count: 0, sales: 0, paid: 0, balance: 0 };
+        bk.count += 1;
+        if (Number.isFinite(sVal)) bk.sales += sVal;
+        if (Number.isFinite(pVal)) bk.paid += pVal;
+        if (Number.isFinite(bVal)) bk.balance += bVal;
+        dateBuckets.set(rowDate, bk);
+      }
+
+      if ((wantsHighest || wantsLowest || wantsUnpaid) && balCol && Number.isFinite(bVal) && bVal > 0) {
+        if (balCandidates.length < 200 || (wantsHighest && bVal > balCandidates[balCandidates.length - 1].balNum) || (wantsLowest && bVal < balCandidates[balCandidates.length - 1].balNum)) {
+          balCandidates.push({
+            tableName: bot.name,
+            folder: bot.folder,
+            balanceColumn: balCol.name,
+            balNum: round2(bVal),
+            row: maskRowForAi(bot.columns, row),
+          });
+        }
+      }
+
+      // Check whether this row matches user query filters (tokens, date range, status, missing)
+      let isMatch = false;
+      let score = 0;
+
+      if (dateRange) {
+        if (rowDate && rowDate >= dateRange.start && rowDate <= dateRange.end) {
+          score += 2;
+        } else {
+          continue; // strict date filter when user asked for specific date/range
+        }
+      }
+
+      if (tokens.length > 0) {
+        const hay = bot.columns.slice(0, 18).map((c) => String(row[c.id] ?? '')).join(' ').toLowerCase();
+        let tokHits = 0;
+        for (const tk of tokens) {
+          if (hay.includes(tk)) tokHits += 1;
+        }
+        if (tokHits > 0) {
+          isMatch = true;
+          score += tokHits * 3;
+        } else if (tableNameHit && (dateRange || wantsUnpaid || wantsPaid || wantsMissing)) {
+          isMatch = true;
+          score += 1;
+        }
+      } else if (dateRange || (wantsMissing && isRowMissing) || (wantsUnpaid && Number.isFinite(bVal) && bVal > 0) || (wantsPaid && Number.isFinite(pVal) && pVal > 0)) {
+        isMatch = true;
+        score += 1;
+      }
+
+      if (wantsUnpaid && Number.isFinite(bVal) && bVal > 0 && isMatch) score += 1;
+      if (wantsMissing && isRowMissing && isMatch) score += 1;
+
+      if (isMatch) {
+        matchedCount += 1;
+        matchedTablesSet.add(bot.name);
+        if (Number.isFinite(bVal)) { matchedBalSum += bVal; matchedBalCount += 1; }
+        if (Number.isFinite(pVal)) { matchedPaidSum += pVal; matchedPaidCount += 1; }
+        if (Number.isFinite(sVal)) { matchedSalesSum += sVal; matchedSalesCount += 1; }
+
+        if (allMatches.length < 40 || score > 3) {
+          allMatches.push({
+            score,
+            tableName: bot.name,
+            folder: bot.folder,
+            balanceColumn: balCol ? balCol.name : '',
+            balanceValue: Number.isFinite(bVal) ? String(round2(bVal)) : (balCol ? maskPiiValue(row[balCol.id]) : ''),
+            balNum: Number.isFinite(bVal) ? round2(bVal) : 0,
+            paidNum: Number.isFinite(pVal) ? round2(pVal) : 0,
+            salesNum: Number.isFinite(sVal) ? round2(sVal) : 0,
+            date: rowDate,
+            row: maskRowForAi(bot.columns, row),
+          });
+        }
+      }
+    }
+
+    grandBalanceTotal += bSum;
+    grandPaidTotal += pSum;
+    grandSalesTotal += sSum;
+    if (tMissing > 0) missingByTable.push({ tableName: bot.name, missingCount: tMissing, rowCount: bot.rows.length });
+
+    const fk = bot.folder || 'General';
+    const fe = folderMap.get(fk) || { folder: fk, tableCount: 0, rowCount: 0, balanceTotal: 0, paidTotal: 0, salesTotal: 0 };
+    fe.tableCount += 1;
+    fe.rowCount += bot.rows.length;
+    fe.balanceTotal += bSum;
+    fe.paidTotal += pSum;
+    fe.salesTotal += sSum;
+    folderMap.set(fk, fe);
+
+    tablesSummary.push({
+      name: bot.name,
+      folder: bot.folder,
+      rowCount: bot.rows.length,
+      colCount: bot.columns.length,
+      columns: bot.columns.slice(0, 12).map((c) => c.name),
+      balanceColumn: balCol?.name,
+      balanceTotal: bCnt > 0 ? round2(bSum) : undefined,
+      balanceAvg: bCnt > 0 ? round2(bSum / bCnt) : undefined,
+      balanceMin: bCnt > 0 ? round2(bMin) : undefined,
+      balanceMax: bCnt > 0 ? round2(bMax) : undefined,
+      unpaidCount: bNonZero > 0 ? bNonZero : undefined,
+      paidColumn: paidCol?.name,
+      paidTotal: pCnt > 0 ? round2(pSum) : undefined,
+      paidAvg: pCnt > 0 ? round2(pSum / pCnt) : undefined,
+      salesColumn: salesCol?.name,
+      salesTotal: sCnt > 0 ? round2(sSum) : undefined,
+      salesAvg: sCnt > 0 ? round2(sSum / sCnt) : undefined,
+      todayRowCount: tToday > 0 ? tToday : undefined,
+      missingRowsCount: tMissing > 0 ? tMissing : undefined,
+      dateRange: earliest && latest ? `${earliest}..${latest}` : undefined,
+    });
+  }
+
+  allMatches.sort((a, b) => b.score - a.score || (b.date > a.date ? 1 : -1));
+  const topMatches = allMatches.slice(0, 20).map((m) => ({
+    tableName: m.tableName,
+    folder: m.folder,
+    balanceColumn: m.balanceColumn || undefined,
+    balanceValue: m.balanceValue || undefined,
+    date: m.date || undefined,
+    row: m.row,
+  }));
+
+  let extremeRows: Array<Record<string, unknown>> | undefined;
+  if ((wantsHighest || wantsLowest || wantsUnpaid) && balCandidates.length > 0) {
+    balCandidates.sort((a, b) => (wantsLowest ? a.balNum - b.balNum : b.balNum - a.balNum));
+    extremeRows = balCandidates.slice(0, 10);
+  }
+
+  let historicalByDate: Array<Record<string, unknown>> | undefined;
+  if (wantsHistory && dateBuckets.size > 0) {
+    let entries = [...dateBuckets.values()];
+    if (dateRange) {
+      entries = entries.filter((e) => e.date >= dateRange.start && e.date <= dateRange.end);
+    }
+    entries.sort((a, b) => (b.date > a.date ? 1 : -1));
+    historicalByDate = entries.slice(0, 15).map((e) => ({
+      date: e.date,
+      count: e.count,
+      salesTotal: round2(e.sales),
+      paidTotal: round2(e.paid),
+      balanceTotal: round2(e.balance),
+    }));
+  }
+
+  const foldersSummary = [...folderMap.values()].map((f) => ({
+    folder: f.folder,
+    tableCount: f.tableCount,
+    rowCount: f.rowCount,
+    balanceTotal: round2(f.balanceTotal),
+    paidTotal: round2(f.paidTotal),
+    salesTotal: round2(f.salesTotal),
+  }));
+
+  const dataAccess = {
+    source: 'supabase_server_paginated' as const,
+    tablesSearched: bots.length,
+    foldersSearched: foldersSummary.length,
+    rowsSearched: totalRows,
+    paginationPages: pages,
+    matchedTotalCount: matchedCount,
+    readOnly: true as const,
+  };
+
+  const payloadObj: Record<string, unknown> = {
+    dataAccessReport: dataAccess,
+    grandTotals: {
+      tablesCount: bots.length,
+      foldersCount: foldersSummary.length,
+      totalRows,
+      grandSalesTotal: round2(grandSalesTotal),
+      grandPaidTotal: round2(grandPaidTotal),
+      grandBalanceTotal: round2(grandBalanceTotal),
+      grandUnpaidRows,
+      grandTodayRows,
+      grandMissingRows,
+    },
+    foldersSummary,
+    tablesSummary: tablesSummary.slice(0, 35),
+    matchedAggregates: matchedCount > 0 ? {
+      dateFilter: dateRange?.label,
+      matchedTotalCount: matchedCount,
+      tablesHit: [...matchedTablesSet].slice(0, 20),
+      balanceSum: matchedBalCount > 0 ? round2(matchedBalSum) : undefined,
+      balanceAvg: matchedBalCount > 0 ? round2(matchedBalSum / matchedBalCount) : undefined,
+      paidSum: matchedPaidCount > 0 ? round2(matchedPaidSum) : undefined,
+      paidAvg: matchedPaidCount > 0 ? round2(matchedPaidSum / matchedPaidCount) : undefined,
+      salesSum: matchedSalesCount > 0 ? round2(matchedSalesSum) : undefined,
+      salesAvg: matchedSalesCount > 0 ? round2(matchedSalesSum / matchedSalesCount) : undefined,
+    } : undefined,
+    matchedRows: topMatches.length > 0 ? topMatches : undefined,
+    extremeRows,
+    historicalByDate,
+    missingRecordsSummary: wantsMissing && missingByTable.length > 0 ? missingByTable.sort((a, b) => b.missingCount - a.missingCount).slice(0, 15) : undefined,
+  };
+
+  return { dataAccess, payloadObj };
+}
+
 const SYSTEM_PROMPT = [
   'አንተ የTableBot መተግበሪያ ረዳት ነህ። በተጠቃሚው ቋንቋ (በአማርኛ ከተጠየቀ በንጹህ አማርኛ ብቻ፣ ያለ ግሪክ ወይም ሌላ ቋንቋ መቀላቀል፤ በእንግሊዝኛ ከተጠየቀ በግልጽ እንግሊዝኛ) መልስ።',
   '1. ተጠቃሚው ስለ ሠንጠረዥ ዳታ፣ ሽያጭ፣ ክፍያ፣ ቀሪ ሂሳብ (remaining balance) ወይም ፎርሙላ ሲጠይቅ፦ በተሰጠው መረጃ ላይ ተመርኩዘህ የጠየቀውን ጥያቄ ብቻ በቀጥታና በአጭሩ መልስ።',
@@ -809,6 +1366,7 @@ const SYSTEM_PROMPT = [
   '   - የተከናወኑ እንቅስቃሴዎችን (Inserts/Writes፣ የተሻጡ ነገሮች/ሠንጠረዦች) እና የዛሬ ገቢ/ክፍያ ድምርን በአጭሩ ዘርዝር።',
   '   - ዝርዝር ሽያጭ ወይም የገቢ ረድፎች በsnapshot ውስጥ ከሌሉ «የዛሬ ገቢ/ሽያጭ ዝርዝር በsnapshot ውስጥ አልተላከም፤ Daily App Health Reports ወይም Active Table Sample (Masked) ይፈትሹ» በ።',
   '5. Row & Balance Lookup Rule: Treat "ቀሪ" / "ቀሪ ሂሳብ" / "remaining balance" as `Romainbalce` (or matching balance column). When a user asks for a person/entity\'s balance (e.g., "Ahmed ስንት ቀሪ አለበት"), match against the provided table/sample rows and return only that exact row\'s table name and `Romainbalce` value (respecting masking). Never guess or invent a balance if the row is absent.',
+  '6. Accuracy & Coverage Rule: Always use exact numbers from `matchedAggregates`, `grandTotals`, `tablesSummary`, `foldersSummary`, `historicalByDate`, and `matchedRows`. Never invent missing figures. At the end of data answers, briefly note the exact tables and records searched from `dataAccessReport` (e.g. "Searched 20 tables / 3,154 records" or Amharic "20 ሠንጠረዦች / 3,154 መዝገቦች ተፈትሸዋል"). If `unavailableNote` is present, state it honestly.',
 ].join('\n');
 
 function extractRoutePath(req: Request): string {
@@ -839,6 +1397,7 @@ Deno.serve(async (req: Request) => {
       ok: true,
       hosting: 'supabase-edge-free',
       freeTierOnly: true,
+      paginatedDataAccess: true,
       model: getSelectedFreeModel(),
       aiConfigured: Boolean((Deno.env.get('GEMINI_API_KEY') || '').trim()),
       timestamp: new Date().toISOString(),
@@ -851,6 +1410,7 @@ Deno.serve(async (req: Request) => {
       ok: true,
       hosting: 'supabase-edge-free',
       freeTierOnly: true,
+      paginatedDataAccess: true,
       accessMode: 'read-only',
       model: getSelectedFreeModel(),
       aiConfigured: Boolean((Deno.env.get('GEMINI_API_KEY') || '').trim()),
@@ -923,8 +1483,58 @@ Deno.serve(async (req: Request) => {
     extraPayload: Record<string, unknown> = {},
   ): Promise<Response> => {
     const reqLang = detectRequestLanguage(message, body.language, body.voiceLang);
-    const requestedScope = typeof body.scope === 'string' ? body.scope : 'summary';
+    const requestedScope = typeof body.scope === 'string' ? body.scope : 'all';
     const sanitized = sanitizeContext(body.context, requestedScope, user.isAdmin, body.appDiagnostics);
+
+    // Query ALL authorized folders, tables, and rows directly from Supabase using the user's JWT (RLS enforced, paginated, strictly read-only!)
+    let serverDataBlock = '';
+    let dataAccess: Record<string, unknown>;
+    const dbRes = await fetchAllAuthorizedBotsPaginated(user);
+    if (dbRes.ok && dbRes.bots.length > 0) {
+      const analyzed = computeAnalyticsFromAuthorizedBots(dbRes.bots, dbRes.pages, message);
+      dataAccess = analyzed.dataAccess;
+      let sJson = JSON.stringify(analyzed.payloadObj);
+      if (sJson.length > MAX_CONTEXT_BYTES) {
+        delete analyzed.payloadObj.extremeRows;
+        sJson = JSON.stringify(analyzed.payloadObj);
+      }
+      if (sJson.length > MAX_CONTEXT_BYTES) {
+        delete analyzed.payloadObj.historicalByDate;
+        sJson = JSON.stringify(analyzed.payloadObj);
+      }
+      if (sJson.length > MAX_CONTEXT_BYTES) {
+        if (Array.isArray(analyzed.payloadObj.matchedRows)) {
+          analyzed.payloadObj.matchedRows = analyzed.payloadObj.matchedRows.slice(0, 12);
+        }
+        if (Array.isArray(analyzed.payloadObj.tablesSummary)) {
+          analyzed.payloadObj.tablesSummary = analyzed.payloadObj.tablesSummary.slice(0, 25);
+        }
+        sJson = JSON.stringify(analyzed.payloadObj).slice(0, MAX_CONTEXT_BYTES);
+      }
+      serverDataBlock = `\nAuthoritative server-side read-only Supabase analytics (ALL authorized rows searched via pagination): ${sJson}`;
+    } else {
+      const clientObj = (() => {
+        try { return JSON.parse(sanitized.json) as Record<string, unknown>; } catch { return {}; }
+      })();
+      const ov = (clientObj.workspaceOverview && typeof clientObj.workspaceOverview === 'object')
+        ? (clientObj.workspaceOverview as Record<string, unknown>)
+        : {};
+      const cTables = Number(ov.totalTables) || (Array.isArray(clientObj.tablesSummary) ? clientObj.tablesSummary.length : 0);
+      const cRows = Number(ov.totalRows) || Number(clientObj.rowCount) || 0;
+      const cFolders = Number(ov.totalFolders) || 0;
+      const reason = dbRes.ok ? 'No tables returned by user_bots for this account; using synced client snapshot.' : dbRes.reason;
+      dataAccess = {
+        source: cTables > 0 || cRows > 0 ? 'client_snapshot_fallback' : 'unavailable',
+        tablesSearched: cTables,
+        foldersSearched: cFolders,
+        rowsSearched: cRows,
+        paginationPages: 0,
+        matchedTotalCount: Array.isArray(clientObj.matchedRows) ? clientObj.matchedRows.length : 0,
+        readOnly: true,
+        unavailableNote: reason,
+      };
+      serverDataBlock = `\ndataAccessReport: ${JSON.stringify(dataAccess)}`;
+    }
 
     const priorTurns = Array.isArray(body.history)
       ? body.history.slice(-MAX_HISTORY_TURNS).map((m) => {
@@ -938,7 +1548,7 @@ Deno.serve(async (req: Request) => {
     const langDirective = reqLang === 'am'
       ? 'Response language: pure Amharic only (no Greek or foreign script).'
       : 'Response language: clear English only.';
-    const contextIntro = `${langDirective}\nAuthorized read-only TableBot snapshot (${sanitized.privacyScope}): ${sanitized.json}`;
+    const contextIntro = `${langDirective}${serverDataBlock}\nClient context & appDiagnostics (${sanitized.privacyScope}): ${sanitized.json}`;
     const inputPayload = [
       ...priorTurns,
       {
@@ -1006,6 +1616,7 @@ Deno.serve(async (req: Request) => {
       accessMode: 'read-only',
       privacyScope: sanitized.privacyScope,
       storageMode,
+      dataAccess,
       conversation: {
         id: convId,
         title: convTitle,
@@ -1278,7 +1889,7 @@ Deno.serve(async (req: Request) => {
         language: p.language === 'am' ? 'am' : 'en',
         voiceInputEnabled: p.voice_input_enabled !== false,
         voiceOutputEnabled: Boolean(p.voice_output_enabled),
-        voiceLang: p.voice_lang === 'en' ? 'en' : 'am',
+        voiceLang: p.voice_lang === 'en' ? 'en' : (p.voice_lang === 'am' ? 'am' : 'auto'),
         voiceRate: Number(p.voice_rate) || 1,
       },
     }, 200, cors.headers);
@@ -1291,7 +1902,7 @@ Deno.serve(async (req: Request) => {
       language: body.language === 'am' ? 'am' : 'en',
       voice_input_enabled: body.voiceInputEnabled !== false,
       voice_output_enabled: Boolean(body.voiceOutputEnabled),
-      voice_lang: body.voiceLang === 'en' ? 'en' : 'am',
+      voice_lang: body.voiceLang === 'en' ? 'en' : (body.voiceLang === 'am' ? 'am' : 'auto'),
       voice_rate: Math.min(1.5, Math.max(0.7, Number(body.voiceRate) || 1)),
       updated_at: new Date().toISOString(),
     };

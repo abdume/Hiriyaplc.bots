@@ -90,7 +90,7 @@ interface AiStoredPreferences {
   language: 'en' | 'am';
   voiceInputEnabled: boolean;
   voiceOutputEnabled: boolean;
-  voiceLang: 'en' | 'am';
+  voiceLang: 'auto' | 'en' | 'am';
   voiceRate: number;
 }
 
@@ -137,7 +137,7 @@ function defaultPreferences(): AiStoredPreferences {
     language: 'en',
     voiceInputEnabled: true,
     voiceOutputEnabled: false,
-    voiceLang: 'am',
+    voiceLang: 'auto',
     voiceRate: 1,
   };
 }
@@ -224,7 +224,9 @@ function sanitizeSafeId(val: unknown): string {
 function sanitizePreferences(raw: unknown, current: AiStoredPreferences): AiStoredPreferences {
   const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const language: 'en' | 'am' = src.language === 'am' ? 'am' : (src.language === 'en' ? 'en' : current.language);
-  const voiceLang: 'en' | 'am' = src.voiceLang === 'am' ? 'am' : (src.voiceLang === 'en' ? 'en' : current.voiceLang);
+  const voiceLang: 'auto' | 'en' | 'am' = src.voiceLang === 'am'
+    ? 'am'
+    : (src.voiceLang === 'en' ? 'en' : (src.voiceLang === 'auto' ? 'auto' : current.voiceLang));
   const rateRaw = Number(src.voiceRate);
   const voiceRate = Number.isFinite(rateRaw) ? Math.min(1.5, Math.max(0.75, Math.round(rateRaw * 20) / 20)) : current.voiceRate;
   return {
@@ -931,6 +933,7 @@ const SYSTEM_INSTRUCTION = [
   '   - የተከናወኑ እንቅስቃሴዎችን (Inserts/Writes፣ የተሻጡ ነገሮች/ሠንጠረዦች) እና የዛሬ ገቢ/ክፍያ ድምርን በአጭሩ ዘርዝር።',
   '   - ዝርዝር ሽያጭ ወይም የገቢ ረድፎች በsnapshot ውስጥ ከሌሉ «የዛሬ ገቢ/ሽያጭ ዝርዝር በsnapshot ውስጥ አልተላከም፤ Daily App Health Reports ወይም Active Table Sample (Masked) ይፈትሹ» በ።',
   '5. Row & Balance Lookup Rule: Treat "ቀሪ" / "ቀሪ ሂሳብ" / "remaining balance" as `Romainbalce` (or matching balance column). When a user asks for a person/entity\'s balance (e.g., "Ahmed ስንት ቀሪ አለበት"), match against the provided table/sample rows and return only that exact row\'s table name and `Romainbalce` value (respecting masking). Never guess or invent a balance if the row is absent.',
+  '6. Accuracy & Coverage Rule: Always use exact numbers from the snapshot (`workspaceOverview`, `tablesSummary`, `todayRows`, `matchedRows`, `sampleRows`). Never invent missing figures. At the end of data answers, briefly note the exact tables and records searched from `dataAccessReport`. If data is incomplete or unavailable, state it honestly.',
 ].join('\n');
 
 export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): void {
@@ -1521,8 +1524,31 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
     const langDirective = detectedLang === 'am'
       ? 'Response language: pure Amharic only (no Greek or foreign script).'
       : 'Response language: clear English only.';
+    const ov = (sanitizedContext.workspaceOverview && typeof sanitizedContext.workspaceOverview === 'object')
+      ? (sanitizedContext.workspaceOverview as Record<string, unknown>)
+      : {};
+    const tablesArr = Array.isArray(sanitizedContext.tablesSummary) ? sanitizedContext.tablesSummary : [];
+    const matchedArr = Array.isArray(sanitizedContext.matchedRows) ? sanitizedContext.matchedRows : [];
+    const tablesSearched = Math.max(0, Number(ov.totalTables) || tablesArr.length || 0);
+    const foldersSearched = Math.max(0, Number(ov.totalFolders) || 0);
+    const rowsSearched = Math.max(0, Number(ov.totalRows) || 0);
+    const dataAccess: Record<string, unknown> = {
+      source: 'client_snapshot_fallback',
+      tablesSearched,
+      foldersSearched,
+      rowsSearched,
+      paginationPages: 1,
+      matchedTotalCount: matchedArr.length,
+      readOnly: true,
+    };
+    if (tablesSearched === 0 && rowsSearched === 0) {
+      dataAccess.unavailableNote = 'No loaded table rows were received in this preview snapshot.';
+    }
+
     const promptParts = [
       langDirective,
+      'DATA ACCESS REPORT (JSON):',
+      JSON.stringify(dataAccess),
       'READ-ONLY SANITIZED APPLICATION SNAPSHOT (JSON):',
       contextJson,
     ];
@@ -1587,6 +1613,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
         model: MODEL_ID,
         accessMode: 'read-only',
         privacyScope: sanitizedContext.privacyScope,
+        dataAccess,
         conversation: {
           id: conv.id,
           title: conv.title,

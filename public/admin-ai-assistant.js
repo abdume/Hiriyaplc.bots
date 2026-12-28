@@ -45,7 +45,7 @@
     language: loadCachedLang(),
     voiceInputEnabled: true,
     voiceOutputEnabled: false,
-    voiceLang: 'am',
+    voiceLang: 'auto',
     voiceRate: 1,
   };
 
@@ -55,8 +55,10 @@
   var memVoiceLangRetried = false;
   var memRecognition = null;
   var memVoiceModeOpen = false;
-  var memVoicePhase = 'idle'; // 'idle' | 'starting' | 'recording' | 'processing' | 'error'
+  var memVoicePhase = 'idle'; // 'idle' | 'starting' | 'recording' | 'transcribing' | 'review' | 'answering' | 'processing' | 'error'
   var memVoiceError = '';
+  var memVoiceTranscript = '';
+  var memVoiceDetectedLang = '';
   var memVoiceSeconds = 0;
   var memVoiceTimer = null;
   var memMediaRecorder = null;
@@ -72,6 +74,7 @@
   var memAudioEl = null;
   var memSpeakingMsgId = '';
   var memSpeechPaused = false;
+  var memVoicesHooked = false;
   var memClientErrors = [];
 
   var panelEl = null;
@@ -182,21 +185,46 @@
       micListeningAm: 'Listening (አማርኛ / am-ET)… Tap mic to stop.',
       micListeningEn: 'Listening (English / en-US)… Tap mic to stop.',
       micError: 'Voice input could not start. Check microphone permission and try again.',
-      micLangTitle: 'Voice language (click to switch Amharic / English)',
+      micLangTitle: 'Voice language (click to cycle Auto / Amharic / English)',
       vmTitle: 'Voice Mode',
       vmStarting: 'Opening microphone…',
       vmListening: 'Listening…',
-      vmListeningHint: 'Speak your question clearly, then tap Send.',
+      vmListeningHint: 'Speak your question clearly, then tap Stop & Review.',
+      vmTranscribing: 'Transcribing speech…',
+      vmTranscribingHint: 'Converting your voice to text so you can review or edit before sending.',
+      vmReviewTitle: 'Review & Edit Question',
+      vmReviewHint: 'Check or edit the recognized text, then tap Send Question.',
+      vmReviewPlaceholder: 'Your spoken question appears here…',
+      vmRecordAgain: 'Record Again',
+      vmSendQuestion: 'Send Question',
+      vmAnswering: 'Searching all tables & answering…',
+      vmAnsweringHint: 'Reading your authorized TableBot tables and preparing a read-only answer.',
       vmProcessing: 'Transcribing & answering…',
       vmProcessingHint: 'Converting your voice to text and preparing a read-only answer.',
-      vmTooShort: 'Recording was too short. Hold and speak clearly, then tap Send.',
+      vmTooShort: 'Recording was too short. Hold and speak clearly, then tap Stop & Review.',
       vmErrorTitle: 'Voice unavailable',
       vmTryAgain: 'Try Again',
-      vmSendBtn: 'Send',
+      vmSendBtn: 'Stop & Review',
+      vmTypeInstead: 'Type Instead',
       vmIframeBlocked: 'Microphone access is blocked inside this preview frame. Open the app directly in its own browser tab (or on published GitHub Pages HTTPS) to record voice.',
       vmFallbackDictation: 'Use Browser Dictation',
       vmEndpointMissing: 'Voice chat endpoint is not deployed yet on your Supabase Edge Function. Redeploy supabase/functions/tablebot-ai/index.ts to enable Gemini Voice Mode.',
-      vmMaxReached: '60s limit reached — sending your voice message…',
+      vmMaxReached: '60s limit reached — transcribing your voice message…',
+      autoSpeakLbl: 'Auto Speak',
+      speakingNow: 'Speaking answer…',
+      speechPaused: 'Speech paused',
+      amVoiceMissing: 'No Amharic speech voice is installed on this browser/device. Install an Amharic TTS voice in device Settings, or read text answers.',
+      amVoiceReady: 'Amharic device voice detected and ready.',
+      ttsUnsupported: 'Spoken playback is not supported on this browser.',
+      voiceAutoName: 'Auto Detect',
+      voiceAutoSub: 'am-ET / en-US',
+      freeTierNote: 'Free-Tier Notice: Uses Gemini Free Tier models (rate limits may apply) and free browser/device SpeechSynthesis — no paid voice APIs required.',
+      dataAccessLive: 'Supabase live',
+      dataAccessSnap: 'cached snapshot',
+      dataAccessSearchedPrefix: 'Searched',
+      dataAccessTables: 'tables',
+      dataAccessRows: 'rows',
+      dataAccessMatches: 'matches',
       chipSum: 'Summarize Table',
       chipSumQ: 'Summarize the active table structure, row count, columns, and key totals.',
       chipForm: 'Explain Formulas',
@@ -349,21 +377,46 @@
       micListeningAm: 'በማዳመጥ ላይ (አማርኛ / am-ET)… ለማቆም ማይክሮፎን ይጫኑ።',
       micListeningEn: 'በማዳመጥ ላይ (English / en-US)… ለማቆም ማይክሮፎን ይጫኑ።',
       micError: 'የድምፅ ግቤት መጀመር አልተቻለም። የማይክሮፎን ፈቃድዎን ያረጋግጡ።',
-      micLangTitle: 'የድምፅ ቋንቋ (አማርኛ / እንግሊዝኛ ለመቀየር ይጫኑ)',
+      micLangTitle: 'የድምፅ ቋንቋ (Auto / አማርኛ / እንግሊዝኛ ለመቀየር ይጫኑ)',
       vmTitle: 'የድምፅ ሁኔታ',
       vmStarting: 'ማይክሮፎን በመክፈት ላይ…',
       vmListening: 'በማዳመጥ ላይ…',
-      vmListeningHint: 'ጥያቄዎን በግልጽ ይናገሩና «ላክ» የሚለውን ይጫኑ።',
+      vmListeningHint: 'ጥያቄዎን በግልጽ ይናገሩና «አቁምና አረጋግጥ» የሚለውን ይጫኑ።',
+      vmTranscribing: 'ድምፅዎ ወደ ጽሁፍ እየተቀየረ ነው…',
+      vmTranscribingHint: 'ከመላክዎ በፊት እንዲያስተካክሉ ንግግርዎ ወደ ጽሁፍ እየተቀየረ ነው።',
+      vmReviewTitle: 'ጥያቄዎን ያረጋግጡ / ያስተካክሉ',
+      vmReviewHint: 'የተነበበውን ጽሁፍ አስፈላጊ ከሆነ ያስተካክሉና «ጥያቄ ላክ» ይጫኑ።',
+      vmReviewPlaceholder: 'የተናገሩት ጥያቄ እዚህ ይታያል…',
+      vmRecordAgain: 'እንደገና ቅዳ',
+      vmSendQuestion: 'ጥያቄ ላክ',
+      vmAnswering: 'ሁሉንም ሠንጠረዦች በመፈተሽ መልስ በማዘጋጀት ላይ…',
+      vmAnsweringHint: 'ፈቃድ ያለዎትን የTableBot ሠንጠረዦች በማንበብ መልስ እየተዘጋጀ ነው።',
       vmProcessing: 'ድምፅዎን በማንበብና መልስ በመዘጋጀት ላይ…',
       vmProcessingHint: 'ንግግርዎ ወደ ጽሁፍ ተቀይሮ መልስ እየተዘጋጀ ነው።',
       vmTooShort: 'ቅጂው በጣም አጭር ነው። በግልጽ ይናገሩና እንደገና ይሞክሩ።',
       vmErrorTitle: 'ድምፅ መቅዳት አልተቻለም',
       vmTryAgain: 'እንደገና ሞክር',
-      vmSendBtn: 'ላክ',
+      vmSendBtn: 'አቁምና አረጋግጥ',
+      vmTypeInstead: 'በጽሁፍ ጠይቅ',
       vmIframeBlocked: 'በዚህ preview frame ውስጥ ማይክሮፎን ተከልክሏል። ድምፅ ለመቅዳት መተግበሪያውን በቀጥታ በብራውዘር ትር ወይም በGitHub Pages HTTPS ይክፈቱ።',
       vmFallbackDictation: 'የብራውዘር ድምፅ መጻፊያ ተጠቀም',
       vmEndpointMissing: 'የVoice Chat አገልግሎት ገና በSupabase Edge Function ላይ አልተጫነም። Gemini Voice Mode ለማስጀመር supabase/functions/tablebot-ai/index.ts እንደገና ይጫኑ (Redeploy)።',
-      vmMaxReached: 'የ60 ሰከንድ ገደብ ተሞልቷል — መልዕክትዎ እየተላከ ነው…',
+      vmMaxReached: 'የ60 ሰከንድ ገደብ ተሞልቷል — ድምፅዎ ወደ ጽሁፍ እየተቀየረ ነው…',
+      autoSpeakLbl: 'ራስ-ሰር ድምፅ',
+      speakingNow: 'መልስ በማንበብ ላይ…',
+      speechPaused: 'ንባብ ለአፍታ ቆሟል',
+      amVoiceMissing: 'በዚህ መሳሪያ/ብራውዘር ላይ የአማርኛ የድምፅ ንባብ (TTS) አልተጫነም። በመሳሪያዎ ቅንብር (Settings) የአማርኛ ድምፅ ይጫኑ ወይም መልሱን በጽሁፍ ያንብቡ።',
+      amVoiceReady: 'የአማርኛ የመሳሪያ ድምፅ ተገኝቷል፤ ዝግጁ ነው።',
+      ttsUnsupported: 'ይህ ብራውዘር የድምፅ ንባብን አይደግፍም።',
+      voiceAutoName: 'በራስ-ሰር',
+      voiceAutoSub: 'am-ET / en-US',
+      freeTierNote: 'የነፃ ደረጃ ማሳሰቢያ፡ Gemini Free Tier ሞዴሎችን (የፍጥነት ገደብ ሊኖር ይችላል) እና ነፃ የመሳሪያ ድምፅ ሞተር (SpeechSynthesis) ይጠቀማል፤ የሚከፈል API የለም።',
+      dataAccessLive: 'Supabase ቀጥታ',
+      dataAccessSnap: 'የተቀመጠ snapshot',
+      dataAccessSearchedPrefix: 'ተፈትሸዋል፦',
+      dataAccessTables: 'ሠንጠረዦች',
+      dataAccessRows: 'መዝገቦች',
+      dataAccessMatches: 'ተዛማጅ',
       chipSum: 'ሰንጠረዥ አጠቃል',
       chipSumQ: 'የተከፈተውን ሰንጠረዥ መዋቅር፣ የረድፍ ብዛት፣ አምዶች እና ዋና ድምሮች አጠቃልልኝ።',
       chipForm: 'ቀመሮችን አብራራ',
@@ -745,6 +798,11 @@
       add('path', { d: 'M19 5a9 9 0 0 1 0 14' });
     } else if (name === 'stop') {
       add('rect', { x: '6', y: '6', width: '12', height: '12', rx: '2' });
+    } else if (name === 'play') {
+      add('polygon', { points: '7 4 20 12 7 20 7 4' });
+    } else if (name === 'pause') {
+      add('rect', { x: '6', y: '4', width: '4', height: '16', rx: '1' });
+      add('rect', { x: '14', y: '4', width: '4', height: '16', rx: '1' });
     } else if (name === 'copy') {
       add('rect', { x: '9', y: '9', width: '11', height: '11', rx: '2' });
       add('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' });
@@ -911,6 +969,18 @@
       '.tb-ai-vo-btn.send{background:#0F172A;color:#FFFFFF;border:none;box-shadow:0 8px 20px rgba(15,23,42,0.18);}',
       '.tb-ai-vo-btn.send:hover{background:#1E293B;}',
       '.tb-ai-vo-btn.send:disabled{opacity:0.45;cursor:not-allowed;box-shadow:none;}',
+      '.tb-ai-vo-edit-wrap{width:100%;max-width:420px;display:flex;flex-direction:column;gap:8px;margin-top:4px;}',
+      '.tb-ai-vo-edit{width:100%;min-height:98px;max-height:190px;resize:vertical;border:1.5px solid #94A3B8;border-radius:14px;padding:12px 14px;font-size:15.5px;line-height:1.45;color:#0F172A;background:#FFFFFF;font-family:inherit;box-shadow:0 4px 14px rgba(15,23,42,0.05);}',
+      '.tb-ai-vo-edit:focus{outline:none;border-color:#0284C7;box-shadow:0 0 0 3px rgba(2,132,199,0.16);}',
+      '.tb-ai-ro-toggle{display:inline-flex;align-items:center;gap:5px;border:1px solid #CBD5E1;background:#FFFFFF;color:#334155;border-radius:8px;padding:4px 8px;font-size:11px;font-weight:700;cursor:pointer;}',
+      '.tb-ai-ro-toggle.on{border-color:#86EFAC;background:#F0FDF4;color:#166534;}',
+      '.tb-ai-spk-bar{background:#F0F9FF;border-top:1px solid #BAE6FD;color:#0C4A6E;padding:7px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:600;flex-shrink:0;flex-wrap:wrap;}',
+      '.tb-ai-cov-note{font-size:10.5px;color:#64748B;line-height:1.35;margin-top:2px;padding:0 2px;}',
+      '.tb-ai-cov-note.warn{color:#92400E;}',
+      '.tb-ai-warn-box{border:1px solid #FCD34D;background:#FFFBEB;color:#92400E;border-radius:10px;padding:9px 11px;font-size:12px;line-height:1.45;}',
+      '.tb-ai-ok-box{border:1px solid #86EFAC;background:#F0FDF4;color:#166534;border-radius:10px;padding:9px 11px;font-size:12px;line-height:1.45;}',
+      '.tb-ai-opt-grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;}',
+      '@media(max-width:440px){.tb-ai-opt-grid-3{grid-template-columns:1fr;}}',
 
       // Secondary views (History, Search, Saved, Reports, Voice, Language)
       '.tb-ai-view{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:16px 14px;display:flex;flex-direction:column;gap:12px;background:#FFFFFF;}',
@@ -1021,6 +1091,8 @@
     memVoiceModeOpen = false;
     memVoicePhase = 'idle';
     memVoiceError = '';
+    memVoiceTranscript = '';
+    memVoiceDetectedLang = '';
     memVoiceSeconds = 0;
     memVoiceRecording = false;
     try {
@@ -1248,7 +1320,7 @@
         memPrefs.language = lp.language === 'am' ? 'am' : 'en';
         memPrefs.voiceInputEnabled = lp.voiceInputEnabled !== false;
         memPrefs.voiceOutputEnabled = Boolean(lp.voiceOutputEnabled);
-        memPrefs.voiceLang = lp.voiceLang === 'en' ? 'en' : 'am';
+        memPrefs.voiceLang = normalizeVoiceLang(lp.voiceLang);
         memPrefs.voiceRate = Number(lp.voiceRate) || 1;
         saveCachedLang(memPrefs.language);
       }
@@ -1264,7 +1336,7 @@
           memPrefs.language = p.language === 'am' ? 'am' : 'en';
           memPrefs.voiceInputEnabled = p.voiceInputEnabled !== false;
           memPrefs.voiceOutputEnabled = Boolean(p.voiceOutputEnabled);
-          memPrefs.voiceLang = p.voiceLang === 'en' ? 'en' : 'am';
+          memPrefs.voiceLang = normalizeVoiceLang(p.voiceLang);
           memPrefs.voiceRate = Number(p.voiceRate) || 1;
           saveCachedLang(memPrefs.language);
         }
@@ -1639,12 +1711,86 @@
       .catch(function () {});
   }
 
-  // ---- Voice Helpers (Bilingual STT am-ET/en-US + Language-Matched TTS) ----
+  // ---- Voice Helpers (Auto / Bilingual STT am-ET/en-US + Language-Matched TTS) ----
+  function normalizeVoiceLang(v) {
+    if (v === 'am' || v === 'en' || v === 'auto') return v;
+    return 'auto';
+  }
+
+  function nextVoiceLang(v) {
+    var cur = normalizeVoiceLang(v);
+    if (cur === 'auto') return 'am';
+    if (cur === 'am') return 'en';
+    return 'auto';
+  }
+
+  function voiceLangShortLabel(v) {
+    var cur = normalizeVoiceLang(v);
+    if (cur === 'en') return 'EN';
+    if (cur === 'am') return 'አማ';
+    return 'AUTO';
+  }
+
+  function voiceLangBadgeLabel(v) {
+    var cur = normalizeVoiceLang(v);
+    if (cur === 'en') return 'EN · English';
+    if (cur === 'am') return 'አማ · አማርኛ';
+    return 'Auto · አማ/EN';
+  }
+
+  function hasAmharicTtsVoice() {
+    try {
+      if (!window.speechSynthesis || typeof window.speechSynthesis.getVoices !== 'function') return null;
+      var voices = window.speechSynthesis.getVoices() || [];
+      if (!voices.length) return null;
+      for (var i = 0; i < voices.length; i++) {
+        var l = String(voices[i].lang || '').toLowerCase();
+        if (l.indexOf('am') === 0) return true;
+      }
+      return false;
+    } catch (eV) {
+      return null;
+    }
+  }
+
+  function ensureVoicesChangedHook() {
+    if (memVoicesHooked) return;
+    try {
+      if (window.speechSynthesis && 'onvoiceschanged' in window.speechSynthesis) {
+        memVoicesHooked = true;
+        var prev = window.speechSynthesis.onvoiceschanged;
+        window.speechSynthesis.onvoiceschanged = function () {
+          try { if (typeof prev === 'function') prev(); } catch (eP) {}
+          try { if (panelEl && memView === 'voice') renderMainArea(); } catch (eR) {}
+        };
+      }
+    } catch (eH) {}
+  }
+
+  function formatDataAccessCaption(da) {
+    if (!da || typeof da !== 'object') return null;
+    var tbls = Number(da.tablesSearched) || 0;
+    var rows = Number(da.rowsSearched) || 0;
+    var matches = Number(da.matchedTotalCount) || 0;
+    var isLive = da.source === 'supabase_user_bots_paginated';
+    var srcLabel = isLive ? t('dataAccessLive') : t('dataAccessSnap');
+    var line = t('dataAccessSearchedPrefix') + ' ' + tbls + ' ' + t('dataAccessTables') + ' · ' + rows + ' ' + t('dataAccessRows') + ' (' + srcLabel;
+    if (matches > 0) line += ', ' + matches + ' ' + t('dataAccessMatches');
+    line += ')';
+    var note = da.unavailableNote ? String(da.unavailableNote).trim() : '';
+    return {
+      text: note ? (line + ' — ' + note) : line,
+      warn: Boolean(note) || (tbls === 0 && rows === 0),
+    };
+  }
+
   function detectMessageLanguage(text) {
     var s = String(text || '');
     if (/[\u1200-\u137F]/.test(s)) return 'am';
     if (/[A-Za-z]{2,}/.test(s)) return 'en';
-    return memPrefs.voiceLang === 'en' ? 'en' : 'am';
+    if (memPrefs.voiceLang === 'en') return 'en';
+    if (memPrefs.voiceLang === 'am') return 'am';
+    return memPrefs.language === 'am' ? 'am' : 'en';
   }
 
   function pickSpeechVoice(targetLang) {
@@ -1676,14 +1822,27 @@
     try {
       if (!window.speechSynthesis) {
         stopSpeaking();
+        memVoiceStatusKind = 'error';
+        memVoiceStatusText = t('ttsUnsupported');
         renderMainArea();
         return;
       }
+      ensureVoicesChangedHook();
       window.speechSynthesis.cancel();
       var targetLang = lang === 'am' ? 'am' : 'en';
+      var matchedVoice = pickSpeechVoice(targetLang);
+      if (targetLang === 'am' && !matchedVoice) {
+        var amStatus = hasAmharicTtsVoice();
+        if (amStatus === false) {
+          memVoiceStatusKind = 'error';
+          memVoiceStatusText = t('amVoiceMissing');
+          stopSpeaking();
+          renderMainArea();
+          return;
+        }
+      }
       var u = new SpeechSynthesisUtterance(String(text || '').slice(0, 1200));
       u.lang = targetLang === 'am' ? 'am-ET' : 'en-US';
-      var matchedVoice = pickSpeechVoice(targetLang);
       if (matchedVoice) {
         u.voice = matchedVoice;
         if (matchedVoice.lang) u.lang = matchedVoice.lang;
@@ -1700,6 +1859,10 @@
         if (memSpeakingMsgId === msgId) {
           memSpeakingMsgId = '';
           memSpeechPaused = false;
+          if (targetLang === 'am' && hasAmharicTtsVoice() === false) {
+            memVoiceStatusKind = 'error';
+            memVoiceStatusText = t('amVoiceMissing');
+          }
           renderMainArea();
         }
       };
@@ -1944,6 +2107,7 @@
     removeVoiceOverlayDom();
     if (!panelEl || !memVoiceModeOpen) return;
 
+    var isBusy = memVoicePhase === 'processing' || memVoicePhase === 'transcribing' || memVoicePhase === 'answering';
     var ov = el('div', { id: 'tb-ai-voice-ov', className: 'tb-ai-vo-ov', role: 'dialog', 'aria-label': t('vmTitle') });
 
     // Top row
@@ -1952,10 +2116,10 @@
       type: 'button',
       className: 'tb-ai-vo-lang',
       title: t('micLangTitle'),
-      disabled: memVoicePhase === 'processing',
-    }, memPrefs.voiceLang === 'en' ? 'EN · English' : 'አማ · አማርኛ');
+      disabled: isBusy,
+    }, voiceLangBadgeLabel(memPrefs.voiceLang));
     langBtn.onclick = function () {
-      var nextVL = memPrefs.voiceLang === 'en' ? 'am' : 'en';
+      var nextVL = nextVoiceLang(memPrefs.voiceLang);
       memPrefs.voiceLang = nextVL;
       try { savePreferences({ voiceLang: nextVL }, ''); } catch (ePref) {}
       if (memVoiceModeOpen) renderVoiceOverlay();
@@ -1968,49 +2132,107 @@
     top.appendChild(closeBtn);
     ov.appendChild(top);
 
-    // Center animated orb stage
+    // Center stage
     var center = el('div', { className: 'tb-ai-vo-center' });
-    var stage = el('div', { className: 'tb-ai-vo-stage ' + memVoicePhase });
-    stage.appendChild(el('div', { className: 'tb-ai-vo-ring r2' }));
-    stage.appendChild(el('div', { className: 'tb-ai-vo-ring r1' }));
-    var orb = el('div', { id: 'tb-ai-vo-orb', className: 'tb-ai-vo-orb ' + memVoicePhase });
-    if (memVoicePhase === 'processing') {
-      orb.appendChild(el('div', { className: 'tb-ai-vo-spinner' }));
-      orb.appendChild(svgIcon('voice', 32));
-    } else if (memVoicePhase === 'error') {
-      orb.appendChild(svgIcon('close', 32));
+    var editTextareaEl = null;
+
+    if (memVoicePhase === 'review') {
+      center.appendChild(el('div', { className: 'tb-ai-vo-status' }, t('vmReviewTitle')));
+      center.appendChild(el('div', { className: 'tb-ai-vo-hint' }, t('vmReviewHint')));
+      var editWrap = el('div', { className: 'tb-ai-vo-edit-wrap' });
+      editTextareaEl = el('textarea', {
+        id: 'tb-ai-vo-edit',
+        className: 'tb-ai-vo-edit',
+        placeholder: t('vmReviewPlaceholder'),
+        rows: '4',
+      });
+      editTextareaEl.value = memVoiceTranscript || '';
+      editTextareaEl.oninput = function () {
+        memVoiceTranscript = editTextareaEl.value;
+      };
+      editTextareaEl.onkeydown = function (ev) {
+        if (ev.key === 'Enter' && !ev.shiftKey) {
+          ev.preventDefault();
+          submitReviewedVoiceTranscript(editTextareaEl.value);
+        }
+      };
+      editWrap.appendChild(editTextareaEl);
+      center.appendChild(editWrap);
     } else {
-      orb.appendChild(svgIcon('voice', 36));
-    }
-    stage.appendChild(orb);
-    center.appendChild(stage);
+      var stageCls = isBusy ? 'processing' : memVoicePhase;
+      var stage = el('div', { className: 'tb-ai-vo-stage ' + stageCls });
+      stage.appendChild(el('div', { className: 'tb-ai-vo-ring r2' }));
+      stage.appendChild(el('div', { className: 'tb-ai-vo-ring r1' }));
+      var orb = el('div', { id: 'tb-ai-vo-orb', className: 'tb-ai-vo-orb ' + stageCls });
+      if (isBusy) {
+        orb.appendChild(el('div', { className: 'tb-ai-vo-spinner' }));
+        orb.appendChild(svgIcon('voice', 32));
+      } else if (memVoicePhase === 'error') {
+        orb.appendChild(svgIcon('close', 32));
+      } else {
+        orb.appendChild(svgIcon('voice', 36));
+      }
+      stage.appendChild(orb);
+      center.appendChild(stage);
 
-    var statusText = t('vmStarting');
-    var hintText = t('vmListeningHint');
-    if (memVoicePhase === 'recording') {
-      statusText = t('vmListening');
-      hintText = t('vmListeningHint');
-    } else if (memVoicePhase === 'processing') {
-      statusText = t('vmProcessing');
-      hintText = t('vmProcessingHint');
-    } else if (memVoicePhase === 'error') {
-      statusText = t('vmErrorTitle');
-      hintText = memVoiceError || t('micError');
-    }
-    center.appendChild(el('div', { className: 'tb-ai-vo-status' }, statusText));
+      var statusText = t('vmStarting');
+      var hintText = t('vmListeningHint');
+      if (memVoicePhase === 'recording') {
+        statusText = t('vmListening');
+        hintText = t('vmListeningHint');
+      } else if (memVoicePhase === 'transcribing') {
+        statusText = t('vmTranscribing');
+        hintText = t('vmTranscribingHint');
+      } else if (memVoicePhase === 'answering') {
+        statusText = t('vmAnswering');
+        hintText = t('vmAnsweringHint');
+      } else if (memVoicePhase === 'processing') {
+        statusText = t('vmProcessing');
+        hintText = t('vmProcessingHint');
+      } else if (memVoicePhase === 'error') {
+        statusText = t('vmErrorTitle');
+        hintText = memVoiceError || t('micError');
+      }
+      center.appendChild(el('div', { className: 'tb-ai-vo-status' }, statusText));
 
-    if (memVoicePhase === 'recording' || memVoicePhase === 'starting') {
-      center.appendChild(el('div', { id: 'tb-ai-vo-timer', className: 'tb-ai-vo-timer' }, formatVoiceTimer(memVoiceSeconds) + ' / 01:00'));
+      if (memVoicePhase === 'recording' || memVoicePhase === 'starting') {
+        center.appendChild(el('div', { id: 'tb-ai-vo-timer', className: 'tb-ai-vo-timer' }, formatVoiceTimer(memVoiceSeconds) + ' / 01:00'));
+      }
+      center.appendChild(el('div', { className: 'tb-ai-vo-hint' + (memVoicePhase === 'error' ? ' error' : '') }, hintText));
     }
-    center.appendChild(el('div', { className: 'tb-ai-vo-hint' + (memVoicePhase === 'error' ? ' error' : '') }, hintText));
     ov.appendChild(center);
 
     // Bottom thumb-friendly action bar
     var actions = el('div', { className: 'tb-ai-vo-actions' });
-    if (memVoicePhase === 'error') {
-      var errCloseBtn = el('button', { type: 'button', className: 'tb-ai-vo-btn cancel' }, t('close'));
-      errCloseBtn.onclick = function () { closeVoiceModeOverlay(); };
-      actions.appendChild(errCloseBtn);
+    if (memVoicePhase === 'review') {
+      var againBtn = el('button', { type: 'button', className: 'tb-ai-vo-btn cancel' });
+      againBtn.appendChild(svgIcon('voice', 15));
+      againBtn.appendChild(el('span', null, t('vmRecordAgain')));
+      againBtn.onclick = function () { startGeminiVoiceMode(); };
+      actions.appendChild(againBtn);
+
+      var revCancelBtn = el('button', { type: 'button', className: 'tb-ai-vo-btn cancel' }, t('cancel'));
+      revCancelBtn.onclick = function () { closeVoiceModeOverlay(); };
+      actions.appendChild(revCancelBtn);
+
+      var revSendBtn = el('button', { type: 'button', className: 'tb-ai-vo-btn send' });
+      revSendBtn.appendChild(svgIcon('send', 16));
+      revSendBtn.appendChild(el('span', null, t('vmSendQuestion')));
+      revSendBtn.onclick = function () {
+        var finalTxt = editTextareaEl ? editTextareaEl.value : memVoiceTranscript;
+        submitReviewedVoiceTranscript(finalTxt);
+      };
+      actions.appendChild(revSendBtn);
+    } else if (memVoicePhase === 'error') {
+      var typeBtn = el('button', { type: 'button', className: 'tb-ai-vo-btn cancel' }, t('vmTypeInstead'));
+      typeBtn.onclick = function () {
+        closeVoiceModeOverlay();
+        setTimeout(function () {
+          var c = document.getElementById('tb-ai-composer');
+          if (c && typeof c.focus === 'function') c.focus();
+        }, 50);
+      };
+      actions.appendChild(typeBtn);
 
       var retryBtn = el('button', { type: 'button', className: 'tb-ai-vo-btn send' });
       retryBtn.appendChild(svgIcon('voice', 17));
@@ -2029,7 +2251,7 @@
         };
         actions.appendChild(fbBtn);
       }
-    } else if (memVoicePhase === 'processing') {
+    } else if (isBusy) {
       var procCancel = el('button', { type: 'button', className: 'tb-ai-vo-btn cancel' }, t('cancel'));
       procCancel.onclick = function () { closeVoiceModeOverlay(); };
       actions.appendChild(procCancel);
@@ -2045,13 +2267,25 @@
         className: 'tb-ai-vo-btn send',
         disabled: memVoicePhase !== 'recording',
       });
-      sendBtn.appendChild(svgIcon('send', 16));
+      sendBtn.appendChild(svgIcon('check', 16));
       sendBtn.appendChild(el('span', null, t('vmSendBtn')));
       sendBtn.onclick = function () { finishAndSendVoiceRecording(); };
       actions.appendChild(sendBtn);
     }
     ov.appendChild(actions);
     panelEl.appendChild(ov);
+
+    if (editTextareaEl) {
+      setTimeout(function () {
+        try {
+          editTextareaEl.focus();
+          var endPos = editTextareaEl.value.length;
+          if (typeof editTextareaEl.setSelectionRange === 'function') {
+            editTextareaEl.setSelectionRange(endPos, endPos);
+          }
+        } catch (eF) {}
+      }, 60);
+    }
   }
 
   function startAudioLevelMeter(stream) {
@@ -2086,6 +2320,99 @@
     } catch (eAc) {}
   }
 
+  function applyVoiceChatReply(res, fallbackTranscript) {
+    var transcript = String((res.data && res.data.transcript) || fallbackTranscript || '').trim() || '[Voice message]';
+    var replyText = String(res.data.reply || '').trim();
+    var nowIso = new Date().toISOString();
+    if (res.data.conversation) {
+      memConversationId = res.data.conversation.id || memConversationId;
+      memConversationTitle = res.data.conversation.title || memConversationTitle;
+    }
+    var uId = res.data.userMessageId || ('msg_u_' + Date.now());
+    var aId = res.data.assistantMessageId || ('msg_a_' + Date.now());
+    memHistory.push(
+      { id: uId, role: 'user', text: transcript, timestamp: nowIso },
+      { id: aId, role: 'assistant', text: replyText, timestamp: nowIso, dataAccess: res.data.dataAccess || null }
+    );
+    if (memHistory.length > 60) memHistory = memHistory.slice(-60);
+    if (res.data.storageMode === 'device') memStorageMode = 'device';
+    if (memStorageMode === 'device') {
+      var savedLocal = localUpsertConversation(memConversationId, memConversationTitle || transcript, res.data.language || memPrefs.language, memHistory);
+      memConversationId = savedLocal.id;
+      memConversationTitle = savedLocal.title;
+    }
+    closeVoiceModeOverlay();
+    memView = 'chat';
+    renderAppShell();
+    loadConversations('');
+    if (memPrefs.voiceOutputEnabled) {
+      speakText(replyText, aId);
+    }
+  }
+
+  function submitReviewedVoiceTranscript(rawText) {
+    var spokenText = String(rawText || '').trim();
+    if (!spokenText) return;
+    memVoiceSeq += 1;
+    var runSeq = memVoiceSeq;
+    memVoiceCancelled = false;
+    memVoiceTranscript = spokenText;
+    memVoicePhase = 'answering';
+    renderVoiceOverlay();
+
+    var detectedLang = detectMessageLanguage(spokenText);
+    var meta = getClientMeta();
+    var waitReady = (meta && typeof meta.waitForSyncReady === 'function' && !(meta.totalTables > 0))
+      ? meta.waitForSyncReady(600).catch(function () { return null; })
+      : Promise.resolve(null);
+
+    waitReady.then(function () {
+      if (runSeq !== memVoiceSeq || memVoiceCancelled) return null;
+      var built = buildSnapshotAndDiagnostics(spokenText);
+      return fetchApi('/api/admin-ai/chat', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({
+          message: spokenText,
+          scope: 'all',
+          language: detectedLang,
+          voiceLang: memPrefs.voiceLang,
+          conversationId: memConversationId || undefined,
+          context: built.snap,
+          appDiagnostics: built.diag,
+          history: memHistory.slice(-8).map(function (m) {
+            return { role: m.role, text: m.text };
+          }),
+        }),
+      });
+    })
+      .then(function (chatResp) {
+        if (!chatResp || runSeq !== memVoiceSeq || memVoiceCancelled) return null;
+        return parseJsonResponse(chatResp);
+      })
+      .then(function (res) {
+        if (!res || runSeq !== memVoiceSeq || memVoiceCancelled) return;
+        if (handleUnauthorized(res.status, res.data && res.data.error)) {
+          closeVoiceModeOverlay();
+          return;
+        }
+        if (!res.ok || !res.data || !res.data.ok || !res.data.reply) {
+          memVoicePhase = 'error';
+          memVoiceError = (res.data && (res.data.error || res.data.message)) || ('AI server returned HTTP ' + res.status + '.');
+          renderVoiceOverlay();
+          return;
+        }
+        applyVoiceChatReply(res, spokenText);
+      })
+      .catch(function (err) {
+        if (runSeq !== memVoiceSeq || memVoiceCancelled) return;
+        var detail = (err && err.message) ? (' (' + scrubAiClientDiag(err.message, 80) + ')') : '';
+        memVoicePhase = 'error';
+        memVoiceError = t('netErr') + detail;
+        renderVoiceOverlay();
+      });
+  }
+
   function sendRecordedVoiceBlob(blob, rawMime, runSeq) {
     if (runSeq !== memVoiceSeq || memVoiceCancelled) return;
     if (!blob || blob.size < 450) {
@@ -2113,119 +2440,50 @@
         return;
       }
       var cleanMime = String(rawMime || blob.type || 'audio/webm').split(';')[0].trim().toLowerCase() || 'audio/webm';
-      var meta = getClientMeta();
-      var waitReady = (meta && typeof meta.waitForSyncReady === 'function' && !(meta.totalTables > 0))
-        ? meta.waitForSyncReady(600).catch(function () { return null; })
-        : Promise.resolve(null);
-
-      waitReady.then(function () {
-        if (runSeq !== memVoiceSeq || memVoiceCancelled) return null;
-        // Step 1: Transcribe audio first so we can search ALL loaded tables/rows for the exact spoken name/balance/sale/paid query!
-        return fetchApi('/api/admin-ai/voice-chat', {
-          method: 'POST',
-          headers: authHeaders(true),
-          body: JSON.stringify({
-            audioBase64: audioBase64,
-            mimeType: cleanMime,
-            transcribeOnly: true,
-            scope: 'all',
-            voiceLang: memPrefs.voiceLang,
-            language: memPrefs.voiceLang,
-          }),
-        });
+      // Step 1: Transcribe audio first so the user can review & edit before sending to AI!
+      fetchApi('/api/admin-ai/voice-chat', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({
+          audioBase64: audioBase64,
+          mimeType: cleanMime,
+          transcribeOnly: true,
+          scope: 'all',
+          voiceLang: memPrefs.voiceLang,
+          language: memPrefs.voiceLang === 'auto' ? memPrefs.language : memPrefs.voiceLang,
+        }),
       })
         .then(function (resp) {
           if (!resp || runSeq !== memVoiceSeq || memVoiceCancelled) return null;
           return parseJsonResponse(resp);
         })
         .then(function (trRes) {
-          if (!trRes || runSeq !== memVoiceSeq || memVoiceCancelled) return null;
+          if (!trRes || runSeq !== memVoiceSeq || memVoiceCancelled) return;
           if (handleUnauthorized(trRes.status, trRes.data && trRes.data.error)) {
             closeVoiceModeOverlay();
-            return null;
+            return;
           }
           if (trRes.status === 404 && memBackendMode === 'supabase-edge') {
             memVoicePhase = 'error';
             memVoiceError = t('vmEndpointMissing');
             renderVoiceOverlay();
-            return null;
+            return;
           }
           // Backward compatibility: if an older backend ignored transcribeOnly and already returned reply
           if (trRes.ok && trRes.data && trRes.data.ok && trRes.data.reply) {
-            return trRes;
+            applyVoiceChatReply(trRes, trRes.data.transcript || '');
+            return;
           }
           if (!trRes.ok || !trRes.data || !trRes.data.ok || !trRes.data.transcript) {
             memVoicePhase = 'error';
             memVoiceError = (trRes.data && (trRes.data.error || trRes.data.message)) || ('AI server returned HTTP ' + trRes.status + '.');
             renderVoiceOverlay();
-            return null;
-          }
-          // Step 2: Search ALL tables, customers, Romainbalce, sales, paid data, and appDiagnostics with the REAL transcript!
-          var spokenText = String(trRes.data.transcript || '').trim();
-          var detectedLang = trRes.data.language || detectMessageLanguage(spokenText);
-          var built = buildSnapshotAndDiagnostics(spokenText);
-          return fetchApi('/api/admin-ai/chat', {
-            method: 'POST',
-            headers: authHeaders(true),
-            body: JSON.stringify({
-              message: spokenText,
-              scope: 'all',
-              language: detectedLang,
-              voiceLang: memPrefs.voiceLang,
-              conversationId: memConversationId || undefined,
-              context: built.snap,
-              appDiagnostics: built.diag,
-              history: memHistory.slice(-8).map(function (m) {
-                return { role: m.role, text: m.text };
-              }),
-            }),
-          })
-            .then(function (chatResp) {
-              if (!chatResp || runSeq !== memVoiceSeq || memVoiceCancelled) return null;
-              return parseJsonResponse(chatResp).then(function (parsed) {
-                if (parsed && parsed.data && !parsed.data.transcript) parsed.data.transcript = spokenText;
-                return parsed;
-              });
-            });
-        })
-        .then(function (res) {
-          if (!res || runSeq !== memVoiceSeq || memVoiceCancelled) return;
-          if (handleUnauthorized(res.status, res.data && res.data.error)) {
-            closeVoiceModeOverlay();
             return;
           }
-          if (!res.ok || !res.data || !res.data.ok || !res.data.reply) {
-            memVoicePhase = 'error';
-            memVoiceError = (res.data && (res.data.error || res.data.message)) || ('AI server returned HTTP ' + res.status + '.');
-            renderVoiceOverlay();
-            return;
-          }
-          var transcript = String(res.data.transcript || '').trim() || '[Voice message]';
-          var replyText = String(res.data.reply || '').trim();
-          var nowIso = new Date().toISOString();
-          if (res.data.conversation) {
-            memConversationId = res.data.conversation.id || memConversationId;
-            memConversationTitle = res.data.conversation.title || memConversationTitle;
-          }
-          var uId = res.data.userMessageId || ('msg_u_' + Date.now());
-          var aId = res.data.assistantMessageId || ('msg_a_' + Date.now());
-          memHistory.push(
-            { id: uId, role: 'user', text: transcript, timestamp: nowIso },
-            { id: aId, role: 'assistant', text: replyText, timestamp: nowIso }
-          );
-          if (memHistory.length > 60) memHistory = memHistory.slice(-60);
-          if (res.data.storageMode === 'device') memStorageMode = 'device';
-          if (memStorageMode === 'device') {
-            var savedLocal = localUpsertConversation(memConversationId, memConversationTitle || transcript, res.data.language || memPrefs.language, memHistory);
-            memConversationId = savedLocal.id;
-            memConversationTitle = savedLocal.title;
-          }
-          closeVoiceModeOverlay();
-          memView = 'chat';
-          renderAppShell();
-          loadConversations('');
-          // Automatically speak the AI answer in Gemini Voice style
-          speakText(replyText, aId);
+          memVoiceTranscript = String(trRes.data.transcript || '').trim();
+          memVoiceDetectedLang = trRes.data.language || detectMessageLanguage(memVoiceTranscript);
+          memVoicePhase = 'review';
+          renderVoiceOverlay();
         })
         .catch(function (err) {
           if (runSeq !== memVoiceSeq || memVoiceCancelled) return;
@@ -2251,7 +2509,7 @@
     }
     var runSeq = memVoiceSeq;
     var rec = memMediaRecorder;
-    memVoicePhase = 'processing';
+    memVoicePhase = 'transcribing';
     memVoiceRecording = false;
     memVoiceCancelled = false;
     if (memVoiceTimer) {
@@ -2281,7 +2539,6 @@
       rec.onstop = dispatchBlob;
       if (rec.state !== 'inactive') {
         rec.stop();
-        // Safety fallback in case a mobile browser skips onstop
         setTimeout(dispatchBlob, 1200);
       } else {
         dispatchBlob();
@@ -2549,7 +2806,7 @@
             memPrefs.language = p.language === 'am' ? 'am' : 'en';
             memPrefs.voiceInputEnabled = p.voiceInputEnabled !== false;
             memPrefs.voiceOutputEnabled = Boolean(p.voiceOutputEnabled);
-            memPrefs.voiceLang = p.voiceLang === 'en' ? 'en' : 'am';
+            memPrefs.voiceLang = normalizeVoiceLang(p.voiceLang);
             memPrefs.voiceRate = Number(p.voiceRate) || 1;
             saveCachedLang(memPrefs.language);
           }
@@ -2781,19 +3038,38 @@
     else if (memView === 'reports') renderDailyReportsView();
     else if (memView === 'voice') renderVoiceSettingsView();
     else if (memView === 'language') renderLanguageView();
-    else renderChatView();
+    else {
+      renderChatView();
+      if (memVoiceRecording || memVoiceStatusText) updateVoiceUiInPlace();
+    }
   }
 
   // ---- View 1: Chat ----
   function renderChatView() {
     var roBar = el('div', { className: 'tb-ai-ro-bar' });
+    var roLeft = el('div', { style: 'display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;' });
     var roTag = el('span', { className: 'tb-ai-ro-tag' });
     roTag.appendChild(el('span', { className: 'tb-ai-ro-dot' }));
     roTag.appendChild(el('span', null, t('roLabel')));
-    roBar.appendChild(roTag);
+    roLeft.appendChild(roTag);
 
     var unifiedBadge = el('span', { className: 'tb-ai-badge', style: 'background:#F0FDF4;color:#166534;border-color:#BBF7D0;' }, t('scopeAllUnified'));
-    roBar.appendChild(unifiedBadge);
+    roLeft.appendChild(unifiedBadge);
+    roBar.appendChild(roLeft);
+
+    var autoSpkBtn = el('button', {
+      type: 'button',
+      className: 'tb-ai-ro-toggle' + (memPrefs.voiceOutputEnabled ? ' on' : ''),
+      'aria-pressed': memPrefs.voiceOutputEnabled ? 'true' : 'false',
+    });
+    autoSpkBtn.appendChild(svgIcon('speaker', 12));
+    autoSpkBtn.appendChild(el('span', null, t('autoSpeakLbl') + ': ' + (memPrefs.voiceOutputEnabled ? t('on') : t('off'))));
+    autoSpkBtn.onclick = function () {
+      var nextAuto = !memPrefs.voiceOutputEnabled;
+      if (!nextAuto && memSpeakingMsgId) stopSpeaking();
+      savePreferences({ voiceOutputEnabled: nextAuto }, '');
+    };
+    roBar.appendChild(autoSpkBtn);
     mainAreaEl.appendChild(roBar);
 
     var body = el('div', { className: 'tb-ai-body' });
@@ -2810,6 +3086,13 @@
         var bubble = el('div', { className: 'tb-ai-msg ' + (item.role === 'user' ? 'tb-ai-msg-user' : 'tb-ai-msg-ai') }, item.text);
         wrap.appendChild(bubble);
 
+        if (item.role === 'assistant' && item.dataAccess) {
+          var cov = formatDataAccessCaption(item.dataAccess);
+          if (cov && cov.text) {
+            wrap.appendChild(el('div', { className: 'tb-ai-cov-note' + (cov.warn ? ' warn' : '') }, cov.text));
+          }
+        }
+
         var metaBar = el('div', { className: 'tb-ai-msg-meta' });
         if (item.timestamp) metaBar.appendChild(el('span', { className: 'tb-ai-msg-time' }, fmtDateTime(item.timestamp)));
 
@@ -2822,11 +3105,25 @@
           metaBar.appendChild(bmBtn);
 
           var isSpk = memSpeakingMsgId === item.id;
-          var spkBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn' + (isSpk ? ' active' : '') });
-          spkBtn.appendChild(svgIcon(isSpk ? 'stop' : 'speaker', 12));
-          spkBtn.appendChild(el('span', null, isSpk ? t('stop') : t('listen')));
-          spkBtn.onclick = function () { speakText(item.text, item.id); };
-          metaBar.appendChild(spkBtn);
+          if (isSpk) {
+            var pauseBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn active' });
+            pauseBtn.appendChild(svgIcon(memSpeechPaused ? 'play' : 'pause', 12));
+            pauseBtn.appendChild(el('span', null, memSpeechPaused ? t('resume') : t('pause')));
+            pauseBtn.onclick = togglePauseResumeSpeech;
+            metaBar.appendChild(pauseBtn);
+
+            var stopBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn active' });
+            stopBtn.appendChild(svgIcon('stop', 12));
+            stopBtn.appendChild(el('span', null, t('stop')));
+            stopBtn.onclick = function () { stopSpeaking(); renderMainArea(); };
+            metaBar.appendChild(stopBtn);
+          } else {
+            var spkBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn' });
+            spkBtn.appendChild(svgIcon('speaker', 12));
+            spkBtn.appendChild(el('span', null, t('listen')));
+            spkBtn.onclick = function () { speakText(item.text, item.id); };
+            metaBar.appendChild(spkBtn);
+          }
 
           var cpBtn = el('button', { type: 'button', className: 'tb-ai-mini-btn' });
           cpBtn.appendChild(svgIcon('copy', 12));
@@ -2874,6 +3171,30 @@
     }
     mainAreaEl.appendChild(chips);
 
+    if (memSpeakingMsgId) {
+      var spkBar = el('div', { className: 'tb-ai-spk-bar' });
+      var spkLeft = el('span', { style: 'display:inline-flex;align-items:center;gap:6px;' });
+      spkLeft.appendChild(svgIcon('speaker', 14));
+      spkLeft.appendChild(el('span', null, memSpeechPaused ? t('speechPaused') : t('speakingNow')));
+      spkBar.appendChild(spkLeft);
+
+      var spkCtrls = el('span', { style: 'display:inline-flex;align-items:center;gap:6px;' });
+      var barPR = el('button', { type: 'button', className: 'tb-ai-mini-btn active' });
+      barPR.appendChild(svgIcon(memSpeechPaused ? 'play' : 'pause', 12));
+      barPR.appendChild(el('span', null, memSpeechPaused ? t('resume') : t('pause')));
+      barPR.onclick = togglePauseResumeSpeech;
+      spkCtrls.appendChild(barPR);
+
+      var barStop = el('button', { type: 'button', className: 'tb-ai-mini-btn' });
+      barStop.appendChild(svgIcon('stop', 12));
+      barStop.appendChild(el('span', null, t('stop')));
+      barStop.onclick = function () { stopSpeaking(); renderMainArea(); };
+      spkCtrls.appendChild(barStop);
+
+      spkBar.appendChild(spkCtrls);
+      mainAreaEl.appendChild(spkBar);
+    }
+
     var voiceBar = el('div', { id: 'tb-ai-voice-bar', className: 'tb-ai-voice-bar', style: 'display:none;' });
     mainAreaEl.appendChild(voiceBar);
 
@@ -2890,13 +3211,13 @@
       var vLangBtn = el('button', {
         type: 'button',
         className: 'tb-ai-mini-btn',
-        style: 'min-width:34px;height:44px;justify-content:center;font-weight:700;padding:4px 6px;',
+        style: 'min-width:44px;height:44px;justify-content:center;font-weight:700;padding:4px 6px;',
         title: t('micLangTitle'),
         'aria-label': t('micLangTitle'),
-      }, memPrefs.voiceLang === 'en' ? 'EN' : 'አማ');
+      }, voiceLangShortLabel(memPrefs.voiceLang));
       vLangBtn.onclick = function () {
         if (memVoiceRecording) stopRecording(true);
-        var nextVL = memPrefs.voiceLang === 'en' ? 'am' : 'en';
+        var nextVL = nextVoiceLang(memPrefs.voiceLang);
         var draft = String(inp.value || '');
         savePreferences({ voiceLang: nextVL }, '');
         var afterInp = document.getElementById('tb-ai-composer');
@@ -3355,17 +3676,19 @@
       savePreferences({ voiceOutputEnabled: !memPrefs.voiceOutputEnabled }, t('voiceSaved'));
     });
 
-    // Voice language selector
+    // Voice language selector (Auto | Amharic | English)
+    ensureVoicesChangedHook();
     var vlCard = el('div', { className: 'tb-ai-card' });
     vlCard.appendChild(el('div', { className: 'tb-ai-card-title' }, t('voiceLangLbl')));
-    var vlGrid = el('div', { className: 'tb-ai-opt-grid', style: 'margin-top:4px;' });
+    var vlGrid = el('div', { className: 'tb-ai-opt-grid-3', style: 'margin-top:4px;' });
     var vLangs = [
-      { code: 'am', name: 'አማርኛ (Amharic)', sub: 'am-ET' },
+      { code: 'auto', name: t('voiceAutoName'), sub: t('voiceAutoSub') },
+      { code: 'am', name: 'አማርኛ', sub: 'am-ET' },
       { code: 'en', name: 'English', sub: 'en-US' },
     ];
     for (var vi = 0; vi < vLangs.length; vi++) {
       (function (vl) {
-        var opt = el('button', { type: 'button', className: 'tb-ai-opt-card' + (memPrefs.voiceLang === vl.code ? ' active' : '') });
+        var opt = el('button', { type: 'button', className: 'tb-ai-opt-card' + (normalizeVoiceLang(memPrefs.voiceLang) === vl.code ? ' active' : '') });
         opt.appendChild(el('div', { className: 'tb-ai-card-title' }, vl.name));
         opt.appendChild(el('div', { className: 'tb-ai-card-meta' }, vl.sub));
         opt.onclick = function () { savePreferences({ voiceLang: vl.code }, t('voiceSaved')); };
@@ -3374,6 +3697,18 @@
     }
     vlCard.appendChild(vlGrid);
     view.appendChild(vlCard);
+
+    // Device SpeechSynthesis Amharic voice availability check
+    if (!window.speechSynthesis) {
+      view.appendChild(el('div', { className: 'tb-ai-warn-box' }, t('ttsUnsupported')));
+    } else {
+      var amVoiceState = hasAmharicTtsVoice();
+      if (amVoiceState === true) {
+        view.appendChild(el('div', { className: 'tb-ai-ok-box' }, t('amVoiceReady')));
+      } else if (amVoiceState === false) {
+        view.appendChild(el('div', { className: 'tb-ai-warn-box' }, t('amVoiceMissing')));
+      }
+    }
 
     // Speech playback speed & controls
     var spCard = el('div', { className: 'tb-ai-card' });
@@ -3405,12 +3740,15 @@
     testBtn.appendChild(svgIcon('speaker', 15));
     testBtn.appendChild(el('span', null, t('voiceTestBtn')));
     testBtn.onclick = function () {
-      speakText(memPrefs.voiceLang === 'am' ? t('voiceTestAm') : t('voiceTestEn'), 'voice_test');
+      var testAm = memPrefs.voiceLang === 'am' || (memPrefs.voiceLang === 'auto' && memPrefs.language === 'am');
+      speakText(testAm ? t('voiceTestAm') : t('voiceTestEn'), 'voice_test');
     };
     ctrlRow.appendChild(testBtn);
 
     if (memSpeakingMsgId) {
-      var pBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn' }, memSpeechPaused ? t('resume') : t('pause'));
+      var pBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn' });
+      pBtn.appendChild(svgIcon(memSpeechPaused ? 'play' : 'pause', 14));
+      pBtn.appendChild(el('span', null, memSpeechPaused ? t('resume') : t('pause')));
       pBtn.onclick = togglePauseResumeSpeech;
       ctrlRow.appendChild(pBtn);
 
@@ -3422,6 +3760,9 @@
     }
     spCard.appendChild(ctrlRow);
     view.appendChild(spCard);
+
+    // Free-tier architecture notice
+    view.appendChild(el('div', { className: 'tb-ai-card', style: 'background:#F8FAFC;' }, t('freeTierNote')));
 
     mainAreaEl.appendChild(view);
   }
@@ -3451,7 +3792,7 @@
         card.appendChild(top);
         card.appendChild(el('div', { className: 'tb-ai-card-preview' }, lg.sub));
         card.onclick = function () {
-          savePreferences({ language: lg.code, voiceLang: lg.code }, STRINGS[lg.code].langSaved);
+          savePreferences({ language: lg.code }, STRINGS[lg.code].langSaved);
         };
         grid.appendChild(card);
       })(langs[i]);
@@ -3688,6 +4029,7 @@
           role: 'assistant',
           text: res.data.reply,
           timestamp: new Date().toISOString(),
+          dataAccess: res.data.dataAccess || null,
         });
         if (memHistory.length > 60) memHistory = memHistory.slice(-60);
         if (res.data.storageMode === 'device') memStorageMode = 'device';
@@ -3876,7 +4218,7 @@
             memPrefs.language = p.language === 'am' ? 'am' : 'en';
             memPrefs.voiceInputEnabled = p.voiceInputEnabled !== false;
             memPrefs.voiceOutputEnabled = Boolean(p.voiceOutputEnabled);
-            memPrefs.voiceLang = p.voiceLang === 'en' ? 'en' : 'am';
+            memPrefs.voiceLang = normalizeVoiceLang(p.voiceLang);
             memPrefs.voiceRate = Number(p.voiceRate) || 1;
             saveCachedLang(memPrefs.language);
           }
