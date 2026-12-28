@@ -119,7 +119,7 @@ const AUTH_FAIL_LIMIT = 8; // failed attempts per 5 minutes
 const AUTH_FAIL_WINDOW_MS = 5 * 60 * 1000;
 const MAX_MESSAGE_CHARS = 2000;
 const MAX_HISTORY_TURNS = 10;
-const MAX_CONTEXT_BYTES = 28 * 1024;
+const MAX_CONTEXT_BYTES = 36 * 1024;
 const MAX_CONTEXT_ROWS = 40;
 const MAX_CONTEXT_COLS = 18;
 const MODEL_ID = 'gemini-helium';
@@ -686,14 +686,16 @@ function sanitizeClientContext(
   isAdmin: boolean,
   rawAppDiagnostics?: unknown,
 ): Record<string, unknown> {
-  const requestedScope = (scope === 'table_sample' || scope === 'sample') ? 'table_sample' : (scope === 'activity' ? 'activity' : 'summary');
-  const safeScope = requestedScope === 'activity' && !isAdmin ? 'summary' : requestedScope;
+  const requestedScope = scope === 'summary'
+    ? 'summary'
+    : ((scope === 'table_sample' || scope === 'sample') ? 'table_sample' : (scope === 'activity' ? 'activity' : 'all'));
+  const safeScope = requestedScope === 'activity' && !isAdmin ? 'all' : requestedScope;
   const result: Record<string, unknown> = {
     accessMode: 'READ_ONLY',
     privacyScope: safeScope,
   };
 
-  if (safeScope === 'activity' && isAdmin) {
+  if ((safeScope === 'activity' || safeScope === 'all') && isAdmin) {
     const act = deps.getReadOnlyActivitySnapshot();
     const sec = deps.getReadOnlySecuritySnapshot();
     result.workspaceStats = {
@@ -753,9 +755,9 @@ function sanitizeClientContext(
     }).filter(Boolean);
   }
 
-  // Only include PII-redacted row samples if admin explicitly opted into table_sample scope
-  if (safeScope === 'table_sample' && Array.isArray(src.sampleRows)) {
-    result.sampleRows = src.sampleRows.slice(0, MAX_CONTEXT_ROWS).map((row) => {
+  // Include PII-redacted row samples in unified 'all' or explicit 'table_sample' mode
+  if ((safeScope === 'table_sample' || safeScope === 'all') && Array.isArray(src.sampleRows)) {
+    result.sampleRows = src.sampleRows.slice(0, 25).map((row) => {
       if (!row || typeof row !== 'object') return null;
       const rObj = row as Record<string, unknown>;
       const cleaned: Record<string, string> = {};
@@ -773,6 +775,8 @@ function sanitizeClientContext(
   }
 
   if (Array.isArray(src.tablesSummary)) {
+    const optNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+    const optStr = (v: unknown) => (typeof v === 'string' && v.trim() ? redactSensitiveText(v, 48) : undefined);
     result.tablesSummary = src.tablesSummary.slice(0, 30).map((tb) => {
       if (!tb || typeof tb !== 'object') return null;
       const t = tb as Record<string, unknown>;
@@ -781,9 +785,62 @@ function sanitizeClientContext(
         folder: redactSensitiveText(t.folder, 40),
         rowCount: Number.isFinite(Number(t.rowCount)) ? Math.max(0, Math.floor(Number(t.rowCount))) : 0,
         colCount: Number.isFinite(Number(t.colCount)) ? Math.max(0, Math.floor(Number(t.colCount))) : 0,
-        balanceColumn: typeof t.balanceColumn === 'string' && t.balanceColumn ? redactSensitiveText(t.balanceColumn, 48) : undefined,
+        balanceColumn: optStr(t.balanceColumn),
+        balanceTotal: optNum(t.balanceTotal),
+        paidColumn: optStr(t.paidColumn),
+        paidTotal: optNum(t.paidTotal),
+        salesColumn: optStr(t.salesColumn),
+        salesTotal: optNum(t.salesTotal),
+        todayRowCount: optNum(t.todayRowCount),
       };
     }).filter(Boolean);
+  }
+
+  if (Array.isArray(src.todayRows) && src.todayRows.length > 0) {
+    result.todayRows = src.todayRows.slice(0, 12).map((tr) => {
+      if (!tr || typeof tr !== 'object') return null;
+      const m = tr as Record<string, unknown>;
+      const rowSrc = (m.row && typeof m.row === 'object') ? (m.row as Record<string, unknown>) : {};
+      const cleanedRow: Record<string, string> = {};
+      Object.keys(rowSrc).slice(0, 14).forEach((k) => {
+        const cleanKey = redactSensitiveText(k, 40);
+        if (!cleanKey) return;
+        cleanedRow[cleanKey] = isSensitiveKeyName(k) ? '[MASKED]' : redactSensitiveText(rowSrc[k], 72);
+      });
+      return {
+        tableName: redactSensitiveText(m.tableName || '', 50),
+        balanceColumn: typeof m.balanceColumn === 'string' && m.balanceColumn ? redactSensitiveText(m.balanceColumn, 48) : undefined,
+        balanceValue: m.balanceValue !== undefined ? redactSensitiveText(m.balanceValue, 36) : undefined,
+        row: cleanedRow,
+      };
+    }).filter(Boolean);
+  }
+
+  if (isAdmin && src.activitySummary && typeof src.activitySummary === 'object') {
+    const a = src.activitySummary as Record<string, unknown>;
+    const num = (v: unknown) => (Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : 0);
+    result.activitySummary = {
+      periodDays: Math.min(30, Math.max(1, num(a.periodDays) || 7)),
+      appOpens: num(a.appOpens),
+      writesCount: num(a.writesCount),
+      errorCount: num(a.errorCount),
+      saveIssueCount: num(a.saveIssueCount),
+      syncIssueCount: num(a.syncIssueCount),
+      activeLast15mCount: num(a.activeLast15mCount),
+      paidOrActiveUsers: num(a.paidOrActiveUsers),
+      totalTrackedUsers: num(a.totalTrackedUsers),
+    };
+  }
+
+  if (src.totals && typeof src.totals === 'object') {
+    const totOut: Record<string, number | string> = {};
+    Object.entries(src.totals as Record<string, unknown>).slice(0, MAX_CONTEXT_COLS).forEach(([k, v]) => {
+      const ck = redactSensitiveText(k, 48);
+      if (!ck) return;
+      if (typeof v === 'number' && Number.isFinite(v)) totOut[ck] = v;
+      else if (typeof v === 'string') totOut[ck] = redactSensitiveText(v, 48);
+    });
+    result.totals = totOut;
   }
 
   if (Array.isArray(src.matchedRows) && src.matchedRows.length > 0) {
@@ -1424,17 +1481,27 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
       return;
     }
 
-    const scope = typeof req.body?.scope === 'string' ? req.body.scope : 'summary';
+    const scope = typeof req.body?.scope === 'string' ? req.body.scope : 'all';
     const sanitizedContext = sanitizeClientContext(req.body?.context, scope, deps, sess.isAdmin, req.body?.appDiagnostics);
     let contextJson = '';
     try {
       contextJson = JSON.stringify(sanitizedContext);
       if (contextJson.length > MAX_CONTEXT_BYTES) {
-        contextJson = JSON.stringify({
-          accessMode: 'READ_ONLY',
-          privacyScope: 'summary',
-          note: 'Context truncated to protect performance and privacy.',
-        });
+        delete sanitizedContext.sampleRows;
+        contextJson = JSON.stringify(sanitizedContext);
+      }
+      if (contextJson.length > MAX_CONTEXT_BYTES) {
+        delete sanitizedContext.todayRows;
+        contextJson = JSON.stringify(sanitizedContext);
+      }
+      if (contextJson.length > MAX_CONTEXT_BYTES) {
+        if (Array.isArray(sanitizedContext.tablesSummary)) {
+          sanitizedContext.tablesSummary = sanitizedContext.tablesSummary.slice(0, 20);
+        }
+        contextJson = JSON.stringify(sanitizedContext);
+      }
+      if (contextJson.length > MAX_CONTEXT_BYTES) {
+        contextJson = contextJson.slice(0, MAX_CONTEXT_BYTES);
       }
     } catch {
       contextJson = JSON.stringify({ accessMode: 'READ_ONLY' });
@@ -1639,6 +1706,17 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
         ok: false,
         code: 'VOICE_EMPTY',
         error: 'Could not hear clear speech. Please speak closer to the microphone and try again.',
+      });
+      return;
+    }
+
+    const detectedLang = detectRequestLanguageServer(transcript, req.body?.language, req.body?.voiceLang);
+    if (req.body?.transcribeOnly === true) {
+      res.status(200).json({
+        ok: true,
+        transcript,
+        language: detectedLang,
+        transcribeModel: tr.model,
       });
       return;
     }

@@ -57864,6 +57864,86 @@
           }
           return bots;
         };
+        var findPaidColumn = function (columns) {
+          if (!Array.isArray(columns)) return null;
+          var i, nm;
+          for (i = 0; i < columns.length; i++) {
+            nm = String((columns[i] && columns[i].name) || '').trim().toLowerCase();
+            if (nm === 'paid' || nm === 'paid amount' || nm === 'payment' || nm === 'received' || nm === 'ክፍያ' || nm === 'የተከፈለ') return columns[i];
+          }
+          for (i = 0; i < columns.length; i++) {
+            nm = String((columns[i] && columns[i].name) || '').trim().toLowerCase();
+            if (/(paid|payment|payed|reciev|receiv|ክፍያ|ተከፈለ|ገቢ)/.test(nm) && !/(unpaid|remain|balanc|balce|ቀሪ)/.test(nm)) return columns[i];
+          }
+          return null;
+        };
+        var findSalesColumn = function (columns) {
+          if (!Array.isArray(columns)) return null;
+          var i, nm;
+          for (i = 0; i < columns.length; i++) {
+            nm = String((columns[i] && columns[i].name) || '').trim().toLowerCase();
+            if (nm === 'total' || nm === 'sale' || nm === 'sales' || nm === 'amount' || nm === 'total price' || nm === 'ሽያጭ' || nm === 'ጠቅላላ') return columns[i];
+          }
+          for (i = 0; i < columns.length; i++) {
+            nm = String((columns[i] && columns[i].name) || '').trim().toLowerCase();
+            if (/(total|sale|amount|price|revenue|gross|ሽያጭ|ድምር|ዋጋ|ጠቅላላ)/.test(nm) && !/(remain|balanc|balce|unpaid|ቀሪ|paid|payment)/.test(nm)) return columns[i];
+          }
+          return null;
+        };
+        var parseNumericCellForAi = function (val) {
+          if (val === undefined || val === null || val === '') return NaN;
+          if (typeof val === 'number') return isFinite(val) ? val : NaN;
+          var s = String(val).replace(/,/g, '').replace(/[^0-9.\-]/g, '');
+          if (!s || s === '-' || s === '.') return NaN;
+          var n = parseFloat(s);
+          return isFinite(n) ? n : NaN;
+        };
+        var computeTableAggregatesForAi = function (bot) {
+          var cols = Array.isArray(bot && bot.columns) ? bot.columns : [];
+          var rows = Array.isArray(bot && bot.rows) ? bot.rows : [];
+          var balCol = findBalanceColumn(cols);
+          var paidCol = findPaidColumn(cols);
+          var salesCol = findSalesColumn(cols);
+          var balSum = 0, balHas = false;
+          var paidSum = 0, paidHas = false;
+          var salesSum = 0, salesHas = false;
+          var todayKey = new Date().toISOString().slice(0, 10);
+          var todayCount = 0;
+          for (var ri = 0; ri < rows.length; ri++) {
+            var r = rows[ri];
+            if (!r) continue;
+            var isTodayRow = false;
+            var upd = String(r._updatedAt || r.updatedAt || r.createdAt || r.date || '').trim();
+            if (upd && upd.indexOf(todayKey) === 0) isTodayRow = true;
+            if (balCol) {
+              var bv = parseNumericCellForAi(r[balCol.id]);
+              if (isFinite(bv)) { balSum += bv; balHas = true; }
+            }
+            if (paidCol) {
+              var pv = parseNumericCellForAi(r[paidCol.id]);
+              if (isFinite(pv)) { paidSum += pv; paidHas = true; }
+            }
+            if (salesCol) {
+              var sv = parseNumericCellForAi(r[salesCol.id]);
+              if (isFinite(sv)) { salesSum += sv; salesHas = true; }
+            }
+            if (isTodayRow) todayCount++;
+          }
+          var out = {
+            name: String((bot && bot.name) || '').slice(0, 60),
+            folder: String((bot && bot.folder) || '').slice(0, 40),
+            rowCount: rows.length,
+            colCount: cols.length,
+            balanceColumn: balCol ? String(balCol.name || '') : undefined,
+            balanceTotal: balHas ? Math.round(balSum * 100) / 100 : undefined,
+            paidColumn: paidCol ? String(paidCol.name || '') : undefined,
+            paidTotal: paidHas ? Math.round(paidSum * 100) / 100 : undefined,
+            salesColumn: salesCol ? String(salesCol.name || '') : undefined,
+            salesTotal: salesHas ? Math.round(salesSum * 100) / 100 : undefined,
+            todayRowCount: todayCount > 0 ? todayCount : undefined
+          };
+          return out;
+        };
         var findBotMatchingQuery = function (bots, queryText) {
           if (!Array.isArray(bots) || bots.length === 0 || !queryText) return null;
           var qLow = String(queryText).trim().toLowerCase();
@@ -57875,6 +57955,22 @@
             if (qLow.indexOf(nm) !== -1 && nm.length > bestLen) {
               best = bots[i];
               bestLen = nm.length;
+            }
+          }
+          if (best) return best;
+          var toks = extractLookupTokens(queryText);
+          if (toks.length === 0) return null;
+          var bestScore = 0;
+          for (i = 0; i < bots.length; i++) {
+            var nm2 = String(bots[i].name || '').trim().toLowerCase();
+            if (!nm2) continue;
+            var sc = 0;
+            for (var ti = 0; ti < toks.length; ti++) {
+              if (toks[ti].length >= 3 && nm2.indexOf(toks[ti]) !== -1) sc += toks[ti].length;
+            }
+            if (sc > bestScore) {
+              bestScore = sc;
+              best = bots[i];
             }
           }
           return best;
@@ -58151,16 +58247,22 @@
           };
         };
         var buildReadOnlyAiSnapshot = function (scope, queryText) {
-          var normScope = (scope === 'sample' || scope === 'table_sample') ? 'table_sample' : (scope === 'activity' ? 'activity' : 'summary');
+          // Unified All-Data Read-Only mode: automatically resolves any table, customer, balance, sale, paid, and app diagnostic data
+          var normScope = 'all';
           var st = computeSyncStatsForAi();
           var bots = st.bots;
           var qText = String(queryText || '').trim();
-          var isRowLookup = qText.length > 0 && /ቀሪ|ሂሳብ|remaining|balance|romainbalce|balce|ስንት|find|lookup|row/i.test(qText);
-          var matchedRows = (qText && (normScope === 'table_sample' || isRowLookup))
-            ? findMatchingRowsAcrossBots(bots, qText, 15, true)
-            : [];
+          var wantsUnpaid = /(unpaid|owe|debt|due|remain|balance|romainbalce|balce|ቀሪ|ያልተከፈለ)/i.test(qText);
+          var wantsTodayOrSales = /(today|sale|sales|paid|payment|income|revenue|daily|latest|recent|ዛሬ|ሽያጭ|ክፍያ|ገቢ|ተከፈለ)/i.test(qText);
+
+          // Always search ALL tables & ALL rows for any customer/entity/value mentioned in text or voice transcript
+          var matchedRows = qText ? findMatchingRowsAcrossBots(bots, qText, 15, true) : [];
+
           var activeBot = null;
-          if (matchedRows.length > 0 && !findBotMatchingQuery(bots, qText)) {
+          var matchedBotByName = findBotMatchingQuery(bots, qText);
+          if (matchedBotByName) {
+            activeBot = matchedBotByName;
+          } else if (matchedRows.length > 0) {
             for (var mi = 0; mi < bots.length; mi++) {
               if (String(bots[mi].name || '') === matchedRows[0].tableName) {
                 activeBot = bots[mi];
@@ -58179,20 +58281,61 @@
           var activeTableRowCount = (activeBot && Array.isArray(activeBot.rows)) ? activeBot.rows.length : 0;
           var activeTableColCount = (activeBot && Array.isArray(activeBot.columns)) ? activeBot.columns.length : 0;
 
-          var tablesSummary = bots.slice(0, 30).map(function (b) {
-            var bCol = findBalanceColumn(b.columns);
-            return {
-              name: String(b.name || '').slice(0, 60),
-              folder: String(b.folder || '').slice(0, 40),
-              rowCount: Array.isArray(b.rows) ? b.rows.length : 0,
-              colCount: Array.isArray(b.columns) ? b.columns.length : 0,
-              balanceColumn: bCol ? String(bCol.name || '') : undefined
-            };
-          });
+          var tablesSummary = bots.slice(0, 30).map(computeTableAggregatesForAi);
+
+          // Also collect cross-table today / paid / unpaid highlights when relevant so broad questions get REAL data
+          var todayRows = [];
+          var todayKey = new Date().toISOString().slice(0, 10);
+          var formatBotRowMasked = function (b, r) {
+            var cols = Array.isArray(b.columns) ? b.columns.slice(0, 14) : [];
+            var rowObj = {};
+            for (var ci = 0; ci < cols.length; ci++) {
+              var c = cols[ci];
+              var nm = String(c.name || c.id || 'col');
+              var v = '';
+              try {
+                v = (typeof formatCell === 'function') ? formatCell(r[c.id], c, r, b) : r[c.id];
+              } catch (eFc) {
+                v = r[c.id];
+              }
+              rowObj[nm] = maskAiCellValue(v, 72);
+            }
+            return rowObj;
+          };
+          if (wantsTodayOrSales || wantsUnpaid) {
+            for (var bi = 0; bi < bots.length && todayRows.length < 12; bi++) {
+              var bb = bots[bi];
+              if (!bb || !Array.isArray(bb.rows) || bb.rows.length === 0) continue;
+              var bBalCol = findBalanceColumn(bb.columns);
+              var bPaidCol = findPaidColumn(bb.columns);
+              for (var ri2 = bb.rows.length - 1; ri2 >= 0 && todayRows.length < 12; ri2--) {
+                var rr = bb.rows[ri2];
+                if (!rr) continue;
+                var hit = false;
+                if (wantsUnpaid && bBalCol) {
+                  var bValNum = parseNumericCellForAi(rr[bBalCol.id]);
+                  if (isFinite(bValNum) && bValNum > 0) hit = true;
+                }
+                if (!hit && wantsTodayOrSales) {
+                  var dStr = String(rr._updatedAt || rr.updatedAt || rr.createdAt || rr.date || '');
+                  if (dStr && dStr.indexOf(todayKey) === 0) hit = true;
+                  else if (bPaidCol && parseNumericCellForAi(rr[bPaidCol.id]) > 0 && todayRows.length < 8) hit = true;
+                }
+                if (hit) {
+                  todayRows.push({
+                    tableName: String(bb.name || '').slice(0, 50),
+                    balanceColumn: bBalCol ? String(bBalCol.name || '') : undefined,
+                    balanceValue: bBalCol ? maskAiCellValue(rr[bBalCol.id], 36) : undefined,
+                    row: formatBotRowMasked(bb, rr)
+                  });
+                }
+              }
+            }
+          }
 
           var todayStats = isAdminReady() ? getUsageBreakdownForAi(1) : null;
           var todaySummary = todayStats ? {
-            date: new Date().toISOString().slice(0, 10),
+            date: todayKey,
             appOpens: todayStats.appOpens,
             writesCount: todayStats.writesCount,
             errorCount: todayStats.errorCount,
@@ -58209,6 +58352,7 @@
             folder: activeTableFolder,
             rowCount: activeTableRowCount,
             colCount: activeTableColCount,
+            privacyScope: normScope,
             syncStatus: st.syncStatus,
             syncReady: st.syncReady,
             lastSyncAt: st.lastSyncAt,
@@ -58228,6 +58372,7 @@
             },
             tablesSummary: tablesSummary,
             matchedRows: matchedRows,
+            todayRows: todayRows.length > 0 ? todayRows : undefined,
             todaySummary: todaySummary,
             columns: [],
             totals: {},
@@ -58243,7 +58388,7 @@
                 var rawV = aRows[ri] ? aRows[ri][c.id] : '';
                 if (rawV !== undefined && rawV !== null && String(rawV).trim() !== '') filled++;
                 if (isNum) {
-                  var n = parseFloat(String(rawV || '').replace(/[^0-9.\-]/g, ''));
+                  var n = parseNumericCellForAi(rawV);
                   if (isFinite(n)) sum += n;
                 }
               }
@@ -58259,24 +58404,12 @@
                 total: roundedTotal
               };
             });
-            if (normScope === 'table_sample') {
-              out.sampleRows = aRows.slice(0, 40).map(function (r) {
-                var rowObj = {};
-                activeBot.columns.slice(0, 18).forEach(function (c) {
-                  var nm = String(c.name || c.id || 'col');
-                  var v = '';
-                  try {
-                    v = (typeof formatCell === 'function') ? formatCell(r[c.id], c, r, activeBot) : r[c.id];
-                  } catch (eFc) {
-                    v = r[c.id];
-                  }
-                  rowObj[nm] = maskAiCellValue(v, 80);
-                });
-                return rowObj;
-              });
-            }
+            // Always attach a compact masked sample from the resolved active table (no manual dropdown needed)
+            out.sampleRows = aRows.slice(-20).map(function (r) {
+              return formatBotRowMasked(activeBot, r);
+            });
           }
-          if (normScope === 'activity' && isAdminReady()) {
+          if (isAdminReady()) {
             var u7 = getUsageBreakdownForAi(7);
             out.activitySummary = {
               periodDays: u7.periodDays,

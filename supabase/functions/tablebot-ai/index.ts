@@ -19,7 +19,7 @@ const MAX_AUDIO_BASE64_CHARS = 4_500_000;
 const DEFAULT_ALLOWED_ORIGIN = 'https://abdume.github.io';
 const MAX_MESSAGE_CHARS = 2000;
 const MAX_HISTORY_TURNS = 8;
-const MAX_CONTEXT_BYTES = 24 * 1024;
+const MAX_CONTEXT_BYTES = 36 * 1024;
 const MAX_CONTEXT_ROWS = 40;
 const MAX_CONTEXT_COLS = 18;
 const USER_RATE_LIMIT = 12; // requests per minute per verified user
@@ -273,9 +273,11 @@ function sanitizeAppDiagnostics(rawDiag: unknown, fallback: Record<string, unkno
 }
 
 function sanitizeContext(raw: unknown, requestedScope: string, isAdmin: boolean, rawAppDiagnostics?: unknown) {
-  let effectiveScope: 'summary' | 'table_sample' | 'activity' = 'summary';
-  if (requestedScope === 'sample' || requestedScope === 'table_sample') effectiveScope = 'table_sample';
+  let effectiveScope: 'all' | 'summary' | 'table_sample' | 'activity' = 'all';
+  if (requestedScope === 'summary') effectiveScope = 'summary';
+  else if (requestedScope === 'sample' || requestedScope === 'table_sample') effectiveScope = 'table_sample';
   else if (requestedScope === 'activity' && isAdmin) effectiveScope = 'activity';
+  else effectiveScope = 'all';
 
   const ctx = (raw && typeof raw === 'object') ? (raw as Record<string, unknown>) : {};
   const ov = (ctx.workspaceOverview && typeof ctx.workspaceOverview === 'object')
@@ -377,9 +379,17 @@ function sanitizeContext(raw: unknown, requestedScope: string, isAdmin: boolean,
       const orig = Array.isArray(ctx.tablesSummary) && ctx.tablesSummary[idx] && typeof ctx.tablesSummary[idx] === 'object'
         ? (ctx.tablesSummary[idx] as Record<string, unknown>)
         : {};
+      const optNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+      const optStr = (v: unknown) => (typeof v === 'string' && v.trim() ? scrubDiagText(v, 48) : undefined);
       return {
         ...tb,
-        balanceColumn: typeof orig.balanceColumn === 'string' && orig.balanceColumn ? orig.balanceColumn.slice(0, 48) : undefined,
+        balanceColumn: optStr(orig.balanceColumn),
+        balanceTotal: optNum(orig.balanceTotal),
+        paidColumn: optStr(orig.paidColumn),
+        paidTotal: optNum(orig.paidTotal),
+        salesColumn: optStr(orig.salesColumn),
+        salesTotal: optNum(orig.salesTotal),
+        todayRowCount: optNum(orig.todayRowCount),
       };
     }),
     columns: Array.isArray(ctx.columns)
@@ -446,7 +456,7 @@ function sanitizeContext(raw: unknown, requestedScope: string, isAdmin: boolean,
     };
   }
 
-  if (effectiveScope === 'activity' && isAdmin && ctx.activitySummary && typeof ctx.activitySummary === 'object') {
+  if ((effectiveScope === 'activity' || effectiveScope === 'all') && isAdmin && ctx.activitySummary && typeof ctx.activitySummary === 'object') {
     const a = ctx.activitySummary as Record<string, unknown>;
     const num = (v: unknown) => (Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : 0);
     out.activitySummary = {
@@ -462,8 +472,25 @@ function sanitizeContext(raw: unknown, requestedScope: string, isAdmin: boolean,
     };
   }
 
-  if (effectiveScope === 'table_sample' && Array.isArray(ctx.sampleRows)) {
-    out.sampleRows = ctx.sampleRows.slice(0, MAX_CONTEXT_ROWS).map((r) => {
+  if (Array.isArray(ctx.todayRows) && ctx.todayRows.length > 0) {
+    out.todayRows = ctx.todayRows.slice(0, 12).map((tr) => {
+      const m = (tr && typeof tr === 'object') ? (tr as Record<string, unknown>) : {};
+      const rowSrc = (m.row && typeof m.row === 'object') ? (m.row as Record<string, unknown>) : {};
+      const cleanedRow: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rowSrc).slice(0, 14)) {
+        cleanedRow[scrubDiagText(k, 40)] = maskPiiValue(v);
+      }
+      return {
+        tableName: scrubDiagText(m.tableName || '', 50),
+        balanceColumn: typeof m.balanceColumn === 'string' && m.balanceColumn ? scrubDiagText(m.balanceColumn, 48) : undefined,
+        balanceValue: m.balanceValue !== undefined ? maskPiiValue(m.balanceValue) : undefined,
+        row: cleanedRow,
+      };
+    });
+  }
+
+  if ((effectiveScope === 'table_sample' || effectiveScope === 'all') && Array.isArray(ctx.sampleRows)) {
+    out.sampleRows = ctx.sampleRows.slice(0, 25).map((r) => {
       const src = (r && typeof r === 'object') ? (r as Record<string, unknown>) : {};
       const cleaned: Record<string, string> = {};
       for (const [k, v] of Object.entries(src).slice(0, MAX_CONTEXT_COLS)) {
@@ -479,7 +506,14 @@ function sanitizeContext(raw: unknown, requestedScope: string, isAdmin: boolean,
     json = JSON.stringify(out);
   }
   if (json.length > MAX_CONTEXT_BYTES) {
-    out.tablesSummary = (out.tablesSummary as unknown[]).slice(0, 12);
+    delete out.todayRows;
+    json = JSON.stringify(out);
+  }
+  if (json.length > MAX_CONTEXT_BYTES) {
+    out.tablesSummary = (out.tablesSummary as unknown[]).slice(0, 20);
+    json = JSON.stringify(out);
+  }
+  if (json.length > MAX_CONTEXT_BYTES) {
     json = JSON.stringify(out).slice(0, MAX_CONTEXT_BYTES);
   }
   return { privacyScope: effectiveScope, json };
@@ -1033,6 +1067,16 @@ Deno.serve(async (req: Request) => {
         code: 'VOICE_EMPTY',
         error: 'Could not hear clear speech. Please speak closer to the microphone and try again.',
       }, 422, cors.headers);
+    }
+
+    const detectedLang = detectRequestLanguage(transcript, body.language, body.voiceLang);
+    if (body.transcribeOnly === true) {
+      return jsonResp({
+        ok: true,
+        transcript,
+        language: detectedLang,
+        transcribeModel: tr.model,
+      }, 200, cors.headers);
     }
 
     return await executeChatTurn(body, transcript, {

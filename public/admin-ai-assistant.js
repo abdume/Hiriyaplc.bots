@@ -35,7 +35,7 @@
   var memReportLoading = false;
   var memReportError = '';
 
-  var memScope = 'summary';
+  var memScope = 'all';
   var memSending = false;
   var memView = 'chat'; // chat | history | search | saved | reports | voice | language
   var memMenuOpen = false;
@@ -161,9 +161,10 @@
       mDeleteChat: 'Delete Chat',
       mDeleteAll: 'Delete All History',
       roLabel: 'Read-Only Mode',
-      scopeSummary: 'Summary Only (Safest)',
-      scopeSample: 'Active Table Sample (Masked)',
-      scopeActivity: 'Activity & Security Counts',
+      scopeAllUnified: 'All Data · Read-Only',
+      scopeSummary: 'All Data · Read-Only',
+      scopeSample: 'All Data · Read-Only',
+      scopeActivity: 'All Data · Read-Only',
       emptyChat: 'Ask a question in English or አማርኛ. Conversations are saved privately to your account and never modify TableBot records.',
       aiMissing: 'Server AI key is not configured yet. Add GEMINI_API_KEY in Settings > Secrets to enable replies.',
       thinking: 'Analyzing read-only snapshot…',
@@ -327,9 +328,10 @@
       mDeleteChat: 'ውይይት ሰርዝ',
       mDeleteAll: 'ሁሉንም ታሪክ ሰርዝ',
       roLabel: 'ንባብ ብቻ',
-      scopeSummary: 'ማጠቃለያ ብቻ (ደህንነቱ የተጠበቀ)',
-      scopeSample: 'የሰንጠረዥ ናሙና (የተደበቀ PII)',
-      scopeActivity: 'የእንቅስቃሴ እና ደህንነት ቆጠራ',
+      scopeAllUnified: 'ሁሉም መረጃ · ንባብ ብቻ',
+      scopeSummary: 'ሁሉም መረጃ · ንባብ ብቻ',
+      scopeSample: 'ሁሉም መረጃ · ንባብ ብቻ',
+      scopeActivity: 'ሁሉም መረጃ · ንባብ ብቻ',
       emptyChat: 'በአማርኛ ወይም በእንግሊዝኛ ይጠይቁ። ውይይቶች በግል ይቀመጣሉ፣ የቴብልቦት መረጃ ግን አይቀየርም።',
       aiMissing: 'GEMINI_API_KEY በሰርቨር ላይ አልተዘጋጀም። መልስ ለማግኘት በSettings > Secrets ያክሉት።',
       thinking: 'መረጃውን በመተንተን ላይ…',
@@ -2118,22 +2120,17 @@
 
       waitReady.then(function () {
         if (runSeq !== memVoiceSeq || memVoiceCancelled) return null;
-        var built = buildSnapshotAndDiagnostics('');
+        // Step 1: Transcribe audio first so we can search ALL loaded tables/rows for the exact spoken name/balance/sale/paid query!
         return fetchApi('/api/admin-ai/voice-chat', {
           method: 'POST',
           headers: authHeaders(true),
           body: JSON.stringify({
             audioBase64: audioBase64,
             mimeType: cleanMime,
-            scope: memScope,
+            transcribeOnly: true,
+            scope: 'all',
             voiceLang: memPrefs.voiceLang,
             language: memPrefs.voiceLang,
-            conversationId: memConversationId || undefined,
-            context: built.snap,
-            appDiagnostics: built.diag,
-            history: memHistory.slice(-8).map(function (m) {
-              return { role: m.role, text: m.text };
-            }),
           }),
         });
       })
@@ -2141,16 +2138,60 @@
           if (!resp || runSeq !== memVoiceSeq || memVoiceCancelled) return null;
           return parseJsonResponse(resp);
         })
+        .then(function (trRes) {
+          if (!trRes || runSeq !== memVoiceSeq || memVoiceCancelled) return null;
+          if (handleUnauthorized(trRes.status, trRes.data && trRes.data.error)) {
+            closeVoiceModeOverlay();
+            return null;
+          }
+          if (trRes.status === 404 && memBackendMode === 'supabase-edge') {
+            memVoicePhase = 'error';
+            memVoiceError = t('vmEndpointMissing');
+            renderVoiceOverlay();
+            return null;
+          }
+          // Backward compatibility: if an older backend ignored transcribeOnly and already returned reply
+          if (trRes.ok && trRes.data && trRes.data.ok && trRes.data.reply) {
+            return trRes;
+          }
+          if (!trRes.ok || !trRes.data || !trRes.data.ok || !trRes.data.transcript) {
+            memVoicePhase = 'error';
+            memVoiceError = (trRes.data && (trRes.data.error || trRes.data.message)) || ('AI server returned HTTP ' + trRes.status + '.');
+            renderVoiceOverlay();
+            return null;
+          }
+          // Step 2: Search ALL tables, customers, Romainbalce, sales, paid data, and appDiagnostics with the REAL transcript!
+          var spokenText = String(trRes.data.transcript || '').trim();
+          var detectedLang = trRes.data.language || detectMessageLanguage(spokenText);
+          var built = buildSnapshotAndDiagnostics(spokenText);
+          return fetchApi('/api/admin-ai/chat', {
+            method: 'POST',
+            headers: authHeaders(true),
+            body: JSON.stringify({
+              message: spokenText,
+              scope: 'all',
+              language: detectedLang,
+              voiceLang: memPrefs.voiceLang,
+              conversationId: memConversationId || undefined,
+              context: built.snap,
+              appDiagnostics: built.diag,
+              history: memHistory.slice(-8).map(function (m) {
+                return { role: m.role, text: m.text };
+              }),
+            }),
+          })
+            .then(function (chatResp) {
+              if (!chatResp || runSeq !== memVoiceSeq || memVoiceCancelled) return null;
+              return parseJsonResponse(chatResp).then(function (parsed) {
+                if (parsed && parsed.data && !parsed.data.transcript) parsed.data.transcript = spokenText;
+                return parsed;
+              });
+            });
+        })
         .then(function (res) {
           if (!res || runSeq !== memVoiceSeq || memVoiceCancelled) return;
           if (handleUnauthorized(res.status, res.data && res.data.error)) {
             closeVoiceModeOverlay();
-            return;
-          }
-          if (res.status === 404 && memBackendMode === 'supabase-edge') {
-            memVoicePhase = 'error';
-            memVoiceError = t('vmEndpointMissing');
-            renderVoiceOverlay();
             return;
           }
           if (!res.ok || !res.data || !res.data.ok || !res.data.reply) {
@@ -2751,22 +2792,8 @@
     roTag.appendChild(el('span', null, t('roLabel')));
     roBar.appendChild(roTag);
 
-    var scopeSel = el('select', { className: 'tb-ai-scope-sel', 'aria-label': 'Data privacy scope' });
-    var scopes = [
-      { value: 'summary', label: t('scopeSummary') },
-      { value: 'table_sample', label: t('scopeSample') },
-    ];
-    if (memIsAdmin) {
-      scopes.push({ value: 'activity', label: t('scopeActivity') });
-    } else if (memScope === 'activity') {
-      memScope = 'summary';
-    }
-    for (var si = 0; si < scopes.length; si++) {
-      var opt = el('option', { value: scopes[si].value, selected: scopes[si].value === memScope }, scopes[si].label);
-      scopeSel.appendChild(opt);
-    }
-    scopeSel.onchange = function () { memScope = scopeSel.value || 'summary'; };
-    roBar.appendChild(scopeSel);
+    var unifiedBadge = el('span', { className: 'tb-ai-badge', style: 'background:#F0FDF4;color:#166534;border-color:#BBF7D0;' }, t('scopeAllUnified'));
+    roBar.appendChild(unifiedBadge);
     mainAreaEl.appendChild(roBar);
 
     var body = el('div', { className: 'tb-ai-body' });
@@ -2839,7 +2866,7 @@
       (function (qp) {
         var b = el('button', { type: 'button', className: 'tb-ai-chip' }, qp.label);
         b.onclick = function () {
-          if (qp.scope) memScope = qp.scope;
+          memScope = 'all';
           sendPrompt(qp.text);
         };
         chips.appendChild(b);
@@ -3267,7 +3294,7 @@
     }
     var analyzeBtn = el('button', { type: 'button', className: 'tb-ai-sec-btn', style: 'align-self:flex-start;margin-top:4px;' }, t('repAnalyzeBtn'));
     analyzeBtn.onclick = function () {
-      memScope = 'activity';
+      memScope = 'all';
       memView = 'chat';
       renderAppShell();
       var q = memPrefs.language === 'am'
