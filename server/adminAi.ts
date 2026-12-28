@@ -382,6 +382,19 @@ function buildDailyHealthReport(deps: AdminAiRouteDeps, periodDays = 7) {
 
 let cachedClient: GoogleGenAI | null = null;
 let cachedApiKey = '';
+let cachedAudioClient: GoogleGenAI | null = null;
+let cachedAudioApiKey = '';
+
+const TRANSCRIBE_MODELS = ['gemini-3.5-transcribe', 'gemini-helium'] as const;
+const ALLOWED_AUDIO_MIMES = new Set<string>([
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mpeg',
+  'audio/aac',
+]);
+const MAX_AUDIO_BASE64_CHARS = 4_500_000;
 
 function getAiClient(): GoogleGenAI | null {
   const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
@@ -394,6 +407,103 @@ function getAiClient(): GoogleGenAI | null {
     cachedApiKey = apiKey;
   }
   return cachedClient;
+}
+
+function getAudioAiClient(): GoogleGenAI | null {
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  if (!cachedAudioClient || cachedAudioApiKey !== apiKey) {
+    cachedAudioClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    cachedAudioApiKey = apiKey;
+  }
+  return cachedAudioClient;
+}
+
+function normalizeAudioMime(rawMime: unknown): string {
+  const base = String(rawMime || '').split(';')[0].trim().toLowerCase();
+  if (base === 'audio/m4a' || base === 'audio/x-m4a' || base === 'video/mp4') return 'audio/mp4';
+  if (base === 'audio/x-wav') return 'audio/wav';
+  if (base === 'audio/mp3') return 'audio/mpeg';
+  if (base === 'video/webm') return 'audio/webm';
+  if (ALLOWED_AUDIO_MIMES.has(base)) return base;
+  return '';
+}
+
+function stripBase64DataPrefix(raw: string): string {
+  const trimmed = raw.trim();
+  const idx = trimmed.indexOf(';base64,');
+  if (trimmed.startsWith('data:') && idx > 0) {
+    return trimmed.slice(idx + 8).replace(/\s+/g, '');
+  }
+  return trimmed.replace(/\s+/g, '');
+}
+
+async function transcribeAudioServer(
+  audioBase64: string,
+  mimeType: string,
+  voiceHintLang?: unknown,
+): Promise<{ ok: true; transcript: string; model: string } | { ok: false; status: number; code: string; error: string }> {
+  const audioClient = getAudioAiClient();
+  if (!audioClient) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'AI_KEY_MISSING',
+      error: 'Server AI key is not configured yet. Set GEMINI_API_KEY in Settings > Secrets.',
+    };
+  }
+
+  const promptText = voiceHintLang === 'en'
+    ? 'Transcribe this spoken audio accurately in its original language (English or Amharic). Return only the exact transcript text with no extra commentary.'
+    : 'Transcribe this spoken audio accurately in its original language (Amharic or English). Return only the exact transcript text with no extra commentary.';
+
+  for (const model of TRANSCRIBE_MODELS) {
+    try {
+      const tr = await audioClient.interactions.create({
+        model,
+        input: [
+          { type: 'audio', data: audioBase64, mime_type: mimeType },
+          { type: 'text', text: promptText },
+        ],
+        store: false,
+      });
+      const transcript = (tr.output_text || '').trim();
+      return { ok: true, transcript, model };
+    } catch (err) {
+      const statusRaw = (err as { status?: number })?.status;
+      const errMsg = err instanceof Error ? err.message : '';
+      if (statusRaw === 401 || statusRaw === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(errMsg)) {
+        return {
+          ok: false,
+          status: 502,
+          code: 'AI_AUTH_ERROR',
+          error: 'Could not authenticate with Gemini. Please check GEMINI_API_KEY in Settings > Secrets.',
+        };
+      }
+      if (statusRaw === 429 || /RESOURCE_EXHAUSTED|quota/i.test(errMsg)) {
+        return {
+          ok: false,
+          status: 429,
+          code: 'AI_QUOTA',
+          error: 'AI quota reached. Please try again shortly.',
+        };
+      }
+      if (statusRaw === 404 || statusRaw === 503 || (model === TRANSCRIBE_MODELS[0] && /audio|mime|unsupported|not found/i.test(errMsg))) {
+        continue;
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    status: 502,
+    code: 'VOICE_TRANSCRIBE_ERROR',
+    error: 'Could not transcribe voice right now. Please try again shortly.',
+  };
 }
 
 function getClientIp(req: Request): string {
@@ -787,6 +897,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
       authMode: hasEnvPasscode ? 'cyber_pin_or_passcode' : 'workspace_cyber_pin',
       accessMode: 'read-only',
       model: MODEL_ID,
+      voiceChatSupported: true,
       expiresAt: sess ? sess.expiresAt : null,
     });
   });
@@ -1296,22 +1407,13 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
     }
   });
 
-  // Strictly read-only, admin-only, stateless Gemini chat endpoint
-  app.post('/api/admin-ai/chat', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    if (!applyAdminAiCors(req, res, deps)) return;
-    const sess = getValidSession(req);
-    if (!sess) {
-      res.status(401).json({ ok: false, error: 'Please sign in to TableBot to use AI Assistant.' });
-      return;
-    }
-
-    const rateKey = `${sess.tokenHash.slice(0, 16)}:${getClientIp(req)}`;
-    if (!checkRateLimit(chatRateMap, rateKey, CHAT_RATE_LIMIT, CHAT_RATE_WINDOW_MS)) {
-      res.status(429).json({ ok: false, error: 'Rate limit reached (20 requests/minute). Please pause briefly.' });
-      return;
-    }
-
+  async function handleServerChatTurn(
+    req: Request,
+    res: Response,
+    sess: AiSessionRecord,
+    message: string,
+    extraPayload: Record<string, unknown> = {},
+  ): Promise<void> {
     const client = getAiClient();
     if (!client) {
       res.status(503).json({
@@ -1319,16 +1421,6 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
         code: 'AI_KEY_MISSING',
         error: 'Server AI key is not configured yet. Set GEMINI_API_KEY in Settings > Secrets.',
       });
-      return;
-    }
-
-    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
-    if (!message) {
-      res.status(400).json({ ok: false, error: 'Please enter a question for the AI Assistant.' });
-      return;
-    }
-    if (message.length > MAX_MESSAGE_CHARS) {
-      res.status(400).json({ ok: false, error: `Question is too long (max ${MAX_MESSAGE_CHARS} characters).` });
       return;
     }
 
@@ -1391,7 +1483,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
       const nowIso = new Date().toISOString();
       const bucket = getOwnerBucket(sess.ownerId);
       const reqConvId = sanitizeSafeId(req.body?.conversationId);
-      const reqLang: 'en' | 'am' = req.body?.language === 'am' ? 'am' : (/[\u1200-\u137F]/.test(message) ? 'am' : 'en');
+      const reqLang: 'en' | 'am' = detectedLang === 'am' ? 'am' : 'en';
       const userMsgId = makeShortId('msg');
       const assistantMsgId = makeShortId('msg');
       let conv = reqConvId ? bucket.conversations.find((c) => c.id === reqConvId) : undefined;
@@ -1424,6 +1516,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
       res.status(200).json({
         ok: true,
         reply,
+        language: detectedLang,
         model: MODEL_ID,
         accessMode: 'read-only',
         privacyScope: sanitizedContext.privacyScope,
@@ -1437,6 +1530,7 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
         },
         userMessageId: userMsgId,
         assistantMessageId: assistantMsgId,
+        ...extraPayload,
       });
     } catch (err) {
       const statusRaw = (err as { status?: number })?.status;
@@ -1463,5 +1557,95 @@ export function registerAdminAiRoutes(app: Express, deps: AdminAiRouteDeps): voi
         error: 'AI Assistant could not respond right now. TableBot continues working normally.',
       });
     }
+  }
+
+  // Strictly read-only, admin-only, stateless Gemini chat endpoint
+  app.post('/api/admin-ai/chat', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Please sign in to TableBot to use AI Assistant.' });
+      return;
+    }
+
+    const rateKey = `${sess.tokenHash.slice(0, 16)}:${getClientIp(req)}`;
+    if (!checkRateLimit(chatRateMap, rateKey, CHAT_RATE_LIMIT, CHAT_RATE_WINDOW_MS)) {
+      res.status(429).json({ ok: false, error: 'Rate limit reached (20 requests/minute). Please pause briefly.' });
+      return;
+    }
+
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    if (!message) {
+      res.status(400).json({ ok: false, error: 'Please enter a question for the AI Assistant.' });
+      return;
+    }
+    if (message.length > MAX_MESSAGE_CHARS) {
+      res.status(400).json({ ok: false, error: `Question is too long (max ${MAX_MESSAGE_CHARS} characters).` });
+      return;
+    }
+
+    await handleServerChatTurn(req, res, sess, message);
+  });
+
+  // Gemini Voice Chat: Receive recorded audio -> transcribe (v1beta) -> read-only AI answer
+  app.post('/api/admin-ai/voice-chat', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!applyAdminAiCors(req, res, deps)) return;
+    const sess = getValidSession(req);
+    if (!sess) {
+      res.status(401).json({ ok: false, error: 'Please sign in to TableBot to use AI Assistant.' });
+      return;
+    }
+
+    const rateKey = `${sess.tokenHash.slice(0, 16)}:${getClientIp(req)}`;
+    if (!checkRateLimit(chatRateMap, rateKey, CHAT_RATE_LIMIT, CHAT_RATE_WINDOW_MS)) {
+      res.status(429).json({ ok: false, error: 'Rate limit reached (20 requests/minute). Please pause briefly.' });
+      return;
+    }
+
+    const rawAudio = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64 : '';
+    if (!rawAudio) {
+      res.status(400).json({ ok: false, code: 'AUDIO_MISSING', error: 'No recorded audio was received.' });
+      return;
+    }
+    const audioBase64 = stripBase64DataPrefix(rawAudio);
+    if (!audioBase64 || audioBase64.length < 120) {
+      res.status(422).json({ ok: false, code: 'VOICE_EMPTY', error: 'Recording was too short. Please speak clearly and try again.' });
+      return;
+    }
+    if (audioBase64.length > MAX_AUDIO_BASE64_CHARS) {
+      res.status(413).json({ ok: false, code: 'AUDIO_TOO_LARGE', error: 'Voice clip is too large (max ~60 seconds). Please record a shorter message.' });
+      return;
+    }
+    if (!/^[A-Za-z0-9+/=]+$/.test(audioBase64)) {
+      res.status(400).json({ ok: false, code: 'AUDIO_INVALID', error: 'Invalid audio encoding.' });
+      return;
+    }
+    const mimeType = normalizeAudioMime(req.body?.mimeType);
+    if (!mimeType) {
+      res.status(400).json({ ok: false, code: 'AUDIO_MIME_UNSUPPORTED', error: 'Unsupported audio format.' });
+      return;
+    }
+
+    const tr = await transcribeAudioServer(audioBase64, mimeType, req.body?.voiceLang);
+    if (!tr.ok) {
+      res.status(tr.status).json({ ok: false, code: tr.code, error: tr.error });
+      return;
+    }
+    const transcript = tr.transcript.slice(0, MAX_MESSAGE_CHARS).trim();
+    if (!transcript) {
+      res.status(422).json({
+        ok: false,
+        code: 'VOICE_EMPTY',
+        error: 'Could not hear clear speech. Please speak closer to the microphone and try again.',
+      });
+      return;
+    }
+
+    await handleServerChatTurn(req, res, sess, transcript, {
+      transcript,
+      transcribeModel: tr.model,
+    });
   });
 }

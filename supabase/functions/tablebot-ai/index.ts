@@ -6,6 +6,16 @@
 // - Zero changes to existing TableBot tables (optional additive RLS tables supported automatically)
 
 const FREE_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
+const TRANSCRIBE_MODELS = ['gemini-3.5-transcribe', 'gemini-helium'] as const;
+const ALLOWED_AUDIO_MIMES = new Set<string>([
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mpeg',
+  'audio/aac',
+]);
+const MAX_AUDIO_BASE64_CHARS = 4_500_000;
 const DEFAULT_ALLOWED_ORIGIN = 'https://abdume.github.io';
 const MAX_MESSAGE_CHARS = 2000;
 const MAX_HISTORY_TURNS = 8;
@@ -596,6 +606,119 @@ async function callGeminiFreeModel(
   };
 }
 
+function normalizeAudioMime(rawMime: unknown): string {
+  const base = String(rawMime || '').split(';')[0].trim().toLowerCase();
+  if (base === 'audio/m4a' || base === 'audio/x-m4a' || base === 'video/mp4') return 'audio/mp4';
+  if (base === 'audio/x-wav') return 'audio/wav';
+  if (base === 'audio/mp3') return 'audio/mpeg';
+  if (base === 'video/webm') return 'audio/webm';
+  if (ALLOWED_AUDIO_MIMES.has(base)) return base;
+  return '';
+}
+
+function stripBase64DataPrefix(raw: string): string {
+  const trimmed = raw.trim();
+  const idx = trimmed.indexOf(';base64,');
+  if (trimmed.startsWith('data:') && idx > 0) {
+    return trimmed.slice(idx + 8).replace(/\s+/g, '');
+  }
+  return trimmed.replace(/\s+/g, '');
+}
+
+async function transcribeAudioWithGemini(
+  audioBase64: string,
+  mimeType: string,
+  voiceHintLang?: unknown,
+): Promise<{ ok: true; transcript: string; model: string } | { ok: false; status: number; code: string; error: string }> {
+  const apiKey = (Deno.env.get('GEMINI_API_KEY') || '').trim();
+  if (!apiKey) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'AI_KEY_MISSING',
+      error: 'GEMINI_API_KEY is not configured in Supabase Edge Function Secrets yet.',
+    };
+  }
+
+  const promptText = voiceHintLang === 'en'
+    ? 'Transcribe this spoken audio accurately in its original language (English or Amharic). Return only the exact transcript text with no extra commentary.'
+    : 'Transcribe this spoken audio accurately in its original language (Amharic or English). Return only the exact transcript text with no extra commentary.';
+
+  for (const model of TRANSCRIBE_MODELS) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 28000);
+      try {
+        const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+            'User-Agent': 'aistudio-build',
+          },
+          body: JSON.stringify({
+            model,
+            input: [
+              { type: 'audio', data: audioBase64, mime_type: mimeType },
+              { type: 'text', text: promptText },
+            ],
+            store: false,
+          }),
+          signal: controller.signal,
+        });
+        const raw = await resp.text();
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = raw ? JSON.parse(raw) : {};
+        } catch {
+          parsed = {};
+        }
+        if (resp.ok) {
+          const transcript = extractInteractionText(parsed).trim();
+          return { ok: true, transcript, model };
+        }
+        if (resp.status === 404 || resp.status === 503) {
+          continue;
+        }
+        if (resp.status === 429) {
+          return {
+            ok: false,
+            status: 429,
+            code: 'AI_QUOTA',
+            error: 'Gemini free-tier quota reached right now. Please wait a minute and try again.',
+          };
+        }
+        if (resp.status === 401 || resp.status === 403 || resp.status === 400) {
+          const errObj = parsed.error as Record<string, unknown> | undefined;
+          const msg = String(errObj?.message || '');
+          if (/API_KEY_INVALID|PERMISSION_DENIED|key/i.test(msg)) {
+            return {
+              ok: false,
+              status: 502,
+              code: 'AI_AUTH_ERROR',
+              error: 'Could not authenticate with Gemini. Check GEMINI_API_KEY in Supabase Edge Function Secrets.',
+            };
+          }
+          if (model === TRANSCRIBE_MODELS[0] && /audio|mime|unsupported/i.test(msg)) {
+            continue;
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return {
+    ok: false,
+    status: 502,
+    code: 'VOICE_TRANSCRIBE_ERROR',
+    error: 'Could not transcribe voice right now. Please try again shortly.',
+  };
+}
+
 // Optional isolated additive Supabase Postgres storage (only active IF user approves & runs OPTIONAL_tablebot_ai_schema.sql)
 async function restQuery(
   user: VerifiedUser,
@@ -699,6 +822,7 @@ Deno.serve(async (req: Request) => {
       aiConfigured: Boolean((Deno.env.get('GEMINI_API_KEY') || '').trim()),
       authMode: hasPasscode ? 'supabase_jwt_or_admin_pin' : 'supabase_jwt',
       voiceMode: 'device_free_web_speech',
+      voiceChatSupported: true,
     }, 200, cors.headers);
   }
 
@@ -723,6 +847,7 @@ Deno.serve(async (req: Request) => {
       aiConfigured: Boolean((Deno.env.get('GEMINI_API_KEY') || '').trim()),
       storageMode: cloudEnabled ? 'cloud' : 'device',
       voiceMode: 'device_free_web_speech',
+      voiceChatSupported: true,
     }, 200, cors.headers);
   }
 
@@ -758,15 +883,11 @@ Deno.serve(async (req: Request) => {
     return jsonResp({ ok: false, error: 'Please sign in to TableBot first.' }, 401, cors.headers);
   }
 
-  if (route === '/chat' && req.method === 'POST') {
-    if (!checkRateLimit(`chat:u:${user.id}`, USER_RATE_LIMIT) || !checkRateLimit(`chat:ip:${ip}`, IP_RATE_LIMIT)) {
-      return jsonResp({ ok: false, error: 'Rate limit reached (free tier protection). Please wait a moment and try again.' }, 429, cors.headers);
-    }
-    const body = await req.json().catch(() => ({})) as Record<string, unknown>;
-    const message = typeof body.message === 'string' ? body.message.trim() : '';
-    if (!message || message.length > MAX_MESSAGE_CHARS) {
-      return jsonResp({ ok: false, error: 'Message must be between 1 and 2000 characters.' }, 400, cors.headers);
-    }
+  const executeChatTurn = async (
+    body: Record<string, unknown>,
+    message: string,
+    extraPayload: Record<string, unknown> = {},
+  ): Promise<Response> => {
     const reqLang = detectRequestLanguage(message, body.language, body.voiceLang);
     const requestedScope = typeof body.scope === 'string' ? body.scope : 'summary';
     const sanitized = sanitizeContext(body.context, requestedScope, user.isAdmin, body.appDiagnostics);
@@ -846,6 +967,7 @@ Deno.serve(async (req: Request) => {
     return jsonResp({
       ok: true,
       reply: aiResult.text,
+      language: reqLang,
       model: aiResult.model,
       accessMode: 'read-only',
       privacyScope: sanitized.privacyScope,
@@ -859,7 +981,64 @@ Deno.serve(async (req: Request) => {
       },
       userMessageId: userMsgId,
       assistantMessageId: assistantMsgId,
+      ...extraPayload,
     }, 200, cors.headers);
+  };
+
+  if (route === '/chat' && req.method === 'POST') {
+    if (!checkRateLimit(`chat:u:${user.id}`, USER_RATE_LIMIT) || !checkRateLimit(`chat:ip:${ip}`, IP_RATE_LIMIT)) {
+      return jsonResp({ ok: false, error: 'Rate limit reached (free tier protection). Please wait a moment and try again.' }, 429, cors.headers);
+    }
+    const body = await req.json().catch(() => ({})) as Record<string, unknown>;
+    const message = typeof body.message === 'string' ? body.message.trim() : '';
+    if (!message || message.length > MAX_MESSAGE_CHARS) {
+      return jsonResp({ ok: false, error: 'Message must be between 1 and 2000 characters.' }, 400, cors.headers);
+    }
+    return await executeChatTurn(body, message);
+  }
+
+  // ---- Gemini Voice Chat: Receive recorded audio -> transcribe (v1beta) -> read-only AI answer ----
+  if (route === '/voice-chat' && req.method === 'POST') {
+    if (!checkRateLimit(`chat:u:${user.id}`, USER_RATE_LIMIT) || !checkRateLimit(`chat:ip:${ip}`, IP_RATE_LIMIT)) {
+      return jsonResp({ ok: false, error: 'Rate limit reached (free tier protection). Please wait a moment and try again.' }, 429, cors.headers);
+    }
+    const body = await req.json().catch(() => ({})) as Record<string, unknown>;
+    const rawAudio = typeof body.audioBase64 === 'string' ? body.audioBase64 : '';
+    if (!rawAudio) {
+      return jsonResp({ ok: false, code: 'AUDIO_MISSING', error: 'No recorded audio was received.' }, 400, cors.headers);
+    }
+    const audioBase64 = stripBase64DataPrefix(rawAudio);
+    if (!audioBase64 || audioBase64.length < 120) {
+      return jsonResp({ ok: false, code: 'VOICE_EMPTY', error: 'Recording was too short. Please speak clearly and try again.' }, 422, cors.headers);
+    }
+    if (audioBase64.length > MAX_AUDIO_BASE64_CHARS) {
+      return jsonResp({ ok: false, code: 'AUDIO_TOO_LARGE', error: 'Voice clip is too large (max ~60 seconds). Please record a shorter message.' }, 413, cors.headers);
+    }
+    if (!/^[A-Za-z0-9+/=]+$/.test(audioBase64)) {
+      return jsonResp({ ok: false, code: 'AUDIO_INVALID', error: 'Invalid audio encoding.' }, 400, cors.headers);
+    }
+    const mimeType = normalizeAudioMime(body.mimeType);
+    if (!mimeType) {
+      return jsonResp({ ok: false, code: 'AUDIO_MIME_UNSUPPORTED', error: 'Unsupported audio format.' }, 400, cors.headers);
+    }
+
+    const tr = await transcribeAudioWithGemini(audioBase64, mimeType, body.voiceLang);
+    if (!tr.ok) {
+      return jsonResp({ ok: false, code: tr.code, error: tr.error }, tr.status, cors.headers);
+    }
+    const transcript = tr.transcript.slice(0, MAX_MESSAGE_CHARS).trim();
+    if (!transcript) {
+      return jsonResp({
+        ok: false,
+        code: 'VOICE_EMPTY',
+        error: 'Could not hear clear speech. Please speak closer to the microphone and try again.',
+      }, 422, cors.headers);
+    }
+
+    return await executeChatTurn(body, transcript, {
+      transcript,
+      transcribeModel: tr.model,
+    });
   }
 
   // ---- Conversations (RLS-isolated when optional table exists; otherwise signals 'device') ----
