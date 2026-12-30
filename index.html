@@ -46447,16 +46447,39 @@
       return '=' + out;
     }
 
-    function decodeXlsxSheetLossless(ws, hdrRowIdx, preserveLossless) {
+    function decodeXlsxCellValueOnly(cell) {
+      if (!cell) return '';
+      if (cell.t === 'b') return Boolean(cell.v);
+      if (cell.t === 'e') return (cell.w !== undefined && cell.w !== null) ? String(cell.w) : '';
+      if (cell.t === 'd') {
+        if (cell.w && !/^#+$/.test(String(cell.w).trim())) return String(cell.w);
+        if (cell.v instanceof Date && !isNaN(cell.v.getTime())) {
+          return cell.v.getUTCFullYear() + '-' + String(cell.v.getUTCMonth() + 1).padStart(2, '0') + '-' + String(cell.v.getUTCDate()).padStart(2, '0');
+        }
+        return '';
+      }
+      if (cell.t === 'n') {
+        if (looksLikeExcelDateFmt(cell.z)) {
+          if (cell.w && !/^#+$/.test(String(cell.w).trim())) return String(cell.w);
+          return excelSerialToExactString(cell.v, cell.z);
+        }
+        return (typeof cell.v === 'number' && isFinite(cell.v)) ? cell.v : (cell.w !== undefined ? String(cell.w) : '');
+      }
+      if (cell.v !== undefined && cell.v !== null) return String(cell.v);
+      if (cell.w !== undefined && cell.w !== null) return String(cell.w);
+      return '';
+    }
+
+    function decodeXlsxSheetRawSnapshot(ws) {
       if (!ws || !ws['!ref'] || !window.XLSX || !window.XLSX.utils) {
-        if (!ws || !window.XLSX || !window.XLSX.utils) return [];
+        if (!ws || !window.XLSX || !window.XLSX.utils) return { aoa: [], formulaAoa: [], formulaCount: 0, missingFormulaCacheCount: 0 };
         var fbAoa = window.XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: true });
-        return Array.isArray(fbAoa) ? fbAoa : [];
+        return { aoa: Array.isArray(fbAoa) ? fbAoa : [], formulaAoa: [], formulaCount: 0, missingFormulaCacheCount: 0 };
       }
       var range = window.XLSX.utils.decode_range(ws['!ref']);
       var rowCount = (range.e.r - range.s.r) + 1;
       var colCount = (range.e.c - range.s.c) + 1;
-      if (rowCount <= 0 || colCount <= 0) return [];
+      if (rowCount <= 0 || colCount <= 0) return { aoa: [], formulaAoa: [], formulaCount: 0, missingFormulaCacheCount: 0 };
       // Guard against bloated Excel !ref bounds (e.g. formatted empty rows/cols up to 1,048,576)
       if (rowCount * colCount > 120000 || rowCount > 25000 || colCount > 256) {
         var realMinR = Infinity, realMaxR = -1, realMinC = Infinity, realMaxC = -1;
@@ -46472,71 +46495,67 @@
           if (pos.c < realMinC) realMinC = pos.c;
           if (pos.c > realMaxC) realMaxC = pos.c;
         }
-        if (realMaxR < 0 || realMaxC < 0) return [];
+        if (realMaxR < 0 || realMaxC < 0) return { aoa: [], formulaAoa: [], formulaCount: 0, missingFormulaCacheCount: 0 };
         range = { s: { r: realMinR, c: realMinC }, e: { r: realMaxR, c: realMaxC } };
         rowCount = Math.min(50000, (range.e.r - range.s.r) + 1);
         colCount = Math.min(256, (range.e.c - range.s.c) + 1);
       }
-      var matrix = new Array(rowCount);
+      var valMatrix = new Array(rowCount);
+      var formulaMatrix = new Array(rowCount);
       var encodeCell = window.XLSX.utils.encode_cell;
-      var hRowShift = preserveLossless ? 0 : (Number(hdrRowIdx) || 0);
+      var formulaCount = 0;
+      var missingFormulaCacheCount = 0;
       for (var r = 0; r < rowCount; r++) {
         var rowArr = new Array(colCount);
+        var fRowArr = new Array(colCount);
+        var rowHasFormula = false;
         var absR = range.s.r + r;
         for (var c = 0; c < colCount; c++) {
           var addr = encodeCell({ r: absR, c: range.s.c + c });
           var cell = ws[addr];
           if (!cell) {
             rowArr[c] = '';
+            fRowArr[c] = '';
             continue;
           }
           if (cell.f) {
-            rowArr[c] = shiftExcelFormulaRowsForImport(cell.f, hRowShift);
-            continue;
-          }
-          if (cell.t === 'b') {
-            rowArr[c] = Boolean(cell.v);
-            continue;
-          }
-          if (cell.t === 'e') {
-            rowArr[c] = (cell.w !== undefined && cell.w !== null) ? String(cell.w) : '';
-            continue;
-          }
-          if (cell.t === 'd') {
-            if (cell.w && !/^#+$/.test(String(cell.w).trim())) {
-              rowArr[c] = String(cell.w);
-            } else if (cell.v instanceof Date && !isNaN(cell.v.getTime())) {
-              var yyD = cell.v.getUTCFullYear();
-              var mmD = String(cell.v.getUTCMonth() + 1).padStart(2, '0');
-              var ddD = String(cell.v.getUTCDate()).padStart(2, '0');
-              rowArr[c] = yyD + '-' + mmD + '-' + ddD;
-            } else {
-              rowArr[c] = '';
+            formulaCount++;
+            rowHasFormula = true;
+            fRowArr[c] = String(cell.f).charAt(0) === '=' ? String(cell.f) : ('=' + String(cell.f));
+            var evalVal = decodeXlsxCellValueOnly(cell);
+            if (evalVal === '' && cell.v === undefined && (cell.w === undefined || cell.w === '')) {
+              missingFormulaCacheCount++;
             }
+            rowArr[c] = evalVal;
             continue;
           }
-          if (cell.t === 'n') {
-            if (looksLikeExcelDateFmt(cell.z)) {
-              if (cell.w && !/^#+$/.test(String(cell.w).trim())) {
-                rowArr[c] = String(cell.w);
-              } else {
-                rowArr[c] = excelSerialToExactString(cell.v, cell.z);
-              }
-            } else {
-              rowArr[c] = (typeof cell.v === 'number' && isFinite(cell.v)) ? cell.v : (cell.w !== undefined ? String(cell.w) : '');
-            }
-            continue;
-          }
-          if (cell.v !== undefined && cell.v !== null) {
-            rowArr[c] = String(cell.v);
-          } else if (cell.w !== undefined && cell.w !== null) {
-            rowArr[c] = String(cell.w);
-          } else {
-            rowArr[c] = '';
-          }
+          fRowArr[c] = '';
+          rowArr[c] = decodeXlsxCellValueOnly(cell);
         }
-        matrix[r] = rowArr;
+        valMatrix[r] = rowArr;
+        formulaMatrix[r] = rowHasFormula ? fRowArr : null;
       }
+      return {
+        aoa: valMatrix,
+        formulaAoa: formulaCount > 0 ? formulaMatrix : [],
+        formulaCount: formulaCount,
+        missingFormulaCacheCount: missingFormulaCacheCount,
+        startRowOffset: range.s.r,
+        startColOffset: range.s.c
+      };
+    }
+
+    function decodeXlsxSheetLossless(ws, hdrRowIdx, preserveLossless, opts) {
+      var snap = decodeXlsxSheetRawSnapshot(ws);
+      var formulasAsValues = !(opts && opts.formulasAsValues === false);
+      var hRowShift = preserveLossless ? 0 : (Number(hdrRowIdx) || 0);
+      var matrix = snap.aoa.map(function (rowA, rIdx) {
+        var fRow = (!formulasAsValues && snap.formulaAoa && snap.formulaAoa[rIdx]) ? snap.formulaAoa[rIdx] : null;
+        if (!fRow) return rowA.slice();
+        return rowA.map(function (v, cIdx) {
+          return fRow[cIdx] ? shiftExcelFormulaRowsForImport(fRow[cIdx], hRowShift) : v;
+        });
+      });
       if (!preserveLossless) {
         return matrix.filter(function (rowA) {
           return Array.isArray(rowA) && rowA.some(function (cVal) { return cVal !== '' && cVal !== null && cVal !== undefined; });
@@ -46693,9 +46712,11 @@
               var vEl = cNode.getElementsByTagName('v')[0];
               var isEl = cNode.getElementsByTagName('is')[0];
               var cellVal = '';
+              var cellFrm = '';
               if (fEl && fEl.textContent) {
-                cellVal = shiftExcelFormulaRowsForImport(fEl.textContent, 0);
-              } else if (cType === 's' && vEl) {
+                cellFrm = String(fEl.textContent).charAt(0) === '=' ? String(fEl.textContent) : ('=' + String(fEl.textContent));
+              }
+              if (cType === 's' && vEl) {
                 var sIdx = parseInt(vEl.textContent || '0', 10);
                 cellVal = sharedStrings[sIdx] !== undefined ? sharedStrings[sIdx] : '';
               } else if (cType === 'inlineStr' && isEl) {
@@ -46713,20 +46734,35 @@
                   cellVal = !isNaN(rawNum) && vEl.textContent !== '' ? rawNum : vEl.textContent;
                 }
               }
-              cellsList.push({ r: rr, c: cc, val: cellVal });
+              cellsList.push({ r: rr, c: cc, val: cellVal, formula: cellFrm });
             }
           }
           if (maxR >= 0 && maxC >= 0) {
             var mat = new Array(maxR + 1);
+            var fMat = new Array(maxR + 1);
+            var fCnt = 0;
+            var missFCnt = 0;
             for (var mr = 0; mr <= maxR; mr++) {
               mat[mr] = new Array(maxC + 1);
+              fMat[mr] = null;
               for (var mc = 0; mc <= maxC; mc++) mat[mr][mc] = '';
             }
             for (var ci2 = 0; ci2 < cellsList.length; ci2++) {
               var cl = cellsList[ci2];
-              if (cl.r >= 0 && cl.c >= 0) mat[cl.r][cl.c] = cl.val;
+              if (cl.r >= 0 && cl.c >= 0) {
+                mat[cl.r][cl.c] = cl.val;
+                if (cl.formula) {
+                  fCnt++;
+                  if (cl.val === '' || cl.val === undefined || cl.val === null) missFCnt++;
+                  if (!fMat[cl.r]) {
+                    fMat[cl.r] = new Array(maxC + 1);
+                    for (var fc0 = 0; fc0 <= maxC; fc0++) fMat[cl.r][fc0] = '';
+                  }
+                  fMat[cl.r][cl.c] = cl.formula;
+                }
+              }
             }
-            outSheets.push({ name: sd.name, aoa: mat, selected: true });
+            outSheets.push({ name: sd.name, aoa: mat, formulaAoa: fCnt > 0 ? fMat : [], formulaCount: fCnt, missingFormulaCacheCount: missFCnt, selected: true });
           }
         }
         return outSheets;
@@ -46797,103 +46833,613 @@
       return 'text';
     }
 
-    function buildExcelSheetsFromRawMatrices(rawSheets, preserveLossless) {
-      return (Array.isArray(rawSheets) ? rawSheets : []).map(function (sh) {
-        var rawAoa = Array.isArray(sh.aoa) ? sh.aoa : [];
-        if (preserveLossless) {
-          var maxCols = 0;
-          for (var mi = 0; mi < rawAoa.length; mi++) {
-            if (Array.isArray(rawAoa[mi]) && rawAoa[mi].length > maxCols) maxCols = rawAoa[mi].length;
+    var XL_HEADER_ALIAS_GROUPS = [
+      ['name', 'customer', 'customername', 'client', 'buyer', 'fullname', 'person', 'denbegna', 'ስም', 'ደንበኛ'],
+      ['salename', 'type', 'saletype', 'category', 'item', 'product', 'goods', 'kind', 'mirt', 'ምርት', 'አይነት'],
+      ['date', 'saledate', 'txdate', 'transactiondate', 'orderdate', 'ቀን', 'የሽያጭቀን'],
+      ['qanty', 'qty', 'quantity', 'quntity', 'qnt', 'kuntal', 'kun', 'count', 'pcs', 'pieces', 'miyaw', 'miyawa', 'ብዛት', 'ኩንታል'],
+      ['price', 'unitprice', 'rate', 'ዋጋ'],
+      ['totalsale', 'saleamount', 'totalamount', 'totalbala', 'totalbalance', 'grandtotal', 'subtotal', 'totalyalew', 'totalsales'],
+      ['datepaid', 'paiddate', 'paymentdate', 'paydate', 'የክፍያቀን'],
+      ['paid', 'amountpaid', 'paidamount', 'payment', 'deposit', 'received', 'ክፍያ', 'የተከፈለ'],
+      ['totalromain', 'romainbalce', 'romainbalance', 'rominbalce', 'rominbalance', 'remainbalance', 'remainingbalance', 'remaining', 'balance', 'romain', 'romin', 'due', 'unpaid', 'ቀሪ'],
+      ['runningbalance', 'rbal', 'cumbalance'],
+      ['satock', 'stock', 'instock', 'openingstock', 'ስቶክ'],
+      ['romainstok', 'romainstock', 'remainingstock', 'remstock', 'leftstock'],
+      ['wech', 'wechi', 'expense', 'expenses', 'ወጪ'],
+      ['note', 'notes', 'ref', 'reference', 'remark', 'remarks', 'memo', 'comment', 'description', 'referencenote', 'ማስታወሻ'],
+      ['phone', 'tel', 'mobile', 'telephone', 'ስልክ']
+    ];
+
+    function normalizeXlHdrKey(s) {
+      return String(s === undefined || s === null ? '' : s)
+        .trim()
+        .toLowerCase()
+        .replace(/[\s\-_.,()[\]{}/\\:;'"!?#@$%^&*+=~`<>|]+/g, '');
+    }
+
+    function getXlHeaderAliasGroupIdx(normKey) {
+      if (!normKey) return -1;
+      for (var gi = 0; gi < XL_HEADER_ALIAS_GROUPS.length; gi++) {
+        var grp = XL_HEADER_ALIAS_GROUPS[gi];
+        for (var ai = 0; ai < grp.length; ai++) {
+          if (grp[ai] === normKey) return gi;
+        }
+      }
+      return -1;
+    }
+
+    function xlStrBigramDice(a, b) {
+      if (!a || !b) return 0;
+      if (a === b) return 1;
+      if (a.length < 2 || b.length < 2) return 0;
+      var bigrams = {};
+      var i;
+      for (i = 0; i < a.length - 1; i++) {
+        var bg = a.slice(i, i + 2);
+        bigrams[bg] = (bigrams[bg] || 0) + 1;
+      }
+      var hits = 0;
+      for (i = 0; i < b.length - 1; i++) {
+        var bgB = b.slice(i, i + 2);
+        if (bigrams[bgB] > 0) { hits++; bigrams[bgB]--; }
+      }
+      return (2 * hits) / ((a.length - 1) + (b.length - 1));
+    }
+
+    function isXlCellEmpty(v) {
+      if (v === undefined || v === null || v === '') return true;
+      if (typeof v === 'string' && v.trim() === '') return true;
+      return false;
+    }
+
+    function isXlNumericVal(v) {
+      if (typeof v === 'number') return isFinite(v);
+      if (typeof v !== 'string') return false;
+      var s = v.trim();
+      if (!s) return false;
+      if (/^[-+]?(?:[$€£¥₹]|ETB|Birr|USD|EUR)?\s*\(?[0-9,]+(?:\.[0-9]+)?\)?\s*(?:ETB|Birr|USD|EUR)?$/i.test(s)) return true;
+      return false;
+    }
+
+    function parseXlNumericLoose(v) {
+      if (typeof v === 'number') return isFinite(v) ? v : NaN;
+      if (typeof v !== 'string') return NaN;
+      var s = v.trim();
+      if (!s) return NaN;
+      var isParen = /^\(([^)]+)\)$/.test(s);
+      var cleaned = s.replace(/^\(([^)]+)\)$/, '-$1').replace(/[^0-9.-]/g, '');
+      if (!cleaned || cleaned === '-' || cleaned === '.') return NaN;
+      var n = parseFloat(cleaned);
+      if (isNaN(n) || !isFinite(n)) return NaN;
+      return isParen && n > 0 ? -n : n;
+    }
+
+    function isXlDateLikeVal(v) {
+      if (v instanceof Date) return !isNaN(v.getTime());
+      if (typeof v !== 'string') return false;
+      var s = v.trim();
+      return /^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/.test(s) || /^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}(?:\s|$)/.test(s);
+    }
+
+    function isXlHeaderLikeText(v) {
+      if (isXlCellEmpty(v)) return false;
+      if (typeof v === 'number' || typeof v === 'boolean' || v instanceof Date) return false;
+      var s = String(v).trim();
+      if (!s || s.length > 48) return false;
+      if (s.charAt(0) === '=') return false;
+      if (/^#+$/.test(s) || /^#(REF|DIV\/0|VALUE|NAME|N\/A|NUM|NULL)!?$/i.test(s)) return false;
+      if (isXlNumericVal(s) || isXlDateLikeVal(s)) return false;
+      return /[A-Za-z\u1200-\u137F]/.test(s);
+    }
+
+    function detectExcelHeaderRowIdx(aoa) {
+      if (!Array.isArray(aoa) || aoa.length === 0) return { hdrRowIdx: 0, dropFirstRowNumCol: false, reason: 'First row' };
+      // Preserve existing Hiriya export detection
+      if (aoa.length >= 3 && /^Hiriya Salt Production PLC/i.test(String(aoa[0] && aoa[0][0] || '').trim())) {
+        for (var hi = 1; hi < Math.min(aoa.length, 6); hi++) {
+          if (String(aoa[hi] && aoa[hi][0] || '').trim() === '#') {
+            return { hdrRowIdx: hi, dropFirstRowNumCol: true, reason: 'Hiriya export header' };
           }
-          if (maxCols === 0) maxCols = 1;
-          var rawHdrL = Array.isArray(rawAoa[0]) ? rawAoa[0] : [];
-          var headersL = new Array(maxCols);
-          for (var hc = 0; hc < maxCols; hc++) {
-            var hv = rawHdrL[hc];
-            headersL[hc] = (hv === undefined || hv === null) ? '' : String(hv);
-          }
-          var bodyL = new Array(Math.max(0, rawAoa.length - 1));
-          for (var br = 1; br < rawAoa.length; br++) {
-            var srcR = Array.isArray(rawAoa[br]) ? rawAoa[br] : [];
-            var outR = new Array(maxCols);
-            for (var bc = 0; bc < maxCols; bc++) {
-              var cv = srcR[bc];
-              if (cv instanceof Date && !isNaN(cv.getTime())) {
-                var yyL = cv.getUTCFullYear();
-                var mmL = String(cv.getUTCMonth() + 1).padStart(2, '0');
-                var ddL = String(cv.getUTCDate()).padStart(2, '0');
-                outR[bc] = yyL + '-' + mmL + '-' + ddL;
-              } else {
-                outR[bc] = (cv === undefined || cv === null) ? '' : cv;
+        }
+      }
+      var maxScan = Math.min(25, aoa.length);
+      var bestIdx = 0;
+      var bestScore = -1e9;
+      for (var r = 0; r < maxScan; r++) {
+        var row = Array.isArray(aoa[r]) ? aoa[r] : [];
+        var nonEmptyCount = 0;
+        var hdrTextCount = 0;
+        var numCount = 0;
+        var dateCount = 0;
+        var keywordHits = 0;
+        var seenNorm = {};
+        var dupCount = 0;
+        for (var c = 0; c < row.length; c++) {
+          var v = row[c];
+          if (isXlCellEmpty(v)) continue;
+          nonEmptyCount++;
+          if (isXlNumericVal(v)) numCount++;
+          else if (isXlDateLikeVal(v)) dateCount++;
+          else if (isXlHeaderLikeText(v)) {
+            hdrTextCount++;
+            var nk = normalizeXlHdrKey(v);
+            if (nk) {
+              if (seenNorm[nk]) dupCount++;
+              seenNorm[nk] = true;
+              if (getXlHeaderAliasGroupIdx(nk) !== -1 || /total|romin|romain|stock|satock|paid|price|date|name|qty|qanty|bala|wech|note|phone|type|sale|ቀን|ስም|ቀሪ|ድምር|ክፍያ/i.test(nk)) {
+                keywordHits++;
               }
             }
-            bodyL[br - 1] = outR;
           }
-          var colTypesL = headersL.map(function (h, cIdx) {
-            var allVals = new Array(bodyL.length);
-            for (var ri = 0; ri < bodyL.length; ri++) allVals[ri] = bodyL[ri][cIdx];
-            return inferExcelColType(h, allVals, true);
-          });
-          return { name: sh.name, headers: headersL, colTypes: colTypesL, rows: bodyL, selected: true, lossless: true };
         }
+        if (nonEmptyCount === 0) continue;
+        // Strongly penalize single-cell title banners like "chokelet data"
+        var score = 0;
+        if (nonEmptyCount === 1 && hdrTextCount === 1) {
+          score -= 40;
+        }
+        score += hdrTextCount * 8;
+        score += keywordHits * 12;
+        score -= numCount * 5;
+        score -= dateCount * 6;
+        score -= dupCount * 4;
+        if (hdrTextCount >= 3) score += 20;
+        if (hdrTextCount >= 5) score += 15;
+        // Check if rows immediately after shift toward real data values
+        var nextDataScore = 0;
+        var checkedNext = 0;
+        for (var nr = r + 1; nr < Math.min(aoa.length, r + 5); nr++) {
+          var nRow = Array.isArray(aoa[nr]) ? aoa[nr] : [];
+          var nHasData = false;
+          var nNumOrDate = 0;
+          for (var nc = 0; nc < nRow.length; nc++) {
+            var nv = nRow[nc];
+            if (isXlCellEmpty(nv)) continue;
+            nHasData = true;
+            if (isXlNumericVal(nv) || isXlDateLikeVal(nv)) nNumOrDate++;
+          }
+          if (nHasData) {
+            checkedNext++;
+            if (nNumOrDate >= 2) nextDataScore += 10;
+            else if (nNumOrDate >= 1) nextDataScore += 4;
+          }
+        }
+        if (checkedNext > 0) score += nextDataScore;
+        // Slight preference for earlier row on tie
+        score -= r * 0.25;
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = r;
+        }
+      }
+      return {
+        hdrRowIdx: bestIdx,
+        dropFirstRowNumCol: false,
+        reason: bestIdx > 0 ? ('Skipped ' + bestIdx + ' top blank/title row(s)') : 'First row'
+      };
+    }
 
-        var hdrRowIdx = 0;
-        var dropFirstRowNumCol = false;
-        if (rawAoa.length >= 3 && /^Hiriya Salt Production PLC/i.test(String(rawAoa[0] && rawAoa[0][0] || '').trim())) {
-          for (var hi = 1; hi < Math.min(rawAoa.length, 6); hi++) {
-            var firstCellH = String(rawAoa[hi] && rawAoa[hi][0] || '').trim();
-            if (firstCellH === '#') {
-              hdrRowIdx = hi;
-              dropFirstRowNumCol = true;
-              break;
+    function isXlBottomTotalRow(rowArr, headerArr, dataRowsBefore) {
+      if (!Array.isArray(rowArr)) return false;
+      var nonEmptyCount = 0;
+      var numCount = 0;
+      var textNonTotalCount = 0;
+      var hasTotalKeyword = false;
+      var identityHasText = false;
+      var dateHasVal = false;
+      var sumMatchesAbove = 0;
+      var maxCols = Math.max(rowArr.length, Array.isArray(headerArr) ? headerArr.length : 0);
+      for (var c = 0; c < maxCols; c++) {
+        var v = rowArr[c];
+        if (isXlCellEmpty(v)) continue;
+        nonEmptyCount++;
+        var s = String(v).trim();
+        var hdrNorm = normalizeXlHdrKey(headerArr && headerArr[c]);
+        var isIdCol = /^(name|customer|customername|client|buyer|fullname|salename|type|product|item|ስም|ደንበኛ)$/.test(hdrNorm);
+        var isDateCol = /date|ቀን/.test(hdrNorm);
+        if (/^(?:Σ\s*)?(?:grand\s*)?totals?$|^sum\b|ድምር|ጠቅላላ/i.test(s)) {
+          hasTotalKeyword = true;
+          continue;
+        }
+        if (isXlNumericVal(v)) {
+          numCount++;
+          var nv = parseXlNumericLoose(v);
+          if (!isNaN(nv) && Array.isArray(dataRowsBefore) && dataRowsBefore.length >= 2) {
+            var colSum = 0;
+            var colNumCnt = 0;
+            for (var dr = 0; dr < dataRowsBefore.length; dr++) {
+              var dv = parseXlNumericLoose(dataRowsBefore[dr] && dataRowsBefore[dr][c]);
+              if (!isNaN(dv)) { colSum += dv; colNumCnt++; }
+            }
+            if (colNumCnt >= 2 && Math.abs(colSum) > 0 && Math.abs(nv - colSum) <= Math.max(0.5, Math.abs(colSum) * 0.005)) {
+              sumMatchesAbove++;
             }
           }
+        } else if (isXlDateLikeVal(v)) {
+          if (isDateCol) dateHasVal = true;
+          textNonTotalCount++;
+        } else {
+          if (isIdCol) identityHasText = true;
+          textNonTotalCount++;
         }
-        var rawHdrs = rawAoa[hdrRowIdx] || [];
-        var colStartIdx = dropFirstRowNumCol ? 1 : 0;
-        var headers = rawHdrs.slice(colStartIdx).map(function (h, idx) {
-          var t = String(h === undefined || h === null ? '' : h).trim();
-          return t || ('Column ' + (idx + 1));
-        });
-        var bodyRowsRaw = rawAoa.slice(hdrRowIdx + 1);
-        if (bodyRowsRaw.length > 0) {
-          var lastR = bodyRowsRaw[bodyRowsRaw.length - 1];
-          var lastC0 = String(lastR && lastR[0] || '').trim();
-          if (/^Σ\s*TOTALS/i.test(lastC0) || /^TOTALS$/i.test(lastC0)) {
-            bodyRowsRaw = bodyRowsRaw.slice(0, bodyRowsRaw.length - 1);
+      }
+      if (nonEmptyCount === 0) return false;
+      if (hasTotalKeyword && numCount >= 1) return true;
+      if (identityHasText || dateHasVal) return false;
+      if (sumMatchesAbove >= 2) return true;
+      if (sumMatchesAbove >= 1 && numCount >= 3 && textNonTotalCount === 0) return true;
+      // Numeric-only trailing summary row like Row 69 in chkolet data (no customer name/date, multiple numbers)
+      if (textNonTotalCount === 0 && numCount >= 3 && Array.isArray(dataRowsBefore) && dataRowsBefore.length >= 4) {
+        return true;
+      }
+      return false;
+    }
+
+    function isXlRowCompletelyEmpty(rowArr) {
+      if (!Array.isArray(rowArr)) return true;
+      for (var c = 0; c < rowArr.length; c++) {
+        if (!isXlCellEmpty(rowArr[c])) return false;
+      }
+      return true;
+    }
+
+    function isXlRowZeroOnlyFormula(rowArr, formulaRowArr) {
+      if (!Array.isArray(rowArr)) return true;
+      var hasAnyValue = false;
+      for (var c = 0; c < rowArr.length; c++) {
+        var v = rowArr[c];
+        if (isXlCellEmpty(v)) continue;
+        hasAnyValue = true;
+        var hasF = Boolean(formulaRowArr && formulaRowArr[c]);
+        var nv = parseXlNumericLoose(v);
+        if (!hasF && !(nv === 0)) return false;
+        if (nv !== 0) return false;
+      }
+      return hasAnyValue;
+    }
+
+    function shiftExcelFormulaColsAndRows(formulaExpr, rowOffset, colOffset) {
+      var f = String(formulaExpr || '').trim();
+      if (!f) return '';
+      var body = f.charAt(0) === '=' ? f.slice(1) : f;
+      var rShift = Number(rowOffset) || 0;
+      var cShift = Number(colOffset) || 0;
+      var colLettersToNum = function (ltrs) {
+        var u = ltrs.toUpperCase();
+        var n = 0;
+        for (var i = 0; i < u.length; i++) n = n * 26 + (u.charCodeAt(i) - 64);
+        return n;
+      };
+      var numToColLetters = function (num) {
+        var n = Math.max(1, num);
+        var res = '';
+        while (n > 0) {
+          var rem = (n - 1) % 26;
+          res = String.fromCharCode(65 + rem) + res;
+          n = Math.floor((n - 1) / 26);
+        }
+        return res;
+      };
+      var out = '';
+      var i = 0;
+      var quote = '';
+      while (i < body.length) {
+        var ch = body.charAt(i);
+        if (quote) {
+          out += ch;
+          if (ch === quote) quote = '';
+          i++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          out += ch;
+          i++;
+          continue;
+        }
+        var rest = body.slice(i);
+        var prevCh = i > 0 ? body.charAt(i - 1) : '';
+        if (!/[A-Za-z0-9_.]/.test(prevCh)) {
+          var mRef = rest.match(/^(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?=$|[^A-Za-z0-9_])/);
+          if (mRef) {
+            var cNum = colLettersToNum(mRef[2]);
+            var rNum = parseInt(mRef[4], 10);
+            if (!isNaN(cNum) && cShift > 0 && cNum > cShift) cNum -= cShift;
+            if (!isNaN(rNum) && rShift > 0 && rNum > rShift) rNum -= rShift;
+            out += mRef[1] + (cShift > 0 ? numToColLetters(cNum) : mRef[2]) + mRef[3] + String(rNum);
+            i += mRef[0].length;
+            continue;
           }
         }
-        var body = bodyRowsRaw.map(function (rowArr) {
-          return headers.map(function (_, idx) {
-            var val = rowArr[idx + colStartIdx];
-            if (val instanceof Date && !isNaN(val.getTime())) {
-              var yy = val.getFullYear();
-              var mm = String(val.getMonth() + 1).padStart(2, '0');
-              var dd = String(val.getDate()).padStart(2, '0');
-              var hh = val.getHours();
-              var mi = val.getMinutes();
-              return (hh === 0 && mi === 0)
-                ? (yy + '-' + mm + '-' + dd)
-                : (yy + '-' + mm + '-' + dd + ' ' + String(hh).padStart(2, '0') + ':' + String(mi).padStart(2, '0'));
-            }
-            return val === undefined || val === null ? '' : val;
+        out += ch;
+        i++;
+      }
+      return '=' + out;
+    }
+
+    function materializeExcelSheetFromRaw(rawSh, opts) {
+      var aoa = Array.isArray(rawSh && rawSh.aoa) ? rawSh.aoa : [];
+      var formulaAoa = Array.isArray(rawSh && rawSh.formulaAoa) ? rawSh.formulaAoa : [];
+      var cfg = opts || {};
+      var skipSpacerCols = cfg.skipSpacerCols !== false;
+      var formulasAsValues = cfg.formulasAsValues !== false;
+      var ignoreBottomTotal = cfg.ignoreBottomTotal !== false;
+      var skipEmptyRows = Boolean(cfg.skipEmptyRows);
+      var preserveLossless = cfg.preserveLossless !== false;
+
+      var detected = detectExcelHeaderRowIdx(aoa);
+      var hdrRowIdx = (typeof cfg.headerRowIdx === 'number' && cfg.headerRowIdx >= 0 && cfg.headerRowIdx < aoa.length)
+        ? cfg.headerRowIdx
+        : detected.hdrRowIdx;
+      var dropFirstRowNumCol = (hdrRowIdx === detected.hdrRowIdx) && detected.dropFirstRowNumCol;
+
+      // Build candidate dropdown list from first 20 rows
+      var headerRowCandidates = [];
+      var candMax = Math.min(20, aoa.length);
+      for (var cr = 0; cr < candMax; cr++) {
+        var cRow = Array.isArray(aoa[cr]) ? aoa[cr] : [];
+        var previewLabels = [];
+        for (var cc = 0; cc < cRow.length && previewLabels.length < 5; cc++) {
+          if (!isXlCellEmpty(cRow[cc])) previewLabels.push(String(cRow[cc]).trim().slice(0, 18));
+        }
+        if (previewLabels.length > 0) {
+          headerRowCandidates.push({
+            idx: cr,
+            excelRowNum: cr + 1 + (Number(rawSh && rawSh.startRowOffset) || 0),
+            preview: previewLabels.join(', ')
           });
+        }
+      }
+
+      var maxCols = 0;
+      for (var mi = 0; mi < aoa.length; mi++) {
+        if (Array.isArray(aoa[mi]) && aoa[mi].length > maxCols) maxCols = aoa[mi].length;
+      }
+      if (maxCols === 0) maxCols = 1;
+      var rawHdrRow = Array.isArray(aoa[hdrRowIdx]) ? aoa[hdrRowIdx] : [];
+      var rawBodyIndices = [];
+      for (var ri = hdrRowIdx + 1; ri < aoa.length; ri++) {
+        var rCheck = Array.isArray(aoa[ri]) ? aoa[ri] : [];
+        if (isXlRowCompletelyEmpty(rCheck)) continue;
+        rawBodyIndices.push(ri);
+      }
+
+      // Detect trailing bottom total row (ignoring trailing completely empty rows)
+      var ignoredTotalRawIdx = -1;
+      var ignoredTotalExcelNum = -1;
+      var hasDetectedTotal = false;
+      if (rawBodyIndices.length >= 2) {
+        var lastBodyRawIdx = rawBodyIndices[rawBodyIndices.length - 1];
+        var lastBodyRow = Array.isArray(aoa[lastBodyRawIdx]) ? aoa[lastBodyRawIdx] : [];
+        var prevRowsForCheck = rawBodyIndices.slice(0, rawBodyIndices.length - 1).map(function (idxR) {
+          return Array.isArray(aoa[idxR]) ? aoa[idxR] : [];
         });
-        var colTypes = headers.map(function (h, idx) {
-          var samples = [];
-          for (var ri = 0; ri < body.length && samples.length < 60; ri++) {
-            var cellV = body[ri][idx];
-            if (cellV !== '' && cellV !== null && cellV !== undefined) samples.push(cellV);
+        if (isXlBottomTotalRow(lastBodyRow, rawHdrRow, prevRowsForCheck)) {
+          hasDetectedTotal = true;
+          if (ignoreBottomTotal) {
+            ignoredTotalRawIdx = lastBodyRawIdx;
+            ignoredTotalExcelNum = lastBodyRawIdx + 1 + (Number(rawSh && rawSh.startRowOffset) || 0);
+            rawBodyIndices = rawBodyIndices.slice(0, rawBodyIndices.length - 1);
           }
-          return inferExcelColType(h, samples, false);
+        }
+      }
+
+      // Optionally drop formula-zero-only rows
+      var skippedZeroRowsCount = 0;
+      if (skipEmptyRows) {
+        rawBodyIndices = rawBodyIndices.filter(function (idxR) {
+          var rArr = Array.isArray(aoa[idxR]) ? aoa[idxR] : [];
+          var fArr = formulaAoa[idxR] || null;
+          if (isXlRowZeroOnlyFormula(rArr, fArr)) {
+            skippedZeroRowsCount++;
+            return false;
+          }
+          return true;
         });
-        return { name: sh.name, headers: headers, colTypes: colTypes, rows: body, selected: true, lossless: false };
+      }
+
+      // Determine surviving column indices (skip blank outer edges AND blank/red inner divider cols)
+      var colStart = dropFirstRowNumCol ? 1 : 0;
+      var activeColIdxs = [];
+      var skippedSpacerCols = 0;
+      var firstNonEmptyCol = -1;
+      var lastNonEmptyCol = -1;
+      var colHasHeader = new Array(maxCols);
+      var colHasData = new Array(maxCols);
+      for (var cIdx = colStart; cIdx < maxCols; cIdx++) {
+        var hHas = !isXlCellEmpty(rawHdrRow[cIdx]);
+        var dHas = false;
+        for (var bi = 0; bi < rawBodyIndices.length; bi++) {
+          var bRow = aoa[rawBodyIndices[bi]];
+          if (bRow && !isXlCellEmpty(bRow[cIdx])) { dHas = true; break; }
+        }
+        colHasHeader[cIdx] = hHas;
+        colHasData[cIdx] = dHas;
+        if (hHas || dHas) {
+          if (firstNonEmptyCol === -1) firstNonEmptyCol = cIdx;
+          lastNonEmptyCol = cIdx;
+        }
+      }
+      if (firstNonEmptyCol === -1) {
+        firstNonEmptyCol = colStart;
+        lastNonEmptyCol = Math.max(colStart, maxCols - 1);
+      }
+
+      var rangeStart = skipSpacerCols ? firstNonEmptyCol : colStart;
+      var rangeEnd = skipSpacerCols ? lastNonEmptyCol : (maxCols - 1);
+      for (var sc = rangeStart; sc <= rangeEnd; sc++) {
+        if (skipSpacerCols && !colHasHeader[sc] && !colHasData[sc]) {
+          skippedSpacerCols++;
+          continue;
+        }
+        activeColIdxs.push(sc);
+      }
+      if (activeColIdxs.length === 0) activeColIdxs.push(colStart);
+
+      var outerSkippedCols = skipSpacerCols ? ((firstNonEmptyCol - colStart) + Math.max(0, (maxCols - 1) - lastNonEmptyCol)) : 0;
+      var headers = activeColIdxs.map(function (origC, outIdx) {
+        var hv = rawHdrRow[origC];
+        var ht = (hv === undefined || hv === null) ? '' : String(hv).trim();
+        return ht || ('Column ' + (outIdx + 1));
+      });
+
+      var leftColShift = skipSpacerCols ? firstNonEmptyCol : colStart;
+      var body = new Array(rawBodyIndices.length);
+      for (var bOut = 0; bOut < rawBodyIndices.length; bOut++) {
+        var srcIdx = rawBodyIndices[bOut];
+        var srcRow = Array.isArray(aoa[srcIdx]) ? aoa[srcIdx] : [];
+        var srcFRow = (!formulasAsValues && formulaAoa[srcIdx]) ? formulaAoa[srcIdx] : null;
+        var outRow = new Array(activeColIdxs.length);
+        for (var oc = 0; oc < activeColIdxs.length; oc++) {
+          var origCol = activeColIdxs[oc];
+          var cellVal = srcRow[origCol];
+          if (!formulasAsValues && srcFRow && srcFRow[origCol]) {
+            outRow[oc] = shiftExcelFormulaColsAndRows(srcFRow[origCol], hdrRowIdx + 1, leftColShift);
+          } else if (cellVal instanceof Date && !isNaN(cellVal.getTime())) {
+            outRow[oc] = cellVal.getUTCFullYear() + '-' + String(cellVal.getUTCMonth() + 1).padStart(2, '0') + '-' + String(cellVal.getUTCDate()).padStart(2, '0');
+          } else {
+            outRow[oc] = (cellVal === undefined || cellVal === null) ? '' : cellVal;
+          }
+        }
+        body[bOut] = outRow;
+      }
+
+      var colTypes = headers.map(function (h, cI) {
+        var samples = [];
+        for (var ri2 = 0; ri2 < body.length && samples.length < 80; ri2++) {
+          var cv = body[ri2][cI];
+          if (!isXlCellEmpty(cv)) samples.push(cv);
+        }
+        return inferExcelColType(h, samples, preserveLossless && !formulasAsValues);
+      });
+
+      var skippedTitleRows = hdrRowIdx;
+      var excelHeaderRowNum = hdrRowIdx + 1 + (Number(rawSh && rawSh.startRowOffset) || 0);
+      return {
+        name: rawSh.name,
+        headers: headers,
+        colTypes: colTypes,
+        rows: body,
+        selected: rawSh.selected !== false,
+        lossless: preserveLossless,
+        _raw: rawSh,
+        _struct: {
+          headerRowIdx: hdrRowIdx,
+          autoHeaderRowIdx: detected.hdrRowIdx,
+          excelHeaderRowNum: excelHeaderRowNum,
+          headerRowReason: detected.reason,
+          headerRowCandidates: headerRowCandidates,
+          skippedTopRows: skippedTitleRows,
+          skippedOuterCols: outerSkippedCols,
+          skippedInnerBlankCols: skippedSpacerCols,
+          skippedTotalBlankCols: outerSkippedCols + skippedSpacerCols,
+          hasDetectedTotal: hasDetectedTotal,
+          ignoredTotalExcelNum: ignoredTotalExcelNum,
+          skippedZeroRowsCount: skippedZeroRowsCount,
+          formulaCount: Number(rawSh && rawSh.formulaCount) || 0,
+          missingFormulaCacheCount: Number(rawSh && rawSh.missingFormulaCacheCount) || 0,
+          skipSpacerCols: skipSpacerCols,
+          formulasAsValues: formulasAsValues,
+          ignoreBottomTotal: ignoreBottomTotal,
+          skipEmptyRows: skipEmptyRows
+        }
+      };
+    }
+
+    function matchExcelHeaderToAppCol(xlHeader, targetCols, usedColIds) {
+      var list = Array.isArray(targetCols) ? targetCols : [];
+      var used = usedColIds || {};
+      var xlTrim = String(xlHeader || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      var xlNorm = normalizeXlHdrKey(xlHeader);
+      if (!xlNorm || /^column\d+$/.test(xlNorm)) return null;
+
+      // 1. Exact lowercase trimmed match
+      for (var i = 0; i < list.length; i++) {
+        var c = list[i];
+        if (!c || used[c.id]) continue;
+        if (String(c.name || '').trim().replace(/\s+/g, ' ').toLowerCase() === xlTrim) {
+          return { col: c, kind: 'exact', score: 1 };
+        }
+      }
+      // 2. Stripped punctuation normalized match
+      for (var j = 0; j < list.length; j++) {
+        var cj = list[j];
+        if (!cj || used[cj.id]) continue;
+        if (normalizeXlHdrKey(cj.name) === xlNorm) {
+          return { col: cj, kind: 'exact', score: 0.98 };
+        }
+      }
+      // 3. Canonical ledger alias group match
+      var xlGrp = getXlHeaderAliasGroupIdx(xlNorm);
+      if (xlGrp !== -1) {
+        for (var k = 0; k < list.length; k++) {
+          var ck = list[k];
+          if (!ck || used[ck.id]) continue;
+          if (getXlHeaderAliasGroupIdx(normalizeXlHdrKey(ck.name)) === xlGrp) {
+            return { col: ck, kind: 'alias', score: 0.9 };
+          }
+        }
+      }
+      // 4. Token/substring/Dice similarity match
+      var bestCol = null;
+      var bestScore = 0;
+      for (var m = 0; m < list.length; m++) {
+        var cm = list[m];
+        if (!cm || used[cm.id]) continue;
+        var appNorm = normalizeXlHdrKey(cm.name);
+        if (!appNorm) continue;
+        var sc = xlStrBigramDice(xlNorm, appNorm);
+        if (xlNorm.length >= 4 && appNorm.length >= 4 && (appNorm.indexOf(xlNorm) !== -1 || xlNorm.indexOf(appNorm) !== -1)) {
+          sc = Math.max(sc, 0.78);
+        }
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestCol = cm;
+        }
+      }
+      if (bestCol && bestScore >= 0.72) {
+        return { col: bestCol, kind: 'similar', score: bestScore };
+      }
+      return null;
+    }
+
+    function buildDefaultHeaderMapForSheet(sheet, targetBot) {
+      var map = {};
+      if (!sheet || !Array.isArray(sheet.headers)) return map;
+      var targetCols = (targetBot && Array.isArray(targetBot.columns)) ? targetBot.columns : [];
+      var usedIds = {};
+      sheet.headers.forEach(function (h, hIdx) {
+        var match = targetCols.length ? matchExcelHeaderToAppCol(h, targetCols, usedIds) : null;
+        if (match && match.col) {
+          usedIds[match.col.id] = true;
+          map[hIdx] = { action: 'map', targetColId: match.col.id, matchKind: match.kind };
+        } else {
+          map[hIdx] = { action: 'new', targetColId: '', matchKind: 'new' };
+        }
+      });
+      return map;
+    }
+
+    function buildExcelSheetsFromRawMatrices(rawSheets, preserveLossless, opts) {
+      var cfg = opts || {};
+      var perSheetOpts = cfg.perSheetOpts || {};
+      return (Array.isArray(rawSheets) ? rawSheets : []).map(function (sh, idx) {
+        var sOpt = perSheetOpts[sh.name] || perSheetOpts[idx] || {};
+        return materializeExcelSheetFromRaw(sh, {
+          preserveLossless: preserveLossless,
+          skipSpacerCols: sOpt.skipSpacerCols !== undefined ? sOpt.skipSpacerCols : (cfg.skipSpacerCols !== false),
+          formulasAsValues: sOpt.formulasAsValues !== undefined ? sOpt.formulasAsValues : (cfg.formulasAsValues !== false),
+          ignoreBottomTotal: sOpt.ignoreBottomTotal !== undefined ? sOpt.ignoreBottomTotal : (cfg.ignoreBottomTotal !== false),
+          skipEmptyRows: sOpt.skipEmptyRows !== undefined ? sOpt.skipEmptyRows : Boolean(cfg.skipEmptyRows),
+          headerRowIdx: typeof sOpt.headerRowIdx === 'number' ? sOpt.headerRowIdx : undefined
+        });
       });
     }
 
     function parseExcelArrayBufferToSheets(fileName, arrayBuf, rawTextFallback, opts) {
       var preserveLossless = !(opts && opts.preserveLossless === false);
-      var sheets = [];
+      var rawSheets = [];
       var lower = String(fileName || '').toLowerCase();
       if (window.XLSX && /\.(xlsx|xls|ods|xlsm|xlsb)$/i.test(lower)) {
         var wb = window.XLSX.read(new Uint8Array(arrayBuf), {
@@ -46905,29 +47451,36 @@
         });
         wb.SheetNames.forEach(function (sname) {
           var ws = wb.Sheets[sname];
-          var aoa = preserveLossless
-            ? decodeXlsxSheetLossless(ws, 0, true)
-            : window.XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' }).filter(function (r) {
-                return Array.isArray(r) && r.some(function (c) { return c !== '' && c !== null && c !== undefined; });
-              });
-          if (aoa.length > 0) sheets.push({ name: sname, aoa: aoa, selected: true });
+          var snap = decodeXlsxSheetRawSnapshot(ws);
+          if (snap && snap.aoa && snap.aoa.length > 0) {
+            rawSheets.push({
+              name: sname,
+              aoa: snap.aoa,
+              formulaAoa: snap.formulaAoa,
+              formulaCount: snap.formulaCount,
+              missingFormulaCacheCount: snap.missingFormulaCacheCount,
+              startRowOffset: snap.startRowOffset || 0,
+              startColOffset: snap.startColOffset || 0,
+              selected: true
+            });
+          }
         });
       } else if (lower.endsWith('.csv') || lower.endsWith('.tsv')) {
         if (rawTextFallback) {
           var csvDelim = lower.endsWith('.tsv') ? '\t' : ',';
           var parsedCsv = parseCsvTextFallback(rawTextFallback.replace(/\uFEFF/g, ''), csvDelim, { preserveLossless: preserveLossless });
           if (parsedCsv.length > 0) {
-            sheets.push({ name: fileName.replace(/\.(csv|tsv)$/i, '') || 'Sheet1', aoa: parsedCsv, selected: true });
+            rawSheets.push({ name: fileName.replace(/\.(csv|tsv)$/i, '') || 'Sheet1', aoa: parsedCsv, formulaAoa: [], formulaCount: 0, missingFormulaCacheCount: 0, selected: true });
           }
         }
       }
-      if (sheets.length === 0 && rawTextFallback) {
+      if (rawSheets.length === 0 && rawTextFallback) {
         var parsedSmart = parseClipboardOrFileTextToMatrix(rawTextFallback, 'auto', { preserveLossless: preserveLossless });
         if (parsedSmart.matrix && parsedSmart.matrix.length > 0) {
-          sheets.push({ name: fileName.replace(/\.[^.]+$/, '') || 'Sheet1', aoa: parsedSmart.matrix, selected: true });
+          rawSheets.push({ name: fileName.replace(/\.[^.]+$/, '') || 'Sheet1', aoa: parsedSmart.matrix, formulaAoa: [], formulaCount: 0, missingFormulaCacheCount: 0, selected: true });
         }
       }
-      return buildExcelSheetsFromRawMatrices(sheets, preserveLossless);
+      return buildExcelSheetsFromRawMatrices(rawSheets, preserveLossless, opts);
     }
 
     async function parseExcelArrayBufferToSheetsAsync(fileName, arrayBuf, rawTextFallback, opts) {
@@ -46936,7 +47489,7 @@
       if (!window.XLSX && /\.(xlsx|xlsm)$/i.test(lower) && isXlsxZipBytes(arrayBuf)) {
         var zipRaw = await parseXlsxZipFallbackAsync(arrayBuf, fileName);
         if (zipRaw && zipRaw.length > 0) {
-          return buildExcelSheetsFromRawMatrices(zipRaw, preserveLossless);
+          return buildExcelSheetsFromRawMatrices(zipRaw, preserveLossless, opts);
         }
       }
       return parseExcelArrayBufferToSheets(fileName, arrayBuf, rawTextFallback, opts);
@@ -46963,18 +47516,13 @@
 
     function computeExcelHeaderOverlap(bot, sheets) {
       if (!bot || !Array.isArray(bot.columns) || !Array.isArray(sheets) || !sheets.length) return 0;
-      var botCols = {};
-      var botCount = 0;
-      bot.columns.forEach(function (c) {
-        var n = String(c && c.name || '').trim().toLowerCase();
-        if (n) { botCols[n] = true; botCount++; }
-      });
-      if (!botCount) return 0;
       var firstHeaders = Array.isArray(sheets[0].headers) ? sheets[0].headers : [];
-      if (!firstHeaders.length) return 0;
+      if (!firstHeaders.length || !bot.columns.length) return 0;
+      var usedIds = {};
       var hits = 0;
       firstHeaders.forEach(function (h) {
-        if (botCols[String(h || '').trim().toLowerCase()]) hits++;
+        var m = matchExcelHeaderToAppCol(h, bot.columns, usedIds);
+        if (m && m.col) { usedIds[m.col.id] = true; hits++; }
       });
       return hits / Math.max(firstHeaders.length, 1);
     }
@@ -47111,8 +47659,8 @@
       return String(raw);
     }
 
-    function computeExcelDiffPlan(targetBot, chosenSheets) {
-      var emptyPlan = { items: [], newColsToAdd: [], newCount: 0, updateCount: 0, unchangedCount: 0, totalIncoming: 0 };
+    function computeExcelDiffPlan(targetBot, chosenSheets, headerMapsBySheet) {
+      var emptyPlan = { items: [], newColsToAdd: [], newCount: 0, updateCount: 0, unchangedCount: 0, totalIncoming: 0, renamedCols: {} };
       if (!targetBot || !Array.isArray(chosenSheets) || !chosenSheets.length) return emptyPlan;
 
       var normXlHeaderName = function (h) {
@@ -47120,9 +47668,12 @@
       };
       var existingCols = Array.isArray(targetBot.columns) ? targetBot.columns : [];
       var existingRows = Array.isArray(targetBot.rows) ? targetBot.rows : [];
+      var colById = {};
       var colByNormName = {};
       existingCols.forEach(function (c) {
-        if (c && c.name) colByNormName[normXlHeaderName(c.name)] = c;
+        if (!c) return;
+        colById[c.id] = c;
+        if (c.name) colByNormName[normXlHeaderName(c.name)] = c;
       });
 
       var newColsToAdd = [];
@@ -47130,12 +47681,31 @@
       var mappedExistingCols = [];
       var mappedSeen = {};
       var sheetColMaps = [];
+      var renamedCols = {};
 
       chosenSheets.forEach(function (sh, sIdx) {
         var map = {};
+        var shMap = (headerMapsBySheet && (headerMapsBySheet[sh.name] || headerMapsBySheet[sIdx]))
+          ? (headerMapsBySheet[sh.name] || headerMapsBySheet[sIdx])
+          : buildDefaultHeaderMapForSheet(sh, targetBot);
         (sh.headers || []).forEach(function (h, hIdx) {
           var normH = normXlHeaderName(h);
-          var col = colByNormName[normH] || newColByNormName[normH];
+          var entry = shMap ? shMap[hIdx] : null;
+          if (entry && entry.action === 'skip') {
+            map[hIdx] = null;
+            return;
+          }
+          var col = null;
+          if (entry && entry.action === 'map' && entry.targetColId && colById[entry.targetColId]) {
+            col = colById[entry.targetColId];
+            if (h && !/^Column\s+\d+$/i.test(String(h).trim())) {
+              renamedCols[col.id] = String(h).trim();
+            }
+          } else if (!entry) {
+            col = colByNormName[normH] || newColByNormName[normH] || null;
+          } else if (entry.action === 'new') {
+            col = newColByNormName[normH] || null;
+          }
           if (!col) {
             var tp = (sh.colTypes && sh.colTypes[hIdx]) || 'text';
             col = {
@@ -47319,7 +47889,8 @@
         newCount: newCount,
         updateCount: updateCount,
         unchangedCount: unchangedCount,
-        totalIncoming: incomingEntries.length
+        totalIncoming: incomingEntries.length,
+        renamedCols: renamedCols
       };
     }
 
@@ -47382,6 +47953,13 @@
     function renderImportExcelModal(m) {
       if (!window.XLSX && isAppOnline()) ensureXlsxSdkLoaded(15000);
       if (m.lossless === undefined) m.lossless = true;
+      if (m.skipSpacerCols === undefined) m.skipSpacerCols = true;
+      if (m.formulasAsValues === undefined) m.formulasAsValues = true;
+      if (m.ignoreBottomTotal === undefined) m.ignoreBottomTotal = true;
+      if (m.skipEmptyRows === undefined) m.skipEmptyRows = false;
+      if (m.applyExcelHeaderNames === undefined) m.applyExcelHeaderNames = false;
+      if (!m.headerMaps) m.headerMaps = {};
+      if (!m.perSheetOpts) m.perSheetOpts = {};
       var isAdmXl = isFullWorkspaceAdmin();
       var folders = getAllFolders();
       if (isAdmXl && folders.indexOf('Imported Excel') === -1) folders.push('Imported Excel');
@@ -47448,11 +48026,42 @@
       var activeTargetBot = sortedBotsForPicker.find(function (b) { return b.id === m.targetBotId; }) || (detectedMatch ? detectedMatch.bot : null);
       var isTargetMode = (m.mode === 'update_smart' || m.mode === 'new_only' || m.mode === 'replace_last' || m.mode === 'merge');
       var chosenPreviewSheets = m.sheets.filter(function (s) { return s.selected; });
+
+      var getSheetHeaderMap = function (tBot, sh) {
+        if (!tBot || !sh) return {};
+        var key = tBot.id + '::' + sh.name;
+        if (!m.headerMaps[key]) {
+          m.headerMaps[key] = buildDefaultHeaderMapForSheet(sh, tBot);
+        }
+        return m.headerMaps[key];
+      };
+      var buildHeaderMapsBundle = function (tBot, sheetsSubset) {
+        var bundle = {};
+        if (!tBot || !Array.isArray(sheetsSubset)) return bundle;
+        sheetsSubset.forEach(function (sh, idx) {
+          var hm = getSheetHeaderMap(tBot, sh);
+          bundle[sh.name] = hm;
+          bundle[idx] = hm;
+        });
+        return bundle;
+      };
+      var getHeaderMapsSig = function (tBot, sheetsSubset) {
+        if (!tBot || !Array.isArray(sheetsSubset)) return '';
+        return sheetsSubset.map(function (sh) {
+          var hm = getSheetHeaderMap(tBot, sh);
+          var keys = Object.keys(hm).sort();
+          return sh.name + '[' + keys.map(function (k) {
+            var e = hm[k];
+            return k + ':' + (e ? (e.action + '>' + (e.targetColId || '')) : '');
+          }).join(',') + ']';
+        }).join('|');
+      };
       var getCachedExcelDiffPlan = function (tBot, sheetsSubset) {
         if (!tBot || !sheetsSubset || !sheetsSubset.length) return null;
-        var dKey = tBot.id + '::' + Number(tBot._rev || 0) + '::' + (m.fileName || '') + '::' + (m.lossless ? '1' : '0') + '::' + sheetsSubset.map(function (s) { return s.name + ':' + (s.rows ? s.rows.length : 0); }).join('|');
+        var hmSig = getHeaderMapsSig(tBot, sheetsSubset);
+        var dKey = tBot.id + '::' + Number(tBot._rev || 0) + '::' + (m.fileName || '') + '::' + (m.lossless ? '1' : '0') + '::' + (m.formulasAsValues ? '1' : '0') + '::' + (m.skipSpacerCols ? '1' : '0') + '::' + (m.ignoreBottomTotal ? '1' : '0') + '::' + (m.skipEmptyRows ? '1' : '0') + '::' + hmSig;
         if (m._diffCache && m._diffCache.key === dKey) return m._diffCache.plan;
-        var computed = computeExcelDiffPlan(tBot, sheetsSubset);
+        var computed = computeExcelDiffPlan(tBot, sheetsSubset, buildHeaderMapsBundle(tBot, sheetsSubset));
         m._diffCache = { key: dKey, plan: computed };
         return computed;
       };
@@ -47740,6 +48349,83 @@
               '</select></div>'
             : '') +
           similarPromptHtml +
+          (function () {
+            if (!m.sheets.length) return '';
+            var activeShSt = m.sheets[m.previewSheetIdx] || chosenPreviewSheets[0] || m.sheets[0];
+            var stInfo = activeShSt && activeShSt._struct ? activeShSt._struct : null;
+            if (!stInfo) return '';
+            var cands = Array.isArray(stInfo.headerRowCandidates) ? stInfo.headerRowCandidates : [];
+            var hdrOptHtml = cands.map(function (cd) {
+              return '<option value="' + cd.idx + '"' + (stInfo.headerRowIdx === cd.idx ? ' selected' : '') + '>Row ' + cd.excelRowNum + ' — ' + esc(cd.preview) + '</option>';
+            }).join('');
+            var pills = [];
+            pills.push('<span style="background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;">Header: Row ' + stInfo.excelHeaderRowNum + '</span>');
+            if (stInfo.skippedTopRows > 0) pills.push('<span style="background:#F1F5F9;color:#475569;border:1px solid #CBD5E1;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;">Skipped ' + stInfo.skippedTopRows + ' top/title row(s)</span>');
+            if (stInfo.skippedTotalBlankCols > 0) pills.push('<span style="background:#FEF2F2;color:#991B1B;border:1px solid #FECACA;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;">Skipped ' + stInfo.skippedTotalBlankCols + ' blank/red col(s)</span>');
+            if (stInfo.hasDetectedTotal && stInfo.ignoreBottomTotal && stInfo.ignoredTotalExcelNum > 0) pills.push('<span style="background:#FFFBEB;color:#92400E;border:1px solid #FDE68A;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;">Ignored bottom total (Row ' + stInfo.ignoredTotalExcelNum + ')</span>');
+            if (stInfo.formulaCount > 0) pills.push('<span style="background:#ECFDF5;color:#065F46;border:1px solid #A7F3D0;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;">' + (stInfo.formulasAsValues ? ('Formulas → values (' + stInfo.formulaCount + ')') : ('Raw = formulas (' + stInfo.formulaCount + ')')) + '</span>');
+            if (stInfo.formulasAsValues && stInfo.missingFormulaCacheCount > 0) pills.push('<span style="background:#FEF2F2;color:#991B1B;border:1px solid #FECACA;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;">' + stInfo.missingFormulaCacheCount + ' formula cell(s) have no cached value</span>');
+            if (stInfo.skippedZeroRowsCount > 0) pills.push('<span style="background:#F1F5F9;color:#475569;border:1px solid #CBD5E1;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;">Skipped ' + stInfo.skippedZeroRowsCount + ' zero-only row(s)</span>');
+
+            var structBarHtml = '<div style="background:#F8FAFC;border:1px solid #CBD5E1;border-radius:11px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;">' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">' +
+                '<div style="font-size:12px;font-weight:800;color:#0F172A;">Detected Excel Structure</div>' +
+                '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' + pills.join('') + '</div>' +
+              '</div>' +
+              '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;align-items:center;">' +
+                '<div><label class="field-label" style="margin-bottom:3px;font-size:10.5px;">Header Row (' + esc(activeShSt.name) + ')</label>' +
+                  '<select id="xl-hdr-row-sel" class="form-select" style="padding:5px 8px;font-size:11.5px;">' + hdrOptHtml + '</select>' +
+                '</div>' +
+                '<div style="display:flex;flex-wrap:wrap;gap:8px 12px;font-size:11.5px;color:#0F172A;padding-top:12px;">' +
+                  '<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:600;"><input type="checkbox" id="xl-skip-spacer-chk" ' + (m.skipSpacerCols ? 'checked' : '') + ' />Skip blank &amp; red cols</label>' +
+                  '<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:600;"><input type="checkbox" id="xl-formulas-val-chk" ' + (m.formulasAsValues ? 'checked' : '') + ' />Formulas as values</label>' +
+                  '<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:600;"><input type="checkbox" id="xl-ignore-total-chk" ' + (m.ignoreBottomTotal ? 'checked' : '') + ' />Ignore bottom total row</label>' +
+                  '<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:600;"><input type="checkbox" id="xl-skip-zero-chk" ' + (m.skipEmptyRows ? 'checked' : '') + ' />Skip zero-only rows</label>' +
+                '</div>' +
+              '</div>' +
+            '</div>';
+
+            var mapPanelHtml = '';
+            if (activeTargetBot && (m.mode === 'update_smart' || m.mode === 'new_only' || m.mode === 'merge')) {
+              var shMapNow = getSheetHeaderMap(activeTargetBot, activeShSt);
+              var appCols = Array.isArray(activeTargetBot.columns) ? activeTargetBot.columns : [];
+              var matchedCnt = 0, newColCnt = 0, skippedColCnt = 0;
+              var mapRowsHtml = activeShSt.headers.map(function (h, hIdx) {
+                var entry = shMapNow[hIdx] || { action: 'new', targetColId: '', matchKind: 'new' };
+                var selVal = entry.action === 'skip' ? '__skip__' : (entry.action === 'map' && entry.targetColId ? ('col:' + entry.targetColId) : '__new__');
+                if (entry.action === 'skip') skippedColCnt++;
+                else if (entry.action === 'map' && entry.targetColId) matchedCnt++;
+                else newColCnt++;
+                var badgeHtml = entry.action === 'skip'
+                  ? '<span style="background:#F1F5F9;color:#64748B;border:1px solid #CBD5E1;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;">Skip</span>'
+                  : (entry.action === 'map' && entry.targetColId)
+                    ? ('<span style="background:' + (entry.matchKind === 'exact' ? '#DCFCE7;color:#166534;border:1px solid #86EFAC;' : '#DBEAFE;color:#1E40AF;border:1px solid #93C5FD;') + 'padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;">' + (entry.matchKind === 'exact' ? 'Exact' : (entry.matchKind === 'manual' ? 'Mapped' : 'Smart')) + '</span>')
+                    : '<span style="background:#FEF3C7;color:#92400E;border:1px solid #FDE68A;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;">New Col</span>';
+                var optsHtml = '<option value="__new__"' + (selVal === '__new__' ? ' selected' : '') + '>+ Add as New Column ("' + esc(h) + '")</option>' +
+                  '<option value="__skip__"' + (selVal === '__skip__' ? ' selected' : '') + '>Skip this Excel column</option>' +
+                  appCols.map(function (c) {
+                    var cv = 'col:' + c.id;
+                    return '<option value="' + esc(cv) + '"' + (selVal === cv ? ' selected' : '') + '>→ ' + esc(c.name) + ' (' + esc(c.type || 'text') + ')</option>';
+                  }).join('');
+                return '<div style="display:flex;align-items:center;gap:6px;padding:4px 6px;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:7px;">' +
+                  '<div style="min-width:92px;max-width:125px;font-size:11.5px;font-weight:700;color:#0F172A;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(h) + '">' + esc(h) + '</div>' +
+                  '<select class="form-select xl-col-map-sel" data-hidx="' + hIdx + '" style="flex:1;min-width:120px;padding:3px 6px;font-size:11px;">' + optsHtml + '</select>' +
+                  badgeHtml +
+                '</div>';
+              }).join('');
+              var canRenameCols = hasUserPermission('addColumns', activeTargetBot);
+              mapPanelHtml = '<div style="background:#EFF6FF;border:1px solid #BFDBFE;border-radius:11px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;">' +
+                '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;">' +
+                  '<div><div style="font-size:12px;font-weight:800;color:#1E3A8A;">Map Excel Headers → "' + esc(activeTargetBot.name) + '" Headers</div>' +
+                    '<div style="font-size:10.5px;color:#1E40AF;">' + matchedCnt + ' matched · ' + newColCnt + ' new · ' + skippedColCnt + ' skipped</div>' +
+                  '</div>' +
+                  (canRenameCols ? '<label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:700;color:#1E3A8A;cursor:pointer;"><input type="checkbox" id="xl-rename-hdrs-chk" ' + (m.applyExcelHeaderNames ? 'checked' : '') + ' />Rename mapped app headers to Excel headers</label>' : '') +
+                '</div>' +
+                '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:6px;max-height:175px;overflow:auto;">' + mapRowsHtml + '</div>' +
+              '</div>';
+            }
+            return structBarHtml + mapPanelHtml;
+          })() +
           diffBannerHtml +
           previewHtml +
           '<div style="display:flex;gap:10px;justify-content:flex-end;padding-top:4px;">' +
@@ -47779,19 +48465,61 @@
         }
       };
 
-      var parseLoadedBufferAndRender = async function (fName, buf, rawTxt, preserveModeChoice) {
-        m.sheets = await parseExcelArrayBufferToSheetsAsync(fName, buf, rawTxt || '', { preserveLossless: Boolean(m.lossless) });
+      var rebuildSheetsFromRawAndRender = function (resetMapsForSheetName) {
+        var nextSheets = (m.sheets || []).map(function (sh) {
+          if (!sh || !sh._raw) return sh;
+          var sOpt = (m.perSheetOpts && m.perSheetOpts[sh.name]) || {};
+          return materializeExcelSheetFromRaw(sh._raw, {
+            preserveLossless: Boolean(m.lossless),
+            skipSpacerCols: Boolean(m.skipSpacerCols),
+            formulasAsValues: Boolean(m.formulasAsValues),
+            ignoreBottomTotal: Boolean(m.ignoreBottomTotal),
+            skipEmptyRows: Boolean(m.skipEmptyRows),
+            headerRowIdx: typeof sOpt.headerRowIdx === 'number' ? sOpt.headerRowIdx : undefined
+          });
+        });
+        m.sheets = nextSheets;
+        if (resetMapsForSheetName === '__all__') {
+          m.headerMaps = {};
+        } else if (resetMapsForSheetName) {
+          Object.keys(m.headerMaps || {}).forEach(function (k) {
+            if (k.slice(-(resetMapsForSheetName.length + 2)) === ('::' + resetMapsForSheetName)) delete m.headerMaps[k];
+          });
+        }
         m._diffCache = null;
+        m._matchCache = null;
+        m.previewPage = 0;
+        renderImportExcelModal(m);
+      };
+
+      var parseLoadedBufferAndRender = async function (fName, buf, rawTxt, preserveModeChoice) {
+        m.perSheetOpts = {};
+        m.headerMaps = {};
+        m.sheets = await parseExcelArrayBufferToSheetsAsync(fName, buf, rawTxt || '', {
+          preserveLossless: Boolean(m.lossless),
+          skipSpacerCols: Boolean(m.skipSpacerCols),
+          formulasAsValues: Boolean(m.formulasAsValues),
+          ignoreBottomTotal: Boolean(m.ignoreBottomTotal),
+          skipEmptyRows: Boolean(m.skipEmptyRows)
+        });
+        m._diffCache = null;
+        m._matchCache = null;
         if (!m.sheets.length) {
           m.statusType = 'error'; m.statusMsg = 'Could not detect any rows or headers in "' + fName + '".';
         } else {
           applyMatchDetectionForLoadedFile(Boolean(preserveModeChoice));
           var matchedBot = m.detectedMatchId ? state.bots.find(function (b) { return b.id === m.detectedMatchId; }) : null;
           var totalParsedRows = m.sheets.reduce(function (acc, sh) { return acc + (sh.rows ? sh.rows.length : 0); }, 0);
+          var firstSt = m.sheets[0] && m.sheets[0]._struct ? m.sheets[0]._struct : null;
+          var stSummary = firstSt
+            ? (' Header Row ' + firstSt.excelHeaderRowNum +
+              (firstSt.skippedTotalBlankCols > 0 ? (', skipped ' + firstSt.skippedTotalBlankCols + ' blank/red col(s)') : '') +
+              (firstSt.ignoredTotalExcelNum > 0 ? (', ignored total Row ' + firstSt.ignoredTotalExcelNum) : '') + '.')
+            : '';
           m.statusType = 'success';
           m.statusMsg = matchedBot
-            ? ('Loaded "' + fName + '" (' + totalParsedRows.toLocaleString() + ' rows) — target "' + matchedBot.name + '". Choose Insert New Only, Add/Update, or Replace below.')
-            : ('Loaded "' + fName + '" (' + m.sheets.length + ' sheet(s), ' + totalParsedRows.toLocaleString() + ' rows) ready for "' + m.targetFolder + '".');
+            ? ('Loaded "' + fName + '" (' + totalParsedRows.toLocaleString() + ' rows) — target "' + matchedBot.name + '".' + stSummary)
+            : ('Loaded "' + fName + '" (' + m.sheets.length + ' sheet(s), ' + totalParsedRows.toLocaleString() + ' rows) ready for "' + m.targetFolder + '".' + stSummary);
         }
         renderImportExcelModal(m);
       };
@@ -47924,13 +48652,73 @@
       if (losslessChk) {
         losslessChk.onchange = function (e) {
           m.lossless = Boolean(e.target.checked);
-          if (m._lastBuf && m.fileName) {
+          if (m.sheets.some(function (s) { return s && s._raw; })) {
+            rebuildSheetsFromRawAndRender('');
+          } else if (m._lastBuf && m.fileName) {
             parseLoadedBufferAndRender(m.fileName, m._lastBuf, m._lastText || '', true).catch(function () { renderImportExcelModal(m); });
           } else {
             renderImportExcelModal(m);
           }
         };
       }
+      var xlHdrRowSel = document.getElementById('xl-hdr-row-sel');
+      if (xlHdrRowSel) {
+        xlHdrRowSel.onchange = function (e) {
+          var activeShNow = m.sheets[m.previewSheetIdx] || chosenPreviewSheets[0] || m.sheets[0];
+          if (activeShNow) {
+            m.perSheetOpts[activeShNow.name] = Object.assign({}, m.perSheetOpts[activeShNow.name], { headerRowIdx: parseInt(e.target.value, 10) || 0 });
+            rebuildSheetsFromRawAndRender(activeShNow.name);
+          }
+        };
+      }
+      var xlSkipSpacerChk = document.getElementById('xl-skip-spacer-chk');
+      if (xlSkipSpacerChk) {
+        xlSkipSpacerChk.onchange = function (e) {
+          m.skipSpacerCols = Boolean(e.target.checked);
+          rebuildSheetsFromRawAndRender('__all__');
+        };
+      }
+      var xlFormulasValChk = document.getElementById('xl-formulas-val-chk');
+      if (xlFormulasValChk) {
+        xlFormulasValChk.onchange = function (e) {
+          m.formulasAsValues = Boolean(e.target.checked);
+          rebuildSheetsFromRawAndRender('');
+        };
+      }
+      var xlIgnoreTotalChk = document.getElementById('xl-ignore-total-chk');
+      if (xlIgnoreTotalChk) {
+        xlIgnoreTotalChk.onchange = function (e) {
+          m.ignoreBottomTotal = Boolean(e.target.checked);
+          rebuildSheetsFromRawAndRender('');
+        };
+      }
+      var xlSkipZeroChk = document.getElementById('xl-skip-zero-chk');
+      if (xlSkipZeroChk) {
+        xlSkipZeroChk.onchange = function (e) {
+          m.skipEmptyRows = Boolean(e.target.checked);
+          rebuildSheetsFromRawAndRender('');
+        };
+      }
+      var xlRenameHdrsChk = document.getElementById('xl-rename-hdrs-chk');
+      if (xlRenameHdrsChk) {
+        xlRenameHdrsChk.onchange = function (e) {
+          m.applyExcelHeaderNames = Boolean(e.target.checked);
+        };
+      }
+      document.querySelectorAll('.xl-col-map-sel').forEach(function (sel) {
+        sel.onchange = function () {
+          var activeShNow = m.sheets[m.previewSheetIdx] || chosenPreviewSheets[0] || m.sheets[0];
+          if (!activeTargetBot || !activeShNow) return;
+          var hIdx = parseInt(sel.getAttribute('data-hidx'), 10);
+          var val = sel.value;
+          var hm = getSheetHeaderMap(activeTargetBot, activeShNow);
+          if (val === '__skip__') hm[hIdx] = { action: 'skip', targetColId: '', matchKind: 'skip' };
+          else if (val === '__new__') hm[hIdx] = { action: 'new', targetColId: '', matchKind: 'new' };
+          else if (val.indexOf('col:') === 0) hm[hIdx] = { action: 'map', targetColId: val.slice(4), matchKind: 'manual' };
+          m._diffCache = null;
+          renderImportExcelModal(m);
+        };
+      });
       var fInp = document.getElementById('xl-folder');
       if (fInp) {
         fInp.oninput = function (e) { m.targetFolder = e.target.value; m._dupTableConfirmed = false; };
@@ -48136,10 +48924,20 @@
 
         if (m.mode === 'update_smart' || m.mode === 'new_only') {
           if (!guardWriteAction('Update Excel Table', 'insertData', targetBot)) { if (goBtnEl) goBtnEl.disabled = false; return; }
-          var plan = getCachedExcelDiffPlan(targetBot, chosen) || computeExcelDiffPlan(targetBot, chosen);
+          var headerMapsCommit = buildHeaderMapsBundle(targetBot, chosen);
+          var plan = getCachedExcelDiffPlan(targetBot, chosen) || computeExcelDiffPlan(targetBot, chosen, headerMapsCommit);
           var allowUpdates = m.mode === 'update_smart' && hasUserPermission('editRow', targetBot);
           if (plan.newCount > 0 && !guardWriteAction('Add Excel Rows', 'addRows', targetBot)) { if (goBtnEl) goBtnEl.disabled = false; return; }
-          if (plan.newCount === 0 && (!allowUpdates || plan.updateCount === 0)) {
+          var canRenameColsCommit = Boolean(m.applyExcelHeaderNames && hasUserPermission('addColumns', targetBot) && plan.renamedCols);
+          var renameCount = 0;
+          if (canRenameColsCommit) {
+            Object.keys(plan.renamedCols).forEach(function (cid) {
+              var cObj = targetBot.columns.find(function (c) { return c && c.id === cid; });
+              var newNm = String(plan.renamedCols[cid] || '').trim();
+              if (cObj && newNm && cObj.name !== newNm) renameCount++;
+            });
+          }
+          if (plan.newCount === 0 && (!allowUpdates || plan.updateCount === 0) && renameCount === 0) {
             targetBot.excelSourceFileName = m.fileName;
             targetBot.excelUpdatedAt = nowIso;
             saveBotsLocal();
@@ -48153,6 +48951,13 @@
           recordFolderSnapshot(targetBot, 'BACKUP', 'Pre-Excel-Update backup (' + targetBot.rows.length + ' rows)', true);
           var prevFrontierXl = (typeof getEffectiveFrontierRow1 === 'function') ? getEffectiveFrontierRow1(targetBot) : (targetBot.rows ? targetBot.rows.length : 0);
           if (hasUserPermission('addColumns', targetBot)) {
+            if (canRenameColsCommit) {
+              Object.keys(plan.renamedCols).forEach(function (cid) {
+                var cObj = targetBot.columns.find(function (c) { return c && c.id === cid; });
+                var newNm = String(plan.renamedCols[cid] || '').trim();
+                if (cObj && newNm) cObj.name = newNm;
+              });
+            }
             plan.newColsToAdd.forEach(function (nc) {
               var cleanCol = Object.assign({}, nc);
               delete cleanCol._isNewExcelCol;
@@ -48241,9 +49046,20 @@
           var shM = chosen[sIdxM];
           var isLosslessM = Boolean(shM.lossless || m.lossless);
           var colMap = {};
+          var shMMap = getSheetHeaderMap(targetBot, shM);
           shM.headers.forEach(function (h, hIdx) {
-            var normH = String(h || '').toLowerCase().trim();
-            var existingCol = targetBot.columns.find(function (c) { return String(c.name || '').toLowerCase().trim() === normH; });
+            var mapEntry = shMMap ? shMMap[hIdx] : null;
+            if (mapEntry && mapEntry.action === 'skip') return;
+            var existingCol = null;
+            if (mapEntry && mapEntry.action === 'map' && mapEntry.targetColId) {
+              existingCol = targetBot.columns.find(function (c) { return c && c.id === mapEntry.targetColId; }) || null;
+              if (existingCol && m.applyExcelHeaderNames && canAddColsMerge && h && !/^Column\s+\d+$/i.test(String(h).trim())) {
+                existingCol.name = String(h).trim();
+              }
+            } else if (!mapEntry) {
+              var normH = String(h || '').toLowerCase().trim();
+              existingCol = targetBot.columns.find(function (c) { return String(c.name || '').toLowerCase().trim() === normH; }) || null;
+            }
             if (!existingCol && canAddColsMerge) {
               var tp = shM.colTypes[hIdx] || 'text';
               existingCol = {
