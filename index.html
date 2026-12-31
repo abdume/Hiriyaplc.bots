@@ -5501,6 +5501,10 @@
             });
           }
         }
+        // If bots are safely stored in IndexedDB overflow mode, never flash or overwrite with sample seeds
+        if (localStorage.getItem(STORAGE_BOTS_OVERFLOW)) {
+          return [];
+        }
       } catch (e) {}
       var seeds = JSON.parse(JSON.stringify(INITIAL_BOTS));
       seeds.forEach(function (sb) { sb.isSampleSeed = true; });
@@ -11019,8 +11023,211 @@
       });
     }
 
+    function idbDeleteKv(key) {
+      return openOfflineIdb().then(function (db) {
+        if (!db) return false;
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction('kv_cache', 'readwrite');
+            tx.oncomplete = function () { resolve(true); };
+            tx.onerror = function () { resolve(false); };
+            tx.onabort = function () { resolve(false); };
+            tx.objectStore('kv_cache').delete(String(key));
+          } catch (e) { resolve(false); }
+        });
+      }).catch(function () { return false; });
+    }
+
+    function isStorageQuotaError(err) {
+      if (!err) return false;
+      var name = String(err.name || '');
+      var msg = String(err.message || '');
+      return name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+        Number(err.code) === 22 || Number(err.code) === 1014 ||
+        /quota|exceeded/i.test(msg);
+    }
+
+    function getLocalStorageApproxBytes() {
+      var total = 0;
+      try {
+        for (var i = 0; i < localStorage.length; i++) {
+          var k = localStorage.key(i) || '';
+          var v = localStorage.getItem(k) || '';
+          total += (k.length + v.length) * 2;
+        }
+      } catch (e) {}
+      return total;
+    }
+
+    var _tbReclaimPromise = null;
+    function reclaimLocalStorageSpaceSafely(opts) {
+      if (_tbReclaimPromise) return _tbReclaimPromise;
+      var force = Boolean(opts && opts.force);
+      var targetBytes = (opts && typeof opts.targetBytes === 'number') ? opts.targetBytes : 2800000;
+      _tbReclaimPromise = (async function () {
+        var result = { freedBytes: 0, reclaimedKeys: [], beforeBytes: getLocalStorageApproxBytes(), afterBytes: 0, verified: true };
+        try {
+          if (!force && result.beforeBytes < targetBytes) {
+            result.afterBytes = result.beforeBytes;
+            return result;
+          }
+          var verifyAndRemoveArrayKey = async function (lsKey, getMemArr, mergeKey) {
+            var raw = null;
+            try { raw = localStorage.getItem(lsKey); } catch (eR) {}
+            if (raw === null) return false;
+            var rawBytes = (lsKey.length + raw.length) * 2;
+            var parsedArr = null;
+            try {
+              var p = JSON.parse(raw);
+              if (Array.isArray(p)) parsedArr = p;
+            } catch (eP) {}
+            var memArr = (typeof getMemArr === 'function') ? getMemArr() : null;
+            var bestArr = null;
+            if (Array.isArray(memArr) && memArr.length > 0 && Array.isArray(parsedArr) && parsedArr.length > 0) {
+              var seen = {};
+              var merged = [];
+              memArr.concat(parsedArr).forEach(function (it) {
+                if (!it) return;
+                var id = it.id ? String(it.id) : '';
+                if (id) {
+                  if (seen[id]) return;
+                  seen[id] = true;
+                }
+                merged.push(it);
+              });
+              bestArr = merged;
+            } else if (Array.isArray(memArr) && memArr.length > 0) {
+              bestArr = memArr;
+            } else if (Array.isArray(parsedArr)) {
+              bestArr = parsedArr;
+            } else {
+              // Unknown format — back up raw string under IndexedDB before removing duplicate
+              var okRaw = await idbPutKv(lsKey + '__raw_backup', raw);
+              if (!okRaw) { result.verified = false; return false; }
+              var backRaw = await idbGetKv(lsKey + '__raw_backup');
+              if (backRaw !== raw) { result.verified = false; return false; }
+              try { localStorage.removeItem(lsKey); } catch (eRm0) { return false; }
+              result.freedBytes += rawBytes;
+              result.reclaimedKeys.push(lsKey);
+              return true;
+            }
+            var putOk = await idbPutKv(mergeKey || lsKey, bestArr);
+            if (!putOk) { result.verified = false; return false; }
+            var readBack = await idbGetKv(mergeKey || lsKey);
+            var expectedMin = Math.max(Array.isArray(parsedArr) ? parsedArr.length : 0, Array.isArray(memArr) ? memArr.length : 0);
+            if (!Array.isArray(readBack) || readBack.length < expectedMin) {
+              result.verified = false;
+              return false;
+            }
+            if (lsKey === STORAGE_BOTS) {
+              try { localStorage.setItem(STORAGE_BOTS_OVERFLOW, String(Date.now())); } catch (eOvF) {}
+            }
+            try { localStorage.removeItem(lsKey); } catch (eRm) { return false; }
+            if (lsKey === STORAGE_BOTS) {
+              try { localStorage.setItem(STORAGE_BOTS_OVERFLOW, String(Date.now())); } catch (eOvF2) {}
+            }
+            result.freedBytes += rawBytes;
+            result.reclaimedKeys.push(lsKey);
+            return true;
+          };
+
+          // 1. Folder History (largest snapshot hog) — verified in IDB first
+          await verifyAndRemoveArrayKey(STORAGE_FOLDER_HISTORY, function () {
+            return (typeof state !== 'undefined' && Array.isArray(state.folderHistory))
+              ? state.folderHistory.map(stripSnapshotForMeta).filter(Boolean)
+              : null;
+          });
+          if (!force && getLocalStorageApproxBytes() < targetBytes) {
+            result.afterBytes = getLocalStorageApproxBytes();
+            return result;
+          }
+
+          // 2. Deleted Vault — verified in IDB first
+          await verifyAndRemoveArrayKey(STORAGE_DELETED_VAULT, function () {
+            return (typeof state !== 'undefined' && Array.isArray(state.deletedVault)) ? state.deletedVault : null;
+          });
+          if (!force && getLocalStorageApproxBytes() < targetBytes) {
+            result.afterBytes = getLocalStorageApproxBytes();
+            return result;
+          }
+
+          // 3. Audit Logs — verified in IDB first
+          await verifyAndRemoveArrayKey(STORAGE_AUDIT_LOGS, function () {
+            return (typeof state !== 'undefined' && Array.isArray(state.auditLogs)) ? state.auditLogs : null;
+          });
+          if (!force && getLocalStorageApproxBytes() < targetBytes) {
+            result.afterBytes = getLocalStorageApproxBytes();
+            return result;
+          }
+
+          // 4. Offline Outbox mirror — verified in IDB sync_queue first
+          try {
+            var rawOut = localStorage.getItem(STORAGE_OFFLINE_OUTBOX);
+            if (rawOut !== null) {
+              var outArr = [];
+              try { var op = JSON.parse(rawOut); if (Array.isArray(op)) outArr = op; } catch (eOp) {}
+              var outBytes = (STORAGE_OFFLINE_OUTBOX.length + rawOut.length) * 2;
+              var dbOut = await openOfflineIdb();
+              if (dbOut) {
+                var putOutOk = await new Promise(function (resolve) {
+                  try {
+                    var tx = dbOut.transaction('sync_queue', 'readwrite');
+                    tx.oncomplete = function () { resolve(true); };
+                    tx.onerror = function () { resolve(false); };
+                    tx.onabort = function () { resolve(false); };
+                    var os = tx.objectStore('sync_queue');
+                    outArr.forEach(function (it) { if (it && it.id) os.put(it); });
+                  } catch (eTx) { resolve(false); }
+                });
+                if (putOutOk) {
+                  var verifyCount = await new Promise(function (resolve) {
+                    try {
+                      var txR = dbOut.transaction('sync_queue', 'readonly');
+                      var reqR = txR.objectStore('sync_queue').count();
+                      reqR.onsuccess = function () { resolve(Number(reqR.result || 0)); };
+                      reqR.onerror = function () { resolve(-1); };
+                    } catch (eCnt) { resolve(-1); }
+                  });
+                  if (verifyCount >= outArr.length) {
+                    try { localStorage.removeItem(STORAGE_OFFLINE_OUTBOX); } catch (eRmOut) {}
+                    result.freedBytes += outBytes;
+                    result.reclaimedKeys.push(STORAGE_OFFLINE_OUTBOX);
+                  }
+                }
+              }
+            }
+          } catch (eOut) {}
+
+          // 5. Last resort: Bots table data — ONLY if still over budget AND IDB readback matches
+          var curAfter4 = getLocalStorageApproxBytes();
+          if (curAfter4 >= (force ? 2200000 : targetBytes)) {
+            await verifyAndRemoveArrayKey(STORAGE_BOTS, function () {
+              return (typeof state !== 'undefined' && Array.isArray(state.bots)) ? state.bots : null;
+            });
+          }
+          result.afterBytes = getLocalStorageApproxBytes();
+          return result;
+        } finally {
+          _tbReclaimPromise = null;
+        }
+      })();
+      return _tbReclaimPromise;
+    }
+
     function persistOutboxMirror() {
-      try { localStorage.setItem(STORAGE_OFFLINE_OUTBOX, JSON.stringify(_tbOfflineOutboxMem.slice(0, 200))); } catch (e) {}
+      try {
+        var json = JSON.stringify(_tbOfflineOutboxMem.slice(0, 200));
+        // Keep full outbox in IndexedDB sync_queue; only mirror to localStorage when compact
+        if (json.length <= 120000) {
+          localStorage.setItem(STORAGE_OFFLINE_OUTBOX, json);
+        } else {
+          try { localStorage.removeItem(STORAGE_OFFLINE_OUTBOX); } catch (eRmOb) {}
+        }
+      } catch (e) {
+        if (isStorageQuotaError(e)) {
+          try { localStorage.removeItem(STORAGE_OFFLINE_OUTBOX); } catch (eRmOb2) {}
+        }
+      }
       if (typeof state !== 'undefined') state.pendingSyncCount = _tbOfflineOutboxMem.length;
     }
 
@@ -11409,8 +11616,23 @@
           idbPutKv(STORAGE_DELETED_VAULT, state.deletedVault);
           idbPutKv(STORAGE_FOLDER_MANIFEST, state.folderManifest);
         }
+        // Hydrate Supabase auth token & session mirror backup from IndexedDB (zero-loss quota fallback)
+        var recoveredIdbSbAuth = false;
+        try {
+          if (typeof hydrateSupabaseAuthFromIdb === 'function') {
+            recoveredIdbSbAuth = await hydrateSupabaseAuthFromIdb();
+          }
+        } catch (eSbHyd) {}
+        // Safely reclaim oversized duplicate localStorage keys ONLY after verifying IndexedDB copies
+        try {
+          await reclaimLocalStorageSpaceSafely({ reason: 'boot_hydrate', targetBytes: 2600000 });
+        } catch (eRecBoot) {}
+        if (recoveredIdbSbAuth && state.supabaseConfig && state.supabaseConfig.isConnected && !state.authSession && isAppOnline() && !_sbExplicitSignOut && typeof pullAndMergeSupabase === 'function') {
+          setTimeout(function () { pullAndMergeSupabase('idb_auth_recovered'); }, 60);
+        }
         if (typeof ensureInitialFolderManifest === 'function') ensureInitialFolderManifest();
         if (typeof renderHeaderSyncOnly === 'function') renderHeaderSyncOnly();
+        if (typeof refreshOpenSupabaseModalLive === 'function') refreshOpenSupabaseModalLive();
         if (!_tbIdbMirrorScheduled) {
           _tbIdbMirrorScheduled = true;
           setTimeout(function () {
@@ -11472,19 +11694,38 @@
         _saveBotsTimer = null;
       }
       var lsOk = false;
-      try {
-        localStorage.setItem(STORAGE_BOTS, JSON.stringify(state.bots));
-        try { localStorage.removeItem(STORAGE_BOTS_OVERFLOW); } catch (eRm) {}
-        lsOk = true;
-      } catch (e) {
-        try { localStorage.setItem(STORAGE_BOTS_OVERFLOW, String(Date.now())); } catch (eOvSet) {}
+      var botsPayload = state.bots;
+      var botsJson = '';
+      try { botsJson = JSON.stringify(botsPayload); } catch (eSer) {}
+      var botsApproxBytes = botsJson ? (botsJson.length * 2) : 0;
+      var keepBotsInLs = Boolean(botsJson && botsApproxBytes <= 1800000);
+      if (keepBotsInLs) {
+        try {
+          localStorage.setItem(STORAGE_BOTS, botsJson);
+          try { localStorage.removeItem(STORAGE_BOTS_OVERFLOW); } catch (eRm) {}
+          lsOk = true;
+        } catch (e) {
+          try { localStorage.setItem(STORAGE_BOTS_OVERFLOW, String(Date.now())); } catch (eOvSet) {}
+          if (isStorageQuotaError(e)) {
+            reclaimLocalStorageSpaceSafely({ reason: 'save_bots_quota', targetBytes: 2400000 });
+          }
+        }
+      } else {
+        try { localStorage.setItem(STORAGE_BOTS_OVERFLOW, String(Date.now())); } catch (eOvBig) {}
       }
       if (!state.saveVerification) state.saveVerification = { status: 'ok', lastVerifiedAt: null, idbOk: true, lsOk: lsOk };
       state.saveVerification.lsOk = lsOk;
-      var botsPayload = state.bots;
       idbPutKv(STORAGE_BOTS, botsPayload).then(function (idbOk) {
         state.saveVerification.idbOk = Boolean(idbOk);
         state.saveVerification.lastVerifiedAt = new Date().toISOString();
+        if (idbOk && !keepBotsInLs) {
+          idbGetKv(STORAGE_BOTS).then(function (rb) {
+            if (Array.isArray(rb) && rb.length >= (Array.isArray(botsPayload) ? botsPayload.length : 0)) {
+              try { localStorage.setItem(STORAGE_BOTS_OVERFLOW, String(Date.now())); } catch (eOvR) {}
+              try { localStorage.removeItem(STORAGE_BOTS); } catch (eRmBig) {}
+            }
+          });
+        }
         if (lsOk || idbOk) {
           state.saveVerification.status = 'ok';
         } else {
@@ -11515,20 +11756,28 @@
         state.auditLogs = pruneAuditLogs300Days(state.auditLogs);
       }
       var allLogs = Array.isArray(state.auditLogs) ? state.auditLogs : [];
-      try {
-        localStorage.setItem(STORAGE_AUDIT_LOGS, JSON.stringify(allLogs.slice(0, 350)));
-        localStorage.setItem(STORAGE_USERS, JSON.stringify(state.workspaceUsers));
-        localStorage.setItem(STORAGE_ADMIN_CFG, JSON.stringify(state.adminConfig));
-        localStorage.setItem(STORAGE_TG_OFFSET, JSON.stringify(state.tgOffsets));
-      } catch (e) {
-        try { localStorage.setItem(STORAGE_AUDIT_LOGS, JSON.stringify(allLogs.slice(0, 120))); } catch (e2) {}
-      }
       if (_tbIdbHydrated) {
         idbPutKv(STORAGE_ADMIN_CFG, state.adminConfig);
         idbPutKv(STORAGE_USERS, state.workspaceUsers);
         idbPutKv(STORAGE_AUDIT_LOGS, allLogs);
       } else {
         _tbPendingIdbAdminWrite = true;
+      }
+      try {
+        localStorage.setItem(STORAGE_ADMIN_CFG, JSON.stringify(state.adminConfig));
+        localStorage.setItem(STORAGE_USERS, JSON.stringify(state.workspaceUsers));
+        localStorage.setItem(STORAGE_TG_OFFSET, JSON.stringify(state.tgOffsets));
+        // Keep full audit logs in IndexedDB; only keep a compact slice in localStorage so auth tokens always have room
+        var compactLogsJson = JSON.stringify(allLogs.slice(0, 120));
+        if (compactLogsJson.length <= 120000) {
+          localStorage.setItem(STORAGE_AUDIT_LOGS, compactLogsJson);
+        } else if (_tbIdbHydrated) {
+          try { localStorage.removeItem(STORAGE_AUDIT_LOGS); } catch (eRmLogs) {}
+        }
+      } catch (e) {
+        if (isStorageQuotaError(e)) {
+          reclaimLocalStorageSpaceSafely({ reason: 'save_admin_quota', targetBytes: 2400000 });
+        }
       }
     }
     function saveAdminState(opts) {
@@ -14299,19 +14548,27 @@
           _tbPendingIdbVaultWrite = true;
         }
       }
+      // Keep full folderHistory & deletedVault in IndexedDB (hundreds of MB quota) so localStorage stays free for Supabase auth tokens
       try {
-        localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(buildLocalStorageHistoryPayload(6, 2500)));
-        localStorage.setItem(STORAGE_DELETED_VAULT, JSON.stringify(state.deletedVault));
         localStorage.setItem(STORAGE_FOLDER_MANIFEST, JSON.stringify(state.folderManifest));
+        var lsHistSmall = JSON.stringify(buildLocalStorageHistoryPayload(0, 120));
+        if (lsHistSmall.length <= 120000) {
+          localStorage.setItem(STORAGE_FOLDER_HISTORY, lsHistSmall);
+        } else if (_tbIdbHydrated) {
+          try { localStorage.removeItem(STORAGE_FOLDER_HISTORY); } catch (eRmH) {}
+        }
+        // Only remove localStorage deletedVault once IDB is hydrated (full backup stays in IDB)
+        if (_tbIdbHydrated) {
+          var lsDelSmall = JSON.stringify((state.deletedVault || []).slice(0, 20));
+          if (lsDelSmall.length <= 80000) {
+            localStorage.setItem(STORAGE_DELETED_VAULT, lsDelSmall);
+          } else {
+            try { localStorage.removeItem(STORAGE_DELETED_VAULT); } catch (eRmDv) {}
+          }
+        }
       } catch (e) {
-        try {
-          localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(buildLocalStorageHistoryPayload(0, 900)));
-          localStorage.setItem(STORAGE_DELETED_VAULT, JSON.stringify((state.deletedVault || []).slice(0, 120)));
-          localStorage.setItem(STORAGE_FOLDER_MANIFEST, JSON.stringify(state.folderManifest));
-        } catch (e2) {
-          try {
-            localStorage.setItem(STORAGE_FOLDER_HISTORY, JSON.stringify(buildLocalStorageHistoryPayload(0, 300)));
-          } catch (e3) {}
+        if (isStorageQuotaError(e)) {
+          reclaimLocalStorageSpaceSafely({ reason: 'save_vault_quota', targetBytes: 2400000 });
         }
       }
     }
@@ -15028,23 +15285,31 @@
         }
       } catch (eQ) {}
 
-      // 1. Synchronous LocalStorage write + IndexedDB write + readback verification
+      // 1. Safe LocalStorage write (if within budget) + IndexedDB write + readback verification
       var lsSavedOk = false;
       try {
-        localStorage.setItem(STORAGE_BOTS, JSON.stringify(state.bots));
-        try { localStorage.removeItem(STORAGE_BOTS_OVERFLOW); } catch (eRmOv) {}
-        var lsRawBack = localStorage.getItem(STORAGE_BOTS);
-        if (lsRawBack) {
-          var lsParsed = JSON.parse(lsRawBack);
-          var lsBot = Array.isArray(lsParsed) ? lsParsed.find(function (b) { return b && b.id === botId; }) : null;
-          if (lsBot && Array.isArray(lsBot.rows)) {
-            lsSavedOk = targetIds.every(function (rid) {
-              return lsBot.rows.some(function (r) { return r && String(r.id) === rid; });
-            });
+        var restoreJson = JSON.stringify(state.bots);
+        if ((restoreJson.length * 2) <= 1800000) {
+          localStorage.setItem(STORAGE_BOTS, restoreJson);
+          try { localStorage.removeItem(STORAGE_BOTS_OVERFLOW); } catch (eRmOv) {}
+          var lsRawBack = localStorage.getItem(STORAGE_BOTS);
+          if (lsRawBack) {
+            var lsParsed = JSON.parse(lsRawBack);
+            var lsBot = Array.isArray(lsParsed) ? lsParsed.find(function (b) { return b && b.id === botId; }) : null;
+            if (lsBot && Array.isArray(lsBot.rows)) {
+              lsSavedOk = targetIds.every(function (rid) {
+                return lsBot.rows.some(function (r) { return r && String(r.id) === rid; });
+              });
+            }
           }
+        } else {
+          try { localStorage.setItem(STORAGE_BOTS_OVERFLOW, String(Date.now())); } catch (eOvBig2) {}
         }
       } catch (eLs) {
         try { localStorage.setItem(STORAGE_BOTS_OVERFLOW, String(Date.now())); } catch (eOv) {}
+        if (isStorageQuotaError(eLs)) {
+          try { await reclaimLocalStorageSpaceSafely({ reason: 'restore_quota', targetBytes: 2400000 }); } catch (eRecR) {}
+        }
       }
 
       var idbSavedOk = false;
@@ -20945,6 +21210,103 @@
       try { localStorage.setItem(STORAGE_SB_LAST_REFRESH_AT, String(val)); } catch (e) {}
     }
 
+    var _sbAuthMemCache = {};
+    var _sbMirrorMemCache = null;
+    var STORAGE_SB_SESSION_MIRROR_IDB = '__sb_session_mirror_v1';
+
+    function getSbAuthIdbKey(k) {
+      return '__sb_auth__:' + String(k || '');
+    }
+
+    function createSafeSupabaseAuthStorage() {
+      return {
+        getItem: function (key) {
+          var k = String(key || '');
+          try {
+            var lsVal = localStorage.getItem(k);
+            if (lsVal !== null && lsVal !== undefined) {
+              _sbAuthMemCache[k] = lsVal;
+              return lsVal;
+            }
+          } catch (e) {}
+          if (Object.prototype.hasOwnProperty.call(_sbAuthMemCache, k) && _sbAuthMemCache[k] !== null && _sbAuthMemCache[k] !== undefined) {
+            return _sbAuthMemCache[k];
+          }
+          if (typeof idbGetKv === 'function') {
+            return idbGetKv(getSbAuthIdbKey(k)).then(function (idbVal) {
+              if (idbVal !== null && idbVal !== undefined) {
+                var strVal = String(idbVal);
+                _sbAuthMemCache[k] = strVal;
+                try { localStorage.setItem(k, strVal); } catch (eReMir) {}
+                return strVal;
+              }
+              return null;
+            }).catch(function () { return null; });
+          }
+          return null;
+        },
+        setItem: function (key, value) {
+          var k = String(key || '');
+          var v = String(value === undefined || value === null ? '' : value);
+          _sbAuthMemCache[k] = v;
+          var idbWrite = (typeof idbPutKv === 'function') ? idbPutKv(getSbAuthIdbKey(k), v) : Promise.resolve(false);
+          try {
+            localStorage.setItem(k, v);
+            return idbWrite.then(function () {});
+          } catch (e) {
+            if (typeof isStorageQuotaError === 'function' && isStorageQuotaError(e) && typeof reclaimLocalStorageSpaceSafely === 'function') {
+              return idbWrite.then(function () {
+                return reclaimLocalStorageSpaceSafely({ reason: 'sb_auth_quota', force: true, targetBytes: 2200000 });
+              }).then(function () {
+                try { localStorage.setItem(k, v); } catch (eRetry) {}
+              }).catch(function () {});
+            }
+            return idbWrite.then(function () {});
+          }
+        },
+        removeItem: function (key) {
+          var k = String(key || '');
+          delete _sbAuthMemCache[k];
+          try { localStorage.removeItem(k); } catch (e) {}
+          if (typeof idbDeleteKv === 'function') {
+            return idbDeleteKv(getSbAuthIdbKey(k)).then(function () {});
+          }
+        }
+      };
+    }
+
+    async function hydrateSupabaseAuthFromIdb() {
+      var restored = false;
+      try {
+        var idbMir = await idbGetKv(STORAGE_SB_SESSION_MIRROR_IDB);
+        var curRef = typeof extractSupabaseRef === 'function' ? extractSupabaseRef((state.supabaseConfig && state.supabaseConfig.url) || '') : '';
+        if (idbMir && idbMir.refresh_token && (!curRef || !idbMir.ref || idbMir.ref === curRef)) {
+          _sbMirrorMemCache = idbMir;
+          restored = true;
+          try {
+            if (!localStorage.getItem(STORAGE_SB_SESSION_MIRROR)) {
+              localStorage.setItem(STORAGE_SB_SESSION_MIRROR, JSON.stringify(idbMir));
+            }
+            if (!_sbExplicitSignOut && !localStorage.getItem(STORAGE_SB_AUTH_ACTIVE)) {
+              localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1');
+            }
+          } catch (eMirR) {}
+        }
+        if (curRef) {
+          var tokenKey = 'sb-' + curRef + '-auth-token';
+          var idbTok = await idbGetKv(getSbAuthIdbKey(tokenKey));
+          if (idbTok && typeof idbTok === 'string') {
+            _sbAuthMemCache[tokenKey] = idbTok;
+            restored = true;
+            try {
+              if (!localStorage.getItem(tokenKey)) localStorage.setItem(tokenKey, idbTok);
+            } catch (eTokR) {}
+          }
+        }
+      } catch (eHyd) {}
+      return restored;
+    }
+
     function saveSupabaseSessionMirror(session, url) {
       if (!session || !session.refresh_token || !session.user) return;
       try {
@@ -20958,26 +21320,64 @@
           email: String(session.user.email || ''),
           savedAt: Date.now()
         };
-        localStorage.setItem(STORAGE_SB_SESSION_MIRROR, JSON.stringify(payload));
-        localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1');
-        if (payload.email) localStorage.setItem(STORAGE_SB_EMAIL, payload.email);
+        _sbMirrorMemCache = payload;
+        if (typeof idbPutKv === 'function') {
+          idbPutKv(STORAGE_SB_SESSION_MIRROR_IDB, payload);
+        }
+        var rawJson = JSON.stringify(payload);
+        try {
+          localStorage.setItem(STORAGE_SB_SESSION_MIRROR, rawJson);
+          localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1');
+          if (payload.email) localStorage.setItem(STORAGE_SB_EMAIL, payload.email);
+        } catch (eLsMir) {
+          if (typeof isStorageQuotaError === 'function' && isStorageQuotaError(eLsMir) && typeof reclaimLocalStorageSpaceSafely === 'function') {
+            reclaimLocalStorageSpaceSafely({ reason: 'sb_mirror_quota', force: true, targetBytes: 2200000 }).then(function () {
+              try {
+                localStorage.setItem(STORAGE_SB_SESSION_MIRROR, rawJson);
+                localStorage.setItem(STORAGE_SB_AUTH_ACTIVE, '1');
+                if (payload.email) localStorage.setItem(STORAGE_SB_EMAIL, payload.email);
+              } catch (eRetryMir) {}
+            });
+          }
+        }
       } catch (e) {}
     }
 
     function loadSupabaseSessionMirror(url) {
+      var curRef = typeof extractSupabaseRef === 'function' ? extractSupabaseRef(url || (state.supabaseConfig && state.supabaseConfig.url) || '') : '';
       try {
         var raw = localStorage.getItem(STORAGE_SB_SESSION_MIRROR);
-        if (!raw) return null;
-        var parsed = JSON.parse(raw);
-        if (!parsed || !parsed.refresh_token) return null;
-        var curRef = typeof extractSupabaseRef === 'function' ? extractSupabaseRef(url || (state.supabaseConfig && state.supabaseConfig.url) || '') : '';
-        if (curRef && parsed.ref && parsed.ref !== curRef) return null;
-        return parsed;
+        if (raw) {
+          var parsed = JSON.parse(raw);
+          if (parsed && parsed.refresh_token && (!curRef || !parsed.ref || parsed.ref === curRef)) {
+            _sbMirrorMemCache = parsed;
+            return parsed;
+          }
+        }
       } catch (e) {}
+      if (_sbMirrorMemCache && _sbMirrorMemCache.refresh_token && (!curRef || !_sbMirrorMemCache.ref || _sbMirrorMemCache.ref === curRef)) {
+        return _sbMirrorMemCache;
+      }
       return null;
     }
 
     function clearSupabaseSessionMirror() {
+      _sbMirrorMemCache = null;
+      try {
+        Object.keys(_sbAuthMemCache).forEach(function (ak) {
+          if (ak && ak.indexOf('sb-') === 0) {
+            if (typeof idbDeleteKv === 'function') idbDeleteKv(getSbAuthIdbKey(ak));
+            delete _sbAuthMemCache[ak];
+          }
+        });
+        var curRef = typeof extractSupabaseRef === 'function' ? extractSupabaseRef((state.supabaseConfig && state.supabaseConfig.url) || '') : '';
+        if (curRef && typeof idbDeleteKv === 'function') {
+          idbDeleteKv(getSbAuthIdbKey('sb-' + curRef + '-auth-token'));
+        }
+      } catch (eClr) {}
+      if (typeof idbDeleteKv === 'function') {
+        idbDeleteKv(STORAGE_SB_SESSION_MIRROR_IDB);
+      }
       try { localStorage.removeItem(STORAGE_SB_SESSION_MIRROR); } catch (e) {}
       try { localStorage.removeItem(STORAGE_SB_AUTH_ACTIVE); } catch (e2) {}
       try { localStorage.removeItem(STORAGE_SB_LAST_REFRESH_AT); } catch (e3) {}
@@ -21114,6 +21514,21 @@
         };
         if (targetKey && localStorage.getItem(targetKey)) {
           inspectKey(targetKey);
+        }
+        if (!info.hasRefreshToken && targetKey && _sbAuthMemCache && _sbAuthMemCache[targetKey]) {
+          try {
+            var mp = JSON.parse(_sbAuthMemCache[targetKey]);
+            var ms = (mp && mp.currentSession) || (mp && mp.session) || mp;
+            if (ms && ms.refresh_token) {
+              info.hasToken = true;
+              info.hasRefreshToken = true;
+              info.accessToken = String(ms.access_token || '');
+              info.refreshToken = String(ms.refresh_token);
+              info.expiresAt = Number(ms.expires_at || 0);
+              info.expired = info.expiresAt > 0 && info.expiresAt * 1000 <= Date.now();
+              info.fromMirror = true;
+            }
+          } catch (eMp) {}
         }
         if (!info.hasRefreshToken) {
           for (var i = 0; i < localStorage.length; i++) {
@@ -21539,6 +21954,7 @@
             persistSession: true,
             autoRefreshToken: true,
             detectSessionInUrl: true,
+            storage: createSafeSupabaseAuthStorage(),
             lock: sbSafeAuthLock
           }
         });
@@ -44764,6 +45180,11 @@
           return;
         }
         saveCfg(u, k, em);
+        try {
+          if (typeof reclaimLocalStorageSpaceSafely === 'function') {
+            await reclaimLocalStorageSpaceSafely({ reason: 'auth_signin', targetBytes: 2400000 });
+          }
+        } catch (eRecAuth) {}
         await ensureSupabaseSdkLoaded();
         var client = getSbClient();
         if (!client) { m.statusType = 'error'; m.statusMsg = 'Configure valid Supabase URL and Key first.'; renderSupabaseModal(m); return; }
@@ -44774,7 +45195,16 @@
             m.statusType = 'success'; m.statusMsg = 'Magic login link sent to ' + em + '! Check your inbox.';
           } else {
             var res = mode === 'up' ? await client.auth.signUp({ email: em, password: pw }) : await client.auth.signInWithPassword({ email: em, password: pw });
-            if (res.error) throw res.error;
+            if (res.error) {
+              if (isStorageQuotaError(res.error)) {
+                await reclaimLocalStorageSpaceSafely({ reason: 'auth_retry_quota', force: true, targetBytes: 2000000 });
+                res = mode === 'up' ? await client.auth.signUp({ email: em, password: pw }) : await client.auth.signInWithPassword({ email: em, password: pw });
+              }
+              if (res.error) throw res.error;
+            }
+            if (res.data && res.data.session) {
+              saveSupabaseSessionMirror(res.data.session, u);
+            }
             _sbExplicitSignOut = false;
             _sbAuthResolved = true;
             state.isAuthLoading = false;
@@ -44783,7 +45213,15 @@
             m.statusType = 'success'; m.statusMsg = mode === 'up' ? 'Account created! Check email or sign in.' : 'Logged in as ' + em + ' — Cloud Sync Active!';
             await initSupabaseCloud();
           }
-        } catch (err) { m.statusType = 'error'; m.statusMsg = err.message || 'Auth error'; }
+        } catch (err) {
+          if (isStorageQuotaError(err)) {
+            await reclaimLocalStorageSpaceSafely({ reason: 'auth_catch_quota', force: true, targetBytes: 2000000 });
+            m.statusType = 'error';
+            m.statusMsg = 'Browser storage was full — extra backup copies were safely verified in IndexedDB and freed with no data loss. Tap Login / Sign In once more.';
+          } else {
+            m.statusType = 'error'; m.statusMsg = err.message || 'Auth error';
+          }
+        }
         renderSupabaseModal(m);
       };
       document.getElementById('sb-signin').onclick = function () { doAuth('in'); };
@@ -51320,7 +51758,17 @@
       if (e.key === STORAGE_BOTS || e.key === STORAGE_AUDIT_LOGS || e.key === STORAGE_USERS || e.key === STORAGE_FOLDER_HISTORY || e.key === STORAGE_DELETED_VAULT || e.key === STORAGE_ADMIN_CFG || e.key === STORAGE_ACCESS_CODE || e.key === STORAGE_CYBER_CODE || e.key === STORAGE_CUSTOM_FOLDERS || e.key === STORAGE_DELETED_TOMBSTONES) {
         state.deletedTombstones = loadDeletedTombstonesRaw();
         state.customFolders = loadJsonStorage(STORAGE_CUSTOM_FOLDERS, state.customFolders);
-        state.bots = loadBots();
+        if (localStorage.getItem(STORAGE_BOTS) !== null) {
+          state.bots = loadBots();
+        } else if (e.key === STORAGE_BOTS && !e.newValue && typeof idbGetKv === 'function') {
+          idbGetKv(STORAGE_BOTS).then(function (idbBots) {
+            if (Array.isArray(idbBots) && idbBots.length > 0) {
+              state.bots = idbBots.map(sanitizeBotForSave);
+              purgeTombstonedDataFromState();
+              renderApp(true);
+            }
+          });
+        }
         var lsAuditSt = loadJsonStorage(STORAGE_AUDIT_LOGS, []);
         if (typeof mergeRemoteAuditLogsList === 'function') mergeRemoteAuditLogsList(lsAuditSt);
         state.workspaceUsers = loadJsonStorage(STORAGE_USERS, state.workspaceUsers);
@@ -51361,7 +51809,17 @@
         }
         state.deletedTombstones = loadDeletedTombstonesRaw();
         state.customFolders = loadJsonStorage(STORAGE_CUSTOM_FOLDERS, state.customFolders);
-        state.bots = loadBots();
+        if (localStorage.getItem(STORAGE_BOTS) !== null) {
+          state.bots = loadBots();
+        } else if (typeof idbGetKv === 'function') {
+          idbGetKv(STORAGE_BOTS).then(function (idbBotsBc) {
+            if (Array.isArray(idbBotsBc) && idbBotsBc.length > 0) {
+              state.bots = idbBotsBc.map(sanitizeBotForSave);
+              purgeTombstonedDataFromState();
+              renderApp(true);
+            }
+          });
+        }
         var lsAuditBc = loadJsonStorage(STORAGE_AUDIT_LOGS, []);
         if (typeof mergeRemoteAuditLogsList === 'function') mergeRemoteAuditLogsList(lsAuditBc);
         state.workspaceUsers = loadJsonStorage(STORAGE_USERS, state.workspaceUsers);
